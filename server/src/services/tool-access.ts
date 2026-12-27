@@ -44,7 +44,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertCredentialListsAgree, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertCredentialListsAgree, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, changedCredentialPaths, connectionOwnRefs, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, keepRefsTakenOff, lockGrantsAddedMeanwhile, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -4420,15 +4420,14 @@ export function toolAccessService(
     );
     // A dedicated agent's key lives on its grant, which is what the gateway
     // reads for a per-agent connection. Rotate it there.
-    const agentGrant = connection.credentialPolicy === "per_agent"
+    const selectedAgentGrant = connection.credentialPolicy === "per_agent"
       ? await agentGrants.activeAgentGrant(companyId, connection.id)
       : null;
-    if (connection.credentialPolicy === "per_agent" && !agentGrant) {
-      throw conflict("This connection has no agent to update. Connect it again and choose its agent.", {
-        code: "connection_subject_agent_required",
-      });
-    }
-    const grantIdentity = Boolean(personalIdentity || agentGrant);
+    const noAgentToUpdate = () => conflict("This connection has no agent to update. Connect it again and choose its agent.", {
+      code: "connection_subject_agent_required",
+    });
+    if (connection.credentialPolicy === "per_agent" && !selectedAgentGrant) throw noAgentToUpdate();
+    const grantIdentity = Boolean(personalIdentity || selectedAgentGrant);
 
     const updated = await db.transaction(async (tx) => {
       await tx.select({ id: connectionGrants.id }).from(connectionGrants)
@@ -4442,6 +4441,13 @@ export function toolAccessService(
       // earlier copy back would undo it.
       const locked = await lockConnectionAddress(tx, connection);
       const current = locked ?? connection;
+      await lockGrantsAddedMeanwhile(tx, current);
+      // The same holds for the agent's grant: another reconnect may have
+      // replaced its key since it was selected.
+      const [agentGrant] = selectedAgentGrant ? await tx.select().from(connectionGrants).where(and(
+        eq(connectionGrants.id, selectedAgentGrant.id), eq(connectionGrants.companyId, companyId), eq(connectionGrants.status, "active"),
+      )) : [];
+      if (selectedAgentGrant && !agentGrant) throw noAgentToUpdate();
       const lockedFields = providedFieldsFor(current);
       if (lockedFields.map((field) => field.configPath).join("\n") !== providedFields.map((field) => field.configPath).join("\n")) {
         throw conflict("This connection's credentials changed while it was being reconnected. Reload it and reconnect again.", {
@@ -4557,6 +4563,7 @@ export function toolAccessService(
           .update(connectionGrants)
           .set({ credentialSecretRefs, updatedAt, ...authorizer })
           .where(and(eq(connectionGrants.id, agentGrant.id), eq(connectionGrants.companyId, companyId)));
+        await keepRefsTakenOff(tx, current, agentGrant.credentialSecretRefs, credentialSecretRefs);
       }
       const [nextConnection] = await tx
         .update(toolConnections)
@@ -4576,9 +4583,14 @@ export function toolAccessService(
       // personal grant read its active default organization grant. Bring that
       // grant into line at the paths this reconnect replaced, and only there,
       // before the bindings are rebuilt from active grants. This never
-      // creates or reactivates a grant.
+      // creates an active grant or reactivates one.
       if (!grantIdentity)
         await reconcileDefaultOrganizationGrant(tx, nextConnection, replaced);
+      // The connection's own lists may name a key its grant never had. A
+      // personal reconnect replaces a person's own key, and nothing of it
+      // belongs on an organization grant.
+      if (!personalIdentity)
+        await keepRefsTakenOff(tx, nextConnection, connectionOwnRefs(current), connectionOwnRefs(nextConnection));
       await syncConnectionCredentialBindings(tx, nextConnection,
         grantIdentity ? credentialSecretRefs : []);
       return nextConnection;
@@ -5967,9 +5979,9 @@ export function toolAccessService(
       if (alignsCredentials && input.credentialRefs !== undefined)
         await assertCompanyScopedSecretRefs(db, existing.companyId, input.credentialRefs, "credentialRefs");
       await managementContext?.reauthorize();
-      // The connection's secret refs as read under the lock: the grant follows
-      // the paths at which this edit changes them.
-      let lockedCredentialSecretRefs = existing.credentialSecretRefs;
+      // The connection's credentials as read under the lock: the grant follows
+      // the paths at which this edit changes them, and what it takes off is kept.
+      let lockedCredentials: Pick<typeof existing, "credentialRefs" | "credentialSecretRefs"> = existing;
       // The secrets the connection named at a sign-in token path before this
       // edit, as read under the lock.
       let lockedTokenSecretIds: string[] = [];
@@ -5981,7 +5993,8 @@ export function toolAccessService(
         const [locked] = await database.select().from(toolConnections)
           .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId))).for("update");
         const current = locked ?? existing;
-        lockedCredentialSecretRefs = current.credentialSecretRefs;
+        await lockGrantsAddedMeanwhile(database, current);
+        lockedCredentials = current;
         lockedTokenSecretIds = [
           ...current.credentialSecretRefs.filter((ref) => isConnectionOAuthTokenPath(ref.configPath)),
           ...current.credentialRefs.filter((ref) => isConnectionOAuthTokenPath(credentialRefConfigPath(ref))),
@@ -6054,7 +6067,7 @@ export function toolAccessService(
           })
         : await writeToolConnectionHealthChange(db, existing, async tx => {
             // Lock the grants before the connection row, in the order reconnect takes them.
-            if (grantFollowsCredentials) {
+            if (credentialEdit) {
               await tx.select({ id: connectionGrants.id }).from(connectionGrants)
                 .where(and(eq(connectionGrants.companyId, existing.companyId), eq(connectionGrants.connectionId, existing.id)))
                 .orderBy(connectionGrants.id).for("update");
@@ -6067,7 +6080,9 @@ export function toolAccessService(
             if (existing.transport === "voice") await notifyVoiceChange(tx, { kind: "connection", id: existing.id });
             const rows = await write(tx);
             if (grantFollowsCredentials)
-              await reconcileDefaultOrganizationGrant(tx, rows[0]!, changedCredentialPaths(lockedCredentialSecretRefs, rows[0]!.credentialSecretRefs));
+              await reconcileDefaultOrganizationGrant(tx, rows[0]!, changedCredentialPaths(lockedCredentials.credentialSecretRefs, rows[0]!.credentialSecretRefs));
+            if (credentialEdit)
+              await keepRefsTakenOff(tx, rows[0]!, connectionOwnRefs(lockedCredentials), connectionOwnRefs(rows[0]!));
             await syncCredentialBindings(rows[0]!, [], tx);
             // A sign-in token this edit left named at no token path stays
             // restricted, whether or not a binding recorded it.

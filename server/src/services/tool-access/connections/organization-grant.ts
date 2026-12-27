@@ -1,10 +1,10 @@
-import { lockConnectionAddress } from "../../connection-credential-destination.js";
+import { lockConnectionAddress, lockUnavailable } from "../../connection-credential-destination.js";
 import type { ToolAccessMutationDb } from "../types.js";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, connectionGrants, toolConnections } from "@paperclipai/db";
 import { connectionCredentialConfigPath, type McpConnectionCredentialRef, type ToolCredentialSecretRef } from "@paperclipai/shared";
-import { unprocessable } from "../../../errors.js";
+import { conflict, unprocessable } from "../../../errors.js";
 import { findMarkedSignInTokens, isConnectionOAuthTokenPath } from "../../connection-credentials.js";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
@@ -156,8 +156,9 @@ export async function assertDefaultOrganizationGrantKeeps(
  * lock. The whole resulting list must name company secrets of the
  * connection's company only, since an organization grant resolves nothing
  * else; otherwise this refuses before it writes the grant, and the caller's
- * transaction rolls back. It never creates a grant and never reactivates a
- * revoked one.
+ * transaction rolls back. It never creates an active grant and never
+ * reactivates a revoked one. What the grant no longer names stays on the
+ * connection's revoked grant (`keepRefsTakenOff`).
  */
 export async function reconcileDefaultOrganizationGrant(
   dbClient: ToolAccessMutationDb & Pick<Db, "transaction">,
@@ -179,7 +180,89 @@ export async function reconcileDefaultOrganizationGrant(
       .set({ credentialSecretRefs, updatedAt: new Date() })
       .where(and(eq(connectionGrants.id, existing.id), active))
       .returning();
+    await keepRefsTakenOff(tx, connection, existing.credentialSecretRefs, credentialSecretRefs);
     return updated ?? null;
+  });
+}
+
+/**
+ * Locks the grants another request added to a connection between this
+ * transaction's lock on its grants and its lock on the connection, which it
+ * holds by now. None can be added after that. It does not wait: whoever holds
+ * such a grant may be waiting for a lock this transaction holds.
+ */
+export async function lockGrantsAddedMeanwhile(
+  tx: Pick<Db, "select">,
+  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">,
+) {
+  try {
+    await tx.select({ id: connectionGrants.id }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
+      .orderBy(connectionGrants.id).for("update", { noWait: true });
+  } catch (error) {
+    if (!lockUnavailable(error)) throw error;
+    throw conflict("Someone else is changing this app's sign-in right now. Try again in a moment.", { connectionId: connection.id, retryable: true });
+  }
+}
+
+/** Every secret a connection's own two lists name, each as a secret ref at its config path. */
+export function connectionOwnRefs(
+  connection: Pick<typeof toolConnections.$inferSelect, "credentialRefs" | "credentialSecretRefs">,
+): ToolCredentialSecretRef[] {
+  return [...connection.credentialSecretRefs, ...connection.credentialRefs.map((ref) => ({
+    secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath: connectionCredentialConfigPath(ref), required: false,
+  }))];
+}
+
+/**
+ * Keeps the refs an edit or a reconnect took off a connection, or off one of
+ * its active grants, on one revoked organization grant of that connection,
+ * once for each secret, until the connection is removed. `previous` is what
+ * the list named before the write and `next` what it names now; the caller
+ * holds the locks on the connection's grants and on the connection.
+ *
+ * No call takes a key from a revoked grant, and no write activates this one.
+ * But the address rule counts what every grant names, so a connection stays
+ * at its address after its last key is taken off, and removal reads every
+ * grant too, so it finds these secrets. The grant names nobody as the one who
+ * revoked it, which tells it from a grant a person or an agent revoked. An
+ * organization grant names company secrets only: any other ref is not kept.
+ */
+export async function keepRefsTakenOff(
+  dbClient: ToolAccessMutationDb & Pick<Db, "transaction">,
+  connection: typeof toolConnections.$inferSelect,
+  previous: ToolCredentialSecretRef[],
+  next: ToolCredentialSecretRef[],
+) {
+  const named = new Set(next.map((ref) => ref.secretId));
+  const takenOff = new Map<string, ToolCredentialSecretRef>();
+  for (const ref of previous) if (!named.has(ref.secretId) && !takenOff.has(ref.secretId)) takenOff.set(ref.secretId, ref);
+  if (takenOff.size === 0) return;
+  await dbClient.transaction(async (tx) => {
+    const [kept] = await tx.select().from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, connection.companyId),
+      eq(connectionGrants.connectionId, connection.id),
+      eq(connectionGrants.kind, "organization"),
+      eq(connectionGrants.isDefault, false),
+      eq(connectionGrants.status, "revoked"),
+      isNull(connectionGrants.revokedByUserId),
+      isNull(connectionGrants.revokedByAgentId),
+    )).orderBy(connectionGrants.createdAt, connectionGrants.id).limit(1).for("update");
+    await lockConnectionAddress(tx, connection);
+    const companyScoped = await companyScopedSecretIds(tx, connection.companyId, [...takenOff.keys()]);
+    const added = [...takenOff.values()].filter((ref) => companyScoped.has(ref.secretId)
+      && !kept?.credentialSecretRefs.some((held) => held.secretId === ref.secretId));
+    if (added.length === 0) return;
+    if (kept) {
+      await tx.update(connectionGrants)
+        .set({ credentialSecretRefs: [...kept.credentialSecretRefs, ...added], updatedAt: new Date() })
+        .where(and(eq(connectionGrants.id, kept.id), eq(connectionGrants.companyId, connection.companyId)));
+      return;
+    }
+    await tx.insert(connectionGrants).values({
+      companyId: connection.companyId, connectionId: connection.id, kind: "organization",
+      credentialSecretRefs: added, status: "revoked", isDefault: false, revokedAt: new Date(),
+    });
   });
 }
 
