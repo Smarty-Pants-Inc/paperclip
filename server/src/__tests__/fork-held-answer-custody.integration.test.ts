@@ -1821,6 +1821,97 @@ describe("Stop-held question answers", () => {
   });
 });
 
+// One run holds two Stop-held answers, each authorized by its own person's act, and one Stop lies between the two
+// acts: A's Send, then A's Stop on another run of the task, then a Retry (B's, or A's own). The run's first turn must
+// take the later one and give the overtaken one back, whichever row the database hands out first.
+describe("two stopped answers of one run with one Stop between them", () => {
+  async function app(userId: string, companyId: string) {
+    const [{ default: express }, { issueRoutes }, { agentRoutes }, { errorHandler }] = await Promise.all([
+      import("express"), import("../routes/issues.js"), import("../routes/agents.js"), import("../middleware/index.js")]);
+    const server = express();
+    server.use(express.json());
+    server.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [companyId],
+      source: "session", memberships: [{ companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false }; next(); });
+    server.use("/api", issueRoutes(db, {} as never));
+    server.use("/api", agentRoutes(db));
+    server.use(errorHandler);
+    return server;
+  }
+
+  it.each([
+    { people: "two people", handedOutFirst: "overtaken", word: "WALNUTA" },
+    { people: "two people", handedOutFirst: "later", word: "WALNUTB" },
+    { people: "one person", handedOutFirst: "overtaken", word: "WALNUTC" },
+    { people: "one person", handedOutFirst: "later", word: "WALNUTD" },
+  ])("$people, the $handedOutFirst answer handed out first: the overtaken one is held again, the later one goes",
+    async ({ people, handedOutFirst, word }) => {
+    const { default: request } = await import("supertest");
+    const f = await stopped(word); // A's first answer, held by A's Stop.
+    const { companyId, issueId, agentId } = f, A = f.userId;
+    const B = people === "two people" ? id() : A;
+    if (B !== A) {
+      await db.insert(authUsers).values({ id: B, name: "Second", email: `${B}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: B, status: "active", membershipRole: "owner" });
+    }
+    const heartbeat = heartbeatService(db);
+    // A's Send admits a run with the first answer; it fails before the provider, and its bounded retry inherits it.
+    const sent = await f.send();
+    await db.update(issues).set({ executionRunId: sent.id }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "failed", errorCode: "native_runner_process_exited", finishedAt: new Date(),
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(runs.id, sent.id));
+    const scheduled = await heartbeat.scheduleBoundedRetry(sent.id, { now: new Date() });
+    if (scheduled.outcome !== "scheduled" || !scheduled.run) throw new Error("missing retry");
+    const target = scheduled.run.id;
+
+    // A second card, answered (as the answer's transaction leaves it), then A's Stop on another run of the task.
+    const laterWord = `HAZEL${word}`, secondCard = id(), before = new Date();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, id: secondCard, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "answered", resolvedByUserId: B, resolvedAt: before,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which second word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: laterWord }], summaryMarkdown: laterWord } }).returning();
+    await db.insert(deliveries).values(questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction));
+    const [other] = await db.insert(runs).values({ companyId, agentId, issueId, status: "running", responsibleUserId: A,
+      createdAt: new Date(Date.now() - 20_000), startedAt: new Date(Date.now() - 20_000), contextSnapshot: { issueId } }).returning();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const stop = await request(await app(A, companyId)).post(`/api/heartbeat-runs/${other.id}/cancel`).send({});
+    expect(stop.status, JSON.stringify(stop.body)).toBeLessThan(300);
+    const second = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, secondCard)))[0]!;
+    expect(await second()).toMatchObject({ status: "held", answeringUserId: B });
+    expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: target });
+
+    // The retry run is starting when its person presses Retry: the second answer joins the same run.
+    await db.update(issues).set({ executionRunId: target }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, target));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const retry = await request(await app(B, companyId)).post(`/api/issues/${issueId}/retry`)
+      .send({ idempotencyKey: id(), observedRunId: target });
+    expect(retry.status, JSON.stringify(retry.body)).toBeLessThan(300);
+    const first = await f.delivery(), later = await second();
+    expect([first, later].map(row => [row.status, row.targetRunId])).toEqual([["reserved", target], ["reserved", target]]);
+    expect(first.authorizingReceiptId).not.toBe(later.authorizingReceiptId);
+
+    // The order the database hands the two rows out: rewrite both into the freed slots, the wanted one first.
+    const firstId = handedOutFirst === "overtaken" ? f.interactionId : secondCard;
+    const moved = await db.delete(deliveries).where(eq(deliveries.issueId, issueId)).returning();
+    await db.execute(sql`vacuum issue_question_response_deliveries`);
+    for (const row of [...moved].sort((a, b) => Number(b.interactionId === firstId) - Number(a.interactionId === firstId)))
+      await db.insert(deliveries).values(row);
+    // The same joins and conditions as returnOvertaken's one-row read: which row it gets.
+    const [read] = await db.select({ interactionId: deliveries.interactionId }).from(deliveries)
+      .innerJoin(wakes, and(eq(wakes.id, deliveries.authorizingReceiptId), eq(wakes.companyId, deliveries.companyId)))
+      .innerJoin(runs, and(eq(runs.id, deliveries.targetRunId), eq(runs.companyId, deliveries.companyId)))
+      .where(and(eq(deliveries.companyId, companyId), eq(deliveries.issueId, issueId), eq(deliveries.targetRunId, target),
+        eq(deliveries.status, "reserved"), eq(deliveries.deliveryMode, "coalesced"), sql`${deliveries.heldAt} is not null`)).limit(1);
+    expect(read!.interactionId, "the intended row is handed out first").toBe(firstId);
+
+    const opening = await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: target, agentId }) ?? "";
+    expect({
+      overtaken: { status: (await f.delivery()).status, sent: opening.split(word).length - 1 - (opening.split(laterWord).length - 1) },
+      later: { status: (await second()).status, sent: opening.split(laterWord).length - 1 },
+    }).toEqual({ overtaken: { status: "held", sent: 0 }, later: { status: "reserved", sent: 1 } });
+  });
+});
+
 describe("an answer to the live source run's own question", () => {
   it("stays reserved while its native input request is only queued, never delivered and never a wake", async () => {
     const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
