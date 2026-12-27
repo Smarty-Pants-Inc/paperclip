@@ -1910,6 +1910,74 @@ describe("agent-facing reads of a held answer", () => {
     expect(batch.body.items).toMatchObject([{ ref: f.issueId, interactions: single.body.items[0].interactions }, otherTask]);
   });
 
+  // The page loads the task's chat on the fast road: GET /companies/:companyId/issues/chat-bootstrap?ids=...
+  // The route takes at most ten ids, so twelve tasks are refused whole for every reader.
+  it.each([
+    { word: "DAMSONONE", tasks: 1, status: 200 },
+    { word: "DAMSONTWO", tasks: 2, status: 200 },
+    { word: "DAMSONTEN", tasks: 10, status: 200 },
+    { word: "DAMSONTWELVE", tasks: 12, status: 400 },
+  ])("chat-bootstrap?ids with $tasks tasks keeps a stopped answer from every agent until it arrived", async ({ word, tasks, status }) => {
+    const { default: request } = await import("supertest");
+    const f = await held(word);
+    // held() rewrote the card's question as the UI creates it: the delivery's digest follows, so a later Send can carry it.
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    await db.update(deliveries).set({ payloadSha256:
+      questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction).payloadSha256 })
+      .where(eq(deliveries.interactionId, f.interactionId));
+    const colleagueId = id();
+    await f.worker(colleagueId);
+    const colleague = await routes({ type: "agent", agentId: colleagueId, companyId: f.companyId, runId: null, source: "agent_key" });
+    // The other tasks each carry an ordinary answered card that everybody may keep reading.
+    const others: { ref: string; word: string }[] = [];
+    for (let n = 1; n < tasks; n++) {
+      const other = { ref: id(), word: `PEACH${n}END` };
+      others.push(other);
+      await db.insert(issues).values({ companyId: f.companyId, id: other.ref, title: `Other task ${n}`, status: "in_progress",
+        assigneeAgentId: f.agentId, responsibleUserId: f.userId });
+      await db.insert(issueThreadInteractions).values({ id: id(), companyId: f.companyId, issueId: other.ref,
+        kind: "ask_user_questions", status: "answered", createdByAgentId: f.agentId, resolvedByUserId: f.userId, resolvedAt: new Date(),
+        payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single",
+          options: [{ id: "word", label: "A word", freeText: true }] }] },
+        result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: other.word }], summaryMarkdown: `Which word? ${other.word}` } });
+    }
+    const ids = [f.issueId, ...others.map(other => other.ref)].join(",");
+    const readers = { assigneeAgent: f.agent, otherAgent: colleague, person: f.person };
+    async function read() {
+      const seen: Record<string, unknown> = {};
+      for (const [name, app] of Object.entries(readers)) {
+        const res = await request(app).get(`/api/companies/${f.companyId}/issues/chat-bootstrap`).query({ ids });
+        const whole = JSON.stringify(res.body);
+        seen[name] = { status: res.status, items: res.body.items?.length ?? 0, readsStoppedWord: whole.includes(word),
+          otherWordsRead: others.filter(other => whole.includes(other.word)).length };
+      }
+      return seen;
+    }
+    const expected = (agentsRead: boolean) => Object.fromEntries(Object.keys(readers).map(name => [name, {
+      status, items: status === 200 ? tasks : 0, readsStoppedWord: status === 200 && (name === "person" || agentsRead),
+      otherWordsRead: status === 200 ? tasks - 1 : 0 }]));
+    const whileHeld = await read();
+    expect((await f.delivery()).status).toBe("held");
+
+    // The person's next message carries the answer, and the agent's provider accepts that turn.
+    const next = await f.send();
+    const opening = await f.start(next.id);
+    expect(opening).toContain(word);
+    const sourceInstanceId = id();
+    for (const [sourceSeq, eventType, payload] of [
+      [1, "turn.submitted", { text: JSON.stringify({ task: { prompt: `Please continue\n\n${opening}` } }) }],
+      [2, "turn.accepted", {}],
+    ] as const) {
+      const prpEvent = { turnId: "next-turn", payload };
+      await appendHeartbeatRunEvent(db, { companyId: f.companyId, agentId: f.agentId, runId: next.id, eventType,
+        payload: { prpEvent }, nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq, protocolSchemaVersion: 1,
+          canonicalPayload: prpEvent } });
+    }
+    expect((await f.delivery()).status).toBe("delivered");
+    const afterArrival = await read();
+    expect({ whileHeld, afterArrival }).toEqual({ whileHeld: expected(false), afterArrival: expected(true) });
+  });
+
   it.each(["interactions", "chat-bootstrap", "queued-comments"])("GET /issues/:id/%s withholds it from the agent, not the person", async path => {
     const { default: request } = await import("supertest");
     const word = { "interactions": "MANGO", "chat-bootstrap": "PAPAYA", "queued-comments": "GUAVA" }[path]!;
