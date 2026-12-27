@@ -5,6 +5,7 @@ import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
 import { goalsApi } from "../api/goals";
 import { assetsApi } from "../api/assets";
+import { describeError } from "../api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import {
   Dialog,
@@ -76,6 +77,7 @@ export function NewGoalDialog() {
   });
 
   function reset() {
+    createGoal.reset();
     setTitle("");
     setDescription("");
     setStatus("planned");
@@ -265,6 +267,8 @@ export function NewGoalDialog() {
             </PopoverContent>
           </Popover>
         </div>
+
+        {createGoal.status === "error" && <p role="alert" className="px-4 py-3 text-sm text-destructive">{describeError(createGoal.error).body}</p>}
 
         {/* Footer */}
         <div className="flex items-center justify-end px-4 py-2.5 border-t border-border">
