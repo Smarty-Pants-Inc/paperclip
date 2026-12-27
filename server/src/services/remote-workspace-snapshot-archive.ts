@@ -6,8 +6,9 @@ import { Worker } from "node:worker_threads";
  * retried once under the new one (workspace-recovery-capture-policy).
  * 2: absolute or escaping symlinks are dropped and recorded instead of refusing the save.
  * 3: named pipes are excluded and recorded like sockets.
+ * 4: a promisor remote named by its own portable URL (no url setting) is kept instead of refusing the save.
  */
-export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
+export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 4;
 
 /**
  * A portable, streaming workspace archive. This function is intentionally
