@@ -1384,17 +1384,18 @@ const taskIndexRefreshes = new WeakMap<
 >();
 
 function refreshTaskIndexForActivity(queryClient: QueryClient, companyId: string, ownActivity: boolean) {
+  // Refresh visible feed moves with the index, not on every broadcast.
   const queryKey = queryKeys.issues.listIndex(companyId);
   if (queryClient.getQueryData(queryKey) === undefined) return;
   if (ownActivity) {
-    queryClient.invalidateQueries({ queryKey, exact: true });
+    queryClient.invalidateQueries({ queryKey });
     return;
   }
   const cache = queryClient.getQueryCache();
   const query = cache.find({ queryKey, exact: true });
   if (!query) return;
   if (query.getObserversCount() === 0) {
-    queryClient.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+    queryClient.invalidateQueries({ queryKey, refetchType: "none" });
     return;
   }
   let refresh = taskIndexRefreshes.get(cache);
@@ -1410,7 +1411,7 @@ function refreshTaskIndexForActivity(queryClient: QueryClient, companyId: string
   state.timer = setTimeout(() => {
     state.timer = null;
     state.lastRequestedAt = Date.now();
-    queryClient.invalidateQueries({ queryKey, exact: true });
+    queryClient.invalidateQueries({ queryKey });
   }, wait);
 }
 

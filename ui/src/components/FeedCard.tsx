@@ -246,7 +246,7 @@ function getIconSpec(
   return { kind: "lucide", Icon: Settings, color: "text-muted-foreground" };
 }
 
-export const NeedsPersonContext = createContext<ReadonlySet<string>>(new Set());
+export const QuietMovesContext = createContext<ReadonlySet<string>>(new Set());
 
 function StatusCircle({ status }: { status: string }) {
   const colorClass = issueStatusIcon[status] ?? issueStatusIconDefault;
@@ -431,9 +431,11 @@ export function FeedCard({
   const details = event.details as Record<string, unknown> | null;
   const content = resolveContent(event, agentMap, entityNameMap, entityTitleMap, userLabels);
   const verb = formatVerb(event.action, details, isPinned ? "pinned" : "chronological");
-  const needsPerson = useContext(NeedsPersonContext).has(event.entityId);
+  const quiet = useContext(QuietMovesContext).has(event.entityId);
   let iconSpec = getIconSpec(event, details, isActive);
-  if (iconSpec.kind === "status-circle" && iconSpec.status === "blocked" && !needsPerson) iconSpec = { ...iconSpec, status: "blocked_lifecycle" }; // grey
+  if (iconSpec.kind === "status-circle" && iconSpec.status === "blocked" && quiet) {
+    iconSpec = { ...iconSpec, status: "blocked_lifecycle" };
+  }
 
   const mutedTextBase = isMuted ? "text-muted-foreground/70" : "text-(--hex-959596)";
   const mutedTextHover = isMuted ? "" : "group-hover:text-white";

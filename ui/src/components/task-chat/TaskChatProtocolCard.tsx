@@ -97,7 +97,7 @@ const FAMILY_ICON = {
 
 function statusTone(status: string): string {
   if (
-    ["failed", "denied", "cancelled", "interrupted"].includes(status)
+    ["failed", "blocked", "denied", "cancelled", "interrupted"].includes(status)
   )
     return "text-destructive";
   if (["running", "pending", "in_progress", "waiting"].includes(status))
@@ -123,7 +123,7 @@ function StatusIcon({
     );
   }
   if (
-    ["failed", "denied", "cancelled", "interrupted"].includes(status)
+    ["failed", "blocked", "denied", "cancelled", "interrupted"].includes(status)
   ) {
     return (
       <X aria-hidden className={cn("h-4 w-4", statusTone(status), className)} />
@@ -151,6 +151,7 @@ function CardShell({
   icon: Icon,
   title,
   status,
+  informational = false,
   summary,
   children,
   testId,
@@ -159,12 +160,14 @@ function CardShell({
   icon: typeof Circle;
   title: string;
   status: string | null;
+  informational?: boolean;
   summary?: string;
   children?: React.ReactNode;
   testId: string;
   presentation?: "timeline" | "takeover";
 }) {
   const currentRun = useTaskChatSessionRun();
+  const sign = informational ? "informational" : status ?? "";
   const showStatus = !(currentRun && presentation === "timeline" && ["running", "in_progress"].includes(status ?? ""));
   const titleRow = (
     <div className="flex min-w-0 items-center gap-2">
@@ -176,10 +179,10 @@ function CardShell({
         <span
           className={cn(
             "inline-flex shrink-0 items-center gap-1 text-xs capitalize",
-            statusTone(status),
+            statusTone(sign),
           )}
         >
-          <StatusIcon status={status} className="h-3.5 w-3.5" />
+          <StatusIcon status={sign} className="h-3.5 w-3.5" />
           {status.replaceAll("_", " ")}
         </span>
       ) : null}
@@ -230,10 +233,10 @@ function CardShell({
               <span
                 className={cn(
                   "inline-flex items-center gap-1 text-xs capitalize",
-                  statusTone(status),
+                  statusTone(sign),
                 )}
               >
-                <StatusIcon status={status} className="h-3.5 w-3.5" />
+                <StatusIcon status={sign} className="h-3.5 w-3.5" />
                 {status.replaceAll("_", " ")}
               </span>
             ) : null}
@@ -1014,6 +1017,7 @@ function ResultCard({
       icon={PackageCheck}
       title="Run result"
       status={item.disposition}
+      informational={item.disposition === "blocked"}
       summary={item.summary}
       testId="task-chat-run-result"
     >
