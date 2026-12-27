@@ -57,7 +57,7 @@ import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
-import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
+import { nothingLeftInSandbox, personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { onlyUndeliveredStartsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -18059,8 +18059,10 @@ async function executePaperclipNativeSessionAttempt(
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
     };
+    let goesOnFromSave = false;
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
+      goesOnFromSave,
       toolCatalogStartup,
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
@@ -18594,7 +18596,9 @@ async function executePaperclipNativeSessionAttempt(
           return executionContext ? executionContext.wait(createExecutionBackend) : createExecutionBackend();
         });
       } catch (error) {
-        if (!(error instanceof RemoteWarmRunnerSuspendedError) || !remoteWarmRecovery || remoteWarmRecovery.portableSourceTaskId) throw error;
+        goesOnFromSave = error instanceof RemoteWarmRunnerGoneButSavedError;
+        if (!(error instanceof RemoteWarmRunnerSuspendedError || goesOnFromSave) || !remoteWarmRecovery || remoteWarmRecovery.portableSourceTaskId) throw error;
+        if (goesOnFromSave) await input.onLog?.("stdout", "[paperclip-runner] This conversation's Runner is gone and left its files unsettled, but its last turn is saved. Going on from that save.\n");
         // The box, not the older server checkpoint, owns its lifecycle. It is
         // settled but no longer live-adoptable: use the ordinary no-owner
         // restore/resume path without abandoning this provider session.
@@ -23414,6 +23418,14 @@ class RemoteWarmRunnerSuspendedError extends Error {
   }
 }
 
+/** Fork: the warm Runner is gone and what it left can't be opened, but its last turn is saved. The conversation goes on from that save. */
+class RemoteWarmRunnerGoneButSavedError extends Error {
+  constructor(cause: unknown) {
+    super("runner_state_identity_mismatch: remote_warm_session_gone_but_saved", { cause });
+    this.name = "RemoteWarmRunnerGoneButSavedError";
+  }
+}
+
 function remoteRunnerRecoveryTarget(target: AdapterExecutionTarget | null | undefined) {
   if (target?.kind !== "remote") return null;
   if (target.transport === "ssh") {
@@ -24638,6 +24650,8 @@ export async function createRunnerdBackend(input: {
    * claim launches a replacement Runner with the newly resolved environment. Absent outside heartbeat. */
   admitReplacementRunnerLaunch?: () => Promise<void>;
   durableEnvironmentLeaseId?: string;
+  /** Fork: this start found the conversation's Runner gone and its last turn saved (RemoteWarmRunnerGoneButSavedError). */
+  goesOnFromSave?: boolean;
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void>;
     launchOwner?: { leaseOwner: string; bootId: string; generation: number };
     /** The adopted warm Runner proved gone but idle and settled: it is relaunched only to be suspended and saved. */
@@ -26846,7 +26860,7 @@ async function createRunnerdBackendWithinSessionClaim(
    */
   const putCrashedSessionAside = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteSessionRoot
-      || (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox !== "restarted") return false;
+      || !input.goesOnFromSave && (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox !== "restarted") return false;
     const aside = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
       'set -eu; if test -e "$2" || test -L "$2"; then exit 0; fi; if test ! -e "$1" && test ! -L "$1"; then mkdir -p -- "$2"; echo moved; exit 0; fi; if test ! -d "$1" || test -L "$1"; then exit 1; fi; mv -- "$1" "$2"; echo moved',
       "paperclip-runner-crashed-session", remoteSessionRoot, `${remoteSessionRoot}.crashed-before-${input.execution.binding.runId}`],
@@ -28353,7 +28367,7 @@ async function createRunnerdBackendWithinSessionClaim(
           // place. So nothing in there may be settled one by one first, as the state of a start that a Stop ended would be: the move would take
           // the settled state away with it, and this run's Runner found none.
           const behindCutTurn = sandboxLeaseAcquisition?.outcome === "resumed"
-            && (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox === "restarted";
+            && (input.goesOnFromSave || (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox === "restarted");
           const putAside = () => archiveRemoteRunnerAuthorityState({
             runner: remoteCommandRunner,
             remoteStateDirectory,
@@ -28653,6 +28667,16 @@ async function createRunnerdBackendWithinSessionClaim(
         .replace(/[\r\n]+/g, " ").slice(0, 200)}`);
     }
   };
+  // Fork: a newer start stopped this idle Runner and took its port, and the server that held it had started it again until it gave up. What
+  // it left can't be proven idle, but the turn was saved before that. The save must be of this very Runner's last turn, and nothing of the
+  // conversation may live in the sandbox: no Runner, no agent, no tool.
+  const goneButSaved = async (error: unknown, recovery: NonNullable<typeof input.remoteWarmRecovery>): Promise<boolean> => {
+    if (input.execution.provider.kind !== "pi_rpc" || !exitedIdleWarmPredecessorApplies(error, recovery)) return false;
+    const identity = recovery.identity as RunnerdDurableIdentity;
+    const backup = await savedHarnessBackup({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId, start: input });
+    return backup !== null && runnerdAuthorityLifecycle(backup.root, identity) === "suspended"
+      && await nothingLeftInSandbox(remoteTarget, nativeSessionKey(input.execution));
+  };
   const localRecoveryProcess =
     input.restartRecovery?.kind === "reattach_existing_runner"
       ? input.restartRecovery.process
@@ -28673,7 +28697,9 @@ async function createRunnerdBackendWithinSessionClaim(
         const predecessorLeaseId = recovery.onExitedIdlePredecessor ? await measureNativeRunnerSpan(input.trace,
           "runner.exited_idle_predecessor.prove", () => proveExitedIdleWarmPredecessor(error, recovery)) : null;
         if (!predecessorLeaseId || !recovery.onExitedIdlePredecessor ||
-            (savedIdleProof && savedIdleProof.leaseId !== predecessorLeaseId)) throw error;
+            (savedIdleProof && savedIdleProof.leaseId !== predecessorLeaseId)) {
+          throw await goneButSaved(error, recovery) ? new RemoteWarmRunnerGoneButSavedError(error) : error;
+        }
         exitedIdlePredecessor = { runId: recovery.identity.runId, leaseId: predecessorLeaseId,
           runnerInstanceId: recovery.identity.runnerInstanceId, normalizedSessionId: recovery.identity.normalizedSessionId };
         relaunchesSettledRemoteRunner = true;
