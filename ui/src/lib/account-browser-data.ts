@@ -81,6 +81,11 @@ export const isAccountStorageKey = (key: string) =>
  * A parked group also comes back whole or not at all: only when none of its
  * keys is in use or held for another account, and only if storage takes every
  * member. Otherwise it stays parked, whole, until its owner's next arrival.
+ *
+ * What a person typed in a living document and the server has not saved yet is
+ * a recovery record too. It is in a database of its own
+ * (`features/smarts/kept-words.ts`), and each row names its account. So there
+ * is nothing to park: only that account's page reads the row.
  */
 const PARKED_RECOVERY_PREFIX = "paperclip:browser-data-recovery:v1:";
 /** `<prefix><record key>` = the owner of a recovery record storage refused to park. */

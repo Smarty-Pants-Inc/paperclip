@@ -28,6 +28,7 @@ export const DEVICE_STORAGE_KEYS = {
   artifactsLayout: "paperclip.artifacts.layout",
   skillStudioPaneSizes: "skillStudio.paneSizes",
   taskDetailPropertiesPaneWidth: "taskChatRedesign.taskDetailPropertiesPaneWidth",
+  documentPaneWidth: "paperclip.smarts.pane-width",
   designSandbox: "paperclip.design-proposals.sandbox",
   designSandboxSidebarWidth: "paperclip.design-proposals.sandbox.sidebar-width",
   designSidebarWidth: "paperclip.design-proposal.sidebar-width",

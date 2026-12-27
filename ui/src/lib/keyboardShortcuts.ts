@@ -87,6 +87,11 @@ export function isKeyboardShortcutTextInputTarget(target: EventTarget | null): b
   return !!target.closest(KEYBOARD_SHORTCUT_TEXT_INPUT_SELECTOR);
 }
 
+/** In a living document's text, some of the app's shortcuts mean something else: Cmd+K makes a link. */
+export function isInDocumentEditor(target: EventTarget | null): boolean {
+  return target instanceof Element && !!target.closest("[data-smart] affine-editor-container");
+}
+
 export function hasBlockingShortcutDialog(root: ParentNode = document): boolean {
   return !!root.querySelector("[role='dialog'][aria-modal='true']");
 }

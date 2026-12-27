@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { useSidebar } from "../context/SidebarContext";
+import { isInDocumentEditor } from "../lib/keyboardShortcuts";
 
 const LazyCommandPalette = lazy(() =>
   import("./CommandPalette").then((module) => ({ default: module.CommandPalette })),
@@ -23,7 +24,7 @@ export function DeferredCommandPalette() {
   useEffect(() => {
     if (paletteMounted) return;
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "k" && (e.metaKey || e.ctrlKey)) {
+      if (e.key === "k" && (e.metaKey || e.ctrlKey) && !isInDocumentEditor(e.target)) {
         e.preventDefault();
         setActivated(true);
         if (isMobile) setSidebarOpen(false);

@@ -17,6 +17,7 @@ export function PropertiesPanel({ taskDetailLayout = false }: { taskDetailLayout
     panelContentMode,
     panelVisible,
     setPanelVisible,
+    panelHoldsDocument,
     panelMaximizeRequested,
     clearPanelMaximizeRequest,
   } = usePanel();
@@ -61,6 +62,7 @@ export function PropertiesPanel({ taskDetailLayout = false }: { taskDetailLayout
       setPanelVisible={setPanelVisible}
       taskDetailLayout={streamlinedTaskDetailLayout}
       designSandbox={designSandbox}
+      holdsDocument={panelHoldsDocument}
       maximizeRequested={panelMaximizeRequested}
       clearMaximizeRequest={clearPanelMaximizeRequest}
     />
@@ -90,6 +92,9 @@ export const PROPERTIES_PANE_FOOTER_SLOT_ID = "properties-pane-footer-slot";
 const WIDTH_STORAGE_KEY = "taskChatRedesign.propertiesPaneWidth";
 const TASK_DETAIL_WIDTH_STORAGE_KEY = DEVICE_STORAGE_KEYS.taskDetailPropertiesPaneWidth;
 const PROPOSAL_WIDTH_STORAGE_KEY = DEVICE_STORAGE_KEYS.designPropertiesPaneWidth;
+const DOCUMENT_WIDTH_STORAGE_KEY = DEVICE_STORAGE_KEYS.documentPaneWidth;
+/** A document gets two thirds of the room beside the sidebar, and the conversation one. */
+const DOCUMENT_WIDTH_SHARE = 0.65;
 const DEFAULT_PANE_WIDTH = 322;
 const TASK_DETAIL_DEFAULT_PANE_WIDTH = 434;
 const MIN_PANE_WIDTH = 260;
@@ -190,6 +195,8 @@ interface ResizablePropertiesPanelProps {
   setPanelVisible: (visible: boolean) => void;
   taskDetailLayout: boolean;
   designSandbox: boolean;
+  /** A living document is shown: it has a width of its own, and its own way to the whole screen. */
+  holdsDocument: boolean;
   /** Pending `viewer=full` deep-link request (LOOA-2181); cleared once consumed. */
   maximizeRequested: boolean;
   clearMaximizeRequest: () => void;
@@ -202,14 +209,19 @@ function ResizablePropertiesPanel({
   setPanelVisible,
   taskDetailLayout,
   designSandbox,
+  holdsDocument,
   maximizeRequested,
   clearMaximizeRequest,
 }: ResizablePropertiesPanelProps) {
   const productionPaneWidth = taskDetailLayout
     ? TASK_DETAIL_DEFAULT_PANE_WIDTH
     : DEFAULT_PANE_WIDTH;
-  const defaultPaneWidth = designSandbox ? readProposalPaneWidth(productionPaneWidth) : productionPaneWidth;
-  const widthStorageKey = designSandbox
+  const defaultPaneWidth = holdsDocument
+    ? Math.round(window.innerWidth * DOCUMENT_WIDTH_SHARE)
+    : designSandbox ? readProposalPaneWidth(productionPaneWidth) : productionPaneWidth;
+  const widthStorageKey = holdsDocument
+    ? DOCUMENT_WIDTH_STORAGE_KEY
+    : designSandbox
     ? `${PROPOSAL_WIDTH_STORAGE_KEY}.${taskDetailLayout ? "task-detail" : "default"}`
     : taskDetailLayout
     ? TASK_DETAIL_WIDTH_STORAGE_KEY
@@ -220,6 +232,14 @@ function ResizablePropertiesPanel({
   const [dragging, setDragging] = useState(false);
   const [maximized, setMaximized] = useState(false);
   const [fixedPane, setFixedPane] = useState<FixedPane | null>(null);
+
+  // Another tab came to the front: each kind keeps the width it was given.
+  const shownWidthKey = useRef(widthStorageKey);
+  useLayoutEffect(() => {
+    if (shownWidthKey.current === widthStorageKey) return;
+    shownWidthKey.current = widthStorageKey;
+    setWidth(clampPaneWidth(readStoredPaneWidth(widthStorageKey, defaultPaneWidth)));
+  }, [widthStorageKey, defaultPaneWidth]);
 
   // The host can outlive a viewport change while its content is loading.
   // Clamp before revealing it, without overwriting the user's saved width.
@@ -335,9 +355,9 @@ function ResizablePropertiesPanel({
   }, [endDrag]);
 
   const handleGripDoubleClick = useCallback(() => {
-    setWidth(designSandbox ? clampPaneWidth(readProposalPaneWidth(productionPaneWidth)) : defaultPaneWidth);
+    setWidth(designSandbox || holdsDocument ? clampPaneWidth(defaultPaneWidth) : defaultPaneWidth);
     clearStoredPaneWidth(widthStorageKey);
-  }, [defaultPaneWidth, designSandbox, productionPaneWidth, widthStorageKey]);
+  }, [defaultPaneWidth, designSandbox, holdsDocument, widthStorageKey]);
 
   const handleMaximize = useCallback(() => {
     const aside = asideRef.current;
@@ -491,6 +511,7 @@ function ResizablePropertiesPanel({
               trailingControls={(
                 <SidePanelWindowControls
                   maximized={maximized}
+                  canMaximize={!holdsDocument}
                   closeControl={taskDetailLayout ? "close" : "toggle"}
                   onMaximizedChange={(next) => {
                     if (next) handleMaximize();

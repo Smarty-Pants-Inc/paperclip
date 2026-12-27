@@ -142,15 +142,18 @@ export function SidePanelWindowControls({
   onMaximizedChange,
   onToggle,
   closeControl = "toggle",
+  canMaximize = true,
 }: {
   maximized: boolean;
   onMaximizedChange: (maximized: boolean) => void;
   onToggle: () => void;
   closeControl?: "toggle" | "close";
+  /** False for content that has a whole screen of its own. A panel that is large already can still be made small. */
+  canMaximize?: boolean;
 }) {
   return (
     <>
-      <Button
+      {canMaximize || maximized ? <Button
         type="button"
         variant="ghost"
         size="icon-sm"
@@ -160,7 +163,7 @@ export function SidePanelWindowControls({
         title={maximized ? "Restore side panel" : "Maximize side panel"}
       >
         {maximized ? <Minimize2 aria-hidden /> : <Maximize2 aria-hidden />}
-      </Button>
+      </Button> : null}
       {closeControl === "close" ? (
         <Button
           type="button"
