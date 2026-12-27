@@ -419,6 +419,10 @@ export async function logActivity(
   return activity;
 }
 
+/** Fork: a person began a fresh session, for one task (`taskKey`) or for all of the agent's (null). It also lifts a refusal
+ * (native-runtime/refused-conversation.fork.ts). */
+export const SESSION_RESET_ACTION = "agent.runtime_session_reset";
+
 /** Save in the caller's transaction, but tell viewers and plugins only after its outermost commit. */
 export async function logActivityAfterCommit(tx: ActivityDb, input: LogActivityInput) {
   const { publication } = await persistActivity(tx, input);

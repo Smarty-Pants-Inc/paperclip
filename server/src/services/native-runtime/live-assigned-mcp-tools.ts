@@ -119,7 +119,9 @@ export function createLiveAssignedMcpTools(input: {
     get directToolNames() { return [...directRefs.keys()]; },
     get catalogDigest() {
       // References are randomized and run-bound. Compare stable operation identities instead.
-      return hashToolValue(["live.v1", budget, deferred,
+      // Fork: the room that a turn's own words take is no part of the catalog. Where it changes what fits, the actions differ. (A message of a
+      // start that fell goes along with the next one: two criteria instead of one, and the warm process was given up for that.)
+      return hashToolValue(["live.v1", { ...budget, reservedRunAttachBytes: undefined }, deferred,
         [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest])]);
     },
     deferDirectTools() {
