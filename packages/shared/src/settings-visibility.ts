@@ -115,9 +115,16 @@ export type HideableWorkspaceSection = (typeof HIDEABLE_WORKSPACE_SECTIONS)[numb
  */
 export const HIDEABLE_PRIVACY_SECTIONS = ["tasks.privacy"] as const;
 
+/**
+ * Pages and settings that most people never open: the longer sidebar, settings
+ * list and agent page. UI-only: every address still opens, and no request is refused.
+ */
+export const HIDEABLE_NAVIGATION_SECTIONS = ["navigation.advanced"] as const;
+
 export type HideableSettingKey =
   | HideableWorkspaceSection
   | (typeof HIDEABLE_PRIVACY_SECTIONS)[number]
+  | (typeof HIDEABLE_NAVIGATION_SECTIONS)[number]
   | HideableInstancePage
   | HideableCompanyPage
   | HideableCompanySection
@@ -128,6 +135,7 @@ export type HideableSettingKey =
 export const HIDEABLE_SETTING_KEYS: readonly HideableSettingKey[] = [
   ...HIDEABLE_WORKSPACE_SECTIONS,
   ...HIDEABLE_PRIVACY_SECTIONS,
+  ...HIDEABLE_NAVIGATION_SECTIONS,
   ...HIDEABLE_INSTANCE_PAGES,
   ...HIDEABLE_COMPANY_PAGES,
   ...HIDEABLE_COMPANY_SECTIONS,
