@@ -3620,4 +3620,83 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
   });
+
+  // The mark on a ref records that the connection's own setup, reconnect or
+  // sign-in wrote its secret. Only the server writes it, together with that
+  // secret, and only a reconnect goes by it. Without it, or where it stands on
+  // a secret a person made, a reconnect writes a new secret beside the old one.
+  describe("50: what the mark on a connection's own secret decides", () => {
+    it.each(keyPolicies)("(%s) Remove gives the same result with and without it", async (policy) => {
+      const remote = await startRecordingMcpServer();
+      try {
+        const results: unknown[] = [];
+        for (const left of ["by this release", "by an older release"] as const) {
+          const company = await companyWithManager();
+          const connection = await connectionWithOwnKey(company.id, remote.url, policy);
+          if (policy !== "per_agent") {
+            const handMade = await createSecretThroughRoute(db, company.id, synthetic());
+            expect((await patchConnection(db, connection.id, namingInBothLists(handMade.id))).status).toBe(200);
+            await reconnect(db, connection.id, { [HEADER_PATH]: synthetic() });
+          }
+          if (left === "by an older release") await asAnOlderSignInLeftIt(connection.id);
+          const marks = (await allGrants(connection.id)).flatMap((grant) => grant.credentialSecretRefs).filter((ref) => ref.madeByConnection === true).length;
+          expect(marks > 0).toBe(left === "by this release");
+          const { removal } = await removeThroughRoute(connection.id);
+          results.push({ removal, left: await ownKeysLeft(company.id) });
+        }
+        expect(results[1]).toEqual(results[0]);
+        expect(results[0]).toMatchObject({ left: [] });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(["no mark", "a mark on a secret a person made"] as const)("with %s, a reconnect overwrites nothing", async (state) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        let connectionId: string, secretId: string, value: string;
+        if (state === "no mark") {
+          const connection = await connectionWithOwnKey(company.id, remote.url, "shared", "by an older release");
+          ({ id: connectionId, secretId, key: value } = connection);
+        } else {
+          value = synthetic();
+          secretId = (await createSecretThroughRoute(db, company.id, value)).id;
+          connectionId = (await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...namingInBothLists(secretId) })).id;
+          const marked = [{ ...secretRef(secretId), madeByConnection: true as const }];
+          await db.update(toolConnections).set({ credentialSecretRefs: marked }).where(eq(toolConnections.id, connectionId));
+          await db.update(connectionGrants).set({ credentialSecretRefs: marked }).where(eq(connectionGrants.connectionId, connectionId));
+        }
+        const next = synthetic();
+        await reconnect(db, connectionId, { [HEADER_PATH]: next });
+        expect(await keyInUse(connectionId, "shared")).not.toBe(secretId);
+        await expectSecretKept(company.id, secretId, value);
+        await expectCallSucceedsWith(db, company.id, connectionId, remote, { authorization: next });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    // Section 13 sends one on the create, edit and installation routes.
+    it.each(["connect", "reconnect"] as const)("a mark sent on the %s route is not stored: only the secret the server wrote carries one", async (route) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const handMade = await createSecretThroughRoute(db, company.id, synthetic());
+        const sent = { credentialValues: { [HEADER_PATH]: synthetic() }, credentialRefs: [headerRef(handMade.id)], credentialSecretRefs: [{ ...secretRef(handMade.id), madeByConnection: true }] };
+        let connectionId = route === "reconnect"
+          ? (await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...namingInBothLists(handMade.id) })).id : "";
+        const answer = await request(toolAccessApp(db)).post(route === "reconnect" ? `/api/tool-connections/${connectionId}/reconnect` : `/api/companies/${company.id}/tools/apps/connect`)
+          .send({ ...sent, ...(route === "connect" ? { link: remote.url, name: `Marked ${randomUUID()}`, grantKind: "organization" } : {}) });
+        expect(answer.status, JSON.stringify(answer.body?.error ?? null)).toBe(route === "connect" ? 201 : 200);
+        connectionId ||= answer.body.connectionId as string;
+        const refs = [...(await connectionRow(db, connectionId)).credentialSecretRefs, ...(await allGrants(connectionId)).flatMap((grant) => grant.credentialSecretRefs)];
+        const marked = [...new Set(refs.filter((ref) => ref.madeByConnection === true).map((ref) => ref.secretId))];
+        expect(marked).toEqual(await ownKeysLeft(company.id));
+        expect(marked).toHaveLength(1);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
 });

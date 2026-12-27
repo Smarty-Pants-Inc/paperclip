@@ -454,9 +454,8 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     });
   });
 
-  // The rename would name the access token at a second path. A new sign-in's
-  // token is named only at its own path, so that edit is refused and changes
-  // nothing; an older sign-in's unmarked token can still be renamed.
+  // The rename would name the access token at a second path. A sign-in's token
+  // is named only at its own path, so that edit is refused and changes nothing.
   describe("3: an edit that renames the sign-in's header", () => {
     it.each(["new", "older"] as const)("(shared, %s sign-in) the agent call still sends the access token, and neither token can be bound or read without a binding", async (made) => {
       const service = await startSignInService();
@@ -469,12 +468,8 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         const patch = await patchConnection(connectionId, {
           credentialRefs: [...read.credentialRefs.filter((ref) => ref !== header), { ...header, name: "authorization" }],
         });
-        if (made === "new") {
-          expect([patch.status, patch.body?.details?.code], JSON.stringify(patch.body?.error ?? null)).toEqual([422, "sign_in_token_named_elsewhere"]);
-          expect(await storedState(connectionId)).toEqual(before);
-        } else {
-          expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
-        }
+        expect([patch.status, patch.body?.details?.code], JSON.stringify(patch.body?.error ?? null)).toEqual([422, "sign_in_token_named_elsewhere"]);
+        expect(await storedState(connectionId)).toEqual(before);
         await expectAgentCallReachesService(companyId, connectionId, service);
         expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
       } finally {
@@ -660,7 +655,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         const patch = await patchConnection(connectionId, {
           credentialRefs: [...read.credentialRefs.filter((ref) => ref !== header), { ...header, name: "authorization" }],
         });
-        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(made === "new" ? 422 : 200);
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(422);
         expect(await removeAndCount(connectionId, Object.values(tokens))).toEqual(NOTHING_LEFT);
       } finally {
         await service.close();
@@ -1052,6 +1047,57 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         }
         const after = await removeAndCount(connectionId, [...new Set([...Object.values(tokens), written])]);
         expect({ rotatedInPlace: written === accessToken, after }).toEqual({ rotatedInPlace: true, after: NOTHING_LEFT });
+      } finally {
+        await service.close();
+      }
+    });
+  });
+
+  // The path alone makes a secret a sign-in's token: its ref there may carry
+  // the connection's mark or not. What a row already holds can be sent back.
+  describe("9: a sign-in's token is named only at its own path, with or without a mark on its ref", () => {
+    it.each(combinations)("(%s, %s sign-in) a second header, another path, an installation grant, another connection at the same address and a Managed Agent profile are each refused and store nothing; the lists sent back as they are answer 200", async (policy, made) => {
+      const service = await startSignInService();
+      try {
+        const { companyId, connectionId, tokens } = await signIn(policy, made, service);
+        const token = tokens["oauth.access_token"]!;
+        const header = (secretId: string, name: string, key: string) => ({ name, secretId, version: "latest", placement: "header", key, prefix: null });
+        const otherBody = (secretId: string) => ({
+          name: `Other connection ${randomUUID()}`, transport: "mcp_remote", authKind: "api_key", status: "active", enabled: true,
+          config: { url: `${service.origin}/mcp` }, credentialRefs: [header(secretId, "credentials.authorization", "Authorization")],
+        });
+        const create = (secretId: string) => request(toolAccessApp()).post(`/api/companies/${companyId}/tools/connections`).send(otherBody(secretId));
+        const other = await create((await createSecretThroughRoute(companyId, synthetic())).id);
+        expect(other.status, JSON.stringify(other.body?.error ?? null)).toBe(201);
+        const stored = async () => ({
+          own: await storedState(connectionId), other: await storedState(other.body.id),
+          connections: (await db.select({ id: toolConnections.id }).from(toolConnections).where(eq(toolConnections.companyId, companyId))).length,
+          applications: (await db.select({ id: toolApplications.id }).from(toolApplications).where(eq(toolApplications.companyId, companyId))).length,
+        });
+        const before = await stored();
+        const read = await readConnection(connectionId);
+        const elsewhere = { secretId: token, versionSelector: "latest", configPath: "custom.copy", required: false };
+        const answers = {
+          secondHeader: await patchConnection(connectionId, { credentialRefs: [...read.credentialRefs, header(token, "headers.x-extra-key", "X-Extra-Key")] }),
+          anotherPath: await patchConnection(connectionId, { credentialSecretRefs: [...read.credentialSecretRefs, elsewhere] }),
+          installation: await request(toolAccessApp()).post(`/api/tool-connections/${connectionId}/grants/installations`).send({ credentialSecretRefs: [elsewhere] }),
+          createdElsewhere: await create(token),
+          editedElsewhere: await patchConnection(other.body.id, { credentialRefs: [header(token, "credentials.authorization", "Authorization")] }),
+          profile: await request(boardApp(managedAgentProfileRoutes(db))).post(`/api/companies/${companyId}/managed-agent-profiles`).send({
+            profileKey: `synthetic_${randomUUID().slice(0, 8)}`, displayName: "Synthetic profile", anthropicAgentId: "agent_synthetic", agentVersion: "1",
+            environmentId: "env_synthetic", apiKeySecretId: token, enabled: false,
+          }),
+        };
+        const elsewhereRefused = "422 sign_in_token_named_elsewhere";
+        // The address rule comes first where the secret carries a sign-in's purpose.
+        const onAnother = made === "new" ? "409 credential_destination_changed" : elsewhereRefused;
+        expect(Object.fromEntries(Object.entries(answers).map(([name, { status, body }]) => [name, `${status} ${body?.details?.code ?? ""}`.trim()]))).toEqual({
+          secondHeader: elsewhereRefused, anotherPath: elsewhereRefused, installation: elsewhereRefused,
+          createdElsewhere: onAnother, editedElsewhere: onAnother, profile: "422",
+        });
+        expect(await stored()).toEqual(before);
+        for (const body of [{ credentialRefs: read.credentialRefs, credentialSecretRefs: read.credentialSecretRefs }, { credentialRefs: read.credentialRefs }])
+          expect((await patchConnection(connectionId, body)).status).toBe(200);
       } finally {
         await service.close();
       }

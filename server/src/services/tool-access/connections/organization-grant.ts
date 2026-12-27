@@ -5,7 +5,7 @@ import type { Db } from "@paperclipai/db";
 import { companySecrets, connectionGrants, toolConnections } from "@paperclipai/db";
 import { connectionCredentialConfigPath, type McpConnectionCredentialRef, type ToolCredentialSecretRef } from "@paperclipai/shared";
 import { conflict, unprocessable } from "../../../errors.js";
-import { findMarkedSignInTokens, isConnectionOAuthTokenPath } from "../../connection-credentials.js";
+import { findSignInTokens, isConnectionOAuthTokenPath } from "../../connection-credentials.js";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
 
@@ -328,9 +328,9 @@ export function assertSignInTokenRefsKept(current: ToolCredentialSecretRef[], ne
  * A connection's own sign-in token is named only at its own token path, by
  * that connection: the access token at `oauth.access_token` (its secret ref
  * and the header there), the refresh token at `oauth.refresh_token`. A token
- * is such when a connection or a grant names it at a token path with the
- * `madeByConnection` mark. Named anywhere else, a reconnect would find it held
- * there and write a new token beside it, while the old one stays in use.
+ * is such when a connection or a grant names it at a token path. Named anywhere
+ * else, a reconnect would find it held there and write a new token beside it,
+ * while the old one stays in use.
  *
  * Refuses, before anything is written, a write whose lists name such a token
  * at any other path, on this connection or any other, and an edit that names
@@ -368,7 +368,7 @@ export async function assertSignInTokensOnlyAtTheirPaths(
       code: "sign_in_token_replaced",
     });
   }
-  const tokens = await findMarkedSignInTokens(dbClient, companyId, added.map((entry) => entry.secretId));
+  const tokens = await findSignInTokens(dbClient, companyId, added.map((entry) => entry.secretId));
   if (added.some((entry) => (tokens.get(entry.secretId) ?? []).some((holder) =>
     holder.connectionId !== connection?.id || samePath(holder.configPath) !== entry.path))) {
     throw unprocessable("A connection's sign-in made this credential. It can be named only at its own token path on that connection.", {

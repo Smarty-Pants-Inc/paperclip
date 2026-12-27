@@ -5793,6 +5793,8 @@ export function toolAccessService(
         ...(input.credentialSecretRefs ?? []),
       ]);
       await assertSecretsIssuedForAddress(db, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
+      // A sign-in token is named only at its own path, by the connection that holds it.
+      await assertSignInTokensOnlyAtTheirPaths(db, companyId, null, input);
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
       if (transport === "local_stdio") await stdioTemplateId(companyId, config);
@@ -5842,8 +5844,9 @@ export function toolAccessService(
       const connectionId = randomUUID();
       const binding = actorBinding(actor);
       const row = await writeToolConnectionHealthChange(db, { companyId, id: connectionId }, async tx => {
-        // The check above fails early. This one holds until the references are saved.
+        // The checks above fail early. These hold until the references are saved.
         await assertSecretsIssuedForAddress(tx, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
+        await assertSignInTokensOnlyAtTheirPaths(tx, companyId, null, input);
         const [row] = await tx
           .insert(toolConnections)
           .values({
