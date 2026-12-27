@@ -10,6 +10,7 @@ import {
   predecessorWarmOwnerRetryAt,
 } from "./native-restart-recovery.js";
 import { newerBlockHoldsReturnedMessage } from "./refused-waiter-handback.js";
+import { openingToPrepareAgain } from "./waited-opening.fork.js";
 import { releaseReportsHeldForWaiter } from "./refused-waiter-end-receipt.js";
 import { endRefusedOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -561,7 +562,9 @@ export async function claimNativeSessionResumptions(input: {
         return false;
       }
       claimedAttempt = row.coordinator.attempt;
+      const outdated = onlyWaited ? await openingToPrepareAgain(tx as unknown as Db, run, issue.id) : null;
       await tx.update(heartbeatRuns).set({
+        ...(outdated ? { contextSnapshot: { ...run.contextSnapshot, ...outdated } } : {}),
         status: "running",
         finishedAt: null,
         error: null,

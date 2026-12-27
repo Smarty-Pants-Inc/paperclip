@@ -33,7 +33,7 @@ import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory, wai
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 
-const WORDS = "Can you look at April as well?";
+const WORDS = "Can you look at April as well?", WITHDRAWN = "Never mind this one.";
 
 describeEmbeddedPostgres("a comment on a blocked task whose conversation another server holds", () => {
   // Hooks run in list order: close the warm sessions before nativeRestartFixture closes the database.
@@ -259,7 +259,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       await wakeFor("issue_blockers_resolved", "issue.blockers_resolved", agent ? "agent" : "system", agent ? await colleague() : "dependency-backstop",
         { resolvedBlockerIssueId: done, blockerIssueIds: [done], mutation: "blocker_done" });
     }
-    const early = first.startsWith("another person") ? await says("Never mind this one.", anna) : undefined;
+    const early = first.startsWith("another person") ? await says(WITHDRAWN, anna) : undefined;
     const words = `${WORDS} Use invoice ${randomUUID()}.`;
     await says(words, owner, asked ? owner : anna);
     await openDependency();
@@ -277,6 +277,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     else for (const seconds of [60, 660]) expect(await take(db, waiting!.id, seconds), `nobody asked for her message, ${seconds}`).toEqual([]);
     expect((await row(waiting!.id)).status, waiting!.id).toBe(asked ? "succeeded" : "failed");
     expect(await t.heard(words)).toBe(asked ? 1 : 0);
+    expect(await t.heard(WITHDRAWN), "Anna took hers back").toBe(0);
   }, 200_000);
 
   boxIt.each(["a finished tool job", "a refresh of its connected tools"])("answers a person's queued message that %s has joined", async what => {
@@ -469,7 +470,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     try {
       const leave = await takePlace();
       await withFreePlaces(0, async () => {
-        for (const [author, body] of [[owner, words], [anna, "Never mind this one."]] as const) {
+        for (const [author, body] of [[owner, words], [anna, WITHDRAWN]] as const) {
           annas = await issueService(db).addComment(issueId, body, { userId: author });
           await wakeFor("issue_commented", "issue.comment", "user", author, { commentId: annas.id, mutation: "comment" });
         }
@@ -494,6 +495,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await turnEnds(second);
     expect((await row(second)).status, second).toBe("succeeded");
     expect(await t.heard(words)).toBe(1);
+    expect(await t.heard(WITHDRAWN), "Anna took hers back").toBe(0);
   }, 300_000);
 
   boxIt("parks the message instead of offering it again if the replacement also waits and fails", async () => {

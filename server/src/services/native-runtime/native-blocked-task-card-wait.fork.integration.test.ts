@@ -10,10 +10,11 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
+import { issueService } from "../issues.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 
-const WORDS = "Take April as well";
+const WORDS = "Take April as well", COMMENT = "Include the totals.";
 
 describeEmbeddedPostgres("a card answered on a blocked task whose conversation another server holds", () => {
   const fixture = nativeRestartFixture();
@@ -46,7 +47,7 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
     let commentId: string | undefined;
     if (withComment) {
       await t.db.update(agents).set({ status: "paused", pauseReason: "manual" }).where(eq(agents.id, t.agentId));
-      const comment = await t.say("Include the totals.", {}, async (...wake) => {
+      const comment = await t.say(COMMENT, {}, async (...wake) => {
         await expect(t.heartbeat.wakeup(...wake)).rejects.toMatchObject({ details: { reason: "paused" } });
       });
       commentId = comment.id;
@@ -79,11 +80,12 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
   boxIt.each([
     ["in progress", "in_progress", false, null],
     ["blocked by another task", "blocked", true, null],
+    ["in progress and waits for another one, comment deleted within ten minutes", "in_progress", true, "within"],
     ["blocked, comment deleted within ten minutes", "blocked", true, "within"],
     ["blocked, comment deleted and first look after ten minutes", "blocked", true, "after"],
   ] as const)("reaches the same conversation once the other server has closed it: the task is %s", async (_how, status, dependency, firstLook) => {
     const { second, commentId } = await answerWaits(status, dependency, firstLook !== null);
-    if (commentId) await t.db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, commentId));
+    if (commentId) await issueService(t.db).tombstoneComment(commentId, { actorType: "user", userId: t.owner });
     if (firstLook === "after") await t.db.update(nativeRunFinalizations).set({
       failureDetail: sql`jsonb_set(${nativeRunFinalizations.failureDetail}, '{waitingForOwner,since}', to_jsonb(clock_timestamp() - interval '601 seconds'))`,
     }).where(eq(nativeRunFinalizations.runId, second.id));
@@ -99,6 +101,7 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
     expect(opens.slice(1)).toEqual([{ event: "resume", thread: opens[0]!.thread }]);
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     expect(await t.heard(WORDS), "the person's choice stands in the next turn").toBe(1);
+    expect(await t.heard(COMMENT), "she took these words back before anyone read them").toBe(0);
     if (dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });
   }, 200_000);
 

@@ -38,6 +38,7 @@ import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecut
 import { nativeSha256 } from "../native-runtime/canonical.js";
 import { OPENING_HISTORY_KEY, type OpeningHistoryReceipt } from "../native-runtime/opening-history-receipt.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
+import { PREPARE_OPENING_AGAIN, withoutOpening } from "../native-runtime/waited-opening.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -519,9 +520,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
 }
 
 async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelectionInput): Promise<HeartbeatRuntimeSelectionResult> {
-  const { run, agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
+  const { agent, nativeRuntimeResolution, issuesSvc, runtimeEnv, beforeNativeRuntimeSelection, onAdapterEvent,
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
   const { issueContext, context, acceptedPlanContinuationWake } = input.task;
+  // Fork: a waiting run's opening that no longer fits is chosen as if for the first time (waited-opening.fork.ts).
+  const again = context[PREPARE_OPENING_AGAIN] === true && input.session.persistedNativeExecutionInput !== null;
+  const run = again ? withoutOpening(input.run) : input.run;
   // Ours: what the model receives is masked with every value registered for the task's runs and this run, in both
   // registries (provider-input-redaction.ts), read strictly: the task brief (title, description), the continuation,
   // the wake's comments and the saved answers below. These are provider-facing copies; the stored task, comments and
@@ -565,7 +569,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     }
     return out;
   };
-  const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
+  const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = again
+    ? { ...input.session, persistedNativeExecutionInput: null, persistedRunnerProfile: parseObject(run.runnerProfileJson) } : input.session;
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, activeEnvironmentLease, isDotRun, projectRepositoryPaths } = input.workspace;
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
   const runOptions = input.recovery;
@@ -1556,7 +1561,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             .for("update")
             .limit(1),
         ]);
-        return rows[0] ?? null;
+        return (again && rows[0] ? withoutOpening(rows[0]) : rows[0]) ?? null;
       });
       if (!lockedRun) throw new Error("native_runtime_run_missing");
       // Cancellation and runtime selection serialize on this row. A
@@ -1626,6 +1631,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             // the full baseline of messages already held by the same session.
             ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
               executionContinuation: storedContinuation,
+              ...(again ? { [PREPARE_OPENING_AGAIN]: false } : {}),
               // Fork: retire the compatibility reset only together with an
               // actual rebound checkpoint. A lost Retry can then be retried.
               ...(nativeResumeCheckpoint && previousNativeRun && taskResumeSessionId === persistedNativeSessionId &&
@@ -1778,6 +1784,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const nativeSelected = await retryTransientLockContention(selectNative);
     if (ownershipHeld) onNativeOwnershipHeld();
     if (!nativeSelected) return { selected: false };
+    if (again) {
+      context[PREPARE_OPENING_AGAIN] = false;
+      await onAdapterEvent({ eventType: "lifecycle", stream: "system", level: "info", message: "Prepared the opening again after the wait",
+        payload: { reason: "waited_opening_outdated", replacedInputSha256: nativeSha256(input.session.persistedNativeExecutionInput) } });
+    }
     freshSelection.dispatch();
     stopControllerLease();
     if (nativeExecution?.provider.kind !== "cursor_cloud" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
