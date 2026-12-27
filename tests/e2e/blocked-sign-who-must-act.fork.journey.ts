@@ -1381,3 +1381,261 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     await flags({ enableStatusCards: false, enableConferenceRoomChat: false });
   });
 }
+
+// Whenever in doubt the row stays, and a sign loses its red only on the server's word.
+
+/** A company where nothing runs: one task stands still, one is in progress with nobody on it and one has a check set. */
+async function seedStill(request: APIRequestContext) {
+  const company = await json(await request.post("/api/companies", { data: { name: `Still ${Date.now()}` } }));
+  const project = await json(await request.post(`/api/companies/${company.id}/projects`, { data: { name: "Winter fair" } }));
+  const idle = await json(await request.post(`/api/companies/${company.id}/agents`, {
+    data: { name: "Resting one", adapterType: "process", adapterConfig: { command: process.execPath },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } },
+  }));
+  const create = async (title: string) => json(await request.post(`/api/companies/${company.id}/issues`, {
+    data: { title, status: "todo", projectId: project.id },
+  }));
+  const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+  const waits = async (title: string, ...blockers: { id: string }[]) => {
+    const task = await create(title);
+    await patch(task, { status: "blocked", blockedByIssueIds: blockers.map((blocker) => blocker.id) });
+    return task;
+  };
+  const stuck = await create("Order the tables");
+  const idling = await create("Draft the programme");
+  const checked = await create("Wait for the printer");
+  const sql = await database();
+  try {
+    await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where id = ${stuck.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id} where id = ${idling.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id}, monitor_next_check_at = now() + interval '1 hour'
+      where id = ${checked.id}`;
+  } finally {
+    await sql.end();
+  }
+  return { company, project, idle, create, patch, waits, stuck, idling, checked };
+}
+
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`the Blocked tab keeps a wait when in doubt, and counts what it lists (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    const { company, idle, create, patch, waits, stuck, idling, checked } = await seedStill(request);
+    const held = await create("Print the tickets");
+    const paused = await create("Hire the lights");
+    const saving = await create("Save the floor plan");
+    const rows = {
+      "a parked message": await waits("Set up after a parked message", idling, held),
+      "a check on a task nobody works on": await waits("Set up after a paused check", idling, paused),
+      "a done blocker still being saved": await waits("Set up after the floor plan", checked, saving),
+      "an external wait far down": await waits("Set up after the venue", checked, stuck),
+      "a check that is set": await waits("Set up after a check", checked, stuck),
+    };
+    await patch(rows["an external wait far down"], {
+      description: `${"Notes on the fair. ".repeat(70)}\n\nExternal owner: venue\nExternal action: confirm date\n`,
+    });
+    const [workspace] = [randomUUID()];
+    const sql = await database();
+    try {
+      await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where id = ${held.id}`;
+      // A message that waits until the task is unblocked: it is not queued work.
+      await sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, payload)
+        values (${company.id}, ${idle.id}, 'automation', 'deferred_issue_execution', ${sql.json({ issueId: held.id })})`;
+      await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id}, monitor_next_check_at = now() + interval '1 hour'
+        where id = ${paused.id}`;
+      // Done, but its workspace has work that is not saved yet.
+      await sql`insert into execution_workspaces (id, company_id, project_id, mode, strategy_type, name)
+        select ${workspace!}, ${company.id}, project_id, 'isolated_workspace', 'git_worktree', 'floor plan' from issues where id = ${saving.id}`;
+      await sql`update issues set status = 'done', execution_workspace_id = ${workspace!} where id = ${saving.id}`;
+      await sql`insert into workspace_operations (company_id, execution_workspace_id, issue_id, phase, status, started_at, finished_at)
+        values (${company.id}, ${workspace!}, ${saving.id}, 'workspace_provision', 'succeeded', now(), now())`;
+    } finally {
+      await sql.end();
+    }
+
+    const prefix = company.issuePrefix;
+    await openLive(page, `/${prefix}/inbox/blocked`);
+    await expect(inTab(page, rows["a parked message"]).or(inTab(page, stuck)).first()).toBeVisible({ timeout: 60_000 });
+    await picture(page, info, `${device}-tab-in-doubt`);
+    const listed = await json(await request.get(`/api/companies/${company.id}/issues?attention=blocked&includeBlockedInboxAttention=true&includeRoutineExecutions=true&limit=200`));
+    const reason = (task: { id: string }) => listed.find((row: { id: string }) => row.id === task.id)?.blockedInboxAttention.reason ?? "not listed";
+    expect.soft(Object.fromEntries(Object.entries(rows).map(([name, task]) => [name, reason(task)]))).toEqual({
+      "a parked message": "blocked_chain_stalled",
+      "a check on a task nobody works on": "blocked_chain_stalled",
+      "a done blocker still being saved": "blocked_chain_stalled",
+      "an external wait far down": "external_owner_action",
+      "a check that is set": "not listed",
+    });
+    const { count } = await json(await request.get(`/api/companies/${company.id}/issues/count?attention=blocked&includeRoutineExecutions=true`));
+    expect.soft(count, "the count and the list agree").toBe(listed.length);
+    expect.soft(JSON.stringify(listed), "the external owner's words stay redacted").not.toContain("confirm date");
+  });
+
+  test(`a task comes back on the Blocked tab's second page without a reload (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    const { company, waits, stuck, idling, checked } = await seedStill(request);
+    const prefix = company.issuePrefix;
+    // Task activity reads every list again, and only the timed read is on trial: leave Paperclip nothing to continue.
+    // It leaves a blocked task alone that names another agent to unblock it, and that asks nothing of a person.
+    const other = await json(await request.post(`/api/companies/${company.id}/agents`, {
+      data: { name: "Other one", adapterType: "process", adapterConfig: { command: process.execPath } },
+    }));
+    const waitsForOther = { owner: { agentId: other.id }, action: "Order them" };
+    let sql = await database();
+    try {
+      await sql`update issues set unblock_descriptor = ${sql.json(waitsForOther)} where id = ${stuck.id}`;
+      await sql`update issues set status = 'done' where id = ${idling.id}`;
+      // More stalled waits than one page holds, all older than the one that comes back, so it sorts last.
+      await sql`with made as (insert into issues (company_id, title, status, issue_number, identifier, updated_at)
+          select ${company.id}, 'Old wait ' || n, 'blocked', 1000 + n, ${prefix} || '-' || (1000 + n), now() - interval '1 day'
+          from generate_series(1, 210) n returning id)
+        insert into issue_relations (company_id, issue_id, related_issue_id, type)
+        select ${company.id}, ${stuck.id}, made.id, 'blocks' from made`;
+    } finally {
+      await sql.end();
+    }
+    const late = await waits("Set up after a late check", checked, stuck);
+    const activity: string[] = [];
+    page.on("websocket", (socket) => socket.on("framereceived", (frame) => {
+      if (String(frame.payload).includes('"activity.logged"')) activity.push(String(frame.payload));
+    }));
+    await openLive(page, `/${prefix}/inbox/blocked`);
+    const rows = main(page).locator(`a[href*="/issues/${prefix}-"]`);
+    await expect.poll(async () => {
+      await rows.last().scrollIntoViewIfNeeded().catch(() => undefined);
+      return rows.count();
+    }, { message: "the second page is loaded", timeout: 90_000 }).toBeGreaterThan(210);
+    await expect(inTab(page, late)).toHaveCount(0);
+    await page.evaluate(() => { (window as any).__notReloaded = true; });
+    sql = await database();
+    try {
+      await sql`update issues set status = 'blocked', monitor_next_check_at = null, unblock_descriptor = ${sql.json(waitsForOther)}
+        where id = ${checked.id}`;
+    } finally {
+      await sql.end();
+    }
+    await expect.soft(inTab(page, late).first(), "back on the second page").toBeVisible({ timeout: 90_000 });
+    expect.soft(await page.evaluate(() => (window as any).__notReloaded), "the tab was not reloaded").toBe(true);
+    expect.soft(activity, "no task activity told the tab to read again").toEqual([]);
+    if (await inTab(page, late).count()) await inTab(page, late).first().scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-tab-second-page`);
+  });
+
+  test(`the feed greys a ring only on the server's word, and asks only for what it shows (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    await inNewLook(page);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableConferenceRoomChat: true });
+    const { company, create, patch, waits, stuck } = await seedStill(request);
+    const waiting = await waits("Hang the banners", stuck);
+    const plugin = await create("Fetch the price list");
+    const sql = await database();
+    try {
+      // A plugin's own task: the task list leaves it out, so no answer of it holds this task.
+      await sql`update issues set origin_kind = 'plugin:probe:operation' where id = ${plugin.id}`;
+    } finally {
+      await sql.end();
+    }
+    await patch(plugin, { status: "blocked", blockedByIssueIds: [stuck.id] });
+
+    const byId = (url: URL) => url.pathname === `/api/companies/${company.id}/issues` && url.searchParams.has("ids");
+    const feed = page.locator("aside").filter({ has: page.getByText("Agent Feed", { exact: true }) }).last();
+    const openFeed = async () => {
+      await openLive(page, `/${company.issuePrefix}/board-chat`);
+      if (device === "phone") await page.getByRole("button", { name: "Open agent feed" }).click();
+      await page.getByRole("button", { name: "filter by" }).last().click();
+      await page.getByRole("menuitemcheckbox", { name: "Show all activity" }).click();
+      await page.keyboard.press("Escape").catch(() => undefined);
+      if (device === "phone" && !(await feed.isVisible())) await page.getByRole("button", { name: "Open agent feed" }).click();
+      await expect(feed.locator('[data-fc="card"]').first()).toBeVisible({ timeout: 30_000 });
+      const folded = feed.locator("button:has(svg.lucide-chevron-right)");
+      while (await folded.count()) await folded.first().click();
+    };
+    const ring = (task: { id: string; identifier: string }) => feed
+      .locator(`a[href$="/issues/${task.id}"], a[href$="/issues/${task.identifier}"]`)
+      .filter({ hasText: "moved to blocked" }).first().locator("span.rounded-full.border-2");
+
+    await page.route(byId, (route) => route.abort());
+    const failed = page.waitForEvent("requestfailed", { predicate: (sent) => byId(new URL(sent.url())), timeout: 60_000 });
+    await openFeed();
+    await failed;
+    await expect.soft(ring(waiting), "red while the read has failed").toHaveClass(/status-task-icon-blocked/, { timeout: 15_000 });
+    await picture(page, info, `${device}-feed-read-failed`);
+    await page.unroute(byId);
+
+    await openFeed();
+    await expect.soft(ring(waiting), "grey on the server's word").toHaveClass(/border-muted-foreground/, { timeout: 30_000 });
+    await expect.soft(ring(plugin), "red for a task the answer does not hold").toHaveClass(/status-task-icon-blocked/);
+    await picture(page, info, `${device}-feed-plugin-task`);
+
+    await page.getByRole("button", { name: "filter by" }).last().click();
+    await page.getByRole("menuitemradio", { name: "Done" }).click();
+    await page.keyboard.press("Escape").catch(() => undefined);
+    const asked = page.waitForRequest((sent) => byId(new URL(sent.url())), { timeout: 8_000 }).catch(() => null);
+    await patch(waiting, { title: "Hang the new banners" });
+    expect.soft((await asked)?.url() ?? null, "no read while no move to blocked is on display").toBeNull();
+    await flags({ enableConferenceRoomChat: false });
+  });
+
+  test(`a blocked plan step keeps its cross (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    const { company, idle, create } = await seedStill(request);
+    const task = await create("Book the band");
+    const run = randomUUID();
+    const sql = await database();
+    try {
+      const at = new Date(Date.now() - 60_000);
+      await sql`insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, context_snapshot, started_at, finished_at)
+        values (${run}, ${company.id}, ${idle.id}, 'issue', ${task.id}, 'succeeded', ${sql.json({ issueId: task.id })}, ${at}, ${at})`;
+      await sql`insert into heartbeat_run_events (company_id, agent_id, run_id, seq, event_type, created_at, payload)
+        values (${company.id}, ${idle.id}, ${run}, 1, 'plan.updated', ${at}, ${sql.json({ prpEvent: {
+          schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "plan.updated", runId: run, emittedAt: at.toISOString(),
+          payload: { complete: true, steps: [{ stepId: "venue", body: "Book venue", status: "blocked" }] } } })})`;
+    } finally {
+      await sql.end();
+    }
+    await page.goto(`/${company.issuePrefix}/agents/${idle.id}/runs/${run}`);
+    await page.getByRole("button", { name: "Inspect run" }).first().click();
+    const card = page.locator('[data-testid^="task-chat-"]').filter({ hasText: "Plan" }).first();
+    await expect(card).toBeVisible({ timeout: 60_000 });
+    if (!(await card.getByText("Book venue").isVisible())) await card.getByRole("button").first().click();
+    const step = card.locator("li, div").filter({ has: page.locator("svg") }).filter({ hasText: /^Book venue$/ }).last();
+    await expect(step).toBeVisible({ timeout: 15_000 });
+    await expect.soft(step.locator("svg.lucide-x"), "the blocked step's cross").toHaveCount(1);
+    await step.scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-plan-step`);
+  });
+}
+
+// The card's words and picture come from the record the server keeps for a sent link; only the colour of its dot is new.
+test("the card of a task that needs somebody has a red dot in review too", async ({ request }, info) => {
+  const { company, idle } = await seedStill(request);
+  const [application, connection, endpoint] = [randomUUID(), randomUUID(), randomUUID()];
+  const secret = Buffer.from(randomUUID().replaceAll("-", ""), "hex").toString("base64url");
+  const token = `${Buffer.from(endpoint.replaceAll("-", ""), "hex").toString("base64url")}.${secret}`;
+  const sql = await database();
+  try {
+    await sql`insert into tool_applications (id, company_id, name, type) values (${application}, ${company.id}, 'Cards', 'mcp_http')`;
+    await sql`insert into tool_connections (id, company_id, application_id, name, transport, uid)
+      values (${connection}, ${company.id}, ${application}, 'Cards', 'mcp_remote', ${connection})`;
+    await sql`insert into chat_endpoints (id, company_id, connection_id, provider, public_id, assigned_agent_id)
+      values (${endpoint}, ${company.id}, ${connection}, 'imessage-photon', ${randomUUID()}, ${idle.id})`;
+    await sql`insert into chat_sdk_state (company_id, endpoint_id, state_key, version, value)
+      values (${company.id}, ${endpoint}, ${`link-preview:${secret}`}, 1, ${sql.json({ schema: 1, kind: "issue", eyebrow: "FAIR-1",
+        title: "Which gate key?", subtitle: "Paperclip task", status: "In Review", actionRequired: true,
+        destinationPath: "/issues/FAIR-1", previewExpiresAt: new Date(Date.now() + 600_000).toISOString() })})`;
+  } finally {
+    await sql.end();
+  }
+  const png = await (await request.get(`/p/${token}/card.png`)).body();
+  fs.writeFileSync(info.outputPath("card-in-review-needs-person.png"), png);
+  const sharp = createRequire(path.resolve("server/package.json"))("sharp");
+  const { data, info: size } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
+  // The pill says "In Review", nine letters: its dot sits here.
+  const at = (120 * size.width + 946) * size.channels;
+  expect(`#${[data[at], data[at + 1], data[at + 2]].map((v: number) => v.toString(16).padStart(2, "0")).join("")}`).toBe("#ef4444");
+  expect(await (await request.get(`/p/${token}`)).text()).toContain('<meta property="og:description" content="In Review · Paperclip task" />');
+});
