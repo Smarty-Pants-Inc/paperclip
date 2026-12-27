@@ -494,6 +494,7 @@ import { privateRequestActor } from "./private-request-actor.js";
 import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { boundRunIssueId } from "../services/run-task-binding.js";
 import {
   deliverNativeQuestionResponse,
   requestNativeQuestionRunCancellation,
@@ -8253,15 +8254,14 @@ export function issueRoutes(
   // Cancelling the task cancels that retry, as an agent-lifecycle Stop or a
   // person's Stop of the run does. Left alone, recovery refuses the retry for the
   // cancelled task and ends the run failed with a failure report.
+  // Fork: looked for by its task, not by the task's lock: a run at work on another task may have taken or freed that.
   async function resolvePendingNativeRetryRun(issue: { id: string; companyId: string; executionRunId?: string | null }) {
-    if (!issue.executionRunId) return null;
     try {
       const [pending] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, issue.executionRunId),
         eq(heartbeatRuns.companyId, issue.companyId),
         eq(heartbeatRuns.nativeIssueId, issue.id),
         pendingFailedNativeRetryCancellationCondition(),
-      )).limit(1);
+      )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
       return pending ? await heartbeat.getRun(pending.id) : null;
     } catch (err) {
       logger.warn({ err, issueId: issue.id, runId: issue.executionRunId }, "failed to read the cancelled issue's pending native retry");
@@ -8323,6 +8323,11 @@ export function issueRoutes(
     });
     return assignmentRun ? await heartbeat.getRun(assignmentRun.id) : null;
   }
+
+  // Fork: a run at work on another task can hold this task's lock, by a write or a checkout. It goes on when this task goes to another agent or
+  // is closed or cancelled: the change itself clears the lock. A run without a task of its own may be working on this one.
+  const unlessForAnotherTask = <T extends Parameters<typeof boundRunIssueId>[0]>(run: T | null, issueId: string) =>
+    run && (boundRunIssueId(run) ?? issueId) === issueId ? run : null;
 
   type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -17358,7 +17363,7 @@ export function issueRoutes(
 
       const runToCancelForCancelledStatus =
         shouldCancelActiveRunForCancelledStatus
-          ? await resolveActiveIssueRun(existing) ?? await resolvePendingNativeRetryRun(existing)
+          ? unlessForAnotherTask(await resolveActiveIssueRun(existing), existing.id) ?? await resolvePendingNativeRetryRun(existing)
           : null;
 
       if (hiddenAtRaw !== undefined) {
@@ -17899,8 +17904,10 @@ export function issueRoutes(
           issueId: existing.id,
           agentId: existing.assigneeAgentId,
         });
-        const runToStopForReassignment = await resolveActiveIssueRun(existing) ??
+        const outgoingRun = await resolveActiveIssueRun(existing) ??
           await resolveQueuedOutgoingAssigneeRun(existing);
+        // Fork: a task that a person or nobody has takes writes from any run, so there a run of another task is stopped as well.
+        const runToStopForReassignment = nextAssigneeAgentId ? unlessForAnotherTask(outgoingRun, existing.id) : outgoingRun;
         // The run handing its own task to a person finishes its turn instead of
         // cancelling itself. Native and legacy alike: the reassignment clears
         // the execution lock, the native tool binding and finalizer stop acting
@@ -17996,7 +18003,7 @@ export function issueRoutes(
         });
         const runToStopForTerminalization = goalStopAction ||
           (req.actor.type === "board" && existing.executionRunId)
-          ? await resolveActiveIssueRun(existing)
+          ? unlessForAnotherTask(await resolveActiveIssueRun(existing), existing.id)
           : null;
         // Closing a native task revokes its tool binding. Retire the board's
         // active executor before releasing that binding, even without a goal.
