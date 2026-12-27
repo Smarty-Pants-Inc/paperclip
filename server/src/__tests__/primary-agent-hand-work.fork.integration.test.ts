@@ -722,4 +722,110 @@ describe("handing one-time work to another person's main agent", () => {
       eq(issues.companyId, companyId), eq(issues.assigneeAgentId, mainAgentM)))).toHaveLength(before.length);
     expect(await state()).toEqual(initial);
   });
+
+  it.each(["unassigned", "with the worker"])("hands over a task in its current status: %s", async which => {
+    const blocked = await task(personP, which === "unassigned" ? null : ordinaryAgentH);
+    await observed(await humanCall(personP, "PATCH", `/issues/${blocked.id}`,
+      { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for my word" } }), 200);
+    const before = await state();
+    const response = await callH("PATCH", `/issues/${blocked.id}`, { assigneeAgentId: mainAgentM });
+    expect([200, 403, 409, 422]).toContain(response.status);
+    // Wakes are written after the answer; a later one shows that they have arrived.
+    const open = await task(personP);
+    await observed(await callH("PATCH", `/issues/${open.id}`, { assigneeAgentId: mainAgentM }), 200);
+    await expectWakeFor(open.id, "open work");
+    const saved = (await state()).tasks.find((row) => row.id === blocked.id)!;
+    expect(saved.status).toBe("blocked");
+    expect(saved.assignee).toBe(response.ok ? mainAgentM : before.tasks.find((row) => row.id === blocked.id)!.assignee);
+    const mine = await server.db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload })
+      .from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, mainAgentM));
+    expect(mine.filter((row) => (row.payload as { issueId?: string } | null)?.issueId === blocked.id && row.status === "queued")).toEqual([]);
+    expect((await state()).runs).toHaveLength(before.runs.length + 1);
+  });
+
+  it.each(["an ordinary agent", "another person's main agent"])("places a follow-up: %s", async which => {
+    const source = await task(personP, ordinaryAgentH, "in_progress");
+    const runId = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: ordinaryAgentH, status: "running", responsibleUserId: personP,
+      runtimeMode: "native", nativeIssueId: source.id, invocationSource: "assignment", contextSnapshot: { issueId: source.id } });
+    const target = which === "an ordinary agent" ? ownerAgentK : mainAgentM;
+    const created = await observed(await agentCall(ordinaryAgentH, companyId, personP, "POST", `/companies/${companyId}/issues`,
+      { title: "Follow-up", status: "todo", assigneeAgentId: target }, runId), 201);
+    expect(created).toMatchObject({ assigneeAgentId: target, parentId: source.id });
+  });
+
+  it("applies the assignment rules to a task that moves", async () => {
+    const guarded = randomUUID(), worker = randomUUID(), runId = randomUUID();
+    await server.db.insert(agents).values([
+      { id: guarded, companyId, name: "Protected agent", createdByUserId: personQ, status: "idle", adapterType: "paperclip_runner",
+        permissions: { authorizationPolicy: { assignmentPolicy: { mode: "protected" } } } },
+      { id: worker, companyId, name: "Worker without a grant", createdByUserId: personP, status: "idle", adapterType: "paperclip_runner" },
+    ]);
+    await server.db.insert(companyMemberships).values([guarded, worker].map((principalId) => (
+      { companyId, principalType: "agent", principalId, status: "active", membershipRole: "member" })));
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: worker, status: "running", responsibleUserId: personP,
+      runtimeMode: "native", invocationSource: "assignment", contextSnapshot: {} });
+    const edit = (id: string) => agentCall(worker, companyId, personP, "PATCH", `/issues/${id}`, { title: "Edited", assigneeAgentId: guarded }, runId);
+    await observed(await edit((await task(personP)).id), 403);
+    const existing = await task(personP, guarded);
+    const gate = await hold(server.db, sql`update issues set assignee_agent_id = ${unattended}
+      where company_id = ${companyId} and id = ${existing.id}`);
+    let answered = false;
+    const pending = edit(existing.id).finally(() => { answered = true; });
+    try {
+      await waitForBlocker(server.db, gate.pid, 0, () => answered);
+    } finally {
+      await gate.release();
+    }
+    expect([403, 409]).toContain((await pending).status);
+    const [saved] = await server.db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, existing.id)));
+    expect(saved!.assigneeAgentId).toBe(unattended);
+  });
+
+  it("records the reason for a handover", async () => {
+    const reasonOf = async (id: string, action: string) => {
+      const rows = await (await humanCall(personQ, "GET", `/issues/${id}/activity`)).json() as { action: string; details?: { authorizationReason?: string } }[];
+      return rows.find((row) => row.action === action)?.details?.authorizationReason;
+    };
+    const created = await observed(await callH("POST", `/companies/${companyId}/issues`,
+      { title: "New work", status: "todo", assigneeAgentId: mainAgentM }), 201);
+    const existing = await task(personP);
+    await observed(await callH("PATCH", `/issues/${existing.id}`, { assigneeAgentId: mainAgentM }), 200);
+    expect(await reasonOf(existing.id, "issue.updated")).toBe(await reasonOf(created.id as string, "issue.created"));
+  });
+
+  it("decides a handover on the task as it stands", async () => {
+    const existing = await task(personP, ownerAgentK);
+    const id = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id, companyId, agentId: ownerAgentK, status: "queued", responsibleUserId: personP,
+      runtimeMode: "legacy", invocationSource: "assignment", contextSnapshot: { issueId: existing.id } });
+    await server.db.update(issues).set({ executionRunId: id }).where(eq(issues.id, existing.id));
+    const work = () => server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+    const before = await work();
+    // The request has read the task and waits for its own run's row while the task gets another responsible person.
+    const gate = await hold(server.db, sql`with moved as (update issues set responsible_user_id = ${personQ}
+      where company_id = ${companyId} and id = ${existing.id}) select id from heartbeat_runs where id = ${runIds.get(ordinaryAgentH)!} for update`);
+    let answered = false;
+    const pending = callH("PATCH", `/issues/${existing.id}`, { assigneeAgentId: mainAgentM }).finally(() => { answered = true; });
+    try {
+      await waitForBlocker(server.db, gate.pid, 0, () => answered);
+    } finally {
+      await gate.release();
+    }
+    await observed(await pending, 403);
+    expect(await work()).toEqual(before);
+  });
+
+  it("starts a handed-over task when a person unblocks it", async () => {
+    const earlier = await task(personP, null, "done"), waiting = await task(personP);
+    const path = `/issues/${waiting.id}`;
+    await observed(await humanCall(personP, "PATCH", path, { status: "blocked", blockedByIssueIds: [earlier.id],
+      unblockDescriptor: { owner: "board", action: "Wait for my word" } }), 200);
+    expect(await observed(await callH("PATCH", path, { assigneeAgentId: mainAgentM }), 200)).toMatchObject({ status: "blocked" });
+    await observed(await humanCall(personP, "PATCH", path, { status: "todo" }), 200);
+    await expect.poll(() => server.db.select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, mainAgentM),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${waiting.id}`)), { timeout: 10_000 })
+      .toEqual([{ status: "queued", reason: "issue_status_changed" }]);
+  });
 });

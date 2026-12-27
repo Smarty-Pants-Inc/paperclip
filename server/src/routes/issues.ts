@@ -484,6 +484,7 @@ import {
   authorizationDeniedDetails,
   authorizationService,
   type TaskHandoff,
+  isMainAgentHandover,
   ownerPrimaryAccess,
   issueListReadAccess,
   issueReadSqlCondition,
@@ -4632,6 +4633,7 @@ export function issueRoutes(
         assigneeUserId: assignmentScope.assigneeUserId ?? null,
       },
       scope: assignmentScope,
+      taskHandoff: "new",
     });
     if (!assignment.allowed) return null;
     return source.id;
@@ -17837,9 +17839,20 @@ export function issueRoutes(
           { code: "interaction_response_queued" },
         );
       }
+      const handoffTarget = req.actor.type === "agent" && updateFields.assigneeAgentId !== undefined && !transition.workflowControlledAssignment
+        ? nextAssigneeAgentId : null;
+      const assertMainAgentRule = async (deciding: Db, task: typeof issueRows.$inferSelect, agentId: string) => {
+        const denial = await authorizationService(deciding).decidePrimaryAgentControl({
+          actor: req.actor, action: "tasks:assign", companyId: task.companyId, agentId,
+          // The one-time permission applies only while this write changes the assignee.
+          taskHandoff: task.assigneeAgentId !== agentId ? task : undefined,
+        });
+        if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+      };
+      let assignmentReason: string | undefined;
       if (assigneeWillChange && !transition.workflowControlledAssignment) {
         if (!isAgentReturningIssueToCreator) {
-          await assertCanAssignTasks(req, existing.companyId, {
+          assignmentReason = await assertCanAssignTasks(req, existing.companyId, {
             issueId: existing.id,
             projectId: await resolveAssignmentProjectId({
               companyId: existing.companyId,
@@ -17943,10 +17956,17 @@ export function issueRoutes(
         });
       }
 
+      const isHandover = handoffTarget !== null && await isMainAgentHandover(db, req.actor, existing.companyId, handoffTarget);
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
+        if (isHandover && handoffTarget) {
+          // Decide on the task as it is now, before the current agent stops. The write decides again under its lock.
+          const [current] = await db.select().from(issueRows)
+            .where(and(eq(issueRows.companyId, existing.companyId), eq(issueRows.id, existing.id)));
+          if (current) await assertMainAgentRule(db, current, handoffTarget);
+        }
         await stopRunnerGoalForOwnershipChange({
           companyId: existing.companyId,
           issueId: existing.id,
@@ -18150,17 +18170,20 @@ export function issueRoutes(
       let resolvedLockedOutputBlock: SchemaBlock | null = null;
       // Recheck the actual holder and responsible person under the write lock, alongside the refused-text guard.
       const startsWork = req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress");
-      const handoffTarget = req.actor.type === "agent" && updateFields.assigneeAgentId !== undefined && !transition.workflowControlledAssignment
-        ? nextAssigneeAgentId : null;
       const checkLockedTask = startsWork || handoffTarget
         ? async (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) => {
             if (handoffTarget && (assigneeWillChange || lockedIssue.assigneeAgentId !== handoffTarget)) {
-              // The one-time permission applies only while this write changes the assignee.
-              const denial = await authorizationService(tx as Db).decidePrimaryAgentControl({
-                actor: req.actor, action: "tasks:assign", companyId: lockedIssue.companyId, agentId: handoffTarget,
-                taskHandoff: lockedIssue.assigneeAgentId !== handoffTarget ? lockedIssue : undefined,
-              });
-              if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+              await assertMainAgentRule(tx as Db, lockedIssue, handoffTarget);
+              // An edit that names the holder it read assigns the task when somebody else holds it by now.
+              if (!assigneeWillChange) {
+                assignmentReason = await assertCanAssignTasks(req, lockedIssue.companyId, {
+                  issueId: lockedIssue.id,
+                  projectId: updateFields.projectId === undefined ? lockedIssue.projectId : (updateFields.projectId as string | null),
+                  parentIssueId: plannedParentId === undefined ? lockedIssue.parentId : (plannedParentId as string | null),
+                  assigneeAgentId: handoffTarget,
+                  assigneeUserId: nextAssigneeUserId,
+                }, lockedIssue, authorizationService(tx as Db));
+              }
             }
             if (startsWork) await assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch });
           } : undefined;
@@ -18321,7 +18344,7 @@ export function issueRoutes(
               ...updateFields,
               ...parentAdjustedActivityDetails,
               identifier: updated.identifier,
-              authorizationReason: issueMutationAuthorizationReason,
+              authorizationReason: (isHandover && assignmentReason) || issueMutationAuthorizationReason,
               changes,
               ...(reviewInteractionId ? { reviewInteractionId } : {}),
               ...(commentBody ? { source: "comment" } : {}),
@@ -18785,7 +18808,7 @@ export function issueRoutes(
             ...updateFields,
             ...parentAdjustedActivityDetails,
             identifier: issue.identifier,
-            authorizationReason: issueMutationAuthorizationReason,
+            authorizationReason: (isHandover && assignmentReason) || issueMutationAuthorizationReason,
             changes: issueChanges,
             ...(reviewInteractionId ? { reviewInteractionId } : {}),
             ...(commentBody ? { source: "comment" } : {}),
@@ -19365,10 +19388,14 @@ export function issueRoutes(
           });
         };
 
+        // A handed-over task that is blocked starts when it is unblocked.
+        const handoverWaits = assigneeChanged && issue.status === "blocked" && issue.assigneeAgentId !== null &&
+          await isMainAgentHandover(db, req.actor, issue.companyId, issue.assigneeAgentId);
         if (executionStageWakeup && deferWakeForGoal !== true) {
           addWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup);
         } else if (
           assigneeChanged &&
+          !handoverWaits &&
           issue.assigneeAgentId &&
           issue.status !== "backlog" &&
           // Restoring an assignee on completed work is not a reopen request.
@@ -19560,6 +19587,7 @@ export function issueRoutes(
         });
         if (
           restoredBlockedReadyDependency &&
+          !handoverWaits &&
           typeof dependencyReadinessSvc.getDependencyReadiness === "function"
         ) {
           const readiness = await dependencyReadinessSvc.getDependencyReadiness(

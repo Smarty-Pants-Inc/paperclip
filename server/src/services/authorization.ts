@@ -1232,13 +1232,15 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     ).then((rows) => rows.length > 0));
 }
 
+const activePreferenceHolder = and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+  eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+  eq(companyMemberships.status, "active"));
+
 /** The active company members whose primary agent this is (`user_company_preferences.primary_agent_id`). */
 export async function primaryAgentOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
   return db.select({ userId: userCompanyPreferences.userId, name: authUsers.name })
     .from(userCompanyPreferences)
-    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
-      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
-      eq(companyMemberships.status, "active")))
+    .innerJoin(companyMemberships, activePreferenceHolder)
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
 }
@@ -1273,6 +1275,16 @@ export async function agentPeerAccess(db: Db | DbTransaction, actor: Authorizati
   const [row] = await db.select({ ownerPrimary }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)));
   return row?.ownerPrimary === true;
+}
+
+/** Whether an agent's request that assigns this agent is a handover: it is the main agent of someone other
+ * than the person the actor acts for. An agent that takes work itself hands nothing over. */
+export async function isMainAgentHandover(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string, agentId: string) {
+  if (actor.type !== "agent" || actor.agentId === agentId) return false;
+  const owners = await db.select({ userId: userCompanyPreferences.userId }).from(userCompanyPreferences)
+    .innerJoin(companyMemberships, activePreferenceHolder)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+  return owners.length > 0 && !owners.some((owner) => owner.userId === actor.onBehalfOfUserId?.trim());
 }
 
 const readActorKey = (agentId: string) => `read-actor:${agentId}`;
