@@ -410,7 +410,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
   ] as const satisfies ReadonlyArray<readonly [Policy, Made]>;
 
   describe("1: an edit whose credentialSecretRefs leave out the token paths", () => {
-    it.each(combinations)("(%s, %s sign-in) a new sign-in's token refs stay; an older one's refresh token, taken off its path, can be neither bound nor read without a binding", async (policy, made) => {
+    it.each(combinations)("(%s, %s sign-in) a new sign-in's token refs stay; an older one's go to the connection's revoked grant; no token can be bound or read without a binding", async (policy, made) => {
       const service = await startSignInService();
       try {
         const { companyId, connectionId, tokens, port } = await signIn(policy, made, service);
@@ -420,9 +420,12 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         });
         expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
         // The edit keeps a ref the connection marked as its own sign-in's, so
-        // a new sign-in's refresh token is still named at its path; an older
-        // sign-in's unmarked ref goes, and the token is named there by nothing.
-        expect((await namedAtTokenPaths(companyId)).has(tokens["oauth.refresh_token"]!)).toBe(made === "new");
+        // the connection still names a new sign-in's refresh token at its path.
+        // An older sign-in's unmarked ref goes from the connection, and only
+        // the connection's revoked grant names the token there.
+        const connectionNames = (await connectionRow(connectionId)).credentialSecretRefs.some((ref) => ref.secretId === tokens["oauth.refresh_token"]);
+        expect(connectionNames).toBe(made === "new");
+        expect((await namedAtTokenPaths(companyId)).has(tokens["oauth.refresh_token"]!)).toBe(true);
         // The connection and its organization grant name each token at its path:
         // a new sign-in's with the mark, so Remove finds and deletes them.
         if (made === "new")
@@ -436,7 +439,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
   });
 
   describe("2: an edit that clears the headers, then Remove", () => {
-    it.each(combinations)("(%s, %s sign-in) both tokens stay restricted after the edit; Remove then deletes a new sign-in's tokens and keeps an older one's restricted", async (policy, made) => {
+    it.each(combinations)("(%s, %s sign-in) both tokens stay restricted after the edit; Remove then deletes both", async (policy, made) => {
       const service = await startSignInService();
       try {
         const { companyId, connectionId, tokens, port } = await signIn(policy, made, service);
@@ -444,17 +447,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
         expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
 
-        const removed = await removeThroughRoute(connectionId);
-        if (made === "new") {
-          expect(await storedSecretIds(Object.values(tokens))).toEqual([]);
-          expect(removed.removal.secretsRevoked).toBe(2);
-          expect(removed.removal.secretsRetainedShared).toBe(0);
-        } else {
-          expect(await storedSecretIds(Object.values(tokens))).toEqual(Object.values(tokens).sort());
-          expect(removed.removal.secretsRevoked).toBe(0);
-          expect(removed.removal.secretsRetainedShared).toBe(2);
-          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
-        }
+        expect(await removeAndCount(connectionId, Object.values(tokens))).toEqual(NOTHING_LEFT);
       } finally {
         await service.close();
       }
@@ -533,7 +526,8 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         credentialSecretRefs: refs.filter((ref) => !(TOKEN_PATHS as readonly string[]).includes(ref.configPath)),
       });
       expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
-      expect((await namedAtTokenPaths(company.id)).has(tokens["oauth.refresh_token"]!)).toBe(false);
+      expect((await connectionRow(connection!.id)).credentialSecretRefs.some((ref) => ref.secretId === tokens["oauth.refresh_token"])).toBe(false);
+      expect((await namedAtTokenPaths(company.id)).has(tokens["oauth.refresh_token"]!)).toBe(true);
       expect(await uses(company.id, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
     });
   });
@@ -627,29 +621,20 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
   });
 
   // After each path that can take a sign-in token's refs away, Remove must
-  // leave no token a new sign-in made and nothing else names, and the counts it
-  // reports must match the rows it leaves. An older sign-in's tokens carry no
-  // mark, so Remove cannot tell them from a hand-made secret: it keeps them,
-  // restricted.
+  // leave no token that nothing else names, whether this release's sign-in made
+  // it or an older one's, and the counts it reports must match the rows it
+  // leaves.
   describe("7: Remove after each such path, and what the vault keeps", () => {
-    it.each(combinations)("(%s, %s sign-in) an edit whose credentialSecretRefs leave out the token paths, then Remove: a new sign-in's two tokens are deleted", async (policy, made) => {
+    it.each(combinations)("(%s, %s sign-in) an edit whose credentialSecretRefs leave out the token paths, then Remove: both tokens are deleted", async (policy, made) => {
       const service = await startSignInService();
       try {
-        const { companyId, connectionId, tokens, port } = await signIn(policy, made, service);
+        const { connectionId, tokens } = await signIn(policy, made, service);
         const read = await readConnection(connectionId);
         const patch = await patchConnection(connectionId, {
           credentialSecretRefs: read.credentialSecretRefs.filter((ref) => !(TOKEN_PATHS as readonly string[]).includes(ref.configPath)),
         });
         expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
-        const after = await removeAndCount(connectionId, Object.values(tokens));
-        if (made === "new") {
-          expect(after).toEqual(NOTHING_LEFT);
-        } else {
-          // The access token is still named through its header; the refresh
-          // token was named by nothing when Remove ran. Both are kept.
-          expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 1, left: Object.values(tokens).sort() });
-          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
-        }
+        expect(await removeAndCount(connectionId, Object.values(tokens))).toEqual(NOTHING_LEFT);
       } finally {
         await service.close();
       }
@@ -658,14 +643,8 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     it.each(["new", "older"] as const)("(shared, %s sign-in) Remove right after the sign-in", async (made) => {
       const service = await startSignInService();
       try {
-        const { companyId, connectionId, tokens, port } = await signIn("shared", made, service);
-        const after = await removeAndCount(connectionId, Object.values(tokens));
-        if (made === "new") {
-          expect(after).toEqual(NOTHING_LEFT);
-        } else {
-          expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 2, left: Object.values(tokens).sort() });
-          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
-        }
+        const { connectionId, tokens } = await signIn("shared", made, service);
+        expect(await removeAndCount(connectionId, Object.values(tokens))).toEqual(NOTHING_LEFT);
       } finally {
         await service.close();
       }
@@ -674,7 +653,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     it.each(["new", "older"] as const)("(shared, %s sign-in) an edit that renames the sign-in's header, then Remove", async (made) => {
       const service = await startSignInService();
       try {
-        const { companyId, connectionId, tokens, port } = await signIn("shared", made, service);
+        const { connectionId, tokens } = await signIn("shared", made, service);
         const read = await readConnection(connectionId);
         const header = read.credentialRefs.find((ref) => ref.name === "oauth.access_token");
         expect(header).toBeTruthy();
@@ -682,13 +661,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
           credentialRefs: [...read.credentialRefs.filter((ref) => ref !== header), { ...header, name: "authorization" }],
         });
         expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(made === "new" ? 422 : 200);
-        const after = await removeAndCount(connectionId, Object.values(tokens));
-        if (made === "new") {
-          expect(after).toEqual(NOTHING_LEFT);
-        } else {
-          expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 2, left: Object.values(tokens).sort() });
-          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
-        }
+        expect(await removeAndCount(connectionId, Object.values(tokens))).toEqual(NOTHING_LEFT);
       } finally {
         await service.close();
       }
@@ -697,7 +670,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     it.each(["new", "older"] as const)("(shared, %s sign-in) a reconnect of the access token header, then Remove", async (made) => {
       const service = await startSignInService();
       try {
-        const { companyId, connectionId, tokens, port } = await signIn("shared", made, service);
+        const { connectionId, tokens } = await signIn("shared", made, service);
         const reconnected = await request(toolAccessApp()).post(`/api/tool-connections/${connectionId}/reconnect`)
           .send({ credentialValues: { "oauth.access_token": synthetic() } });
         expect(reconnected.status, JSON.stringify(reconnected.body?.details ?? reconnected.body?.error ?? null)).toBe(200);
@@ -709,11 +682,10 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
           expect(written).toBe(tokens["oauth.access_token"]);
           expect(after).toEqual(NOTHING_LEFT);
         } else {
-          // The reconnect wrote a new access token, which Remove deletes. The
-          // older one it replaced and the older refresh token are kept.
+          // The reconnect wrote a new access token. Remove deletes it, the
+          // older one it replaced and the older refresh token.
           expect(written).not.toBe(tokens["oauth.access_token"]);
-          expect(after).toEqual({ secretsRevoked: 1, secretsRetainedShared: 1, left: Object.values(tokens).sort() });
-          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
+          expect(after).toEqual({ ...NOTHING_LEFT, secretsRevoked: 3 });
         }
       } finally {
         await service.close();
@@ -723,18 +695,12 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     it.each(["new", "older"] as const)("(shared, %s sign-in) revoking the organization grant, then Remove", async (made) => {
       const service = await startSignInService();
       try {
-        const { companyId, connectionId, tokens, port } = await signIn("shared", made, service);
+        const { connectionId, tokens } = await signIn("shared", made, service);
         const [grant] = await db.select().from(connectionGrants).where(and(
           eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.kind, "organization"), eq(connectionGrants.isDefault, true)));
         const revoked = await request(toolAccessApp()).delete(`/api/tool-connections/${connectionId}/grants/${grant!.id}`);
         expect(revoked.status, JSON.stringify(revoked.body?.error ?? null)).toBe(200);
-        const after = await removeAndCount(connectionId, Object.values(tokens));
-        if (made === "new") {
-          expect(after).toEqual(NOTHING_LEFT);
-        } else {
-          expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 2, left: Object.values(tokens).sort() });
-          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
-        }
+        expect(await removeAndCount(connectionId, Object.values(tokens))).toEqual(NOTHING_LEFT);
       } finally {
         await service.close();
       }
@@ -757,11 +723,11 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     // sign-in's token off its path while it names the new one there. A new
     // sign-in's token is the connection's own: such an edit is refused, and
     // a reconnect is the way to change it. An older sign-in's unmarked token
-    // can be replaced; it is kept, restricted.
+    // can be replaced; Remove deletes it all the same.
     it.each(["new", "older"] as const)("(shared, %s sign-in) an edit whose credentialSecretRefs name another secret at oauth.refresh_token, then Remove", async (made) => {
       const service = await startSignInService();
       try {
-        const { companyId, connectionId, tokens, port } = await signIn("shared", made, service);
+        const { companyId, connectionId, tokens } = await signIn("shared", made, service);
         const other = await createSecretThroughRoute(companyId, synthetic());
         const read = await readConnection(connectionId);
         const patch = await patchConnection(connectionId, {
@@ -774,11 +740,8 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
           expect(await removeAndCount(connectionId, [...Object.values(tokens), other.id])).toEqual({ ...NOTHING_LEFT, left: [other.id] });
         } else {
           expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
-          const after = await removeAndCount(connectionId, Object.values(tokens));
-          // Retained: the access token and the other secret, which Remove
-          // sees; the replaced refresh token was named by nothing then.
-          expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 2, left: Object.values(tokens).sort() });
-          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
+          // Retained: the other secret, which a person made.
+          expect(await removeAndCount(connectionId, [...Object.values(tokens), other.id])).toEqual({ secretsRevoked: 2, secretsRetainedShared: 1, left: [other.id] });
         }
       } finally {
         await service.close();
@@ -788,7 +751,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     it.each(["new", "older"] as const)("(shared, %s sign-in) an edit whose credentialRefs name another secret on the oauth.access_token header, then Remove", async (made) => {
       const service = await startSignInService();
       try {
-        const { companyId, connectionId, tokens, port } = await signIn("shared", made, service);
+        const { companyId, connectionId, tokens } = await signIn("shared", made, service);
         const other = await createSecretThroughRoute(companyId, synthetic());
         const read = await readConnection(connectionId);
         const patch = await patchConnection(connectionId, {
@@ -802,18 +765,15 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
           expect(await removeAndCount(connectionId, [...Object.values(tokens), other.id])).toEqual({ ...NOTHING_LEFT, left: [other.id] });
         } else {
           expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
-          const after = await removeAndCount(connectionId, Object.values(tokens));
-          // Retained: the refresh token and the other secret, which Remove
-          // sees; the replaced access token was named by nothing then.
-          expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 2, left: Object.values(tokens).sort() });
-          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
+          // Retained: the other secret, which a person made.
+          expect(await removeAndCount(connectionId, [...Object.values(tokens), other.id])).toEqual({ secretsRevoked: 2, secretsRetainedShared: 1, left: [other.id] });
         }
       } finally {
         await service.close();
       }
     });
 
-    it("(shared) the start-up backfill of an older release's tokens, then Remove: they carry no mark, so both are kept and restricted", async () => {
+    it("(shared) the start-up backfill of an older release's tokens, then Remove: their keys are their own, so both are kept and restricted", async () => {
       const company = await createCompany();
       const port = await closedPort();
       const [application] = await db.insert(toolApplications).values({
@@ -843,8 +803,8 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
   // an installation grant, a Managed Agent profile) is refused before it
   // stores anything, and so is an edit whose lists name another secret at a
   // path where the connection's own token is named. Otherwise a reconnect finds
-  // the token held at that second place, writes a new one beside it, and the
-  // old one is left where Remove does not find it as the connection's own.
+  // the token held at that second place and writes a new one beside it, while
+  // the old one stays in use.
   // Each case ends with Remove and a count of the vault.
   describe("8: a sign-in's token is named only at its own path", () => {
     function secondHeader(secretId: string, name = "headers.x-extra-key", key = "X-Extra-Key") {
@@ -1077,7 +1037,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
 
     // On such a row a reconnect still rotates the token in place, as a token
     // refresh does: only something outside the connection keeps it from that.
-    // Both headers then name the one token, and Remove deletes it by its mark.
+    // Both headers then name the one token, and Remove deletes it.
     it.each(["kept", "dropped"] as const)("(shared, new sign-in) on a row that already names the access token on a second header, a reconnect rotates the token in place, and after the second header is %s, Remove deletes both tokens", async (form) => {
       const service = await startSignInService();
       try {

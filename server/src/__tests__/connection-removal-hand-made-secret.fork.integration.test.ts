@@ -207,7 +207,7 @@ async function removeConnection(db: Db, connectionId: string) {
   return response;
 }
 
-describeEmbeddedPostgres("removing a connection keeps a hand-made company secret attached to its header", () => {
+describeEmbeddedPostgres("removing a connection deletes the secrets of connection setup and keeps a hand-made one", () => {
   let db!: Db;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
@@ -221,7 +221,7 @@ describeEmbeddedPostgres("removing a connection keeps a hand-made company secret
     await tempDb?.cleanup();
   });
 
-  it("removing a connection keeps the hand-made tool_app. company secret on its header and still deletes the one the connection generated", async () => {
+  it("removing a connection keeps a hand-made company secret its header had, and deletes the one the connection generated and one with a key of connection setup", async () => {
     const company = await createCompany(db);
     const remote = await startRecordingMcpServer();
     try {
@@ -240,38 +240,32 @@ describeEmbeddedPostgres("removing a connection keeps a hand-made company secret
 
       expect(await secretRow(db, generatedId)).toBeUndefined();
 
-      // A person creates a company secret by hand. Its name starts with
-      // tool_app, and so does its key once the connection below names it:
-      // tool_app. is the namespace connection setup also mints.
+      // A person makes two company secrets by hand. A shared connection starts
+      // on the first, and an edit then points its header at the second.
       const original = synthetic();
       const handMade = await createSecretThroughRoute(
-        db,
-        company.id,
-        original,
-        `tool_app hand made ${randomUUID()}`,
-        `hand_made_${randomUUID().replace(/-/g, "")}`,
-      );
-      expect(handMade.name.startsWith("tool_app")).toBe(true);
-
-      // A shared connection starts on another key, then an edit points its
-      // header at the hand-made secret.
-      const initial = await createSecretThroughRoute(db, company.id, synthetic());
+        db, company.id, original, `Hand made ${randomUUID()}`, `hand_made_${randomUUID().replace(/-/g, "")}`);
+      const second = await createSecretThroughRoute(
+        db, company.id, synthetic(), `tool_app hand made ${randomUUID()}`, `hand_made_${randomUUID().replace(/-/g, "")}`);
       const connection = await createConnectionThroughRoute(db, company.id, {
         config: { url: remote.url },
-        credentialRefs: [headerRef(initial.id)],
-      });
-      const patch = await patchConnection(db, connection.id, {
         credentialRefs: [headerRef(handMade.id)],
       });
+      const patch = await patchConnection(db, connection.id, {
+        credentialRefs: [headerRef(second.id)],
+      });
       expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
-      expect(patch.body.credentialRefs[0].secretId).toBe(handMade.id);
-      const renamed = await request(secretsApp(db)).patch(`/api/secrets/${handMade.id}`)
+      expect(patch.body.credentialRefs[0].secretId).toBe(second.id);
+      // The second one's key moves to the namespace connection setup writes.
+      // Removal goes by that key, and by who else uses the secret.
+      const renamed = await request(secretsApp(db)).patch(`/api/secrets/${second.id}`)
         .send({ key: `tool_app.${randomUUID()}.hand_made` });
       expect(renamed.status, JSON.stringify(renamed.body?.error ?? null)).toBe(200);
       expect(renamed.body.key.startsWith("tool_app.")).toBe(true);
 
       await removeConnection(db, connection.id);
 
+      expect(await secretRow(db, second.id)).toBeUndefined();
       const kept = await secretRow(db, handMade.id);
       expect(kept, "removing the connection deleted the hand-made company secret").toBeTruthy();
       expect(kept!.status).toBe("active");

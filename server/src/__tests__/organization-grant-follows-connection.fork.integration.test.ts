@@ -668,7 +668,7 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
   // No route revokes a default grant and keeps it the default, so that case is
   // the one row this test writes directly.
   it.each(["through the revoke route", "in place, still the default"] as const)(
-    "control: a PATCH that changes credential refs leaves a default organization grant revoked %s",
+    "control: a PATCH that changes credential refs leaves a default organization grant revoked %s, and keeps the replaced ref on a grant of its own",
     async (revokedHow) => {
       const company = await createCompany(db);
       const first = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
@@ -699,11 +699,14 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
           .send({ credentialRefs: [headerRef(second.id)], credentialSecretRefs: [secretRef(second.id)] });
         expect(patch.status, JSON.stringify(patch.body)).toBe(200);
 
-        const after = await organizationGrants(db, connection.id);
-        expect(after).toHaveLength(1);
-        expect(after[0]).toMatchObject({ id: grant!.id, status: "revoked", isDefault: revoked!.isDefault });
-        expect(after[0]!.revokedAt).not.toBeNull();
-        expect(after[0]!.credentialSecretRefs).toEqual(revoked!.credentialSecretRefs);
+        const grants = await organizationGrants(db, connection.id);
+        const after = grants.find((entry) => entry.id === grant!.id);
+        expect(after).toMatchObject({ status: "revoked", isDefault: revoked!.isDefault });
+        expect(after!.revokedAt).not.toBeNull();
+        expect(after!.credentialSecretRefs).toEqual(revoked!.credentialSecretRefs);
+        const others = grants.filter((entry) => entry.id !== grant!.id);
+        expect(others.map((entry) => ({ status: entry.status, isDefault: entry.isDefault, secretIds: entry.credentialSecretRefs.map((ref) => ref.secretId) })))
+          .toEqual([{ status: "revoked", isDefault: false, secretIds: [first.id] }]);
       } finally {
         await remote.close();
       }
