@@ -290,8 +290,8 @@ export function keepConnectionMadeMarks(
  * sign-in made, stays when the edit names no secret at that path, as it does
  * through an edit of the headers (`dropRemovedCredentialSecretRefs`). The
  * token stays the connection's, and the organization grant that follows the
- * connection keeps its ref, so Remove finds it by its mark and deletes it. An
- * unmarked ref the edit leaves out goes, as before.
+ * connection keeps its ref, so Remove finds it and deletes it. An unmarked
+ * ref the edit leaves out goes to the connection's revoked grant.
  */
 export function keepOmittedSignInTokenRefs(
   requested: ToolCredentialSecretRef[],
@@ -330,8 +330,7 @@ export function assertSignInTokenRefsKept(current: ToolCredentialSecretRef[], ne
  * and the header there), the refresh token at `oauth.refresh_token`. A token
  * is such when a connection or a grant names it at a token path with the
  * `madeByConnection` mark. Named anywhere else, a reconnect would find it held
- * there, write a new token beside it, and leave the old one where Remove no
- * longer finds it as the connection's own.
+ * there and write a new token beside it, while the old one stays in use.
  *
  * Refuses, before anything is written, a write whose lists name such a token
  * at any other path, on this connection or any other, and an edit that names

@@ -98,9 +98,9 @@ export function connectionGrantCredentialRef(
 
 /**
  * Whether a company secret a connection's own setup, reconnect or sign-in just
- * wrote is the connection's own, the one test removal trusts: this write
- * created it, or it rotated in place a secret a ref already marked as the
- * connection's own. A secret an existing unmarked ref named stays unmarked.
+ * wrote is marked as the connection's own: this write created it, or it
+ * rotated in place a secret a ref already marked as the connection's own. A
+ * secret an existing unmarked ref named stays unmarked.
  */
 export function madeByConnectionWrite(
   created: boolean,

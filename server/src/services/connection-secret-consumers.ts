@@ -88,7 +88,7 @@ export async function findSecretConsumers(db: Pick<ConsumerDb, "select">, scope:
  * connection holds, gets the `connection_oauth` purpose, so it stays as
  * restricted as its ref kept it. A secret something outside the connection
  * holds is left as it is, so its holder can still read it. This limits use
- * only: whether removal may delete a secret is still decided by the mark.
+ * only: it does not decide whether removal deletes the secret.
  */
 export async function restrictConnectionTokensLeftWithoutRef(
   db: Pick<ConsumerDb, "select" | "update">,

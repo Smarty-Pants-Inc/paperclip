@@ -192,7 +192,7 @@ async function syncCredentialBindings(
     });
     const { secret, created } = context ? await write(context.dbClient) : await db.transaction(write);
     // A company secret this sign-in made, or one a marked ref named and it
-    // rotated in place, is the connection's own: removal may delete it.
+    // rotated in place, is marked as the connection's own.
     const madeByConnection = !ownerUserId && madeByConnectionWrite(created, existing, secret.id);
     return {
       secretId: secret.id, versionSelector: "latest" as const, configPath: input.configPath,

@@ -4490,7 +4490,7 @@ export function toolAccessService(
         // refresh rotates it, unless something outside the connection holds
         // it. Another path or grant of this connection may name it only on a
         // row written before such namings were refused; that naming takes the
-        // new value with it, and Remove still finds the token by its mark.
+        // new value with it, and Remove still finds the token by its ref.
         const ownSignInToken = existing?.madeByConnection === true && isConnectionOAuthTokenPath(field.configPath);
         const leaveAlone = Boolean(existing && !personalIdentity
           && (existing.madeByConnection !== true
