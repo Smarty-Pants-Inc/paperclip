@@ -588,8 +588,10 @@ export function createOrganizationGrantStore(db: Db) {
         )
         .limit(1)
         .for("update");
-      // These references came from the connection as the caller last read it.
-      await lockConnectionAddress(tx, connection);
+      // The caller read the connection before this lock: an edit may have
+      // replaced or taken off its key since, at the same address. The grant
+      // takes the refs the locked row names.
+      const current = (await lockConnectionAddress(tx, connection)) ?? connection;
       if (existing) {
         // OAuth connections create their organization grant before the browser
         // callback has issued any credentials. Reconnects can rotate those
@@ -601,7 +603,7 @@ export function createOrganizationGrantStore(db: Db) {
         const [updated] = await tx
           .update(connectionGrants)
           .set({
-            credentialSecretRefs: defaultGrantSecretRefs(connection, existing.credentialSecretRefs),
+            credentialSecretRefs: defaultGrantSecretRefs(current, existing.credentialSecretRefs),
             ...(oauthProvenance
               ? { providerTenant: providerTenantWithOauth(existing.providerTenant) }
               : {}),
@@ -624,7 +626,7 @@ export function createOrganizationGrantStore(db: Db) {
           companyId: connection.companyId,
           connectionId: connection.id,
           kind: "organization",
-          credentialSecretRefs: connection.credentialSecretRefs,
+          credentialSecretRefs: current.credentialSecretRefs,
           ...(oauthProvenance
             ? { providerTenant: providerTenantWithOauth(null) }
             : {}),
