@@ -31,6 +31,7 @@ import {
 import { SidebarNavItem } from "./SidebarNavItem";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
+import { ShortSettingsSidebar } from "./settings-short/SettingsShell";
 
 /**
  * Sandbox-provider-only plugins (e.g. E2B, exe.dev, Modal) have no per-plugin
@@ -61,6 +62,8 @@ export function CompanySettingsSidebar() {
   const { data: badges } = useQuery(companySettingsJoinsBadgeQueryOptions(selectedCompanyId));
   const { data: plugins } = useQuery(companySettingsPluginsQueryOptions(showPlugins));
   const sidebarPlugins = (plugins ?? []).filter((plugin) => !isSandboxProviderOnly(plugin));
+
+  if (hiddenSettings.has("navigation.advanced")) return <ShortSettingsSidebar />;
 
   return (
     <ContextualSidebarFrame

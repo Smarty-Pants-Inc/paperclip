@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, u
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useHoldUnverifiedSavedPaint, useUnverifiedSession } from "../hooks/useUnverifiedSession";
 import { queryKeys } from "../lib/queryKeys";
+import { shortSettingsCrumbs } from "../lib/settings-short";
 
 export interface Breadcrumb {
   label: string;
@@ -76,6 +77,20 @@ function useCachedSessionUserId(client: QueryClient | null | undefined): string 
 
 export const DOCUMENT_TITLE_SEPARATOR = " • ";
 
+/** The short Settings calls some pages by other names. This provider also runs without a query client. */
+function useSettingsNames(client: QueryClient | null | undefined, crumbs: Breadcrumb[]): Breadcrumb[] {
+  const subscribe = useCallback((listener: () => void) => {
+    if (!client) return () => {};
+    return client.getQueryCache().subscribe(listener);
+  }, [client]);
+  const short = useSyncExternalStore(
+    subscribe,
+    () => client?.getQueryData<{ hiddenSettings?: string[] }>(queryKeys.health)?.hiddenSettings?.includes("navigation.advanced") === true,
+    () => false,
+  );
+  return useMemo(() => (short ? shortSettingsCrumbs(crumbs) : crumbs), [short, crumbs]);
+}
+
 function breadcrumbsEqual(left: Breadcrumb[], right: Breadcrumb[]) {
   if (left === right) return true;
   if (left.length !== right.length) return false;
@@ -149,7 +164,8 @@ export function BreadcrumbProvider({ children, companyName, viewPath }: Breadcru
   // The crumbs shown in an outage stay shown on recovery, for as long as the page at this address stays open.
   const holdSavedPaint = useHoldUnverifiedSavedPaint(client, viewPath);
   const hideSavedChrome = holdSavedPaint || leftRestoredAccount;
-  const visibleBreadcrumbs = hideSavedChrome ? EMPTY_BREADCRUMBS : breadcrumbs;
+  const shownBreadcrumbs = useSettingsNames(client, breadcrumbs);
+  const visibleBreadcrumbs = hideSavedChrome ? EMPTY_BREADCRUMBS : shownBreadcrumbs;
   const visibleCompanyName = hideSavedChrome ? null : companyName;
 
   useEffect(() => {

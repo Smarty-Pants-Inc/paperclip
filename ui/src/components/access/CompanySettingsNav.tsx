@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { PageTabBar } from "@/components/PageTabBar";
+import { ShortSettingsBack } from "@/components/settings-short/SettingsShell";
 import { Tabs } from "@/components/ui/tabs";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
@@ -182,6 +183,8 @@ export function CompanySettingsNav() {
     if (!nextTab || nextTab.value === activeTab) return;
     navigate(nextTab.href);
   }
+
+  if (hiddenSettings.has("navigation.advanced")) return <ShortSettingsBack />;
 
   return (
     <Tabs value={activeTab} onValueChange={handleTabChange}>

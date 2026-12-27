@@ -789,6 +789,9 @@ export function Secrets() {
       setActiveTab("secrets");
     }
   }, [activeTab, hideVaultsTab, hideProposalsTab]);
+  // In the short Settings this page is "Keys". Outside vaults are behind the "Server" door,
+  // which opens this page with `?tab=vaults`.
+  const short = hiddenSettings.has("navigation.advanced");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<SecretStatusFilter>("current");
   const [managedOpen, setManagedOpen] = useState(false);
@@ -796,6 +799,10 @@ export function Secrets() {
   const [providerFilter, setProviderFilter] = useState<SecretProvider | "all">("all");
   const [providedByFilter, setProvidedByFilter] = useState<ProvidedByFilter>("all");
   const [searchParams, setSearchParams] = useSearchParams();
+  const askedForVaults = short && searchParams.get("tab") === "vaults" && !hideVaultsTab;
+  useEffect(() => {
+    if (askedForVaults) setActiveTab("vaults");
+  }, [askedForVaults]);
   // The detail sheet is deep-linkable: `?secret=<id>` /
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
@@ -2310,7 +2317,7 @@ export function Secrets() {
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <KeyRound className="h-5 w-5 text-muted-foreground" />
-            <h1 className="text-lg font-semibold">Secrets</h1>
+            <h1 className="text-lg font-semibold">{short ? "Keys" : "Secrets"}</h1>
           </div>
           <div className="flex items-center gap-2">
             <DropdownMenu>
@@ -2330,9 +2337,11 @@ export function Secrets() {
                 >
                   <FolderPlus className="h-4 w-4" /> New folder
                 </DropdownMenuItem>
+                {short && activeTab !== "vaults" ? null : (
                 <DropdownMenuItem onSelect={() => openImportFromVault()} data-testid="import-from-vault-button">
                   <Cloud className="h-4 w-4" /> Import from a vault
                 </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
             <Button data-toolbar-primary onClick={openCreateSecret} size="sm">
@@ -2355,7 +2364,7 @@ export function Secrets() {
           items={[
             { value: "secrets", label: "Secrets" },
             { value: "my-secrets", label: "My secrets" },
-            ...(hideVaultsTab ? [] : [{ value: "vaults", label: "Vaults" }]),
+            ...(hideVaultsTab || (short && activeTab !== "vaults") ? [] : [{ value: "vaults", label: "Vaults" }]),
             ...(hideProposalsTab
               ? []
               : [

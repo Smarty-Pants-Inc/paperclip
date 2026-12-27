@@ -18,9 +18,11 @@ import {
   auditSectionHref,
   type AuditSection,
 } from "./audit-navigation";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 export function AuditHub({ section }: { section: AuditSection }) {
   const navigate = useNavigate();
+  const { short } = useShortMenus();
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -116,17 +118,23 @@ export function AuditHub({ section }: { section: AuditSection }) {
     return <EmptyState icon={History} message="Select an organization to view Audit." />;
   }
 
+  // The short Settings shows Activity and Costs. The other sections keep their addresses,
+  // and show in the bar while one is open.
+  const sections = short
+    ? AUDIT_SECTIONS.filter((item) => item.value === "activity" || item.value === "costs" || item.value === section)
+    : AUDIT_SECTIONS;
+
   return (
     <div className="min-w-0 max-w-full space-y-6">
       <div>
-        <h1 className="text-3xl font-semibold tracking-tight text-foreground">Audit</h1>
+        <h1 className="text-3xl font-semibold tracking-tight text-foreground">{short ? "Activity and costs" : "Audit"}</h1>
       </div>
 
       <Tabs
         value={section}
         onValueChange={handleSectionChange}
       >
-        <PageTabBar items={AUDIT_SECTIONS} value={section} onValueChange={handleSectionChange} align="start" />
+        <PageTabBar items={sections} value={section} onValueChange={handleSectionChange} align="start" />
       </Tabs>
 
       {section === "commentary" ? (

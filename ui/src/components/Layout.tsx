@@ -15,6 +15,7 @@ import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Outlet, useLocation, useNavigate, useNavigationType, useParams } from "@/lib/router";
 import { Sidebar } from "./Sidebar";
+import { isShortSettingsAreaPath } from "../lib/settings-short";
 import { appsRouteHasMobileNav, appsRouteHasRail, hasAppsDeveloperTabs } from "../pages/apps/apps-rail";
 import { BreadcrumbBar } from "./BreadcrumbBar";
 import { PropertiesPanel } from "./PropertiesPanel";
@@ -190,8 +191,10 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   useBrowserTimeZoneSync(selectedCompanyId, workspacePreferenceUserId);
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
   const shellRoute = classifyShellRoute(location.pathname, companyPrefix);
-  const isCompanySettingsRoute = shellRoute.builtInContextualSurface === "settings";
   const companyPathSegments = shellRoute.companySegments;
+  // In the short Settings, Connections, Activity and costs and Skills stand beside the settings list.
+  const inShortSettingsArea = useShortMenus().short && isShortSettingsAreaPath(companyPathSegments);
+  const isCompanySettingsRoute = shellRoute.builtInContextualSurface === "settings" || inShortSettingsArea;
   const isTaskDetailRoute = shellRoute.isTaskDetail;
   useLayoutEffect(() => {
     if (coordinatorWorkspaceEnabled) setPanelVisible(false);
@@ -372,14 +375,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     || shellRoute.builtInContextualSurface === "agent"
     || isAppsRoute
     || isToolsRoute
-  );
+  ) && !inShortSettingsArea;
   const replacesPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && !keepsPrimarySidebar;
   const showsAdjacentSecondarySidebar = hasSecondarySidebar && (!streamlinedUiEnabled || keepsPrimarySidebar);
   const contextualSurface: ContextualSidebarSurface | null = !streamlinedUiEnabled || !hasSecondarySidebar
     ? null
     : routeSidebarSlot && !shellRoute.builtInContextualSurface
       ? `plugin:${routeSidebarSlot.id}`
-      : shellRoute.builtInContextualSurface;
+      : inShortSettingsArea ? "settings" : shellRoute.builtInContextualSurface;
   useEffect(() => {
     setMobileDrawerPane(defaultMobileDrawerPane);
   }, [contextualSurface, defaultMobileDrawerPane]);

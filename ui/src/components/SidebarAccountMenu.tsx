@@ -19,6 +19,7 @@ import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
 import { useShortMenus } from "@/hooks/useShortMenus";
 import { userProfilePath } from "@/lib/userProfileLinks";
+import { SETTINGS_HOME_PATH } from "@/lib/settings-short";
 import { useSidebar } from "../context/SidebarContext";
 import { useCompany } from "../context/CompanyContext";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
@@ -297,7 +298,7 @@ export function SidebarAccountMenu({
               <MenuAction
                 label="Settings"
                 icon={Settings}
-                href="/company/settings"
+                href={hiddenSettings.has("navigation.advanced") ? SETTINGS_HOME_PATH : "/company/settings"}
                 onClick={closeNavigationChrome}
               />
               {showStandaloneInvite && inviteHref ? (
