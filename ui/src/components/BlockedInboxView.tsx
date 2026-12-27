@@ -84,7 +84,7 @@ export function BlockedInboxView({
     includeBlockedInboxAttention: true, includeBlockedBy: true, includeLiveDescendantSummary: true,
     sortField: "updated", sortDir: "desc", limit: BLOCKED_LIST_LIMIT, offset,
   }, { signal }), [companyId, issueFilters.showAgentCreatedTasks]);
-  const blockedQuery = useQuery({ queryKey, queryFn: ({ signal }) => fetchPage(0, signal) });
+  const blockedQuery = useQuery({ queryKey, queryFn: ({ signal }) => fetchPage(0, signal), refetchInterval: 60_000 });
   const pages = useIssueListPages({ queryKey, query: blockedQuery, fetchPage, pageSize: BLOCKED_LIST_LIMIT });
   const { isLoading } = blockedQuery;
   const blockedIssues = pages.issues;

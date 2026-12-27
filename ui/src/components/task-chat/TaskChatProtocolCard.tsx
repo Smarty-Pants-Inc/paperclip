@@ -97,7 +97,7 @@ const FAMILY_ICON = {
 
 function statusTone(status: string): string {
   if (
-    ["failed", "blocked", "denied", "cancelled", "interrupted"].includes(status)
+    ["failed", "denied", "cancelled", "interrupted"].includes(status)
   )
     return "text-destructive";
   if (["running", "pending", "in_progress", "waiting"].includes(status))
@@ -123,7 +123,7 @@ function StatusIcon({
     );
   }
   if (
-    ["failed", "blocked", "denied", "cancelled", "interrupted"].includes(status)
+    ["failed", "denied", "cancelled", "interrupted"].includes(status)
   ) {
     return (
       <X aria-hidden className={cn("h-4 w-4", statusTone(status), className)} />

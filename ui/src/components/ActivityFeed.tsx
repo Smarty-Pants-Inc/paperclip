@@ -11,7 +11,7 @@ import { agentsApi } from "../api/agents";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
 import { useCompany } from "../context/CompanyContext";
-import { FeedCard } from "./FeedCard";
+import { FeedCard, NeedsPersonContext } from "./FeedCard";
 import { cn } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import {
@@ -387,6 +387,14 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
     enabled: !!selectedCompanyId,
   });
 
+  // Moves to blocked are asked for by id: the list above is one page of the company's tasks.
+  const movedIds = [...new Set(activity?.filter((e) => e.entityType === "issue" && e.details?.status === "blocked").map((e) => e.entityId))];
+  const { data: moved } = useQuery({
+    queryKey: [...queryKeys.issues.list(selectedCompanyId ?? ""), "moved-to-blocked", movedIds],
+    queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index", ids: movedIds }, { signal }),
+    enabled: !!selectedCompanyId && movedIds.length > 0, placeholderData: (previous) => previous,
+  });
+  const needsPerson = new Set(moved?.filter((task) => task.actionRequired).map((task) => task.id));
   const agentMap = useMemo(() => {
     const map = new Map<string, Agent>();
     for (const a of agents ?? []) map.set(a.id, a);
@@ -701,6 +709,7 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
         className="flex-1 min-h-0 overflow-y-auto"
         onScroll={handleScroll}
       >
+        <NeedsPersonContext.Provider value={needsPerson}>
         {isEmpty ? (
           <div className="flex min-h-0 flex-1 items-center justify-center p-6 h-full">
             <div className="flex flex-col items-center gap-2 max-w-(--sz-16rem)">
@@ -720,6 +729,7 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
         ) : (
           renderGrouped()
         )}
+        </NeedsPersonContext.Provider>
       </div>
     </aside>
   );

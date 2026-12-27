@@ -1108,3 +1108,276 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     await flags({ enableRecords: false, enableStatusCards: false, enableResponsibilities: false });
   });
 }
+
+// Red only where somebody has to act now. A column's count, a filter and a past status are grey. The Blocked tab
+// leaves out a chain only where something in it really runs and nobody in it has to act.
+const inNewLook = (page: Page) => page.addInitScript(() => window.localStorage.setItem("paperclip.legacy-ui", "false"));
+
+/** One task of each kind, each made-up wait beside a second blocker that stands still, so the server calls it stalled. */
+async function seedQuiet(request: APIRequestContext) {
+  const company = await json(await request.post("/api/companies", { data: { name: `Quiet ${Date.now()}` } }));
+  const project = await json(await request.post(`/api/companies/${company.id}/projects`, { data: { name: "Autumn fair" } }));
+  const agent = async (name: string) => json(await request.post(`/api/companies/${company.id}/agents`, {
+    data: { name, adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: name !== "Resting one", maxConcurrentRuns: 1 } } },
+  }));
+  const [builder, leaving, idle] = [await agent("Builder"), await agent("Leaving one"), await agent("Resting one")];
+  const create = async (title: string, data: object = {}) => json(await request.post(`/api/companies/${company.id}/issues`, {
+    data: { title, status: "todo", projectId: project.id, ...data },
+  }));
+  const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+  const card = async (task: { id: string }, data: object) => json(await request.post(`/api/issues/${task.id}/interactions`, { data }));
+  const runsOf = async (task: { id: string }) => json(await request.get(`/api/issues/${task.id}/live-runs`));
+  const running = async (task: { id: string }) => expect.poll(async () => (await runsOf(task)).map((run: { status: string }) => run.status),
+    { timeout: 60_000 }).toContain("running");
+
+  const worked = await create("Build the stalls");
+  await patch(worked, { assigneeAgentId: builder.id });
+  await running(worked);
+  // The builder is busy, so this task's run waits in the queue.
+  const queued = await create("Paint the signs");
+  await patch(queued, { assigneeAgentId: builder.id });
+  const ending = await create("Count the chairs");
+  await patch(ending, { assigneeAgentId: leaving.id, status: "in_progress" });
+  await running(ending);
+  const stuck = await create("Order the tables");
+  const checked = await create("Wait for the printer");
+  const idling = await create("Draft the programme");
+  const asked = await create("Choose the music");
+  await card(asked, QUESTION);
+  const owned = await create("Sign the permit");
+  await patch(owned, { assigneeUserId: "local-board" });
+
+  const waits = async (title: string, ...blockers: { id: string }[]) => {
+    const task = await create(title);
+    await patch(task, { status: "blocked", blockedByIssueIds: [...blockers, stuck].map((blocker) => blocker.id) });
+    return task;
+  };
+  const rows = {
+    running: await waits("Set up after a run", worked),
+    queued: await waits("Set up after a queued run", queued),
+    checked: await waits("Set up after a check", checked),
+    ended: await waits("Set up after the chairs", ending),
+    asked: await waits("Set up after a question", asked, worked),
+    owned: await waits("Set up after a person", owned, worked),
+    idle: await waits("Set up after nothing", idling),
+    review: await waits("Open the gate", worked),
+    started: await waits("Open the doors", worked),
+  };
+  const sub = async (title: string, parent: { id: string }) => {
+    const task = await create(title, { parentId: parent.id });
+    await card(task, QUESTION);
+    return task;
+  };
+  const inReview = await sub("Which gate key?", rows.review);
+  await patch(inReview, { status: "in_review" });
+  const started = await sub("Which door key?", rows.started);
+
+  const sql = await database();
+  try {
+    await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where company_id = ${company.id} and id = ${stuck.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id}, monitor_next_check_at = now() + interval '1 hour'
+      where company_id = ${company.id} and id = ${checked.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id}
+      where company_id = ${company.id} and id in ${sql([idling.id, started.id])}`;
+  } finally {
+    await sql.end();
+  }
+  return { company, project, create, patch, card, runsOf, idle, worked, ending, checked, asked, rows, inReview, started };
+}
+
+const inTab = (page: Page, task: { identifier: string }) => main(page).locator(`a[href$="/issues/${task.identifier}"]`);
+const boardCount = (page: Page) => main(page).locator('div:has(> span:text-is("Blocked")) > .count-badge');
+
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`the Blocked tab keeps only what stands still or needs a person, and takes a task back (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    await inNewLook(page);
+    const { company, project, patch, runsOf, ending, checked, asked, rows, inReview, started } = await seedQuiet(request);
+    const prefix = company.issuePrefix;
+
+    await openLive(page, `/${prefix}/inbox/blocked`);
+    await expect(inTab(page, rows.asked).first()).toBeVisible({ timeout: 60_000 });
+    await picture(page, info, `${device}-tab`);
+    const listed = async (name: keyof typeof rows) => (await inTab(page, rows[name]).count()) > 0;
+    const seen: Record<string, boolean> = {};
+    for (const name of Object.keys(rows) as (keyof typeof rows)[]) seen[name] = await listed(name);
+    expect.soft(seen, "which of the made-up waits the tab lists").toEqual({
+      running: false, queued: false, checked: false, ended: false, started: true, review: true, asked: true, owned: true, idle: true,
+    });
+    // A sub-task that needs a person has its own row, whether it is in review or in progress with nothing running.
+    for (const task of [inReview, started]) {
+      await expect.soft(inTab(page, task).first(), `${task.title} has its own row`).toBeVisible();
+      expect.soft(await sign(rowSign(main(page), task)).catch(() => "no sign"), task.title).toBe(RED_ANSWER);
+    }
+
+    // The run ends, with no next check: the task is back in the open tab.
+    await page.evaluate(() => { (window as any).__notReloaded = true; });
+    for (const run of await runsOf(ending)) await json(await request.post(`/api/heartbeat-runs/${run.id}/cancel`, { data: {} }));
+    await expect.soft(inTab(page, rows.ended).first(), "back after its run ended").toBeVisible({ timeout: 90_000 });
+    // A check time passes with no event: the tab learns it by its next read.
+    const sql = await database();
+    try {
+      await sql`update issues set monitor_next_check_at = null, status = 'in_progress' where company_id = ${company.id} and id = ${checked.id}`;
+    } finally {
+      await sql.end();
+    }
+    await expect.soft(inTab(page, rows.checked).first(), "back after its check is gone").toBeVisible({ timeout: 90_000 });
+    expect.soft(await page.evaluate(() => (window as any).__notReloaded), "the tab was not reloaded").toBe(true);
+    await picture(page, info, `${device}-tab-back`);
+
+    // The tasks the tab leaves out still stand on the Tasks page under Blocked, and its count is grey.
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await page.getByRole("button", { name: "Board view" }).first().click();
+    // A column shows ten cards first: open the whole Blocked column.
+    await expect(boardCount(page).first()).toBeAttached({ timeout: 60_000 });
+    const more = main(page).getByRole("button", { name: /show \d+ more/i });
+    while (await more.count()) await more.first().click();
+    for (const task of [rows.running, rows.queued]) await expect.soft(inTab(page, task).first()).toBeAttached();
+    await boardCount(page).first().scrollIntoViewIfNeeded();
+    await expect.soft(boardCount(page).first(), "nobody has to act on a blocked task").not.toHaveClass(/chip-red/);
+    await picture(page, info, `${device}-board-count-waiting`);
+    // The board owns the next step and no blocking task is open any more.
+    await patch(rows.idle, { blockedByIssueIds: [], unblockDescriptor: { owner: "board", action: VENUE } });
+    await expect.soft(boardCount(page).first(), "somebody has to act on a blocked task").toHaveClass(/chip-red/, { timeout: 30_000 });
+    await picture(page, info, `${device}-board-count-needs-person`);
+    // That task is still red on the board, the project list, its own page and in Recents.
+    const red = `red · Person: ${VENUE}`;
+    const drawnIn = (scope: Locator) => sign(rowSign(scope, rows.idle)).catch(() => "no sign");
+    await expect.soft.poll(() => drawnIn(main(page)), { message: "board", timeout: 30_000 }).toBe(red);
+    await page.getByRole("button", { name: "List view" }).first().click();
+    await expect.soft.poll(() => drawnIn(main(page)), { message: "project list", timeout: 30_000 }).toBe(red);
+    await inTab(page, rows.idle).first().scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-list-needs-person`);
+    await page.goto(`/${prefix}/issues/${rows.idle.identifier}`);
+    await expect.soft.poll(() => pageSign(page).catch(() => "no sign"), { message: "task page", timeout: 30_000 }).toBe(red);
+    await picture(page, info, `${device}-page-needs-person`);
+    await openRecents(page, device === "phone");
+    expect.soft(await drawnIn(recents(page)), "Recents").toBe(red);
+    await picture(page, info, `${device}-recents-needs-person`);
+    if (device === "phone") await page.keyboard.press("Escape");
+    await page.goto(`/${prefix}/issues/${asked.identifier}`);
+    await expect.soft(page.getByText("Which day?").first()).toBeVisible({ timeout: 30_000 });
+  });
+
+  test(`a past or filtered blocked status is grey, and the task itself stays red (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    await inNewLook(page);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableStatusCards: true, enableConferenceRoomChat: true });
+    const { company, project, create, patch, idle, worked } = await seedQuiet(request);
+    const prefix = company.issuePrefix;
+    const parent = await create("Run the fair");
+    const waiting = await create("Hang the banners", { parentId: parent.id });
+    const needs = await create("Book the band", { parentId: parent.id });
+    await patch(waiting, { status: "blocked", blockedByIssueIds: [worked.id] });
+    await patch(needs, { status: "blocked", unblockDescriptor: { owner: "board", action: VENUE } });
+
+    const [statusCard, update, run] = [randomUUID(), randomUUID(), randomUUID()];
+    const sql = await database();
+    try {
+      // More tasks than one page of the task list holds, all ahead of these two.
+      await sql`insert into issues (company_id, title, status, priority, issue_number, identifier, updated_at)
+        select ${company.id}, 'Filler ' || n, 'todo', 'critical', 1000 + n, ${prefix} || '-' || (1000 + n), now() - interval '1 day'
+        from generate_series(1, 520) n`;
+      await sql`insert into status_cards (id, company_id, created_by_user_id, title, interest_prompt, refresh_policy, state, mentioned_issue_ids)
+        values (${statusCard}, ${company.id}, 'local-board', 'The fair', 'The fair', ${sql.json({ mode: "manual", triggers: {
+          statusTransitions: false, membershipChanges: false, humanComments: false, assigneeChanges: false, anyUpdate: false } })},
+          'active', ${sql.json([needs.id, waiting.id])})`;
+      await sql`insert into status_card_updates (id, card_id, kind, trigger, status, changes, finished_at)
+        values (${update}, ${statusCard}, 'incremental', 'manual', 'ok', ${sql.json([waiting, needs].map((task) => (
+          { issueId: task.id, identifier: task.identifier, from: "in_progress", to: "blocked", changeKind: "status" })))}, now())`;
+      // A finished run that reported "blocked".
+      const at = new Date(Date.now() - 60_000);
+      await sql`insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, context_snapshot, started_at, finished_at)
+        values (${run}, ${company.id}, ${idle.id}, 'issue', ${needs.id}, 'succeeded', ${sql.json({ issueId: needs.id })}, ${at}, ${at})`;
+      await sql`insert into heartbeat_run_events (company_id, agent_id, run_id, seq, event_type, created_at, payload)
+        values (${company.id}, ${idle.id}, ${run}, 1, 'run.result.accepted', ${at}, ${sql.json({ prpEvent: {
+          schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "run.result.accepted", runId: run, emittedAt: at.toISOString(),
+          payload: { result: { reportedWorkDisposition: "blocked", summary: "The band needs a date before it can be booked." } } } })})`;
+      await sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id)
+        values (${company.id}, 'agent', ${idle.id}, 'issue.comment_added', 'issue', ${needs.id}, ${idle.id}, ${run})`;
+    } finally {
+      await sql.end();
+    }
+
+    // The activity feed: a move to blocked is red only for the task that needs somebody now.
+    await openLive(page, `/${prefix}/board-chat`);
+    if (device === "phone") await page.getByRole("button", { name: "Open agent feed" }).click();
+    const feed = page.locator("aside").filter({ has: page.getByText("Agent Feed", { exact: true }) }).last();
+    await page.getByRole("button", { name: "filter by" }).last().click();
+    await page.getByRole("menuitemcheckbox", { name: "Show all activity" }).click();
+    await page.keyboard.press("Escape").catch(() => undefined);
+    if (device === "phone" && !(await feed.isVisible())) await page.getByRole("button", { name: "Open agent feed" }).click();
+    // The feed folds a task's events that follow each other: open every fold before reading a ring.
+    const ring = async (task: { id: string; identifier: string }) => {
+      const folded = feed.locator("button:has(svg.lucide-chevron-right)");
+      await expect(feed.locator('[data-fc="card"]').first()).toBeVisible({ timeout: 30_000 });
+      while (await folded.count()) await folded.first().click();
+      return feed.locator(`a[href$="/issues/${task.id}"], a[href$="/issues/${task.identifier}"]`)
+        .filter({ hasText: "moved to blocked" }).first().locator("span.rounded-full.border-2");
+    };
+    const ringIs = async (task: { id: string; identifier: string }, colour: "red" | "grey", why: string) => expect.soft.poll(
+      async () => (await (await ring(task)).getAttribute("class", { timeout: 5_000 }).catch(() => "no ring"))!
+        .replace(/.*(status-task-icon-blocked|border-muted-foreground).*/, (_, found) => found.startsWith("status") ? "red" : "grey"),
+      { message: why, timeout: 30_000 }).toBe(colour);
+    await ringIs(needs, "red", "needs somebody");
+    await ringIs(waiting, "grey", "only waits");
+    await (await ring(needs)).scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-feed`);
+    await patch(needs, { unblockDescriptor: null, blockedByIssueIds: [worked.id] });
+    await ringIs(needs, "grey", "nobody has to act any more");
+    await patch(needs, { blockedByIssueIds: [], unblockDescriptor: { owner: "board", action: VENUE } });
+    await ringIs(needs, "red", "needs somebody again");
+
+    // A status card's changes are past statuses; its watched task is red on the same page.
+    await page.goto(`/${prefix}/status/${statusCard}`);
+    const change = main(page).page().locator("div.rounded-md.border").filter({ hasText: "→" }).filter({ hasText: needs.identifier }).first();
+    await expect(change).toBeVisible({ timeout: 60_000 });
+    await expect.soft(change.locator(".status-chip").last()).toHaveText("Blocked");
+    await expect.soft(change.locator(".status-chip").last()).toHaveAttribute("style", /--muted-foreground/);
+    await change.scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-status-card-changes`);
+    await page.getByRole("tab", { name: /watched/i }).click();
+    const watched = page.getByRole("tabpanel").locator(".status-chip").filter({ hasText: `Person: ${VENUE}` });
+    await expect.soft(watched, "the watched task is red").toHaveClass(/chip-red/);
+    await picture(page, info, `${device}-status-card-watched`);
+
+    // The status filter of the side panel.
+    await page.goto(`/${prefix}/issues/${parent.identifier}`);
+    await expect(page.getByText("Run the fair").first()).toBeVisible({ timeout: 60_000 });
+    const chip = page.getByRole("button", { name: /^Blocked, \d+ tasks?$/ });
+    const all = page.getByRole("button", { name: /^All tasks/ });
+    if (!(await all.first().isVisible())) {
+      await page.getByRole("button", { name: /show properties|^properties$/i }).first().click();
+      await page.getByRole("option", { name: /^tasks/i }).or(page.getByRole("tab", { name: /^tasks/i })).first().click();
+    }
+    if (!(await chip.first().isVisible())) await all.first().click();
+    await expect(chip.first()).toBeVisible({ timeout: 30_000 });
+    await expect.soft(chip.first().locator('svg[role="img"]')).toHaveAttribute("style", /--muted-foreground/);
+    await picture(page, info, `${device}-side-panel-filter`);
+
+    // The run's result card is not red for "blocked"; the task is red on the run page and on its own page.
+    await page.goto(`/${prefix}/agents/${idle.id}/runs/${run}`);
+    const touched = page.locator("div.space-y-2").filter({ has: page.getByText(/^Tasks Touched/) }).last();
+    await expect(touched).toBeVisible({ timeout: 60_000 });
+    await expect.soft(touched.locator(".status-chip").first()).toHaveText(`Person: ${VENUE}`);
+    await touched.scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-run-tasks-touched`);
+    await page.getByRole("button", { name: "Inspect run" }).first().click();
+    const result = page.getByTestId("task-chat-run-result").first();
+    await expect(result).toBeVisible({ timeout: 60_000 });
+    await expect.soft(result).toContainText(/blocked/i);
+    await expect.soft(result.locator(".text-destructive"), "red parts of the result card").toHaveCount(0);
+    await result.scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-run-result-card`);
+    await page.goto(`/${prefix}/issues/${needs.identifier}`);
+    await expect.soft.poll(() => pageSign(page).catch(() => "no sign"), { timeout: 30_000 }).toBe(`red · Person: ${VENUE}`);
+    await picture(page, info, `${device}-task-header`);
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await flags({ enableStatusCards: false, enableConferenceRoomChat: false });
+  });
+}

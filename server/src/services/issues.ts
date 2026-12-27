@@ -7429,8 +7429,10 @@ async function listIssueBlockedInboxAttentionMap(
           companyId: issueRelations.companyId,
           blockerIssueId: issueRelations.issueId,
           blockedIssueId: issueRelations.relatedIssueId,
+          blockerStatus: issues.status,
         })
         .from(issueRelations)
+        .innerJoin(issues, eq(issues.id, issueRelations.issueId))
         .where(
           and(
             eq(issueRelations.companyId, companyId),
@@ -7456,6 +7458,7 @@ async function listIssueBlockedInboxAttentionMap(
     companyId: string;
     blockerIssueId: string;
     blockedIssueId: string;
+    blockerStatus: string;
   }>;
   const companyAgents = companyAgentRows as Array<{
     id: string;
@@ -8030,8 +8033,27 @@ async function listIssueBlockedInboxAttentionMap(
       remainingBlockedRows,
       (batchRows) => readIssueBlockerAttentionBatch(dbOrTx, companyId, batchRows),
     );
+    // A live chain leaves the tab only if something in it really runs and nobody in it has to act.
+    // In doubt (a cancelled blocker, or a task these maps don't hold) there is no chain, so the row stays.
+    const below = new Map<string, string[]>();
+    const link = (id: string, next: string) => below.get(id)?.push(next) ?? below.set(id, [next]);
+    for (const edge of graphRelations) if (edge.blockerStatus !== "done") link(edge.blockedIssueId, edge.blockerIssueId);
+    for (const issue of graphIssues) if (issue.parentId && issue.status !== "cancelled") link(issue.parentId, issue.id);
+    const openChain = (rootId: string) => {
+      const chain = new Set([rootId]);
+      for (const id of chain) for (const next of below.get(id) ?? []) chain.add(next);
+      return [...chain].every((id) => issuesById.has(id) && issuesById.get(id)!.status !== "cancelled") ? [...chain] : [];
+    };
+    const chains = remainingBlockedRows
+      .filter((row) => blockerAttention.get(row.id)?.blockingTreeLive)
+      .map((row) => ({ rootId: row.id, ids: openChain(row.id) }));
+    const required = await readActionRequired(dbOrTx, companyId, [...new Set(chains.flatMap((chain) => chain.ids))]);
+    const running = new Set([...activeRunRows, ...wakeRows, ...scheduledRetryRows].map((run) => run.issueId));
+    const runs = (id: string) => running.has(id) || (issuesById.get(id)?.monitorNextCheckAt?.getTime() ?? 0) > Date.now();
+    const quiet = new Set(chains.filter(({ ids }) => ids.some(runs)
+      && ids.every((id) => !required.get(id) && !issuesById.get(id)!.assigneeUserId)).map((chain) => chain.rootId));
     for (const row of remainingBlockedRows) {
-      const blockerState = blockerAttention.get(row.id);
+      const blockerState = quiet.has(row.id) ? undefined : blockerAttention.get(row.id);
       if (
         blockerState?.state === "needs_attention" ||
         blockerState?.state === "stalled"
