@@ -17,6 +17,7 @@ import {
   issues,
   LONG_PREPARED_SELECT_HINT,
   nativeRunFinalizations,
+  personStopReceipts,
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
@@ -52,7 +53,8 @@ import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
-import { runStopPresentationJson } from "../run-cancellation.js";
+import { readRunCancellation, runStopPresentationJson } from "../run-cancellation.js";
+import { hasRequestedStopMark } from "../explicit-native-continuation.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
 import type { WakeupOptions } from "../heartbeat/run-preparation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
@@ -143,6 +145,24 @@ type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId
 function responseWaitCandidate(run: RunRow) {
   if (run.status === "succeeded") return run.id;
   return run.workspaceHolderId && isUuidLike(run.workspaceHolderId) ? run.workspaceHolderId : null;
+}
+
+/** Fork: the tasks whose last turn was cut off without anybody's order, and whose check was booked before that turn began. A Stop that found
+ * the turn just ended leaves none of the marks, only its press, its receipt or its line in the activity. */
+async function checksOlderThanCut(db: Db, companyId: string, runIds: string[]): Promise<Set<string>> {
+  if (!runIds.length) return new Set();
+  const issueId = sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`;
+  const rows = await db.select({ run: heartbeatRuns, issueId }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds),
+    sql`not exists (select 1 from ${personStopReceipts} where ${personStopReceipts.runId} = ${heartbeatRuns.id})`,
+    sql`not exists (select 1 from ${activityLog} where ${activityLog.entityType} = 'heartbeat_run' and ${activityLog.entityId} = ${heartbeatRuns.id}::text
+      and ${activityLog.action} = 'heartbeat.cancelled')`,
+    sql`${heartbeatRuns.startedAt} > (select max(${activityLog.createdAt}) from ${activityLog} where ${activityLog.companyId} = ${companyId}
+      and ${activityLog.entityType} = 'issue' and ${activityLog.entityId} = ${issueId} and ${activityLog.action} = 'issue.monitor_scheduled')`));
+  // A cut is written down as unexpected, or without any cancellation when the pass that repairs ended runs came first.
+  return new Set(rows.filter(({ run }) => !run.resultJson?.personStopPresses && !hasRequestedStopMark(run)
+    && (run.resultJson?.cancellation === undefined ? run.errorCode === null
+      : run.errorCode === "cancelled" && readRunCancellation(run.resultJson)?.expected === false)).map(row => row.issueId));
 }
 
 export type PrefetchedAssignedWork = { issue: IssueRow; facts: AssignedWorkFacts };
@@ -613,6 +633,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const childCounts = counts(childRows.map(row => ({ issueId: row.parentId, count: row.count })));
     const onboardingIds = new Set(issueFlags.filter(row => row.awaitingFirstInput).map(row => row.id));
     const latestByIssue = new Map(rowsOf<RunRow>(latestRuns).map(row => [row.issueId, row]));
+    const olderChecks = await checksOlderThanCut(database, companyId, issueRows.flatMap(issue => {
+      const run = latestByIssue.get(issue.id);
+      return run?.status === "cancelled" && run.runtimeMode === "native" && issue.monitorNextCheckAt && issue.monitorNextCheckAt > at ? [run.id] : [];
+    }));
     // A later-created workspace waiter cannot supersede the holder's input
     // wait. Both the initial read and the locked claim verify the receipt on
     // their own connection, including its company, task, agent and newer input.
@@ -688,6 +712,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           createdAt: issue.createdAt,
           unblockOwner: (issue.unblockDescriptor?.owner ?? null) as AssignedWorkFacts["issue"]["unblockOwner"],
           monitorNextCheckAt: workspace?.owed ? null : issue.monitorNextCheckAt,
+          ...(olderChecks.has(issue.id) ? { monitorOlderThanCut: true } : {}),
           isConversation: Boolean(issue.conversationAgentId)
             || (issue.originKind === "chat_channel"
               && !(issue.status === "blocked" && chatFailedBeforeProviderWork(latest, issue, at))
@@ -833,7 +858,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         or (${issues.status} = 'blocked' and ${latestRunFailedBeforeProviderWork(at)})
         or (${issues.status} in ('in_progress', 'blocked') and ${latestRunRefusedAtDispatch(at)}))`,
       sql`(${issues.status} <> 'blocked' or coalesce(${issues.blockedTransitionAt}, ${issues.updatedAt}) > ${new Date(at.getTime() - STALE_BLOCK_MS).toISOString()}::timestamptz)`,
-      sql`(${issues.monitorNextCheckAt} is null or ${issues.monitorNextCheckAt} <= ${at.toISOString()}::timestamptz)`,
+      // Fork: a check may be older than a turn that was cut off. The predicate says whether that one still counts.
+      sql`(${issues.monitorNextCheckAt} is null or ${issues.monitorNextCheckAt} <= ${at.toISOString()}::timestamptz
+        or coalesce((select lr.status = 'cancelled' and lr.runtime_mode = 'native' and lr.started_at is not null from heartbeat_runs lr
+          where lr.company_id = ${issues.companyId} and (lr.context_snapshot->>'issueId') = ${issues.id}::text order by lr.created_at desc, lr.id desc limit 1), false))`,
       // A legacy run whose controller lease lapsed may have lost its owner;
       // the predicate judges it with the owner proof. Other active runs are live.
       sql`(${issues.status} = 'blocked' or not ${liveUnstalledRun})`,

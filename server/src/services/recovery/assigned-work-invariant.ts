@@ -140,6 +140,8 @@ export type AssignedWorkFacts = {
     /** Owner of the agent's declared unblock action, when it declared one. */
     unblockOwner: { agentId: string } | { userId: string } | "board" | null;
     monitorNextCheckAt: Date | null;
+    /** Fork: the task's last turn was cut off without anybody's order, and its check was booked before that turn began. */
+    monitorOlderThanCut?: boolean;
     isConversation: boolean;
     awaitingFirstMessage: boolean;
   };
@@ -393,7 +395,8 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
   if (facts.activeRuns.some(run => run.status === "scheduled_retry")) return "scheduled_retry";
   if (facts.nativeRecoveryPending) return "native_recovery";
   if (facts.sessionGoal === "active") return "session_goal";
-  if (facts.issue.monitorNextCheckAt && facts.issue.monitorNextCheckAt.getTime() > now.getTime()) return "scheduled_monitor";
+  // Fork: such a check was booked for something else. It stays booked, and the cut turn goes on as on a task without one.
+  if (facts.issue.monitorNextCheckAt && facts.issue.monitorNextCheckAt.getTime() > now.getTime() && !facts.issue.monitorOlderThanCut) return "scheduled_monitor";
   if (facts.savedWorkRecovery && savedWorkRecoveryPending(facts.savedWorkRecovery, now)) return "saved_work_recovery";
   const interruption = facts.interruption;
   if (interruption?.responsibility === "system") {
