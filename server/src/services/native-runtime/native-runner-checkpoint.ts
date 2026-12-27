@@ -345,12 +345,12 @@ export async function validateNativeRunnerCheckpointOwner(
       ? await unstartedSuccessorOfOwner(tx, owner, task.executionRunId) : [];
     // Fork: a newer start of the task that runs another conversation writes nothing of this one, and its own save has a place
     // of its own. The settled owner's last turn may still be saved while that start is at work, or when it is over. Not beside a
-    // start that no server holds: anybody can still take it up.
+    // start that no server holds: anybody can still take it up. The same holds for a run of another task: an agent that writes into
+    // this one from there is entered here as its running one (issues.ts, adoptUnownedCheckoutRun). So its own task isn't asked for.
     const [otherConversation] = !successor && !preparingSuccessor && !waitingSuccessor && !unstartedSuccessor && !newWork
       && task?.executionRunId && task.executionRunId !== owner.runId
       ? await tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, task.executionRunId), eq(heartbeatRuns.companyId, owner.companyId),
-          eq(heartbeatRuns.nativeIssueId, owner.issueId),
           or(isNotNull(heartbeatRuns.finishedAt), exists(tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
             eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, owner.companyId),
             isNotNull(nativeRunFinalizations.leaseOwner), gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`))))),
