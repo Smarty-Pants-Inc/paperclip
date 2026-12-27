@@ -177,16 +177,22 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect((await claim()).failureCode).toBe(how === "busy files" ? "agent_directory_operation_busy" : "resume_preparation_failed");
   }
 
-  /** Re-check the waiting run as it comes due, until the turn ends. */
-  const turnEnds = (runId: string) => expect.poll(async () => {
-    const { status } = await row(runId);
-    if (status !== "running") return status;
+  /** Re-check the waiting run now. */
+  async function look(runId: string) {
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(sql`${nativeRunFinalizations.runId} = ${runId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
     return (await row(runId)).status;
+  }
+  /** Re-check the waiting run as it comes due, until the turn ends. */
+  const turnEnds = (runId: string) => expect.poll(async () => {
+    const { status } = await row(runId);
+    return status === "running" ? look(runId) : status;
   }, { timeout: 45_000, interval: 250 }).not.toBe("running");
+  /** How often the run prepared its opening again. */
+  const preparedAgain = async (runId: string) => (await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId)))
+    .filter(event => event.payload?.reason === "waited_opening_outdated").length;
 
   type Case = [string, { status?: "blocked" | "todo"; dependency?: true; wake?: Wake; back?: Parameters<typeof comesBack>[1]; then?: () => Promise<unknown> }];
   boxIt.each<Case>([
@@ -215,8 +221,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const { unresolvedBlockerIssueIds: open } = await issueService(t.db).getDependencyReadiness(t.issueId), told = (await t.turns())[1]!.text!;
     expect(told.includes("dependency-blocked interaction"), "it is told to answer only").toBe(open.length > 0);
     for (const id of open) expect(told, "and which task it waits for").toContain(id);
-    const again = (await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, second.id))).filter(event => event.payload?.reason === "waited_opening_outdated");
-    expect(again, "an opening that still fits stays as it was").toHaveLength(open.length > 0 && !dependency ? 1 : 0);
+    expect(await preparedAgain(second.id), "an opening that still fits stays as it was").toBe(open.length > 0 && !dependency ? 1 : 0);
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     // An answer on a blocked task checks nothing out: the task still waits for the other one.
     if (status === "todo" || dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });
@@ -499,6 +504,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       await holdTimer(second);
       await openDependency();
       await issueService(db).tombstoneComment(annas.id, { actorType: "user", userId: anna });
+      for (let i = 0; i < 3; i++) expect(await look(second)).toBe("running");
+      expect(await preparedAgain(second), "once for one change").toBe(1);
     } finally { peer.child.kill("SIGCONT"); }
     await expect.poll(async () => (await finalization(first!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
     await turnEnds(second);
