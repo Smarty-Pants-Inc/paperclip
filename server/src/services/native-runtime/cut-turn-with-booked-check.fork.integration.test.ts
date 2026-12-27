@@ -3,11 +3,11 @@
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { approvals, completionContracts, heartbeatRunEvents, issueApprovals, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, approvals, completionContracts, heartbeatRunEvents, issueApprovals, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -138,5 +138,36 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
     await later(5 * 60_000);
     await vi.waitUntil(async () => (await t.runs()).length > 2, { timeout: 20_000 }).catch(() => undefined);
     expect(await statuses()).toEqual(["succeeded", "cancelled"]);
+  }, 600_000);
+
+  /** The transaction that writes the end is held open until the Stop waits for it: the route still reads the run as running, and finds it over. */
+  async function stopWhileTheEndIsSaved(runId: string) {
+    await t.db.execute(sql`create function hold_end() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(4711); return new; end $$`);
+    await t.db.execute(sql`create trigger hold_end after update on heartbeat_runs for each row when (old.status = 'running' and new.status = 'cancelled') execute function hold_end()`);
+    const waitsFor = (pid: unknown, since: unknown) => vi.waitUntil(async () => [...await t.db.execute(sql`select pid from pg_stat_activity
+      where query_start > ${since}::timestamptz and ${pid}::int = any(pg_blocking_pids(pid))`)][0]?.pid, { timeout: 60_000, interval: 20 });
+    let pressed: Promise<void> | undefined;
+    await t.db.transaction(async tx => {
+      const [test] = [...await tx.execute(sql`select pg_backend_pid() as pid, now()::text as at, pg_advisory_xact_lock(4711)`)];
+      await t.releaseAnswer();
+      const end = await waitsFor(test!.pid, test!.at);
+      const [press] = [...await t.db.execute(sql`select clock_timestamp()::text as at`)];
+      pressed = personAsks("post", `heartbeat-runs/${runId}/cancel`);
+      await waitsFor(end, press!.at);
+    });
+    await pressed;
+    await t.db.execute(sql`drop function hold_end() cascade`);
+  }
+  boxIt("starts nothing after a person's Stop while the turn's end is being saved, and answers the next message", async () => {
+    await firstTurnBooksCheck();
+    const cut = await cutTurn("A", stopWhileTheEndIsSaved);
+    expect(await t.db.select().from(activityLog).where(and(eq(activityLog.entityId, cut.id), eq(activityLog.action, "heartbeat.cancelled"))), "the Stop came before the end was written").toEqual([]);
+    await later(10 * 60_000);
+    await vi.waitUntil(async () => (await t.runs()).length > 2, { timeout: 20_000 }).catch(() => undefined);
+    expect(await statuses()).toEqual(["succeeded", "cancelled"]);
+    await t.say("Check May too.");
+    await expect.poll(statuses, { timeout: 60_000 }).toEqual(["succeeded", "cancelled", "succeeded"]);
+    const [first, , next] = await t.runs();
+    expect([next!.nativeSessionId, await t.heard("Check May too.")]).toEqual([first!.nativeSessionId, 1]);
   }, 600_000);
 });
