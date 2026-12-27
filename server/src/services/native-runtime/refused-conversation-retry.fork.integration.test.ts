@@ -24,6 +24,9 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor
 
 const WORDS = "Check April too.", MORE = "And May, please.";
 const NEW = "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";
+/** Where a start waits for such a sandbox and then gives it up by itself, it answers by itself, and says why it is a new conversation. Nowhere
+ * else is there an answer before the second Retry. */
+const { onlyCopyWait } = replacement as { onlyCopyWait?: { ms: number; everyMs: number } };
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 type Run = Awaited<ReturnType<Task["runs"]>>[number];
 
@@ -62,8 +65,7 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
       writeFileSync(path, "{}");
     }
     t.provider.resume = () => wakes;
-    // Where a start waits for such a sandbox and then gives it up by itself: not for minutes here.
-    const { onlyCopyWait } = replacement as { onlyCopyWait?: { ms: number; everyMs: number } };
+    // Not for minutes here.
     if (onlyCopyWait) Object.assign(onlyCopyWait, { ms: 10_000, everyMs: 5_000 });
     return { first: first!, putBack: async () => { for (const one of back) await one(); } };
   }
@@ -99,19 +101,33 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
       await t.drain();
     }
   }
+  const answeredByItself = async () => onlyCopyWait !== undefined && await t.heard(WORDS) > 0;
+  /** The words are not answered, the last start failed, and nobody is told of a new conversation. */
+  async function expectNoAnswer(why: string) {
+    const runs = await seen();
+    expect(await t.heard(WORDS), `${why}\n${runs}`).toBe(0);
+    expect((await t.runs()).at(-1)!.status, runs).toBe("failed");
+    expect((await t.runs()).some(run => run.contextSnapshot?.refusedBackupSourceRunId), `${why}\n${runs}`).toBe(false);
+    expect(await notices(), "nobody is told of a new conversation before it begins").toEqual([]);
+  }
   const ledger = () => [...t.boxes.values()].flatMap(box => readdirSync(box.outside("/box"), { recursive: true }).map(String)
     .filter(name => name.endsWith("ledger.txt")).map(name => readFileSync(join(box.outside("/box"), name), "utf8")));
 
   boxIt.each([
     ["damaged", "expired", "the task"], ["gone", "expired", "the task"], ["damaged", "refused", "the task"], ["damaged", "expired", "the failed run"],
-  ] as const)("answers in a new conversation with the saved files, at the latest at the second Retry (the save is %s, the sandbox answers its wake with %s, Retry on %s)", async (how, wakes, where) => {
+  ] as const)("answers in a new conversation with the saved files at the second Retry, not at the first (the save is %s, the sandbox answers its wake with %s, Retry on %s)", async (how, wakes, where) => {
     const { first } = await unopened(how, wakes), retry = where === "the task" ? press : pressOnRun, [box] = [...t.boxes.keys()];
     await t.say(WORDS);
     await meanwhile();
-    for (let pressed = 0; pressed < 2 && !await t.heard(WORDS); pressed++) {
-      expect(await notices(), "nobody is told of a new conversation before it begins").toEqual([]);
+    if (!await answeredByItself()) {
+      await expectNoAnswer("the message tries the saved conversation");
       await retry();
       await meanwhile();
+      if (!await answeredByItself()) {
+        await expectNoAnswer("the first Retry tries it once more");
+        await retry();
+        await meanwhile();
+      }
     }
     const last = (await t.runs()).at(-1)!;
     expect(await t.heard(WORDS), await seen()).toBe(1);
@@ -134,9 +150,12 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
     const { first, putBack } = await unopened("damaged", "expired");
     await t.say(WORDS);
     await meanwhile();
-    if (retried) { await press(); await meanwhile(); }
-    // Where that first start has given the sandbox up by itself, its answer is there and says why it is a new conversation.
-    if (await t.heard(WORDS)) return expect(await notices()).toEqual([NEW]);
+    if (!await answeredByItself()) {
+      await expectNoAnswer("the message tries the saved conversation");
+      if (retried) { await press(); await meanwhile(); }
+    }
+    if (await answeredByItself()) return expect(await notices()).toEqual([NEW]);
+    await expectNoAnswer("the first Retry, too, tries it and gives nothing up");
     await putBack();
     if (retried) await t.say(MORE); else await press();
     await meanwhile(retried ? MORE : WORDS);
