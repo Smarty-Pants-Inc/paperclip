@@ -23,7 +23,7 @@ import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { nativeExecutionUsesTaskWorkspace } from "./heartbeat/external-provider.js";
 import { preparePluginWorkspace, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
+import { readFreshContinuationReadiness, runRefusedBackup } from "./fresh-continuation-fallback.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 
@@ -746,21 +746,31 @@ async function retainedOpening(db: Db, run: Pick<typeof heartbeatRuns.$inferSele
 
 /** Fork: asked by a Retry before it gives up what the failed start left in the task's own folder. The same proof as `retainedOpening`: that
  * start was this person's and never reached the agent, so the folder is as it was saved and stays in its sandbox. Nothing is lost then.
+ * First comes the start that this is for: only one that goes on in the saved conversation may end the hold of the failed one. It has to be
+ * this person's own request about this very start, and to get the session, as the queue decides it a moment later (heartbeat/queue.ts).
  * A second start in a row whose agent did not sign in there gets another sandbox, as before. */
 export async function unusedOpeningReleased(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string; workspaceId: string;
-  person: string; successorRunId: string; actionId: string }): Promise<boolean> {
+  person: string; successorRunId: string; requestId: string; previousRunId: string; opensSavedSession: boolean; retry?: "task" }): Promise<boolean> {
   const { companyId, workspaceId } = input, binding = { companyId, issueId: input.issueId, agentId: input.agentId, runId: input.runId };
+  if (!input.opensSavedSession || input.previousRunId !== input.runId) return false;
+  const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+    eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.id, input.requestId), eq(agentWakeupRequests.requestedByActorType, "user"),
+    eq(agentWakeupRequests.requestedByActorId, input.person)));
+  const [action] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}
+      and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`));
+  if (!wake || !action) return false;
   const { preTurnFailure, preTurnRetrySession, repeatedSignInMiss } = await import("./native-runtime/pre-turn-session.js");
   const source = await preTurnFailure(db, binding);
-  if (!source || source.person !== input.person || !("retiredLeases" in source) || source.retiredLeases.length !== 1) return false;
-  const writer = await preTurnRetrySession(db, binding, true), signIn = source.detail?.piSignInWait === "await_remote_stop";
-  if (!writer || signIn && await repeatedSignInMiss(db, binding, writer, input.successorRunId)) return false;
+  if (!source || source.person !== input.person || !("retiredLeases" in source) || source.retiredLeases.length !== 1 || runRefusedBackup(source)) return false;
+  const writer = await preTurnRetrySession(db, { ...binding, retry: input.retry }, true), signIn = source.detail?.piSignInWait === "await_remote_stop";
+  if (!writer || writer.driverKind !== "pi_rpc" || signIn && await repeatedSignInMiss(db, binding, writer, input.successorRunId)) return false;
   const { releaseUnchangedRemoteWorkspaceWriterById } = await import("./remote-workspace-unchanged-release.js");
   const released = await db.transaction(tx => releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId, runId: input.runId, workspaceId, retiredAttachmentOnly: true }));
   if (!released?.authority.location || !released.authority.snapshotId) return false;
   if (signIn) {
     const { settleRecoveredWorkspaceRestoreHolds } = await import("./workspace-restore-hold-settlement.js");
-    await settleRecoveredWorkspaceRestoreHolds(db, { ...binding, actionId: input.actionId }, { ...released.authority.location, snapshotId: released.authority.snapshotId });
+    await settleRecoveredWorkspaceRestoreHolds(db, { ...binding, actionId: action.id }, { ...released.authority.location, snapshotId: released.authority.snapshotId });
   }
   return true;
 }

@@ -252,6 +252,8 @@ export async function admitExplicitNativeContinuation(input: {
   resumingSavedResultAnswer?: boolean;
   /** Fork: the save of the task's own folder, looked at before the task was locked. */
   savedFolder?: SeenSave | null;
+  /** Fork: whether the start that this is for can go on in the task's saved conversation at all. Its caller knows. */
+  opensSavedSession?: boolean;
   durableChatRequest?: DurableChatWakeupRequest;
   interactionPayload?: unknown;
   dryRun?: boolean;
@@ -903,7 +905,8 @@ export async function admitExplicitNativeContinuation(input: {
     ...(taskRetry ? { taskRetryRequestId: input.taskRetryRequestId! } : {}), ...(readiness ? { readiness } : {}) };
   if (input.dryRun) return continuation;
   const unused = givenUp !== null && lastSaveIn !== null && await unusedOpeningReleased(db, { companyId, issueId, agentId, runId: givenUp.id, workspaceId: lastSaveIn,
-    person: actorId, successorRunId: input.successorRunId, actionId: actions.find(action => action.evidence.runId === givenUp!.id)?.id ?? "" });
+    person: actorId, successorRunId: input.successorRunId, requestId: freshSources.get(givenUp.id)!, previousRunId: previous.id,
+    opensSavedSession: input.opensSavedSession === true, ...(taskRetry && !taskRetry.initiatedBy ? { retry: "task" as const } : {}) });
   // The failed start may have moved its hold on the folder since the look above. Then nothing was given up: nothing is settled, the Retry waits.
   if (givenUp && !unused && !await (await import("./fresh-continuation-fallback.js")).fenceSourceWorkspace(db, givenUp) && holdsFolder)
     return blocked("workspace_repair_required", "The previous run's files are still being saved. Your request is saved.");

@@ -6304,6 +6304,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: savedResultAnswerId ? undefined : opts.queuedCommentRequestId,
             resumingSavedResultAnswer: Boolean(savedResultAnswerId),
             taskRetryRequestId: opts.taskRetryRequestId, savedFolder,
+            // Fork: the conditions on which this start gets the saved conversation below, as far as they stand already.
+            opensSavedSession: !afterSessionHandback && !taskRetryKeepsSession && !keptCrash && !failedChatRetry && !durableRequest
+              && agent.adapterType === "paperclip_runner" && opts.contextSnapshot?.forceFreshSession !== true,
             ...(durableRequest?.resumeDeferred && !failedChatRetry ? { durableChatRequest: durableRequest } : {}),
             interactionPayload: payload,
             reconciliation: reconciledSourceRunId && reconciledRecoveryActionId ? {
