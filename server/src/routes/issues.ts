@@ -7,6 +7,7 @@ import {
 import { boundedErrorFields } from "../lib/bounded-log.js";
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
+import { withholdHeldAnswers } from "../services/held-answer-reads.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import {
@@ -9775,10 +9776,11 @@ export function issueRoutes(
    * has already resolved the task and authorized the read.
    */
   /** Ours: the card a mutation returns, as an agent may read it (withheld-answers.ts): masked, or only its id and status
-   * when its ids hold a registered value. A board user gets it as stored. */
+   * when its ids hold a registered value. An answer the person's Stop holds is withheld. A board user gets it as stored. */
   async function agentVisibleCard<T extends { id: string; companyId: string; issueId: string; status: string } | null>(req: Request, card: T) {
     if (!card || req.actor.type !== "agent") return card;
-    const [visible] = await agentVisibleInteractions(db, [card], { companyId: card.companyId, issueId: card.issueId, runId: req.actor.runId ?? null });
+    const shown = await withholdHeldAnswers(db, card.companyId, [card]);
+    const [visible] = await agentVisibleInteractions(db, shown, { companyId: card.companyId, issueId: card.issueId, runId: req.actor.runId ?? null });
     return visible ?? { id: card.id, status: card.status };
   }
 
@@ -21573,7 +21575,7 @@ export function issueRoutes(
           );
       }
 
-      res.status(201).json(interaction);
+      res.status(201).json(await agentVisibleCard(req, interaction));
     },
   );
 

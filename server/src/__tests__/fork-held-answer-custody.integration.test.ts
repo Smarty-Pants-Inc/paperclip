@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, getTableColumns, sql } from "drizzle-orm";
 import {
-  agents, agentWakeupRequests as wakes, authUsers, budgetReservations, companies, companyMemberships, createDb,
+  agents, agentWakeupRequests as wakes, authUsers, budgetReservations, channels, companies, companyMemberships, createDb,
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
   issueThreadInteractions, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
@@ -18,6 +18,7 @@ import { deleteAgentDependencies } from "../services/agent-deletion.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { HELD_ANSWER_PLACEHOLDER } from "../services/held-answer-reads.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { issueService } from "../services/issues.js";
 import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
@@ -1821,6 +1822,99 @@ describe("Stop-held question answers", () => {
   });
 });
 
+// One run holds two Stop-held answers, each authorized by its own person's act, and one Stop lies between the two
+// acts: A's Send, then A's Stop on another run of the task, then a Retry (B's, or A's own). The run's first turn must
+// take the later one and give the overtaken one back, whichever row the database hands out first.
+describe("two stopped answers of one run with one Stop between them", () => {
+  async function app(userId: string, companyId: string) {
+    const [{ default: express }, { issueRoutes }, { agentRoutes }, { errorHandler }] = await Promise.all([
+      import("express"), import("../routes/issues.js"), import("../routes/agents.js"), import("../middleware/index.js")]);
+    const server = express();
+    server.use(express.json());
+    server.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [companyId],
+      source: "session", memberships: [{ companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false }; next(); });
+    server.use("/api", issueRoutes(db, {} as never));
+    server.use("/api", agentRoutes(db));
+    server.use(errorHandler);
+    return server;
+  }
+
+  it.each([
+    { people: "two people", handedOutFirst: "overtaken", word: "WALNUTA" },
+    { people: "two people", handedOutFirst: "later", word: "WALNUTB" },
+    { people: "one person", handedOutFirst: "overtaken", word: "WALNUTC" },
+    { people: "one person", handedOutFirst: "later", word: "WALNUTD" },
+  ])("$people, the $handedOutFirst answer handed out first: the overtaken one is held again, the later one goes",
+    async ({ people, handedOutFirst, word }) => {
+    const { default: request } = await import("supertest");
+    const f = await stopped(word); // A's first answer, held by A's Stop.
+    const { companyId, issueId, agentId } = f, A = f.userId;
+    const B = people === "two people" ? id() : A;
+    if (B !== A) {
+      await db.insert(authUsers).values({ id: B, name: "Second", email: `${B}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: B, status: "active", membershipRole: "owner" });
+    }
+    const heartbeat = heartbeatService(db);
+    // A's Send admits a run with the first answer; it fails before the provider, and its bounded retry inherits it.
+    const sent = await f.send();
+    await db.update(issues).set({ executionRunId: sent.id }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "failed", errorCode: "native_runner_process_exited", finishedAt: new Date(),
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(runs.id, sent.id));
+    const scheduled = await heartbeat.scheduleBoundedRetry(sent.id, { now: new Date() });
+    if (scheduled.outcome !== "scheduled" || !scheduled.run) throw new Error("missing retry");
+    const target = scheduled.run.id;
+
+    // A second card, answered (as the answer's transaction leaves it), then A's Stop on another run of the task.
+    const laterWord = `HAZEL${word}`, secondCard = id(), before = new Date();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, id: secondCard, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "answered", resolvedByUserId: B, resolvedAt: before,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which second word?", selectionMode: "single", options: [] }] },
+      result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: laterWord }], summaryMarkdown: laterWord } }).returning();
+    await db.insert(deliveries).values(questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction));
+    const [other] = await db.insert(runs).values({ companyId, agentId, issueId, status: "running", responsibleUserId: A,
+      createdAt: new Date(Date.now() - 20_000), startedAt: new Date(Date.now() - 20_000), contextSnapshot: { issueId } }).returning();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const stop = await request(await app(A, companyId)).post(`/api/heartbeat-runs/${other.id}/cancel`).send({});
+    expect(stop.status, JSON.stringify(stop.body)).toBeLessThan(300);
+    const second = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, secondCard)))[0]!;
+    expect(await second()).toMatchObject({ status: "held", answeringUserId: B });
+    expect(await f.delivery()).toMatchObject({ status: "reserved", targetRunId: target });
+
+    // The retry run is starting when its person presses Retry: the second answer joins the same run.
+    await db.update(issues).set({ executionRunId: target }).where(eq(issues.id, issueId));
+    await db.update(runs).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId }).where(eq(runs.id, target));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const retry = await request(await app(B, companyId)).post(`/api/issues/${issueId}/retry`)
+      .send({ idempotencyKey: id(), observedRunId: target });
+    expect(retry.status, JSON.stringify(retry.body)).toBeLessThan(300);
+    const first = await f.delivery(), later = await second();
+    expect([first, later].map(row => [row.status, row.targetRunId])).toEqual([["reserved", target], ["reserved", target]]);
+    expect(first.authorizingReceiptId).not.toBe(later.authorizingReceiptId);
+
+    // The order the database hands the two rows out: rewrite both into the freed slots, the wanted one first and older
+    // (the index a fuller table is read by goes by age).
+    const firstId = handedOutFirst === "overtaken" ? f.interactionId : secondCard;
+    const moved = await db.delete(deliveries).where(eq(deliveries.issueId, issueId)).returning();
+    await db.execute(sql`vacuum issue_question_response_deliveries`);
+    const oldest = Math.min(...moved.map(row => row.createdAt.getTime()));
+    for (const row of moved.sort((a, b) => Number(b.interactionId === firstId) - Number(a.interactionId === firstId)))
+      await db.insert(deliveries).values({ ...row, createdAt: new Date(oldest + (row.interactionId === firstId ? 0 : 1)) });
+    // The same joins and conditions as returnOvertaken's one-row read: which row it gets.
+    const [read] = await db.select({ interactionId: deliveries.interactionId }).from(deliveries)
+      .innerJoin(wakes, and(eq(wakes.id, deliveries.authorizingReceiptId), eq(wakes.companyId, deliveries.companyId)))
+      .innerJoin(runs, and(eq(runs.id, deliveries.targetRunId), eq(runs.companyId, deliveries.companyId)))
+      .where(and(eq(deliveries.companyId, companyId), eq(deliveries.issueId, issueId), eq(deliveries.targetRunId, target),
+        eq(deliveries.status, "reserved"), eq(deliveries.deliveryMode, "coalesced"), sql`${deliveries.heldAt} is not null`)).limit(1);
+    expect(read!.interactionId, "the intended row is handed out first").toBe(firstId);
+
+    const opening = await claimFirstTurnQueuedInput(db, { companyId, issueId, runId: target, agentId }) ?? "";
+    expect({
+      overtaken: { status: (await f.delivery()).status, sent: opening.split(word).length - 1 - (opening.split(laterWord).length - 1) },
+      later: { status: (await second()).status, sent: opening.split(laterWord).length - 1 },
+    }).toEqual({ overtaken: { status: "held", sent: 0 }, later: { status: "reserved", sent: 1 } });
+  });
+});
+
 describe("an answer to the live source run's own question", () => {
   it("stays reserved while its native input request is only queued, never delivered and never a wake", async () => {
     const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
@@ -1910,6 +2004,74 @@ describe("agent-facing reads of a held answer", () => {
     expect(batch.body.items).toMatchObject([{ ref: f.issueId, interactions: single.body.items[0].interactions }, otherTask]);
   });
 
+  // The page loads the task's chat on the fast road: GET /companies/:companyId/issues/chat-bootstrap?ids=...
+  // The route takes at most ten ids, so twelve tasks are refused whole for every reader.
+  it.each([
+    { word: "DAMSONONE", tasks: 1, status: 200 },
+    { word: "DAMSONTWO", tasks: 2, status: 200 },
+    { word: "DAMSONTEN", tasks: 10, status: 200 },
+    { word: "DAMSONTWELVE", tasks: 12, status: 400 },
+  ])("chat-bootstrap?ids with $tasks tasks keeps a stopped answer from every agent until it arrived", async ({ word, tasks, status }) => {
+    const { default: request } = await import("supertest");
+    const f = await held(word);
+    // held() rewrote the card's question as the UI creates it: the delivery's digest follows, so a later Send can carry it.
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    await db.update(deliveries).set({ payloadSha256:
+      questionResponseDeliveryValues(card as unknown as AskUserQuestionsInteraction).payloadSha256 })
+      .where(eq(deliveries.interactionId, f.interactionId));
+    const colleagueId = id();
+    await f.worker(colleagueId);
+    const colleague = await routes({ type: "agent", agentId: colleagueId, companyId: f.companyId, runId: null, source: "agent_key" });
+    // The other tasks each carry an ordinary answered card that everybody may keep reading.
+    const others: { ref: string; word: string }[] = [];
+    for (let n = 1; n < tasks; n++) {
+      const other = { ref: id(), word: `PEACH${n}END` };
+      others.push(other);
+      await db.insert(issues).values({ companyId: f.companyId, id: other.ref, title: `Other task ${n}`, status: "in_progress",
+        assigneeAgentId: f.agentId, responsibleUserId: f.userId });
+      await db.insert(issueThreadInteractions).values({ id: id(), companyId: f.companyId, issueId: other.ref,
+        kind: "ask_user_questions", status: "answered", createdByAgentId: f.agentId, resolvedByUserId: f.userId, resolvedAt: new Date(),
+        payload: { version: 1, questions: [{ id: "q", prompt: "Which word?", selectionMode: "single",
+          options: [{ id: "word", label: "A word", freeText: true }] }] },
+        result: { version: 1, answers: [{ questionId: "q", optionIds: [], otherText: other.word }], summaryMarkdown: `Which word? ${other.word}` } });
+    }
+    const ids = [f.issueId, ...others.map(other => other.ref)].join(",");
+    const readers = { assigneeAgent: f.agent, otherAgent: colleague, person: f.person };
+    async function read() {
+      const seen: Record<string, unknown> = {};
+      for (const [name, app] of Object.entries(readers)) {
+        const res = await request(app).get(`/api/companies/${f.companyId}/issues/chat-bootstrap`).query({ ids });
+        const whole = JSON.stringify(res.body);
+        seen[name] = { status: res.status, items: res.body.items?.length ?? 0, readsStoppedWord: whole.includes(word),
+          otherWordsRead: others.filter(other => whole.includes(other.word)).length };
+      }
+      return seen;
+    }
+    const expected = (agentsRead: boolean) => Object.fromEntries(Object.keys(readers).map(name => [name, {
+      status, items: status === 200 ? tasks : 0, readsStoppedWord: status === 200 && (name === "person" || agentsRead),
+      otherWordsRead: status === 200 ? tasks - 1 : 0 }]));
+    const whileHeld = await read();
+    expect((await f.delivery()).status).toBe("held");
+
+    // The person's next message carries the answer, and the agent's provider accepts that turn.
+    const next = await f.send();
+    const opening = await f.start(next.id);
+    expect(opening).toContain(word);
+    const sourceInstanceId = id();
+    for (const [sourceSeq, eventType, payload] of [
+      [1, "turn.submitted", { text: JSON.stringify({ task: { prompt: `Please continue\n\n${opening}` } }) }],
+      [2, "turn.accepted", {}],
+    ] as const) {
+      const prpEvent = { turnId: "next-turn", payload };
+      await appendHeartbeatRunEvent(db, { companyId: f.companyId, agentId: f.agentId, runId: next.id, eventType,
+        payload: { prpEvent }, nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq, protocolSchemaVersion: 1,
+          canonicalPayload: prpEvent } });
+    }
+    expect((await f.delivery()).status).toBe("delivered");
+    const afterArrival = await read();
+    expect({ whileHeld, afterArrival }).toEqual({ whileHeld: expected(false), afterArrival: expected(true) });
+  });
+
   it.each(["interactions", "chat-bootstrap", "queued-comments"])("GET /issues/:id/%s withholds it from the agent, not the person", async path => {
     const { default: request } = await import("supertest");
     const word = { "interactions": "MANGO", "chat-bootstrap": "PAPAYA", "queued-comments": "GUAVA" }[path]!;
@@ -1920,6 +2082,91 @@ describe("agent-facing reads of a held answer", () => {
     const personRead = await request(f.person).get(`/api/issues/${f.issueId}/${path}`);
     expect(personRead.status).toBe(200);
     expect(JSON.stringify(personRead.body)).toContain(word);
+  });
+
+  // The agent's run asks, the person answers and presses Stop, and the agent asks for the same card again on each road.
+  // The person's next message lifts the hold. A person has no reply of their own to repeat on /interactions: they read the list.
+  const key = "same-card", prompt = "Which word?";
+  const asked = { kind: "ask_user_questions", idempotencyKey: key, title: prompt, continuationPolicy: "wake_assignee",
+    payload: { version: 1, questions: [{ id: "q1", prompt, selectionMode: "single", allowOther: true, options: [{ id: "word", label: "A word", freeText: true }] }] } };
+  it.each([
+    { road: "GET ?view=thread", word: "LYCHEEA", ask: "/interactions", get: "?view=thread", summary: true },
+    { road: "GET of a task in a channel", word: "LYCHEEB", ask: "/interactions", get: "", channel: true, summary: true },
+    { road: "POST /ask", word: "LYCHEEC", ask: "/ask", again: "/ask", body: { question: prompt, idempotencyKey: key }, summary: true },
+    { road: "POST /ask without a stored summary", word: "LYCHEED", ask: "/ask", again: "/ask", body: { question: prompt, idempotencyKey: key } },
+    { road: "POST /confirm", word: "LYCHEEE", ask: "/ask", again: "/confirm", body: { prompt, idempotencyKey: key }, summary: true },
+    { road: "POST /confirm without a stored summary", word: "LYCHEEF", ask: "/ask", again: "/confirm", body: { prompt, idempotencyKey: key } },
+    { road: "POST /interactions", word: "LYCHEEG", ask: "/interactions", again: "/interactions", body: asked, personGet: "/interactions" },
+  ] as { road: string; word: string; ask: string; get?: string; channel?: boolean; again?: string; body?: object; summary?: boolean; personGet?: string }[])(
+    "$road withholds a stopped answer from the agent, not the person, until it arrived", async ({ word, ask, get, channel, again, body, summary, personGet }) => {
+    const [{ default: request }, { default: express }, { headlessChannelsSchemasRoutes }, { headlessQueuesEventsRoutes }, { errorHandler },
+      { issueThreadInteractionService }] = await Promise.all([import("supertest"), import("express"), import("../routes/headless-channels-schemas.js"),
+      import("../routes/headless-queues-events.js"), import("../middleware/index.js"), import("../services/issue-thread-interactions.js")]);
+    // The routers in the order app.ts mounts them.
+    async function app(actor: Record<string, unknown>) {
+      const server = express();
+      server.use(express.json());
+      server.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = actor; next(); });
+      server.use("/api", headlessChannelsSchemasRoutes(db));
+      server.use("/api", headlessQueuesEventsRoutes(db));
+      server.use(await routes(actor));
+      server.use(errorHandler);
+      return server;
+    }
+    const f = await stopped(word), answer = `ANSWER${word}`;
+    const { companyId, issueId, agentId, userId } = f, scope = { companyId, issueId };
+    // The task's own earlier card is not part of this case.
+    await db.delete(deliveries).where(eq(deliveries.interactionId, f.interactionId));
+    await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
+    if (channel) {
+      const [room] = await db.insert(channels).values({ companyId, path: "words" }).returning();
+      await db.update(issues).set({ channelId: room!.id }).where(eq(issues.id, issueId));
+    }
+    const [asking] = await db.insert(runs).values({ ...scope, agentId, status: "running", responsibleUserId: userId, startedAt: new Date(),
+      contextSnapshot: { issueId } }).returning();
+    const agent = await app({ type: "agent", agentId, companyId, runId: asking!.id, source: "agent_key" });
+    const person = await app({ type: "board", userId, companyIds: [companyId], source: "session",
+      memberships: [{ companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false });
+    const at = `/api/issues/${issueId}`;
+    const made = await request(agent).post(`${at}${ask}`).send(ask === "/ask" ? { question: prompt, choices: ["A word"], idempotencyKey: key } : asked);
+    expect(made.status, JSON.stringify(made.body)).toBeLessThan(300);
+    const cardId = made.body.id as string;
+    // The task waits for the person, as /ask leaves it.
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    await issueThreadInteractionService(db).answerQuestions({ ...scope, id: issueId }, cardId, { answers: [{ questionId: "q1", optionIds: [], otherText: answer }],
+      ...(summary ? { summaryMarkdown: `${prompt} ${answer}` } : {}) }, { userId });
+
+    async function read(reader: typeof agent, path = get) {
+      const res = path === undefined ? await request(reader).post(`${at}${again}`).send(body) : await request(reader).get(`${at}${path}`);
+      const cards = (Array.isArray(res.body) ? res.body : res.body.interactions ?? [res.body]) as { id: string; status: string }[];
+      const card = cards.find(row => row.id === cardId), whole = JSON.stringify(res.body);
+      return { http: res.status, card: card?.status, prompt: JSON.stringify(card ?? null).includes(prompt), answer: whole.includes(answer),
+        placeholder: whole.includes(HELD_ANSWER_PLACEHOLDER) };
+    }
+    const http = again === "/interactions" ? 201 : 200;
+    const open = { http, card: "answered", prompt: true, answer: true, placeholder: false };
+    const beforeStop = await read(agent);
+
+    const pressedAt = new Date().toISOString();
+    await db.update(runs).set({ status: "cancelled", finishedAt: new Date(), resultJson: { personStop: { userId, requestedAt: pressedAt } } })
+      .where(eq(runs.id, asking!.id));
+    await db.transaction(tx => returnQueuedStopInput(tx, { ...scope, agentId, id: asking!.id }, { userId, pressedAt }));
+    const delivery = async () => (await db.select().from(deliveries).where(eq(deliveries.interactionId, cardId)))[0]!.status;
+    expect(await delivery()).toBe("held");
+    const whileHeld = { agent: await read(agent), person: await read(person, personGet ?? get) };
+
+    // The person's next message carries the answer, and the agent's provider accepts that turn.
+    const next = await f.send(), opening = await f.start(next.id), sourceInstanceId = id();
+    expect(opening).toContain(answer);
+    for (const [sourceSeq, eventType, payload] of [
+      [1, "turn.submitted", { text: JSON.stringify({ task: { prompt: opening } }) }], [2, "turn.accepted", {}]] as const) {
+      const prpEvent = { turnId: "next-turn", payload };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId: next.id, eventType, payload: { prpEvent },
+        nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    }
+    expect(await delivery()).toBe("delivered");
+    expect({ beforeStop, whileHeld, afterArrival: await read(agent) }).toEqual({ beforeStop: open,
+      whileHeld: { agent: { ...open, answer: false, placeholder: true }, person: { ...open, http: 200 } }, afterArrival: open });
   });
 });
 

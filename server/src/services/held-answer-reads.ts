@@ -19,3 +19,13 @@ export async function heldAnswerIds(
     eq(issueThreadInteractions.companyId, scope.companyId), tasks, heldAndNotSettled));
   return new Set(rows.map(row => row.id));
 }
+
+/** Stored rows or cards on their way to an agent: a held answer's result is the placeholder, all else stays as it is.
+ * Call it after the rows were read, and only for an agent. */
+export async function withholdHeldAnswers<T extends { id: string; issueId: string }>(
+  db: Pick<Db, "select">, companyId: string, cards: T[],
+): Promise<T[]> {
+  if (cards.length === 0) return cards;
+  const held = await heldAnswerIds(db, { companyId, issueIds: [...new Set(cards.map(card => card.issueId))] });
+  return cards.map(card => held.has(card.id) ? { ...card, result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } : card);
+}
