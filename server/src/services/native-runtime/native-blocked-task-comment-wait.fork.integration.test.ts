@@ -208,6 +208,12 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
     expect(opens.slice(1)).toEqual([{ event: "resume", thread: opens[0]!.thread }]);
     if (wake !== "by hand") expect(await t.heard(WORDS), "the comment reaches the model once").toBe(1);
+    // As the queue tells a comment's run on such a task, also when the other task came up during the wait.
+    const { unresolvedBlockerIssueIds: open } = await issueService(t.db).getDependencyReadiness(t.issueId), told = (await t.turns())[1]!.text!;
+    expect(told.includes("dependency-blocked interaction"), "it is told to answer only").toBe(open.length > 0);
+    for (const id of open) expect(told, "and which task it waits for").toContain(id);
+    const again = (await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, second.id))).filter(event => event.payload?.reason === "waited_opening_outdated");
+    expect(again, "an opening that still fits stays as it was").toHaveLength(open.length > 0 && !dependency ? 1 : 0);
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     // An answer on a blocked task checks nothing out: the task still waits for the other one.
     if (status === "todo" || dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });

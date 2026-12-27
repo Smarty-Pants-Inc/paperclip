@@ -910,7 +910,7 @@ export function shouldRequireIssueCommentForWake(
   );
 }
 
-async function listUnresolvedBlockerSummaries(
+export async function listUnresolvedBlockerSummaries(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
   issueId: string,
