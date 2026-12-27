@@ -41,7 +41,7 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
       return actual.createNativeSessionBackend(input, { ...options, codexTransportFactory: () => state.transport as ProviderTransport });
     } };
 });
-import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory, warmAskedCloseRetry } from "./native-session-executor.js";
 import { deferNativeControllerRecovery, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { liveWarmSessionOwnerRetryAt } from "./native-restart-recovery.js";
@@ -82,8 +82,11 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
     };
     state.transport = transport;
     const closeFailures: string[] = [];
+    // How many closes the save of the last turn doesn't get through.
+    const refusedSaves = { left: 0, at: [] as number[] };
     transport.close = async () => {
       try {
+        if (refusedSaves.left > 0) { refusedSaves.left--; refusedSaves.at.push(Date.now()); throw new Error("the transfer was refused"); }
         await runnerdRecoveryInternals.releaseRunnerProcessOwnership({ runnerSettled: false,
           checkpoint: state.checkpoint, release: async () => {}, forceKill: async () => {} });
       } catch (error) { closeFailures.push(String(error)); throw error; }
@@ -148,7 +151,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
     };
     return {
-      closeFailures, release, waiting: {
+      closeFailures, refusedSaves, release, waiting: {
         ownerBootId: finalized.controllerBootId!,
         // The holder's run row as the waiting controller reads it: from another process, so the holder's own
         // controller identity is not its own. Its live-owner wait decides from this row.
@@ -164,9 +167,9 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         },
         // The other controller's own write when its start meets this live warm owner (native-session-executor.ts,
         // NativeControllerRecoveryWaitingError): the run waits, naming this owner's run and controller.
-        waitOnOwner: (controllerBootId: string) => deferNativeControllerRecovery(fixture.db, { companyId, agentId,
+        waitOnOwner: (controllerBootId: string, runId = fixture.runId) => deferNativeControllerRecovery(fixture.db, { companyId, agentId,
           issueId: fixture.issueId, runId: successorRunId, retryAt: new Date(Date.now() + 5_000),
-          waitingForOwner: { runId: fixture.runId, controllerBootId } }),
+          waitingForOwner: { runId, controllerBootId } }),
         // What a same-run resume claim carries forward: this run has waited on that owner since `waitedMs` ago.
         waitedSince: (controllerBootId: string, waitedMs: number) => fixture.db.update(nativeRunFinalizations).set({
           recoveryHistory: [{ disposition: "same_run_resume", at: new Date().toISOString(), controllerBootId: otherControllerBootId,
@@ -218,6 +221,122 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await owner.release();
     }
   }, 45_000);
+
+  // The next run starts here, on the server that holds the session, and the close of the session fails: the save of its last turn
+  // doesn't get through. That run fails, and the session is kept without any timer. When a run on another server then asked for it,
+  // nothing happened: that run waited ten minutes in vain, although one more close would have saved the turn.
+  async function ownerWhoseCloseFailed(label: string, refused: number) {
+    const owner = await idleOwnerWithWaitingSuccessor(label, 900_000);
+    const { companyId, agentId } = environment.current;
+    owner.refusedSaves.left = refused;
+    await expect(reserveWarmNativeInstructionDirectory({ companyId, agentId, previousRunId: owner.waiting.ownerRunId,
+      runId: randomUUID(), canReuse: async () => false })).rejects.toThrow("could not be retired");
+    expect(owner.closeFailures).toHaveLength(1);
+    expect(readNativeSessionIdleWork()).toBe("present");
+    return owner;
+  }
+
+  it("closes a session whose close failed once more when another controller's run asks for it, and hands it over saved", async () => {
+    const owner = await ownerWhoseCloseFailed("WARM-ASKED-AGAIN", 1);
+    const { waiting } = owner;
+    try {
+      expect(await waiting.waitFromOtherController()).toBeInstanceOf(Date);
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
+      expect(owner.closeFailures, "the second close passed").toHaveLength(1);
+      await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 5_000, interval: 100 });
+    } finally {
+      owner.refusedSaves.left = 0;
+      await owner.release();
+    }
+  }, 45_000);
+
+  /** An earlier run of the same conversation that succeeded: a run that waits names it, not the run that holds the session. */
+  async function earlierRun(waiting: Awaited<ReturnType<typeof idleOwnerWithWaitingSuccessor>>["waiting"]) {
+    const { companyId, agentId } = environment.current, id = randomUUID();
+    const [held] = await waiting.db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, waiting.ownerRunId)).returning();
+    await waiting.db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "succeeded", runtimeMode: "native",
+      nativeIssueId: held!.nativeIssueId, nativeSessionId: held!.nativeSessionId, invocationSource: "automation", triggerDetail: "system",
+      startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 60_000) });
+    return id;
+  }
+
+  // The model's provider refused the conversation's last turn, and the close at its end failed. The next run names the last run of the
+  // conversation that succeeded, an earlier one, and not the run that holds the session. It has asked at each re-check, or this
+  // server missed that and reads who waits when its connection is back.
+  it.each(["asks", "asked while this server heard nothing"])("closes the session of a refused turn once more when another controller's run %s under the name of the turn before", async how => {
+    const owner = await ownerWhoseCloseFailed("WARM-REFUSED-TURN " + how, 1);
+    const { waiting } = owner, { db } = waiting;
+    try {
+      const earlierRunId = await earlierRun(waiting);
+      const wait = { runId: earlierRunId, controllerBootId: waiting.ownerBootId };
+      if (how === "asks") await waiting.waitOnOwner(waiting.ownerBootId, earlierRunId);
+      else {
+        await waiting.waitOnOwner(randomUUID());
+        await db.update(nativeRunFinalizations).set({ failureDetail: { waitingForOwner: wait } }).where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
+        await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover));
+      }
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
+      expect(owner.closeFailures, "the second close passed").toHaveLength(1);
+    } finally {
+      owner.refusedSaves.left = 0;
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("still saves and closes such a session when a person stops the waiting run right after it asked", async () => {
+    const owner = await ownerWhoseCloseFailed("WARM-REFUSED-STOPPED", 1);
+    const { waiting } = owner, { db } = waiting;
+    try {
+      await waiting.waitOnOwner(waiting.ownerBootId, await earlierRun(waiting));
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, waiting.successorRunId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.executionRunId, waiting.successorRunId));
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 100 });
+      expect(owner.closeFailures, "the second close passed").toHaveLength(1);
+    } finally {
+      owner.refusedSaves.left = 0;
+      await owner.release();
+    }
+  }, 45_000);
+
+  // Only a failed close is looked up by its conversation. A session that is well is asked for under its own run's name, as before.
+  it("leaves a session whose close did not fail alone when a run asks under the name of the turn before", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-EARLIER-NAME", 900_000);
+    const { waiting } = owner;
+    try {
+      await waiting.waitOnOwner(waiting.ownerBootId, await earlierRun(waiting));
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      expect(readNativeSessionIdleWork()).toBe("present");
+      expect(owner.closeFailures).toEqual([]);
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("tries such a close at most three times, not at every request, and hands nothing over without a save", async () => {
+    const owner = await ownerWhoseCloseFailed("WARM-ASKED-LIMIT", Number.POSITIVE_INFINITY);
+    const { waiting } = owner, limits = { ...warmAskedCloseRetry };
+    warmAskedCloseRetry.everyMs = 3_000;
+    const ask = () => waiting.db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover,
+      warmOwnerHandoverHint({ companyId: environment.current.companyId, runId: waiting.ownerRunId, controllerBootId: waiting.ownerBootId })));
+    try {
+      // The waiting run asks at every re-check, here every 250 ms, for longer than four tries need.
+      for (const end = Date.now() + 5 * warmAskedCloseRetry.everyMs; Date.now() < end;) {
+        await ask();
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      const tries = owner.refusedSaves.at.slice(1);
+      expect(tries).toHaveLength(3);
+      for (const [index, at] of tries.entries()) if (index) expect(at - tries[index - 1]!).toBeGreaterThanOrEqual(warmAskedCloseRetry.everyMs - 100);
+      expect(readNativeSessionIdleWork()).toBe("present");
+      expect(await waiting.waitFromOtherController(), "the other run still waits").toBeInstanceOf(Date);
+    } finally {
+      Object.assign(warmAskedCloseRetry, limits);
+      owner.refusedSaves.left = 0;
+      await owner.release();
+    }
+    expect(readNativeSessionIdleWork()).toBe("none");
+  }, 60_000);
 
   // A retry of the session past its first provider attempt, with no provider work of its own, waits unleased on this
   // owner (its claim deferred it under the claim lock, after a failed preparation or a busy agent directory). Asked to

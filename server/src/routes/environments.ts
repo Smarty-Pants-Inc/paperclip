@@ -566,6 +566,15 @@ export function environmentRoutes(
 
   async function assertCanReadSecretsForDraftProbe(req: Request, companyId: string) {
     assertCanAccessInstanceEnvironments(req);
+    assertEnvironmentCompanyAccess(req, companyId);
+    if (
+      req.actor.type === "board" &&
+      req.actor.source !== "local_implicit" &&
+      Array.isArray(req.actor.companyIds) &&
+      !req.actor.companyIds.includes(companyId)
+    ) {
+      throw forbidden("User does not have access to this company");
+    }
     return companyId;
   }
 
@@ -1265,8 +1274,16 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment not found" });
       return;
     }
+    const requestedCompanyId =
+      typeof req.query.companyId === "string" && req.query.companyId.trim().length > 0
+        ? req.query.companyId.trim()
+        : undefined;
+    if (requestedCompanyId) {
+      assertEnvironmentCompanyAccess(req, requestedCompanyId);
+    }
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
+      ...(requestedCompanyId ? { companyId: requestedCompanyId } : {}),
     });
     // Environments are instance-scoped, leases are company-scoped: a member sees only the leases of their own companies, and never a credential.
     res.json(leases.filter((lease) => actorCanAccessCompany(req, lease.companyId))
@@ -1598,6 +1615,9 @@ export function environmentRoutes(
     }
     const actor = getActorInfo(req);
     const companyIdForSecrets = await resolveEnvironmentSecretContextCompanyId(req, environment.id, { required: false });
+    if (companyIdForSecrets) {
+      await assertCanReadSecretsForDraftProbe(req, companyIdForSecrets);
+    }
     const companyIdForProbe = companyIdForSecrets
       ?? (environment.driver === "sandbox" ? await resolveCustomImageCompanyId(req) : null);
     if (!companyIdForSecrets) {
