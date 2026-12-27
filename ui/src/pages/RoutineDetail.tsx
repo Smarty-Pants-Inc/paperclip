@@ -45,6 +45,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useToastActions } from "@/context/ToastContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 import { configurationWarningMessages } from "@/lib/configuration-warnings";
@@ -87,6 +88,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const { setBreadcrumbs, setBreadcrumbToolbar } = useBreadcrumbs();
   const { isMobile } = useSidebar();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
+  const { hidden: hiddenSettings } = useHiddenSettings();
   const [editOpen, setEditOpen] = useState(false);
   const options = useRoutineFormOptions(companyId, {
     includeSecrets: editOpen || view === "history",
@@ -693,6 +695,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           onCreateSecret={options.createSecret}
           webhooks={webhooks}
           onOpenWebhook={(trigger) => webhook.show(trigger)}
+          canAddWebhook={!hiddenSettings.has("routines.addWebhook")}
           onRemoveWebhook={(trigger) => removeWebhook.mutate(trigger)}
           removedWebhooks={removedWebhooks}
           onRestoreWebhook={(trigger) => restoreWebhook.mutate(trigger)}

@@ -121,10 +121,14 @@ export const HIDEABLE_PRIVACY_SECTIONS = ["tasks.privacy"] as const;
  */
 export const HIDEABLE_NAVIGATION_SECTIONS = ["navigation.advanced"] as const;
 
+/** The "Add webhook" button of a routine. UI-only: saved webhooks stay, and the API still adds new ones. */
+export const HIDEABLE_ROUTINE_SECTIONS = ["routines.addWebhook"] as const;
+
 export type HideableSettingKey =
   | HideableWorkspaceSection
   | (typeof HIDEABLE_PRIVACY_SECTIONS)[number]
   | (typeof HIDEABLE_NAVIGATION_SECTIONS)[number]
+  | (typeof HIDEABLE_ROUTINE_SECTIONS)[number]
   | HideableInstancePage
   | HideableCompanyPage
   | HideableCompanySection
@@ -136,6 +140,7 @@ export const HIDEABLE_SETTING_KEYS: readonly HideableSettingKey[] = [
   ...HIDEABLE_WORKSPACE_SECTIONS,
   ...HIDEABLE_PRIVACY_SECTIONS,
   ...HIDEABLE_NAVIGATION_SECTIONS,
+  ...HIDEABLE_ROUTINE_SECTIONS,
   ...HIDEABLE_INSTANCE_PAGES,
   ...HIDEABLE_COMPANY_PAGES,
   ...HIDEABLE_COMPANY_SECTIONS,

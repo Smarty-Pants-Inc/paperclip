@@ -247,6 +247,9 @@ Daytona snapshot for future leases.
   the agent page show what most people use, and the rest moves out of the way.
   This key only controls UI visibility: every address still opens for whoever may
   open it, and no API request is refused.
+- `routines.addWebhook` hides the "Add webhook" button in a routine's Edit
+  window. Saved webhooks stay, and can still be opened, changed and removed. This
+  key only controls UI visibility: the API still adds new webhooks.
 - `tasks.privacy` turns off new private work. The "Private task" choice on a
   new task, "Make private" on a task, and the private switch on an open project
   disappear, and every request that would make a task, project or channel
