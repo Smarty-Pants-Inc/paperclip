@@ -233,7 +233,15 @@ describe("previous session on a fresh native turn", () => {
   // Faults at the object store boundary only. Damage bytes in transit, never the sealed object.
   let fault: "refuse" | "away" | "damage" | undefined, faultCount = 0;
   let targetObject: string | undefined;
+  // A store with versions names the version of each copy that it took, and answers a HEAD with the sum that came with it. Before the
+  // sandbox goes, the server opens such a copy by itself and notes that on the copy's row.
+  let versioned = false;
+  const taken = new Map<string, { version: string; sum: string }>();
   const endpoint = createServer((req, res) => {
+    const url = new URL(req.url!, "http://store.invalid"), sum = req.headers["x-amz-checksum-sha256"];
+    if (versioned && req.method === "PUT" && typeof sum === "string") taken.set(url.pathname, { version: randomUUID(), sum });
+    const copy = taken.get(url.pathname);
+    if (copy && url.searchParams.get("versionId") === copy.version) url.searchParams.delete("versionId");
     const backup = req.url?.includes("/native-harness-backups/");
     const action = backup && targetObject && req.url?.includes(targetObject) && req.method === "GET" ? fault : undefined;
     if (backup && ((fault === "refuse" && req.method === "PUT") || action === "away")) {
@@ -243,8 +251,9 @@ describe("previous session on a fresh native turn", () => {
       return;
     }
     const upstream = request({ host: "127.0.0.1", port: (storage.server.address() as AddressInfo).port,
-      path: req.url, method: req.method, headers: req.headers }, reply => {
-      res.writeHead(reply.statusCode!, reply.headers);
+      path: url.pathname + url.search, method: req.method, headers: req.headers }, reply => {
+      res.writeHead(reply.statusCode!, { ...reply.headers, ...(copy ? { "x-amz-version-id": copy.version } : {}),
+        ...(copy && req.method !== "GET" ? { "x-amz-checksum-sha256": copy.sum, "x-amz-checksum-type": "FULL_OBJECT" } : {}) });
       if (action !== "damage") return void reply.pipe(res);
       faultCount++;
       let changed = false;
@@ -377,6 +386,7 @@ describe("previous session on a fresh native turn", () => {
     fault = undefined;
     faultCount = 0;
     targetObject = undefined;
+    versioned = false;
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
       const path = join(root, name);
@@ -1049,6 +1059,14 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(handoffOf(after.inputs[0]!.text!).includes(unsavedReason)).toBe(mode === "refuse");
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code, message }]);
     expect(await c.audits(current.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("reads a sealed session that the server has opened once by itself", async () => {
+    versioned = true;
+    const c = await company(), first = await c.firstTurn();
+    await waitForCondition("the server opens the copy", async () => !!(await c.backups(first.id))[0]?.reference.fullRead, STEP_MS);
+    await c.comment("Check the second span.");
+    await verifyPages(c, first.id, (await c.ended(c.issueId, 2)).id);
   }, CASE_MS);
 
   const unsavedReason = "Why this conversation is new: the last turn of the one before could not be saved.";

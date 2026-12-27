@@ -224,13 +224,17 @@ async function selectBinding(db: Db, company: string, row: Pick<NativeHarnessSes
   });
 }
 
+/** What a row says about its object. Fork: when the server last fetched the object, or tried to, is no part of that. */
+function boundReference({ reference: saved }: Pick<typeof nativeHarnessBackups.$inferSelect, "reference">): string {
+  const { fullRead: _fullRead, readTry: _readTry, ...reference } = saved;
+  return JSON.stringify(reference);
+}
+
 function bindingOf(selected: NonNullable<Awaited<ReturnType<typeof selectBinding>>>): Binding | null {
   const { backup, run } = selected;
   if (!run) return null;
-  // Fork: when the server last fetched the object, or tried to, says nothing about what the row binds.
-  const { fullRead: _fullRead, readTry: _readTry, ...reference } = backup.reference;
   return { status: backup.status, manifestSha256: backup.manifestSha256, issueId: backup.issueId, runId: backup.runId,
-    reference: JSON.stringify(reference), agentId: run.agentId, nativeIssueId: run.nativeIssueId,
+    reference: boundReference(backup), agentId: run.agentId, nativeIssueId: run.nativeIssueId,
     nativeSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId };
 }
 
@@ -715,7 +719,7 @@ export async function verifiedPiSession(input: {
     try { return reference(backup); }
     catch { return refuse("export_reference_invalid"); }
   })();
-  if (binding.reference !== JSON.stringify(backup.reference)) return refuse("export_binding_mismatch");
+  if (binding.reference !== boundReference(backup)) return refuse("export_binding_mismatch");
   const parts: Buffer[] = [];
   await verifiedMember({ ...input, binding, ref, source: storageReplay(input.storage, ref, input.signal),
     project: (body, observer) => pipeline(body, observer, new Writable({
