@@ -21,6 +21,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { updateSystemRecovery } from "../system-recovery.js";
 import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
+import { requestTaskRetry } from "../task-retry.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
@@ -233,6 +234,26 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     await t.say(MORE);
     await expectSameConversation(first, await answered(MORE), [0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
+  // The server can retry by itself as well, for example once a usage limit has ended. That is no second press: it tries the save again.
+  boxIt("leaves the saved files at the person's second press only, not at a Retry of the server's own in between", async () => {
+    const { first } = await retryFailedToo(), before = (await t.runs()).length;
+    const request = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorSource: "session", actorId: t.owner,
+      observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID(), initiatedBy: "provider_limit_reset" });
+    expect(request.accepted).toBe(true);
+    await t.heartbeat.resumeTaskRetry(t.companyId, request.requestId!);
+    await anHour();
+    const own = (await t.runs()).slice(before), runs = await seen();
+    expect(own.length, "that Retry has started").toBeGreaterThan(0);
+    expect(own.filter(run => run.errorCode !== "remote_workspace_restore_failed" && run.status !== "cancelled"), runs).toEqual([]);
+    expect(await t.heard(WORDS), runs).toBe(0);
+    await press();
+    await anHour();
+    const last = (await t.runs()).at(-1)!;
+    expect(await t.heard(WORDS), await seen()).toBe(1);
+    expect(last.status, await seen()).toBe("succeeded");
+    expect(folder(last).workspaceId).not.toBe(folder(first).workspaceId);
   }, 300_000);
 
   // The card asks what Retry asks. The server's own next try after that Retry can end for another reason: here nobody had a sandbox.

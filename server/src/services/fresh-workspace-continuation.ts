@@ -664,7 +664,7 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         return readiness;
       }
       // Fork: the task's own saved folder, if only one of two named reasons kept it out above. Every other reason stands.
-      const own = await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source, retry: true });
+      const own = await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source, retry: !intent.initiatedBy });
       if (own && await sourceAllowsOwnFolder(db, source, own) && (ownFolderIsOnlyMissed(source, holds, own)
         || await admittedToOwnFolder(db, { companyId: run.companyId, issueId, retryRequestId: wake.id, workspaceId: own.workspaceId }))) return asMessage();
     }

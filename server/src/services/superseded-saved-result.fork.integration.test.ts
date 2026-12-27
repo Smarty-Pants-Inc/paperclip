@@ -554,6 +554,29 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(await notices()).toEqual([]);
   }, 60_000);
 
+  // The person's first Retry could not open the task's files. Whether the next one leaves them is the person's choice, by pressing again.
+  it.each(["person", "provider_limit_reset", "restart_recovery", "person_comment"] as const)("leaves the save only at the person's own second press: %s", async source => {
+    const f = await seed({ task: true });
+    async function admitted(observedRunId: string, initiatedBy?: Exclude<typeof source, "person">) {
+      const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorSource: "session", actorId: f.userId,
+        idempotencyKey: randomUUID(), observedRunId, ...(initiatedBy ? { initiatedBy } : {}) });
+      expect(request.accepted).toBe(true);
+      await f.heartbeat.resumeTaskRetry(f.companyId, request.requestId!);
+      const [run] = await f.successors(), [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request.requestId!));
+      expect(run?.contextSnapshot?.taskRetryRequestId, JSON.stringify(wake?.payload)).toBe(request.requestId);
+      return run!;
+    }
+    const first = await admitted(f.c);
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed", error: "Store unavailable", finishedAt: new Date(),
+      runtimeMode: "legacy", resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, first.id));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    const next = await admitted(first.id, source === "person" ? undefined : source);
+    const folder = await readFreshWorkspaceReadiness(db as never, next);
+    if (source === "person") expect(folder).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
+    else expect(folder, "it goes on in the task's own folder and tries the save again").toBeNull();
+  }, 120_000);
+
   it.each(["exhausted", "lost files", "Git rest", "owner stop"])(
     "an overtaken save preserves the existing way out: %s", async situation => {
       const f = await seed({ missing: true });
