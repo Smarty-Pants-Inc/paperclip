@@ -79,12 +79,16 @@ done
 
 describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", () => {
   let uid = "", base = "";
+  // systemd-run gets the launch text to run as written. The option for that is given only where the help lists it: an older
+  // systemd-run stops on it.
+  let systemdRun = "systemd-run";
   const scoreOf = (pid: string) => root('cat "/proc/$1/oom_score_adj"', pid).then(Number);
   const alive = (pid: string) => root('test -d "/proc/$1" && ! grep -q "^State:.Z" "/proc/$1/status" && echo yes || echo no', pid).then(out => out === "yes");
   // Waits for lines in the box's FIFO. The limit is a hang guard only.
   const events = (folder: string, count: number) => root('timeout 60 head -n "$2" <> "$1/events"', folder, String(count));
 
   beforeAll(async () => {
+    if ((await run("systemd-run", ["--help"])).stdout.includes("--expand-environment=")) systemdRun += " --expand-environment=no";
     // Fails if the name or its home is taken, and then nothing is removed at the end.
     await root('test ! -e "/home/$1"; useradd --create-home --home-dir "/home/$1" --shell /bin/bash "$1"', USER);
     uid = (await run("id", ["-u", USER])).stdout.trim();
@@ -123,8 +127,8 @@ describe.skipIf(!enabled)("a sandbox that runs out of memory keeps its Runner", 
       // The score the sandbox gives a command: 0, or the row's.
       const start = `echo ${options.runnerAt ?? 0} > /proc/self/oom_score_adj; cd "$1"; user=$2; keep=$3; shift 3; exec `;
       const place = request.args?.[2] !== "paperclip-runner-launch" ? 'sudo -n "$keep" -u "$user" env "$@"' : options.outsideManager
-        ? `systemd-run --quiet --scope --collect --unit=${USER} --uid="$user" env "$@"`
-        : 'sudo -n "$keep" -u "$user" env XDG_RUNTIME_DIR="/run/user/$(id -u "$user")" systemd-run --user --quiet --scope --collect -p OOMPolicy=continue env "$@"';
+        ? `${systemdRun} --quiet --scope --collect --unit=${USER} --uid="$user" env "$@"`
+        : `sudo -n "$keep" -u "$user" env XDG_RUNTIME_DIR="/run/user/$(id -u "$user")" ${systemdRun} --user --quiet --scope --collect -p OOMPolicy=continue env "$@"`;
       const result = await run("sudo", ["-n", keep, "bash", "-euc", start + place, "box", folder, USER, keep, ...command], environment);
       return { ...result, timedOut: false, pid: null, startedAt: null };
     };
