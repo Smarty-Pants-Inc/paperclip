@@ -74,9 +74,15 @@ const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n")
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id, cwd = process.cwd(), endless = false;
+let thread = lines()[0]?.id, cwd = process.cwd(), endless = false, began = null;
+const reads = new Set();
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (frame.method === "turn/started") began = frame.params.turn.id;
+  // As the real driver answers: a turn that this process did not begin ended with the process that did. It is lost, not in progress.
+  if (reads.delete(frame.id) && frame.result?.thread?.turns) frame.result.thread.turns = frame.result.thread.turns.map(turn =>
+    turn.status !== "inProgress" || turn.id === began ? turn : { ...turn, status: "failed", error: { code: "provider_turn_lost_on_restore", recoverable: true,
+      message: "The previous Pi turn was lost when its process stopped." } });
   // An endless turn has begun and written its files, and never says that it ended.
   if (endless && frame.method && frame.method !== "turn/started") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
@@ -89,6 +95,7 @@ createInterface({ input: child.stdout }).on("line", line => {
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (method === "thread/start" || method === "thread/resume") cwd = params.cwd ?? cwd;
+  if (method === "thread/read") reads.add(id);
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
@@ -495,9 +502,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     /** From now on each turn writes a line into the task's folder. */
     worksInFolder: () => writeFile(join(shared, "works"), ""),
-    /** While on, a turn begins, writes its files and then goes on without an end. */
+    /** A turn that begins while this is on writes its files and then goes on without an end. */
     endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    /** The model gets the next turn, and nobody hears from it that it did. */
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),

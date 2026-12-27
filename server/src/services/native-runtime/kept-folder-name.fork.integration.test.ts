@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { executionWorkspaces, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRunEvents, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -168,18 +168,43 @@ describeEmbeddedPostgres("a kept conversation whose folder was given up", () => 
     await expectNewConversation(first, failed, await nextStart(failed));
   }, 180_000);
 
-  boxIt("starts a new conversation, as before, after a turn that was cut in the middle", async () => {
-    const first = await firstTurn();
+  /** A turn is cut in the middle: everything that ran in the box is gone, as when its machine is lost under a running turn. Its files stay.
+   * `accepted`: the Runner has recorded that the model took the turn, or it never hears of it. The machine can be lost at either moment. */
+  async function cutTurn(accepted: boolean) {
     await t.endlessTurns(true);
+    if (!accepted) await t.holdNextTurn();
     const cut = t.wake();
     await expect.poll(async () => (await t.turns()).filter(turn => turn.endless).length, { timeout: 60_000 }).toBe(1);
-    // Everything that ran in the box is gone, as when its machine is lost under a running turn. Its files stay.
-    for (const box of t.boxes.values()) box.halt();
-    const failed = (await cut).at(-1)!;
+    // Only this turn is endless. Whatever comes after it is an ordinary one.
     await t.endlessTurns(false);
+    const running = (await t.runs()).at(-1)!;
+    const events = async () => (await t.db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
+      .where(eq(heartbeatRunEvents.runId, running.id))).map(event => event.type);
+    if (accepted) await expect.poll(events, { timeout: 60_000 }).toContain("turn.accepted");
+    else expect(await events()).not.toContain("turn.accepted");
+    for (const box of t.boxes.values()) box.halt();
+    const last = (await cut).at(-1)!;
+    expect(last.id, "the same run").toBe(running.id);
+    return last;
+  }
+
+  boxIt("starts a new conversation, as before, after a turn that was cut in the middle", async () => {
+    const first = await firstTurn(), failed = await cutTurn(false);
     expect(read(failed, "ledger.txt")).toBe("turn 1\nunchecked 2\n");
     const next = await nextStart(failed);
     expect.soft(read(next.last, "unchecked.txt")).toBeNull();
     await expectNewConversation(first, failed, next);
+  }, 180_000);
+
+  // Then the server puts another Runner into the same box within the run. The model says that the turn is lost, and gets the next one.
+  boxIt("goes on in the same run when the turn that was cut in the middle had been accepted", async () => {
+    const first = await firstTurn(), last = await cutTurn(true), turns = await t.turns();
+    expect(last.status, last.error ?? "the run whose turn was cut").toBe("succeeded");
+    expect(last.nativeSessionId).toBe(first.nativeSessionId);
+    expect(turns.map(turn => [turn.before, turn.endless ?? false]), "each turn knew every turn before it").toEqual([[0, false], [1, true], [2, false]]);
+    expect(turns.at(-1)!.text, "the agent hears that its turn was cut").toContain("that turn did not finish");
+    expect(read(last, "ledger.txt"), "in the folder as the cut turn left it").toBe("turn 1\nunchecked 2\nturn 3\n");
+    expect(t.boxes.size).toBe(1);
+    expect(await t.runs()).toHaveLength(2);
   }, 180_000);
 });
