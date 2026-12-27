@@ -444,8 +444,9 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
   };
   const NOT_SAVED = "the last turn of the one before could not be saved", NOT_CONTINUED = "the saved one could not be continued";
   /** The message "One." finds the turn before it unsaved, and fails. */
-  const refusedSave = async () => {
+  const refusedSave = async (ordinary = false) => {
     const t = await seed({ warm: true });
+    if (ordinary) await t.db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, t.issueId));
     const first = await t.run();
     expectStarted(first, t.first);
     await t.saveSettings({ idleTimeoutMs: 200_000 });
@@ -470,10 +471,12 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
 
   // The save that "One." waited for in vain gets through with the next message, and only then the program can't open the conversation. So
   // the turn IS saved. A refused start proves no loss: the server tries the saved conversation again before it begins another.
-  it.each(["it comes back", "it is gone"])("the save gets through at last, and the program cannot open the conversation: %s", async end => {
+  // A run of a skill test may read no earlier run, so only the person is told why the conversation is new.
+  it.each(["it comes back", "it is gone", "it is gone, in an ordinary task"])("the save gets through at last, and the program cannot open the conversation: %s", async end => {
+    const ordinary = end.endsWith("ordinary task");
     const delays = warmRetirementSaveWait.delaysMs;
     warmRetirementSaveWait.delaysMs = [5, 5, 5];
-    const { t, first } = await refusedSave();
+    const { t, first } = await refusedSave(ordinary);
     try {
       t.gate.failedSaves = 0;
       t.gate.losesSession = true;
@@ -495,9 +498,10 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       expect(turn.how).toBe("opened");
       expect(row.nativeSessionId).not.toBe(first.row.nativeSessionId);
       expect(turn.message).toContain("Please go on.");
-      // The person and the agent read the same, and it is true.
       await expect.poll(() => plainReason(t, row.id), { timeout: 10_000 }).toBe("the saved conversation could not be continued");
-      expect(turn.message).toContain(NOT_CONTINUED);
+      // An agent that may read the earlier session reads the same reason, and it is true.
+      if (ordinary) expect(turn.message).toContain(NOT_CONTINUED);
+      else expect(turn.message).not.toContain("Why this conversation is new");
       expect(turn.message).not.toContain(NOT_SAVED);
     } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; t.gate.losesSession = false; }
   }, 180_000);
