@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, assets, chatEndpoints, companies, companyMemberships, createDb, issueAttachments, issues, runDatabaseBackup, runDatabaseRestore,
@@ -58,6 +58,10 @@ async function startServerProcess(databaseUrl: string, home: string, env: Record
     },
   });
   const output: string[] = [];
+  // How the server's own count at startup ended, from its log: "corrected", "failed: " and the logged error, or "none"
+  // when its startup timeline names no such step (a build that counts inside the first removal instead).
+  let countEnded: (outcome: string) => void = () => undefined;
+  const count = new Promise<string>((resolve) => { countEnded = resolve; });
   let exited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   const exit = new Promise<void>((resolve) => child.once("exit", (code, signal) => { exited = { code, signal }; resolve(); }));
   // Resolves on the server's own startup line; fails if it exits first or the deadline passes.
@@ -67,7 +71,15 @@ async function startServerProcess(databaseUrl: string, home: string, env: Record
     for (const stream of [child.stdout!, child.stderr!]) {
       createInterface({ input: stream }).on("line", (text) => {
         let msg = text;
-        try { msg = String((JSON.parse(text) as { msg?: unknown }).msg ?? ""); } catch { /* a plain line */ }
+        try {
+          const entry = JSON.parse(text) as { msg?: unknown; startupStep?: unknown; err?: { message?: unknown };
+            backgroundStepsMs: Record<string, number>; backgroundStepsOutstanding: string[] };
+          msg = String(entry.msg ?? "");
+          if (msg.endsWith("corrected the instance totals")) countEnded("corrected");
+          else if (entry.startupStep === "kept_storage" && entry.err) countEnded(`failed: ${String(entry.err.message)}`);
+          else if (msg === "startup timeline at readiness" && !("kept_storage" in entry.backgroundStepsMs)
+            && !entry.backgroundStepsOutstanding.includes("kept_storage")) countEnded("none");
+        } catch { /* a plain line */ }
         output.push(msg.slice(0, 300));
         if (output.length > 400) output.shift();
         if (msg.startsWith("Server startup recovery complete")) { clearTimeout(timer); resolve(); }
@@ -87,6 +99,14 @@ async function startServerProcess(databaseUrl: string, home: string, env: Record
       let json: unknown = null;
       try { json = JSON.parse(text); } catch { json = text; }
       return { status: response.status, body: json as Record<string, any> };
+    },
+    /** How this server's count at startup ended, once it has. Only for a start that finds the row wrong: a count that changes nothing logs nothing. */
+    async startupCount() {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`The startup count did not end by the deadline:\n${output.slice(-60).join("\n")}`)), DEADLINE_MS);
+      });
+      try { return await Promise.race([count, late]); } finally { clearTimeout(timer); }
     },
     async stop() {
       if (exited) return;
@@ -321,6 +341,9 @@ describe("what is kept while connection content deletion is off, and its limit, 
         PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES: String(LIMIT), DATABASE_POOL_MAX: "1",
       });
       poolServer = fresh;
+      // The count is over before the queue is locked: still running, it would wait on that lock and look like a removal's
+      // sum. "none" is a build that never counts at startup: it goes on, and the first removal shows its sum.
+      expect(["corrected", "none"]).toContain(await fresh.startupCount());
       await db.transaction(async (tx) => {
         await tx.execute(sql`lock table stored_object_deletions in access exclusive mode`);
         for (const path of [`/attachments/${response.attachmentId}`, `/issues/${issueId}`, `/companies/${companyId}`]) {
@@ -369,6 +392,119 @@ describe("what is kept while connection content deletion is off, and its limit, 
         where id`);
       await rm(poolHome, { recursive: true, force: true });
     }
+  }, 240_000);
+
+  /** The process ids `query` finds once it finds any, read every 20 ms, with one deadline. Fails if `answered` comes first. */
+  async function sessions(query: SQL, what: string, answered: () => unknown = () => null) {
+    const deadline = Date.now() + DEADLINE_MS;
+    for (;;) {
+      const found = Array.from(await db.execute(query) as Iterable<unknown>) as Array<{ pid: unknown }>;
+      if (found.length) return found.map((row) => Number(row.pid));
+      const early = answered();
+      if (early) throw new Error(`Answered before it reached the point held: ${what}: ${JSON.stringify(early)}`);
+      if (Date.now() > deadline) throw new Error(`Not reached by the deadline: ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  /**
+   * Starts a second server on the same database while `statement`, in a transaction of the test's own, holds the usage
+   * row: the server is up, and its count at startup waits for that row. `release` commits the statement. Whatever
+   * happens, the row is there and equal to its sums for the cases after this one.
+   */
+  async function whileCountWaits(statement: string,
+    act: (second: Awaited<ReturnType<typeof startServerProcess>>, release: () => Promise<void>) => Promise<void>) {
+    const secondHome = await mkdtemp(join(tmpdir(), "kept-storage-second-"));
+    await writeFile(join(secondHome, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
+    const holder = await db.$client.reserve();
+    let held = false;
+    const release = async () => {
+      if (!held) return;
+      held = false;
+      await holder`commit`;
+    };
+    let second: Awaited<ReturnType<typeof startServerProcess>> | null = null;
+    try {
+      await holder`begin`;
+      held = true;
+      await holder.unsafe(statement);
+      second = await startServerProcess(database.connectionString, secondHome, { PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES: String(LIMIT) });
+      await act(second, release);
+    } finally {
+      await release().catch(() => undefined);
+      holder.release();
+      await second?.stop();
+      await db.execute(sql`insert into kept_storage_usage (id, kept_bytes, reserved_bytes) select true,
+          (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key)),
+          (select coalesce(sum(kept_storage_reserved(deletion_reservations)), 0) from companies where deletion_reservations is not null)
+        on conflict (id) do update set kept_bytes = excluded.kept_bytes, reserved_bytes = excluded.reserved_bytes`);
+      await rm(secondHome, { recursive: true, force: true });
+    }
+  }
+
+  it("deletes a company and finishes a starting server's count when the usage row is missing", async () => {
+    // As after a restore that left the usage table out: the row is gone when a second server counts, while the first
+    // tears a company down. The teardown has written the queue and deletes the company last; a lock this test has on the
+    // company's asset holds it in between. The count then asks for both tables. Neither may end the other: the company
+    // is deleted, and the count puts the row back with its sums.
+    const removeFill = await keepUpTo(LIMIT - 10);
+    try {
+      const { companyId } = await company();
+      const [asset] = await db.insert(assets).values({
+        companyId, provider: "local_disk", objectKey: await put(`${companyId}/uploads/notes.txt`, 9), contentType: "text/plain",
+        byteSize: 9, sha256: "uploaded",
+      }).returning();
+      await whileCountWaits("delete from kept_storage_usage where id", async (second, release) => {
+        const assetHolder = await db.$client.reserve();
+        let answer: { status: number; body: Record<string, any> } | null = null;
+        let deletion: Promise<{ status: number; body: Record<string, any> }> | null = null;
+        let held = false;
+        try {
+          await assetHolder`begin`;
+          held = true;
+          await assetHolder`select id from assets where id = ${asset!.id} for update`;
+          deletion = server.api("DELETE", `/companies/${companyId}`).then((response) => (answer = response));
+          await sessions(sql`select wrote.pid from pg_locks wrote join pg_locks waits on waits.pid = wrote.pid and not waits.granted
+            join pg_stat_activity a on a.pid = wrote.pid and a.datname = current_database()
+            where wrote.relation = 'stored_object_deletions'::regclass and wrote.mode = 'RowExclusiveLock' and wrote.granted`,
+          "the teardown waiting for the asset after it wrote the queue", () => answer);
+          await release();
+          await sessions(sql`select l.pid from pg_locks l join pg_stat_activity a on a.pid = l.pid and a.datname = current_database()
+            where l.relation = 'stored_object_deletions'::regclass and l.mode = 'ShareLock' and not l.granted`,
+          "the count waiting for the queue", () => answer);
+          held = false;
+          await assetHolder`commit`;
+          const removed = await deletion;
+          expect({ deletion: removed.status, count: await second.startupCount() }, JSON.stringify(removed.body))
+            .toEqual({ deletion: 200, count: "corrected" });
+        } finally {
+          if (held) await assetHolder`rollback`.catch(() => undefined);
+          assetHolder.release();
+          await deletion?.catch(() => undefined);
+        }
+        expect(await db.select().from(companies).where(eq(companies.id, companyId))).toEqual([]);
+        const read = await second.api("GET", "/instance/kept-storage");
+        expect(read.status, JSON.stringify(read.body)).toBe(200);
+        expect(read.body.keptBytes).toBe(LIMIT - 10);
+        expect(read.body.limitUsedBytes).toBe(LIMIT - 10);
+      });
+    } finally {
+      await removeFill();
+    }
+  }, 240_000);
+
+  it("logs the driver's code and no error text when a starting server's count loses its database session", async () => {
+    await whileCountWaits("select 1 from kept_storage_usage where id for update", async (second) => {
+      const [pid] = await sessions(sql`select l.pid from pg_locks l join pg_stat_activity a on a.pid = l.pid and a.datname = current_database()
+        where not l.granted and a.query like '%from kept_storage_usage where id for update'`, "the count waiting for the usage row");
+      const [ended] = await db.execute(sql`select pg_terminate_backend(${pid}) as ended`) as unknown as Array<{ ended: unknown }>;
+      expect(ended?.ended).toBe(true);
+      // The whole message: nothing of the driver's text or of the statement it was running.
+      expect(await second.startupCount()).toBe("failed: Kept-storage repair failed (SQLSTATE or driver code CONNECTION_CLOSED); "
+        + "fix the cause and restart before checked removals");
+      const read = await second.api("GET", "/instance/kept-storage");
+      expect(read.status, JSON.stringify(read.body)).toBe(503);
+      expect(read.body.code).toBe("kept_storage_not_ready");
+    });
   }, 240_000);
 
   it("refuses, past the limit, removing an attachment, removing a task and deleting a company, and deletes nothing", async () => {

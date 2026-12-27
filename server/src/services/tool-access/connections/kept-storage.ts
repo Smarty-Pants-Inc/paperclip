@@ -23,7 +23,6 @@ import { and, count, eq, inArray, max, min, sql, type SQL } from "drizzle-orm";
 import { assets, companies, issueAttachments, keptStorageUsage, storedObjectDeletions, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { conflict, HttpError } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
-import { postgresErrorCode } from "../../transient-lock-contention.js";
 import { CONNECTION_CONTENT_DELETION_VARIABLE, connectionContentDeletionDisabled } from "./content-deletion-policy.js";
 import { assetKindSql, notTraceSql } from "./stored-object-deletion.js";
 
@@ -94,15 +93,28 @@ export async function reconcileKeptStorageUsage(db: Db) {
   const usage = await withDedicatedDbConnection(db, (connection) => connection.transaction(
     (tx) => reconcileKeptStorageUsageIn(tx), { isolationLevel: "read committed" },
   )).catch((error: unknown) => {
-    // Database error text can include values from the rows being counted.
-    const code = postgresErrorCode(error);
-    throw new Error(`Kept-storage repair failed${code ? ` (SQLSTATE ${code})` : ""}; fix the cause and restart before checked removals`);
+    // Database error text can include values from the rows being counted: log its code only.
+    const code = failureCode(error);
+    throw new Error(`Kept-storage repair failed${code ? ` (SQLSTATE or driver code ${code})` : ""}; fix the cause and restart before checked removals`);
   });
   ready.add(db);
   if (usage.changed) {
     logger.warn({ before: usage.before, after: usage.after },
       "Kept-storage usage row differed from the kept queue and reservations; corrected the instance totals");
   }
+}
+
+/**
+ * The code of a failed count, from the error or its causes: PostgreSQL's SQLSTATE, or, when the connection failed and
+ * brought none, the driver's or the socket's own code (CONNECTION_CLOSED, ECONNRESET).
+ */
+function failureCode(error: unknown): string | null {
+  for (let value = error, depth = 0; value && typeof value === "object" && depth < 4; depth += 1) {
+    const { code, cause } = value as { code?: unknown; cause?: unknown };
+    if (typeof code === "string" && /^[A-Z0-9_]{1,64}$/.test(code)) return code;
+    value = cause;
+  }
+  return null;
 }
 
 async function reconcileKeptStorageUsageIn(tx: Pick<Db, "execute">) {
@@ -114,8 +126,10 @@ async function reconcileKeptStorageUsageIn(tx: Pick<Db, "execute">) {
   let [row] = await tx.execute(lock);
   if (!row) {
     // A restore excluding the usage table leaves no row for triggers to lock. Only then, drain
-    // concurrent writers and exclude new ones until the replacement row is visible to them.
-    await tx.execute(sql`lock table companies, stored_object_deletions in share mode`);
+    // concurrent writers and exclude new ones until the replacement row is visible to them. The locks
+    // are taken in the order written. The queue comes first, as in a company's teardown, which writes the
+    // queue and later deletes the company: in the other order each could hold what the other waits for.
+    await tx.execute(sql`lock table stored_object_deletions, companies in share mode`);
     await tx.execute(sql`insert into kept_storage_usage (id) values (true) on conflict (id) do nothing`);
     [row] = await tx.execute(lock);
   }
