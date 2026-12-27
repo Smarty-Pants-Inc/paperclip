@@ -10891,9 +10891,15 @@ export function issueRoutes(
    * Retry refusal (a hold, a newer run, a saved-files wait) leaves the ordinary wake; any other failure
    * fails the resolve, so a request is never answered as done and then dropped. */
   async function reservePersonRestoreRetry(tx: Db, input: { companyId: string; issueId: string; actorId: string;
-    actorSource?: string; action: { id: string; evidence: Record<string, unknown> } }): Promise<PersonRestoreRetry | null> {
-    const sourceRunId = [input.action.evidence.runId, input.action.evidence.sourceRunId]
-      .find((value): value is string => typeof value === "string" && isUuidLike(value));
+    actorSource?: string; action: { id: string; kind: string; evidence: Record<string, unknown> } }): Promise<PersonRestoreRetry | null> {
+    const evidence = input.action.evidence;
+    const isRunId = (value: unknown): value is string => typeof value === "string" && isUuidLike(value);
+    // A stranded-issue hold names its run only as latestRunId (buildStrandedRecoveryActionEvidence). That id
+    // counts only for that kind and only when no stronger id is present; the remaining hold must still be
+    // exactly that run's, and Retry still requires it to be the assignee's latest run.
+    const sourceRunId = [evidence.runId, evidence.sourceRunId].find(isRunId)
+      ?? (input.action.kind === "stranded_assigned_issue" && evidence.runId == null && evidence.sourceRunId == null
+        && isRunId(evidence.latestRunId) ? evidence.latestRunId : undefined);
     if (!sourceRunId) return null;
     const blocker = await getExecutionBlocker(tx, input.companyId, input.issueId);
     if (!blocker || blocker.runId !== sourceRunId) return null;
