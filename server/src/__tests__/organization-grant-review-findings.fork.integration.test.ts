@@ -151,6 +151,31 @@ async function startRecordingMcpServer(accepts: (headers: Record<string, unknown
 
 type Remote = Awaited<ReturnType<typeof startRecordingMcpServer>>;
 
+// A local server that gives every request one answer, and shows its headers to `received` first.
+async function startAnsweringServer(status: number, body: string, received: (headers: RecordedRequest["headers"]) => void = () => {}) {
+  let requests = 0;
+  const server = createServer((req, res) => {
+    requests += 1;
+    received(req.headers);
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Expected a TCP address for the answering server");
+  return {
+    url: `http://127.0.0.1:${address.port}/`,
+    requestCount: () => requests,
+    close: () => new Promise<void>((resolve, reject) => {
+      server.closeAllConnections();
+      server.close((error) => (error ? reject(error) : resolve()));
+    }),
+  };
+}
+
 function boardApp(router: express.Router) {
   const app = express();
   app.use(express.json());
@@ -2830,12 +2855,10 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       });
       const newServer = await startRecordingMcpServer();
       const railwayUrl = "https://mcp.railway.com";
-      // Requests to Railway go to the local server that stands in for it; its GraphQL API answers nothing.
+      // Every request to Railway goes to the local server that stands in for it.
       const app = boardApp(toolAccessRoutes(db, {
         remoteHttpEndpointLookup: async () => [{ address: "203.0.113.7", family: 4 }],
-        remoteHttpRequest: (url, init) => new URL(url).hostname.endsWith("railway.com")
-          ? url.startsWith(railwayUrl) ? fetch(railway.url, init) : Promise.resolve(new Response("{}", { status: 404 }))
-          : fetch(url, init),
+        remoteHttpRequest: (url, init) => fetch(new URL(url).hostname.endsWith(".railway.com") ? railway.url : url, init),
       }));
       try {
         const first = await createSecretThroughRoute(db, company.id, oldKey);
@@ -2879,25 +2902,28 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         companyId: company.id, principalType: "user", principalId: BOARD_USER, status: "active", membershipRole: "admin",
       });
       await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true });
-      const tenants: Array<{ host: string; key: string }> = [];
-      const nextTenant = () => {
-        const tenant = { host: `t${randomUUID().slice(0, 8)}.aws.cognee.ai`, key: synthetic() };
-        tenants.push(tenant);
-        return { "env.COGNEE_BASE_URL": `https://${tenant.host}`, "env.COGNEE_API_KEY": tenant.key };
-      };
+      // Each tenant is a local server of its own, which writes down the key of every request it gets.
+      const tenants: Array<{ host: string; key: string; server: Awaited<ReturnType<typeof startAnsweringServer>> }> = [];
       const sent: string[] = [];
+      const nextTenant = async () => {
+        const position = tenants.length;
+        const server = await startAnsweringServer(200, "[]", (headers) => {
+          sent.push(`tenant ${position} with key ${tenants.findIndex((tenant) => tenant.key === headers["x-api-key"])}`);
+        });
+        tenants.push({ host: `t${randomUUID().slice(0, 8)}.aws.cognee.ai`, key: synthetic(), server });
+        return { "env.COGNEE_BASE_URL": `https://${tenants[position]!.host}`, "env.COGNEE_API_KEY": tenants[position]!.key };
+      };
       const options = {
         remoteHttpEndpointLookup: async () => [{ address: "203.0.113.7", family: 4 as const }],
         remoteHttpRequest: async (url: string, init: RequestInit) => {
-          const key = new Headers(init.headers).get("x-api-key");
-          sent.push(`tenant ${tenants.findIndex((tenant) => tenant.host === new URL(url).hostname)} with key ${tenants.findIndex((tenant) => tenant.key === key)}`);
-          return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+          const { hostname, pathname, search } = new URL(url);
+          return fetch(new URL(`${pathname}${search}`, tenants.find((tenant) => tenant.host === hostname)!.server.url), init);
         },
       };
       const app = (server: Db) => boardApp(toolAccessRoutes(server, options));
       try {
         const connected = await request(app(db)).post(`/api/companies/${company.id}/tools/apps/connect`)
-          .send({ galleryKey: "cognee", name: `Cognee ${randomUUID()}`, grantKind: "organization", credentialValues: nextTenant() });
+          .send({ galleryKey: "cognee", name: `Cognee ${randomUUID()}`, grantKind: "organization", credentialValues: await nextTenant() });
         expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
         const connectionId = connected.body.connectionId as string;
         const catalog = await request(app(db)).get(`/api/tool-connections/${connectionId}/catalog`);
@@ -2913,7 +2939,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         const statuses: number[] = [];
         for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
           Object.assign(gap, { copied: false, reads, between: async () => {
-            statuses.push((await request(app(db)).post(`/api/tool-connections/${connectionId}/reconnect`).send({ credentialValues: nextTenant() })).status);
+            statuses.push((await request(app(db)).post(`/api/tool-connections/${connectionId}/reconnect`).send({ credentialValues: await nextTenant() })).status);
           } });
           await (call ? call({ query: `synthetic ${reads}` }) : request(app(overtaken)).post(`/api/tool-connections/${connectionId}/${reader}`).send({}));
           landed = gap.between === null;
@@ -2925,6 +2951,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         expect(sent.filter((entry) => { const [, tenant, , , key] = entry.split(" "); return tenant !== key; })).toEqual([]);
       } finally {
         await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
+        for (const { server } of tenants) await server.close();
       }
     });
   });
