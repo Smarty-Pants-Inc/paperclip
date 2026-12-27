@@ -13,6 +13,7 @@ import {
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { gitHubAppBotIdentity, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
+import { keepsTakenOffRefs } from "./connection-taken-off-refs-grant.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
@@ -491,7 +492,7 @@ export async function resolveManagedGitHubIdentitySelection(
     : [];
   const appSharedGrants = grants.filter(grant => {
     const connection = connectionsById.get(grant.connectionId);
-    return grant.kind === "organization" && connection?.credentialPolicy === "shared" && isGitHubAppConnection(connection);
+    return grant.kind === "organization" && !keepsTakenOffRefs(grant) && connection?.credentialPolicy === "shared" && isGitHubAppConnection(connection);
   });
   const audience = appSharedGrants.length ? await db.select().from(connectionGrantMembers).where(and(
     eq(connectionGrantMembers.companyId, companyId), inArray(connectionGrantMembers.grantId, appSharedGrants.map(grant => grant.id)),

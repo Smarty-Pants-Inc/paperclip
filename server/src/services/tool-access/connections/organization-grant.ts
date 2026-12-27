@@ -1,10 +1,11 @@
 import { lockConnectionAddress, lockUnavailable } from "../../connection-credential-destination.js";
 import type { ToolAccessMutationDb } from "../types.js";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, connectionGrants, toolConnections } from "@paperclipai/db";
 import { connectionCredentialConfigPath, type McpConnectionCredentialRef, type ToolCredentialSecretRef } from "@paperclipai/shared";
 import { conflict, unprocessable } from "../../../errors.js";
+import { keepsTakenOffRefs, TAKEN_OFF_REFS_GRANT } from "../../connection-taken-off-refs-grant.js";
 import { findSignInTokens, isConnectionOAuthTokenPath } from "../../connection-credentials.js";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
@@ -224,9 +225,11 @@ export function connectionOwnRefs(
  * No call takes a key from a revoked grant, and no write activates this one.
  * But the address rule counts what every grant names, so a connection stays
  * at its address after its last key is taken off, and removal reads every
- * grant too, so it finds these secrets. The grant names nobody as the one who
- * revoked it, which tells it from a grant a person or an agent revoked. An
+ * grant too, so it finds these secrets. The grant carries a mark of its own
+ * (`keepsTakenOffRefs`), by which readers of revoked grants leave it out. An
  * organization grant names company secrets only: any other ref is not kept.
+ * An AI account never gets this grant: some of its readers take the first
+ * organization grant they find.
  */
 export async function keepRefsTakenOff(
   dbClient: ToolAccessMutationDb & Pick<Db, "transaction">,
@@ -234,20 +237,17 @@ export async function keepRefsTakenOff(
   previous: ToolCredentialSecretRef[],
   next: ToolCredentialSecretRef[],
 ) {
+  if (connection.connectionPurpose === "ai") return;
   const named = new Set(next.map((ref) => ref.secretId));
   const takenOff = new Map<string, ToolCredentialSecretRef>();
   for (const ref of previous) if (!named.has(ref.secretId) && !takenOff.has(ref.secretId)) takenOff.set(ref.secretId, ref);
   if (takenOff.size === 0) return;
   await dbClient.transaction(async (tx) => {
-    const [kept] = await tx.select().from(connectionGrants).where(and(
+    const kept = (await tx.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, connection.companyId),
       eq(connectionGrants.connectionId, connection.id),
-      eq(connectionGrants.kind, "organization"),
-      eq(connectionGrants.isDefault, false),
       eq(connectionGrants.status, "revoked"),
-      isNull(connectionGrants.revokedByUserId),
-      isNull(connectionGrants.revokedByAgentId),
-    )).orderBy(connectionGrants.createdAt, connectionGrants.id).limit(1).for("update");
+    )).orderBy(connectionGrants.id).for("update")).find(keepsTakenOffRefs);
     await lockConnectionAddress(tx, connection);
     const companyScoped = await companyScopedSecretIds(tx, connection.companyId, [...takenOff.keys()]);
     const added = [...takenOff.values()].filter((ref) => companyScoped.has(ref.secretId)
@@ -261,7 +261,7 @@ export async function keepRefsTakenOff(
     }
     await tx.insert(connectionGrants).values({
       companyId: connection.companyId, connectionId: connection.id, kind: "organization",
-      credentialSecretRefs: added, status: "revoked", isDefault: false, revokedAt: new Date(),
+      credentialSecretRefs: added, status: "revoked", isDefault: false, revokedAt: new Date(), providerTenant: TAKEN_OFF_REFS_GRANT,
     });
   });
 }

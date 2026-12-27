@@ -5,6 +5,7 @@ import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference, ty
 import { isUuidLike, type ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { connectionInstructionBlock, matchingConnectionSources, type InstructionSource } from "../connection-instructions.js";
+import { keepsTakenOffRefs } from "../connection-taken-off-refs-grant.js";
 import { isMcpSkillKey, MCP_SKILL_KEY_PREFIX } from "../mcp-skill-runtime.js";
 import { preparedSkillBundle } from "../native-runtime/skill-asset-cache.js";
 
@@ -23,7 +24,7 @@ export async function connectionInventory(db: Db, { companyId, agentId, responsi
     grant: connectionGrants.id, grantedAt: connectionGrants.createdAt, kind: connectionGrants.kind,
     principal: connectionGrants.subjectUserId, owner: connectionGrants.subjectAgentId, isDefault: connectionGrants.isDefault,
     account: sql<string | null>`${connectionGrants.providerTenant}->>'externalId'`,
-    status: connectionGrants.status, delegation: connectionGrantDelegations.id, delegatedAt: connectionGrantDelegations.createdAt,
+    status: connectionGrants.status, providerTenant: connectionGrants.providerTenant, delegation: connectionGrantDelegations.id, delegatedAt: connectionGrantDelegations.createdAt,
   }).from(toolConnections)
     .innerJoin(connectionGrants, and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, toolConnections.id)))
     .leftJoin(connectionGrantDelegations, and(eq(connectionGrantDelegations.companyId, companyId),
@@ -47,7 +48,7 @@ export async function connectionInventory(db: Db, { companyId, agentId, responsi
   for (const id of ids) {
     const group = rows.filter(row => row.id === id);
     const personal = group.filter(r => r.kind === "user" && r.principal === responsibleUserId);
-    const organization = group.filter(r => r.kind === "organization");
+    const organization = group.filter(r => r.kind === "organization" && !keepsTakenOffRefs(r));
     const policy = group[0]!.policy;
     // A dedicated grant may be shared with this agent. A revoked grant retains this share, but losing it is reassignment.
     let grants: typeof group;

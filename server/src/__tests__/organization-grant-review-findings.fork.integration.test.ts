@@ -3699,4 +3699,53 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
   });
+
+  // The grant that keeps what was taken off stands beside the one that calls
+  // use, once for each connection however often its key is replaced.
+  describe("51: the shared grant and the one that keeps earlier keys, side by side", () => {
+    const keeping = async (connectionId: string) => (await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId)))
+      .filter((grant) => grant.providerTenant?.keepsTakenOffRefs === true);
+
+    it.each(policies)("(%s) a key is replaced, then a person revokes the shared grant: the next call is refused and reaches no server", async (policy) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await connectionWithOwnKey(company.id, remote.url, policy, "by an older release");
+        const next = synthetic();
+        await reconnect(db, connection.id, { [HEADER_PATH]: next });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: next });
+        expect(await keeping(connection.id)).toHaveLength(1);
+        const call = await prepareAgentCall(db, company.id, connection.id);
+        const shared = await defaultOrganizationGrant(db, connection.id);
+        expect((await request(toolAccessApp(db)).delete(`/api/tool-connections/${connection.id}/grants/${shared.id}`)).status).toBe(200);
+        const before = remote.requestCount();
+        const refused = await call();
+        expect(refused.status, JSON.stringify(refused.body)).toBeGreaterThanOrEqual(400);
+        expect(remote.requestsSince(before)).toEqual([]);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(keyPolicies)("(%s) a key replaced twice, then Remove: one grant kept both earlier keys, and every key is gone", async (policy) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await connectionWithOwnKey(company.id, remote.url, policy, "by an older release");
+        const earlier = [connection.secretId];
+        for (const last of [false, true]) {
+          await reconnect(db, connection.id, { [HEADER_PATH]: synthetic() });
+          expect((await keeping(connection.id)).map((grant) => grant.credentialSecretRefs.map((ref) => ref.secretId))).toEqual([earlier]);
+          if (last) break;
+          earlier.push((await keyInUse(connection.id, policy))!);
+          await asAnOlderSignInLeftIt(connection.id);
+        }
+        expect(await ownKeysLeft(company.id)).toHaveLength(3);
+        await removeThroughRoute(connection.id);
+        expect(await ownKeysLeft(company.id)).toEqual([]);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
 });

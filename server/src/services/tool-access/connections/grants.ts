@@ -2,6 +2,7 @@ import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../c
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
+import { keepsTakenOffRefs } from "../../connection-taken-off-refs-grant.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { connectionActorUserId } from "../actor.js";
@@ -34,6 +35,11 @@ type GrantDependencies = {
   secrets: Pick<ReturnType<typeof secretService>, "remove">;
 };
 
+/**
+ * The grants of a connection that its page and `GET .../grants` show. The one
+ * that only keeps refs taken off the connection is left out: the page would
+ * show the shared credential as revoked although it works.
+ */
 export async function readConnectionGrantRows(
   db: Db,
   companyId: string,
@@ -55,7 +61,7 @@ export async function readConnectionGrantRows(
         desc(connectionGrants.isDefault),
         desc(connectionGrants.updatedAt),
       )
-      .then((rows) => rows),
+      .then((rows) => rows.filter((grant) => !keepsTakenOffRefs(grant))),
   );
   const grantIds = grants.map((grant) => grant.id);
   const [members, delegations] =

@@ -158,6 +158,7 @@ import {
 import { secretService } from "./secrets.js";
 import { connectionCredentialConfigPath as credentialRefConfigPath, isConnectionOAuthTokenPath, validateConnectionGrantSecretOwnership, writeConnectionCredential } from "./connection-credentials.js";
 import { restrictConnectionTokensLeftWithoutRef } from "./connection-secret-consumers.js";
+import { keepsTakenOffRefs, TAKEN_OFF_REFS_GRANT } from "./connection-taken-off-refs-grant.js";
 
 import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
@@ -741,7 +742,8 @@ async function gitHubReadGrantAccess(db: Db, companyId: string, connectionId: st
   }
   const [membership] = userId ? await db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, userId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.status, "active"))) : [];
   if (!localTrusted && (!membership || membership.membershipRole === "viewer")) throw forbidden("GitHub access requires an active company member.");
-  const grants = await db.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connectionId)));
+  const grants = (await db.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connectionId))))
+    .filter((grant) => !keepsTakenOffRefs(grant));
   const members = await db.select().from(connectionGrantMembers).where(eq(connectionGrantMembers.companyId, companyId));
   const candidates = grants.filter(grant => !(grant.kind === "organization" && ["per_user", "per_agent"].includes(connection.credentialPolicy)) && canBrowseProjectRepositoryGrant({
     grant, userId, activeMember: localTrusted || Boolean(membership), audience: members.filter(member => member.grantId === grant.id).map(member => member.subjectId),
@@ -1377,6 +1379,7 @@ export function toolAccessService(
     | "kind"
     | "subjectUserId"
     | "credentialSecretRefs"
+    | "isDefault"
   > & {
     oauthConsentedAt: string | null;
     hasExternalCredential: boolean;
@@ -1406,7 +1409,7 @@ export function toolAccessService(
       }
     }
     if (neededConnectionIds.size === 0) return [];
-    return db
+    const grants = await db
       .select({
         companyId: connectionGrants.companyId,
         connectionId: connectionGrants.connectionId,
@@ -1414,6 +1417,8 @@ export function toolAccessService(
         kind: connectionGrants.kind,
         subjectUserId: connectionGrants.subjectUserId,
         credentialSecretRefs: connectionGrants.credentialSecretRefs,
+        isDefault: connectionGrants.isDefault,
+        takenOffRefsMark: sql<true | null>`${connectionGrants.providerTenant} -> 'keepsTakenOffRefs'`,
         oauthConsentedAt: sql<string | null>`${connectionGrants.providerTenant} -> 'oauth' ->> 'consentedAt'`,
         hasExternalCredential: sql<boolean>`${connectionGrants.externalCredential} is not null`,
       })
@@ -1424,6 +1429,8 @@ export function toolAccessService(
           inArray(connectionGrants.connectionId, [...neededConnectionIds]),
         ),
       );
+    return grants.filter(({ takenOffRefsMark, ...grant }) =>
+      !keepsTakenOffRefs({ ...grant, providerTenant: takenOffRefsMark === true ? TAKEN_OFF_REFS_GRANT : null }));
   }
 
   async function annotateAiGrantHealth(
@@ -4798,7 +4805,7 @@ export function toolAccessService(
         )
           continue;
         const connectionGrants = grants.filter(
-          (grant) => grant.connectionId === connection.id,
+          (grant) => grant.connectionId === connection.id && !keepsTakenOffRefs(grant),
         );
         const availableGrants = connectionGrants.filter(
           (grant) =>
