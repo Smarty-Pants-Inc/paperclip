@@ -1084,6 +1084,27 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await verifyPages(c, first.id, (await c.ended(c.issueId, 2)).id);
   }, CASE_MS);
 
+  it("reads a sealed session that the server has tried in vain to open, a day after the save", async () => {
+    versioned = true;
+    // The store gives out no copy, so the look before the sandbox goes leaves no note either.
+    targetObject = "/native-harness-backups/";
+    fault = "away";
+    const c = await company(), first = await c.firstTurn();
+    const reference = async () => (await c.backups(first.id))[0]!.reference;
+    expect(await reference()).not.toHaveProperty("readTry");
+    // A day goes by for this copy. A server that starts asks which ones are due, and notes each try before it opens one.
+    await db.update(nativeHarnessBackups).set({ createdAt: sql`${nativeHarnessBackups.createdAt} - interval '25 hours'` })
+      .where(eq(nativeHarnessBackups.runId, first.id));
+    await kill();
+    await start();
+    await waitForCondition("the server tries to open the copy", async () => "readTry" in await reference(), STEP_MS);
+    expect(await reference()).not.toHaveProperty("fullRead");
+    fault = undefined;
+    await c.comment("Check the second span.");
+    await verifyPages(c, first.id, (await c.ended(c.issueId, 2)).id);
+    expect(await reference()).toHaveProperty("readTry");
+  }, 2 * CASE_MS);
+
   const anyReason = "Why this conversation is new";
   const unsavedReason = anyReason + ": the last turn of the one before could not be saved.";
   function handoffOf(text: string) {
