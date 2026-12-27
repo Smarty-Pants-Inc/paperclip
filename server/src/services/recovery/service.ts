@@ -3278,7 +3278,7 @@ export function recoveryService(
       // distinct blocker, so it must get a new recovery action and notify the
       // operator, not overwrite the active action of the prior ref.
       supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
-      ...(makesRoom ? { supersedes: shown.id } : {}), // Fork
+      ...(makesRoom ? { makesRoom: shown } : {}), // Fork
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
       ownerType: refusal?.maker ? "agent" : isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
@@ -3357,7 +3357,8 @@ export function recoveryService(
       lastAttemptAt: now,
     });
 
-    return action;
+    // Fork: the person reads a notice for new words as well, not only for a new action.
+    return { ...action, newWords: Boolean(makesRoom) && (action.id !== shown?.id || action.nextAction === leavesSave) };
   }
 
   function readProviderQuotaRetryAt(latestRun: LatestIssueRun, now: Date) {
@@ -5048,7 +5049,7 @@ export function recoveryService(
     });
 
     const shouldPostEscalationComment =
-      recoveryAction.attemptCount === 1 ||
+      recoveryAction.attemptCount === 1 || recoveryAction.newWords ||
       input.recoveryCause === "workspace_validation_failed" ||
       input.recoveryCause === "configuration_incomplete";
     if (shouldPostEscalationComment) {
@@ -5083,7 +5084,7 @@ export function recoveryService(
           ),
         );
 
-      if (!hasEscalationComment) {
+      if (!hasEscalationComment || recoveryAction.newWords) {
         if (notice) {
           await transactionIssuesSvc.addComment(
             input.issue.id,

@@ -26,6 +26,8 @@ import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "./question-response-delivery.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { retryMetRefusedConversation } from "./saved-conversation-refused.fork.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { recoveryService } from "./recovery/service.js";
 import { saveNextRetryLeaves } from "./remote-workspace-snapshot-storage.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
 import { canResumePreservedResultFinalization, resumePreservedResultFinalization } from "./preserved-result-finalization.js";
@@ -416,6 +418,107 @@ describe("continuing a chat after its saved result was overtaken", () => {
       workspaceId: f.workspaceId, snapshotId: f.source.snapshotId });
     expect(left !== null).toBe(source === "person");
   }, 120_000);
+
+  /** A start that could not put the task's saved files back into a sandbox: at the person's Retry, or at the server's own. */
+  async function couldNotRestore(f: Awaited<ReturnType<typeof seed>>, observedRunId: string, initiatedBy?: "provider_limit_reset") {
+    const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorSource: "session", actorId: f.userId,
+      idempotencyKey: randomUUID(), observedRunId, ...(initiatedBy ? { initiatedBy } : {}) });
+    expect(request.accepted).toBe(true);
+    await f.heartbeat.resumeTaskRetry(f.companyId, request.requestId!);
+    const [run] = await f.successors(), [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request.requestId!));
+    expect(run?.contextSnapshot?.taskRetryRequestId, JSON.stringify(wake?.payload)).toBe(request.requestId);
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed", error: "Store unavailable", finishedAt: new Date(),
+      runtimeMode: "legacy", resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, run!.id));
+    await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(and(eq(agentWakeupRequests.runId, run!.id), eq(agentWakeupRequests.status, "queued")));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    return run!;
+  }
+
+  const LEAVES = "Press Retry to continue without them, in a new conversation";
+  /** A card that asks the person, as the end of a start of the server's own left it. Its words do not name the save yet. Then the person's
+   * Retry could not put the files back either: the next one goes on without them, and the end of that start says so. */
+  async function cardWithOldWords() {
+    const f = await seed({ task: true });
+    // What the queue does at the end of a run that leaves its task without anybody at work.
+    const end = async (run: typeof heartbeatRuns.$inferSelect) => {
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId)), [latestRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      await recoveryService(db, { enqueueWakeup: f.heartbeat.wakeup }).escalateStrandedAssignedIssue({ issue: issue!, previousStatus: "in_progress", latestRun: latestRun! });
+    };
+    const card = async () => {
+      const open = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId), inArray(issueRecoveryActions.status, ["active", "escalated"])));
+      expect(open, "one card").toHaveLength(1);
+      return open[0]!;
+    };
+    const notices = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system"))))
+      .filter(comment => comment.body.includes(LEAVES));
+    const first = await couldNotRestore(f, f.c, "provider_limit_reset");
+    await end(first);
+    const old = await card();
+    expect(old).toMatchObject({ status: "active", ownerType: "board", evidence: { latestRunId: first.id } });
+    expect(old.nextAction).not.toContain(LEAVES);
+    const second = await couldNotRestore(f, first.id);
+    expect(await notices()).toEqual([]);
+    return { f, old, second, card, notices, end };
+  }
+
+  it.each([["the same failure", "stranded_assigned_issue"], ["a run that was cut off", "native_session_interrupted"]])("new words on a card give back no try: it was about %s", async (_what, cause) => {
+    const { f, old, second, card, notices, end } = await cardWithOldWords();
+    // Its three tries are used up, as the writer of every card records it.
+    const about = cause === old.cause ? { cause, fingerprint: old.fingerprint } : { cause, fingerprint: `native-session:${old.evidence.latestRunId}` };
+    for (let n = 0; n < 2; n++) await issueRecoveryActionService(db).upsertSourceScoped({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "stranded_assigned_issue",
+      ownerType: "board", ...about, evidence: old.evidence, nextAction: old.nextAction, maxAttempts: 3 });
+    const spent = { status: "escalated", ownerType: "board", attemptCount: 3, maxAttempts: 3, wakePolicy: null, monitorPolicy: null };
+    expect(await card()).toMatchObject({ ...spent, ...about, id: old.id });
+    // Said once, also when the same end is seen twice.
+    for (let n = 0; n < 2; n++) await end(second);
+    const now = await card();
+    expect.soft(now).toMatchObject({ ...spent, evidence: { latestRunId: second.id, recoveryBudget: { state: "exhausted", attemptsUsed: 3, maxAttempts: 3 } } });
+    expect.soft(now.nextAction).toContain(LEAVES);
+    expect(await notices()).toHaveLength(1);
+  }, 60_000);
+
+  it.each([["the same failure", "stranded_assigned_issue"], ["a run that was cut off", "native_session_interrupted"]])("a card that a person has stays hers with its new words: it was about %s", async (_what, cause) => {
+    const { f, old, second, card, notices, end } = await cardWithOldWords();
+    await db.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: f.userId, cause }).where(eq(issueRecoveryActions.id, old.id));
+    await end(second);
+    const now = await card();
+    expect.soft(now).toMatchObject({ status: "active", ownerType: "user", ownerUserId: f.userId, evidence: { latestRunId: second.id } });
+    expect.soft(now.nextAction).toContain(LEAVES);
+    expect(await notices()).toHaveLength(1);
+  }, 60_000);
+
+  it.each([["the same failure", "stranded_assigned_issue"], ["a run that was cut off", "native_session_interrupted"]])("so does one whose tries are used up: it was about %s", async (_what, cause) => {
+    const { f, old, second, card, end } = await cardWithOldWords();
+    const recoveryBudget = { state: "exhausted", attemptsUsed: 3, maxAttempts: 3, cause, fingerprint: old.fingerprint };
+    await db.update(issueRecoveryActions).set({ status: "escalated", ownerType: "user", ownerUserId: f.userId, cause, attemptCount: 3, maxAttempts: 3,
+      evidence: { ...old.evidence, recoveryBudget } }).where(eq(issueRecoveryActions.id, old.id));
+    await end(second);
+    const now = await card();
+    expect.soft(now).toMatchObject({ status: "escalated", ownerType: "user", ownerUserId: f.userId, attemptCount: 3, maxAttempts: 3,
+      evidence: { latestRunId: second.id, recoveryBudget: { state: "exhausted", attemptsUsed: 3, maxAttempts: 3 } } });
+    expect(now.nextAction).toContain(LEAVES);
+  }, 60_000);
+
+  it("leaves the words and the owner of a card alone that a person takes over while it is about to get new words", async () => {
+    const { f, old, second, card, notices, end } = await cardWithOldWords(), mine = "I look into this myself.";
+    let commit!: () => void, wrote!: () => void;
+    const written = new Promise<void>(resolve => { wrote = resolve; }), landed = new Promise<void>(resolve => { commit = resolve; });
+    const takeover = db.transaction(async tx => {
+      await tx.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: f.userId, nextAction: mine }).where(eq(issueRecoveryActions.id, old.id));
+      wrote();
+      await landed;
+    });
+    await written;
+    const ended = end(second);
+    // That step has read the card as it was, and now waits for its row. Then the person has it.
+    await expect.poll(async () => (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_locks
+      where locktype = 'tuple' and relation = 'issue_recovery_actions'::regclass`))[0]!.n, { timeout: 30_000 }).toBeGreaterThan(0);
+    commit();
+    await takeover; await ended;
+    expect(await card()).toMatchObject({ id: old.id, status: "active", ownerType: "user", ownerUserId: f.userId, nextAction: mine });
+    expect(await notices()).toEqual([]);
+  }, 60_000);
 
   it.each(["exhausted", "lost files", "Git rest", "owner stop"])(
     "an overtaken save preserves the existing way out: %s", async situation => {
