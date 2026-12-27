@@ -48,12 +48,15 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   objectStorage(fixture);
   // Delay or refuse real journal PUTs at the HTTP boundary, not the log or the executor.
   let beforePut: ((path: string, bytes: Buffer) => Promise<void | "refuse">) | undefined;
+  /** Every request to the store, as it arrives. */
+  let onRequest: ((method: string, path: string) => void) | undefined;
   const proxy = createServer();
   beforeAll(async () => {
     await currentProcessStartedAtMs(); // A server knows its own start time before its first claim.
     const target = process.env.PAPERCLIP_STORAGE_S3_ENDPOINT!;
     proxy.on("request", async (req, res) => {
       const url = new URL(req.url!, target);
+      onRequest?.(req.method!, url.pathname);
       const forward = () => request(url, { method: req.method, headers: req.headers }, reply => {
         res.writeHead(reply.statusCode!, reply.headers);
         reply.pipe(res);
@@ -74,7 +77,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     process.env.PAPERCLIP_STORAGE_S3_ENDPOINT = `http://127.0.0.1:${address.port}`;
   });
   afterAll(() => { proxy.close(); proxy.closeAllConnections(); });
-  afterEach(() => { beforePut = undefined; });
+  afterEach(() => { beforePut = onRequest = undefined; });
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>);
   let coordinator: ReturnType<typeof createDeliveryWorkCoordinator>;
@@ -1049,6 +1052,57 @@ const wait = setInterval(() => {
     expect(await t.heard(WORDS)).toBe(0);
     expect(await trace(), second.id).toMatchObject({ status: "incomplete", reason: "cancelled",
       digest: `sha256:${createHash("sha256").update("").digest("hex")}`, byteCount: 0 });
+  }, 200_000);
+
+  boxIt("looks ever more rarely for the end of a trace whose server died with it open, and says why it is open", async () => {
+    await setup(false);
+    const { db } = t, peer = await t.otherServer();
+    await t.say("Check March."); // This server keeps the conversation, and the other one's run waits for it.
+    const [first] = await t.drain();
+    expect(first!.status, first!.error ?? "").toBe("succeeded");
+    const died = new Promise(resolve => peer.child.once("exit", resolve));
+    await t.say(WORDS, { debug: { providerTrace: "raw" } }, peer.wakeup);
+    peer.child.kill("SIGKILL");
+    await died;
+    const run = (await t.runs())[1]!;
+    expect((await finalization(run.id)).failureDetail).toMatchObject({ waitingForOwner: { runId: first!.id } });
+    await pause("pause");
+    await take(db, run.id, 660);
+    expect(await row(run.id)).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
+    const trace = async () => (await db.select().from(providerTraceRecords).where(eq(providerTraceRecords.runId, run.id)))[0]!;
+    /** A server starts, and its first pass goes through every open trace. How often it asked the store for this one. */
+    const looks = async () => {
+      let asked = 0;
+      onRequest = (method, path) => {
+        if (!path.includes(run.id) || !path.includes("trace")) return;
+        expect(["GET", "HEAD"], "no byte of the trace changes").toContain(method);
+        asked++;
+      };
+      const server = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: () => undefined });
+      await registerProviderTraceRetentionWork(db, server, () => true).ready;
+      await server.stop();
+      onRequest = undefined;
+      return asked;
+    };
+    expect(await looks(), run.id).toBeGreaterThan(0);
+    expect(await trace()).toMatchObject({ status: "capturing", reason: "trace_not_closed", digest: null });
+    const said = async () => (await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id)))
+      .filter(event => event.payload?.reason === "trace_not_closed").map(event => event.level);
+    expect(await said(), "the run says so").toEqual(["warn"]);
+    expect(await looks(), "right after a look").toBe(0);
+    /** The run ended so many minutes ago, and the last look was so many minutes ago. */
+    const minutesAgo = async (ended: number, looked: number) => {
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - ended * 60_000) }).where(eq(heartbeatRuns.id, run.id));
+      await db.update(providerTraceRecords).set({ updatedAt: new Date(Date.now() - looked * 60_000) }).where(eq(providerTraceRecords.runId, run.id));
+    };
+    await minutesAgo(30, 10);
+    expect(await looks(), "it had waited for 20 minutes at the last look, 10 minutes ago").toBe(0);
+    await minutesAgo(30, 20);
+    expect(await looks(), "it had waited for 10 minutes at the last look, 20 minutes ago").toBeGreaterThan(0);
+    await minutesAgo(60 * 24 * 30, 61);
+    expect(await looks(), "never less than once an hour").toBeGreaterThan(0);
+    expect(await trace()).toMatchObject({ status: "capturing", reason: "trace_not_closed" });
+    expect(await said(), "it says so once").toHaveLength(1);
   }, 200_000);
 
   /** The test agent's folder cannot be opened, so every start fails. */

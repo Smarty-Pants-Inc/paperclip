@@ -291,6 +291,12 @@ Trace expiry and failed-deletion recovery remain registered when
 retained-data cleanup. The worker still respects warm standby, admission drain,
 actual deadlines, and shutdown.
 
+A server that dies can leave the trace of a run that only waited open. After the run
+has ended, the worker tries to close it. If it cannot, the trace stays `capturing`
+with the reason `trace_not_closed`, the run shows a warning, and every saved byte is
+kept. The worker tries again after as long as the run had been over at the last try,
+at least 30 seconds and at most one hour. Each server tries once when it starts.
+
 ## History migration and rollback
 
 S3-configured servers automatically migrate retained local history in the background.
