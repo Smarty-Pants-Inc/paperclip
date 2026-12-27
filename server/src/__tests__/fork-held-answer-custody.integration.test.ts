@@ -1891,12 +1891,14 @@ describe("two stopped answers of one run with one Stop between them", () => {
     expect([first, later].map(row => [row.status, row.targetRunId])).toEqual([["reserved", target], ["reserved", target]]);
     expect(first.authorizingReceiptId).not.toBe(later.authorizingReceiptId);
 
-    // The order the database hands the two rows out: rewrite both into the freed slots, the wanted one first.
+    // The order the database hands the two rows out: rewrite both into the freed slots, the wanted one first and older
+    // (the index a fuller table is read by goes by age).
     const firstId = handedOutFirst === "overtaken" ? f.interactionId : secondCard;
     const moved = await db.delete(deliveries).where(eq(deliveries.issueId, issueId)).returning();
     await db.execute(sql`vacuum issue_question_response_deliveries`);
-    for (const row of [...moved].sort((a, b) => Number(b.interactionId === firstId) - Number(a.interactionId === firstId)))
-      await db.insert(deliveries).values(row);
+    const oldest = Math.min(...moved.map(row => row.createdAt.getTime()));
+    for (const row of moved.sort((a, b) => Number(b.interactionId === firstId) - Number(a.interactionId === firstId)))
+      await db.insert(deliveries).values({ ...row, createdAt: new Date(oldest + (row.interactionId === firstId ? 0 : 1)) });
     // The same joins and conditions as returnOvertaken's one-row read: which row it gets.
     const [read] = await db.select({ interactionId: deliveries.interactionId }).from(deliveries)
       .innerJoin(wakes, and(eq(wakes.id, deliveries.authorizingReceiptId), eq(wakes.companyId, deliveries.companyId)))
