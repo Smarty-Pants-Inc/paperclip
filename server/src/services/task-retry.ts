@@ -73,6 +73,8 @@ const taskRetryIntentSchema = z.object({
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
   restartWithoutSavedInput: z.literal(true).optional(),
+  /** Fork: the person goes on without the saved files that the source run didn't find. */
+  withoutSavedFiles: z.literal(true).optional(),
   wakeCommentIds: z.array(z.string().uuid()).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
@@ -268,6 +270,7 @@ type TaskRetryRequest = {
   idempotencyKey: string; observedRunId: string | null; actorSource?: string;
   retryAction?: "move_forward";
   modelCorrection?: TaskRetryModelCorrection;
+  withoutSavedFiles?: true;
   /** Paperclip requests the user's Retry itself: after a restart lost an
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
@@ -386,6 +389,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
       if ((input.modelCorrection || intent?.modelCorrection) && (intent?.sourceRunId !== input.observedRunId ||
           input.modelCorrection?.model !== intent?.modelCorrection?.model || input.modelCorrection?.effort !== intent?.modelCorrection?.effort))
         throw conflict("This Retry request already names a different model choice or run.");
+      if (intent && intent.withoutSavedFiles !== input.withoutSavedFiles)
+        throw conflict("This Retry request already says whether the task goes on without its saved files.");
       const [coalescedRun] = sameRequest.status === "coalesced" && sameRequest.runId
         ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sameRequest.runId)))
@@ -584,6 +589,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
+      ...(input.withoutSavedFiles ? { withoutSavedFiles: true } : {}),
       ...(input.initiatedBy === "restart_recovery" && !input.restartCommentIds?.length && !await restartHasSavedInput(db, issue.companyId, issue.id, key)
         ? { restartWithoutSavedInput: true } : {}),
       ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };

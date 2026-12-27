@@ -26,7 +26,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { boundRunIssueId } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
-import { manyLostTheirSave, retryGoesOnWithout } from "../remote-workspace-missing-save-reason.fork.js";
+import { savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
@@ -50,6 +50,7 @@ import {
 } from "../claude-code-version-failure.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
+import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
@@ -77,6 +78,7 @@ import {
   STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE,
 } from "./stranded-succeeded-in-progress.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { nativeConclusionUntil } from "./native-conclusion.fork.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
@@ -1601,14 +1603,21 @@ export function recoveryService(
     return { consecutive, latestFinishedAt };
   }
 
-  /** When a terminal legacy run's executor is still finishing it, the time to
-   * look again; null when nothing settles it any more. In this process that is
-   * a live execution; another process proves it with its unexpired controller
-   * lease, which it clears once settlement (retry scheduling, claim release)
-   * is done. This process's own lease without a live execution is stale. */
+  /** When a terminal run's executor is still finishing it, the time to look
+   * again; null when nothing settles it any more. In this process that is a
+   * live execution. Another process proves it for a legacy run with its
+   * unexpired controller lease, which it clears once settlement (retry
+   * scheduling, claim release) is done. This process's own lease without a
+   * live execution is stale. Fork: for a native run, see
+   * nativeConclusionUntil. */
   async function terminalRunSettlingUntil(companyId: string, runId: string,
     known?: { runtimeMode?: string | null; controllerBootId?: string | null }): Promise<Date | null> {
     if (deps.liveRunExecutions?.has(runId)) return new Date(Date.now() + 30_000);
+    // Fork: a native run names its owner on its finalization, not on the run.
+    if (known?.runtimeMode === undefined || known.runtimeMode === "native") {
+      const until = await nativeConclusionUntil(db, { companyId, runId, ownExecutionsKnown: deps.liveRunExecutions !== undefined });
+      if (until || known?.runtimeMode === "native") return until;
+    }
     if (known?.runtimeMode !== undefined && (known.runtimeMode !== "legacy" || !known.controllerBootId
       || known.controllerBootId === legacyControllerBootId)) return null;
     const [run] = supportsPreparedStatements(db)
@@ -5094,7 +5103,7 @@ export function recoveryService(
             resultJson: parseObject(input.latestRun.resultJson),
             ...failureStage,
             errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
-            savedFilesMissing: manyLostTheirSave(input.latestRun.error) ? "many_at_once" : retryGoesOnWithout(input.latestRun.error) !== null,
+            savedFilesMissing: savedFilesMissing(input.latestRun.error),
           }
         : null,
     });
@@ -5943,7 +5952,8 @@ export function recoveryService(
         issue.companyId,
         issue.id,
       );
-      if (activeRecoveryAction?.ownerType === "board") {
+      // Fork: nor may it race the person who decides on a task in Plan mode whose agent was reminded once and still saved no plan.
+      if (activeRecoveryAction?.ownerType === "board" || waitsForPersonsPlanChoice(issue, activeRecoveryAction, latestRun?.id)) {
         result.skipped += 1;
         continue;
       }

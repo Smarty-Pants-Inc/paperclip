@@ -26,7 +26,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
   type RemoteRecoveryLeaseMismatchField, type TerminatedRemoteAllocation } from "./native-runtime/remote-recovery-lease-mismatch.js";
-import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { diskRestoringNote, sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
@@ -64,6 +64,7 @@ import { REUSABLE_SANDBOX_RESUME_BUDGET_MS, retryTransientResumeCall } from "./r
 import { ENVIRONMENT_DRIVER_TRAITS } from "./environment-driver-traits.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
 import { unlaunchedPortableTaskLease } from "./plugin-task-ownership.js";
+import { runSandboxTarget } from "./run-sandbox-use.fork.js";
 import {
   resolveEnvironmentExecutionTarget,
   resolveEnvironmentExecutionTransport,
@@ -781,7 +782,8 @@ export function environmentRunOrchestrator(
         // describe the allocation root; keep the validated lease's workspace.
         const restartMetadata = sandboxRestartMetadata(lease, resumed);
         // Fork: a run that waited for its session's owner takes its own, still new box as a first one.
-        sandboxLeaseAcquisition = { outcome: expected.stillNew ? "created" : "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
+        sandboxLeaseAcquisition = { outcome: expected.stillNew ? "created" : "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata,
+          ...diskRestoringNote(resumed.metadata) }; // Today's word of the provider, not the one the lease was first given with.
         if (Object.keys(restartMetadata).length) lease.metadata = { ...lease.metadata, ...restartMetadata, sandboxLeaseAcquisition };
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
@@ -966,7 +968,7 @@ export function environmentRunOrchestrator(
         workspaceRealization: { mode: "in_place", authoritativeRoot: prepared.remoteRoot,
           pathAliases: [], outboundRestorePaths: [] },
       };
-      return { lease, workspaceRealization, executionTarget,
+      return { lease, workspaceRealization, executionTarget: await runSandboxTarget(db, lease, executionTarget),
         remoteExecution: adapterExecutionTargetToRemoteSpec(executionTarget), persistedExecutionWorkspace };
     }
 
@@ -1216,7 +1218,7 @@ export function environmentRunOrchestrator(
     return {
       lease,
       workspaceRealization,
-      executionTarget,
+      executionTarget: await runSandboxTarget(db, lease, executionTarget),
       remoteExecution: adapterExecutionTargetToRemoteSpec(executionTarget),
       persistedExecutionWorkspace,
     };

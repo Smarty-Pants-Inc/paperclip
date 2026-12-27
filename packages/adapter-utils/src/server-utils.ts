@@ -2386,6 +2386,8 @@ export function renderPaperclipWakePrompt(
     asString(parseObject(value).savedFolderNotice, "").trim(),
     // Fork: server-rendered once, after a refused turn: the calls it had finished.
     asString(parseObject(value).finishedCalls, "").trim(),
+    // Fork: server-rendered while a person's answer to a card waits for the next turn.
+    asString(parseObject(value).answersOnTheWay, "").trim(),
     // Server-rendered once, when a kept conversation's agent instructions changed.
     asString(parseObject(value).agentInstructionsUpdate, "").trim(),
     // Server-rendered once, on the turn after this agent's own change to its agent files was refused and put back.
