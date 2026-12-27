@@ -69,6 +69,7 @@ export function registerProviderTraceRetentionWork(
             or (${heartbeatRuns.status} = 'failed' and ${nativeRunFinalizations.leaseOwner} is null
               and ${nativeRunFinalizations.failureDetail}->>${REFUSED_WAITER_ENDED_AT_BOUND}::text = 'true'))`));
       nextLook = null;
+      const failures: unknown[] = [];
       const lookAgain = (at: number) => { nextLook = Math.min(nextLook ?? at, at); };
       for (const capture of pending) {
         signal.throwIfAborted();
@@ -78,6 +79,8 @@ export function registerProviderTraceRetentionWork(
           await traces.finalize(runId, companyId, capture.reason, { sealOnly: true });
           lookedHere.delete(runId);
         } catch (err) {
+          // The store or the database failed: that says nothing about the trace, and is reported and tried again as ever.
+          if (!(err instanceof Error && err.message === "trace_capture_unsettled")) { failures.push(err); continue; }
           const lookedAt = new Date();
           lookedHere.add(runId);
           logger.warn({ err, runId, nextLookAt: new Date(nextLookAt(endedAt, lookedAt)).toISOString() }, "an ended run's trace is not closed yet");
@@ -91,6 +94,7 @@ export function registerProviderTraceRetentionWork(
           lookAgain(nextLookAt(endedAt, lookedAt));
         }
       }
+      if (failures.length) throw new AggregateError(failures, "Stall trace seal pending");
     },
   });
   return {
