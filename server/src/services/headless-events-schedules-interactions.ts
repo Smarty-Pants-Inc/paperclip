@@ -50,6 +50,7 @@ import {
   authorizationDeniedDetails,
   authorizationService,
   issueReadSqlCondition,
+  primaryAgentOwners,
   primaryAgentProtectionOwners,
   type AuthorizationActor,
   type AuthorizationDecision,
@@ -1614,7 +1615,9 @@ async function scheduledPostConversationRefusal(
   if (owners.length === 0 && created.length < 2 && !created[0]?.runId) return null;
   const ownersOwnChat = owners.some(owner => owner.userId === issue.conversationUserId);
   if (row.authorAgentId === issue.conversationAgentId && ownersOwnChat) return null;
-  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId) {
+  // Another agent's post also needs the chat's person to be an active owner now; a suspended or pending owner only protects.
+  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId
+    && (await primaryAgentOwners(tx, issue.companyId, issue.conversationAgentId)).some(owner => owner.userId === issue.conversationUserId)) {
     const proof = created.length === 1 ? created[0] : null;
     if (proof?.actorType === "agent" && proof.actorId === row.authorAgentId && proof.runId) {
       if (proof.details?.forChatOwner === true) {
