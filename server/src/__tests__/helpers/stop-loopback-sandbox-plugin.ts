@@ -134,6 +134,8 @@ const plugin = definePlugin({
     // The Runner is the command that listens. The server looks for a provider pack after it claimed the run, before it opens.
     if (words.includes("--listen-port")) writeFileSync(${JSON.stringify(join(boxes, "started-"))} + runOf(input.lease.providerLeaseId), "");
     if (words.includes("/opt/paperclip-runner/provider-pack ")) await gate("look");
+    // A test can keep the sandbox from answering when the server looks for a Runner that it could not close.
+    if (words.includes("paperclip-runner-session-inspect") && existsSync(${JSON.stringify(join(boxes, "silent"))})) throw new Error("The sandbox does not answer");
     return execute(input);
   },
 });

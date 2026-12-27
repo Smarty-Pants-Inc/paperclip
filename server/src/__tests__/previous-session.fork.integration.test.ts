@@ -387,6 +387,7 @@ describe("previous session on a fresh native turn", () => {
     faultCount = 0;
     targetObject = undefined;
     versioned = false;
+    await rm(join(root, "boxes", "silent"), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
       const path = join(root, name);
@@ -577,7 +578,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       if (input.replaceAll(" at " + finished, "").includes(finished)) found.push("finished");
     }
     const observed = { found, reader: opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
-      explained: /Previous runs:|different person|does not have access|there is no|cannot be opened/.test(input.slice(0, input.indexOf("native-session-handoff.v1"))),
+      explained: /Previous runs:|different person|does not have access|there is no|cannot be opened|Why this conversation is new/.test(input.slice(0, input.indexOf("native-session-handoff.v1"))),
       sentence: input.split(refusal).length - 1, audits: (await c.audits(next.id)).length };
     console.info("may not see it", { earlier: earlier.map(run => run.id), next: next.id, ...observed });
     expect(observed).toEqual({ found: [], reader: false, instruction: false, offer: false, explained: false, sentence: 1, audits: 0 });
@@ -926,6 +927,20 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       else expect(opens.map(open => [open.method, open.offered])).toEqual([["thread/resume", false]]);
     }, CASE_MS);
 
+  it("takes the reader off the list again on the same server, for the next message and for another person", async () => {
+    const c = await company(), first = await c.firstTurn(), a = server!;
+    await c.comment("Check the second span.");
+    const read = await c.ended(c.issueId, 2), thread = await verifyPages(c, first.id, read.id);
+    await c.comment("Go on with the third span.");
+    const later = await c.ended(c.issueId, 3), { opens } = await records(later.id);
+    expect(opens.map(open => [open.method, open.threadId, open.offered])).toEqual([["thread/resume", thread, false]]);
+    expect(later.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    await c.reset();
+    await c.comment("Check the fourth span.", secondUser);
+    await verifyRefused(c, await c.ended(c.issueId, 4), [first, read, later]);
+    expect(server).toBe(a);
+  }, CASE_MS);
+
   it("resumes an unused offer on a shared account without the earlier run ID", async () => {
     const c = await company("pi_rpc", false, false, true), first = await c.firstTurn();
     await c.comment("LEAVE-UNREAD for now.");
@@ -1069,7 +1084,8 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     await verifyPages(c, first.id, (await c.ended(c.issueId, 2)).id);
   }, CASE_MS);
 
-  const unsavedReason = "Why this conversation is new: the last turn of the one before could not be saved.";
+  const anyReason = "Why this conversation is new";
+  const unsavedReason = anyReason + ": the last turn of the one before could not be saved.";
   function handoffOf(text: string) {
     const end = text.indexOf("## Paperclip Wake Payload");
     expect(end).toBeGreaterThan(0);
@@ -1092,40 +1108,51 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     const next = await c.ended(c.issueId, 2), text = (await records(next.id)).inputs[0]!.text!;
     expect(next.responsibleUserId).toBe(secondUser.id);
     const handoff = handoffOf(text);
-    console.info("unsaved, another person", { next: next.id, why: handoff.includes(unsavedReason), sentence: handoff.includes(refusal) });
-    expect(handoff.includes(unsavedReason)).toBe(false);
+    console.info("unsaved, another person", { next: next.id, why: handoff.includes(anyReason), sentence: handoff.includes(refusal) });
+    expect(handoff.includes(anyReason)).toBe(false);
     await verifyRefused(c, next, [first]);
   }, CASE_MS);
 
   /** The Runner stays for the next turn, so the next run of a new conversation waits until the last one is saved. The store refuses that
-   * for as long as it waits. The server then finds that the Runner has ended, and the same run goes on in the new conversation. */
-  async function waitedInVain(c: Company, unsaved: Run, count: number, ask: () => Promise<unknown>) {
+   * for as long as it waits. If the sandbox does not answer either, the run ends before it opens anything, and the server starts another
+   * one by itself. If it answers that the Runner has ended, the same run goes on. Returns the run that opened the new conversation. */
+  async function waitedInVain(c: Company, unsaved: Run, answers: boolean, ask: () => Promise<unknown>) {
+    const silent = join(root, "boxes", "silent");
+    if (!answers) await writeFile(silent, "");
     fault = "refuse";
     await ask();
-    await waitForCondition("the run that waited opens its conversation", async () => {
-      const run = (await c.runs(c.issueId))[count - 1];
-      return !!run && (await records(run.id)).opens.length > 0;
+    const states = async (run: Run) => (await c.events(run.id, "native.runner_connection")).map(event => event.payload?.state);
+    let waited: Run | undefined;
+    await waitForCondition("a run that waited", async () => {
+      for (const run of await c.runs(c.issueId))
+        if ((await states(run)).includes("saving_last_turn") && (answers ? (await records(run.id)).opens.length > 0 : run.status === "failed")) waited = run;
+      return !!waited;
     }, STEP_MS);
     fault = undefined;
+    await rm(silent, { force: true });
     expect(faultCount).toBeGreaterThan(1);
-    expect((await c.backups(unsaved.id)).filter(row => ["current", "superseded"].includes(row.status))).toHaveLength(0);
-    const next = await c.ended(c.issueId, count), handoff = handoffOf((await records(next.id)).inputs[0]!.text!);
-    expect(await c.runs(c.issueId)).toHaveLength(count);
-    expect((await c.events(next.id, "native.runner_connection")).map(event => event.payload?.state)).toContain("saving_last_turn");
-    console.info("after a wait in vain", { unsaved: unsaved.id, next: next.id, samePerson: unsaved.responsibleUserId === next.responsibleUserId,
-      why: handoff.includes(unsavedReason), sentence: handoff.includes(refusal) });
+    const outcomes = (await c.events(waited!.id, "native.predecessor_wait_ended")).map(event => event.payload?.outcome);
+    expect(outcomes).toEqual(answers ? [] : ["not_saved"]);
+    if (!answers) expect((await records(waited!.id)).processes).toHaveLength(0);
+    const at = (await c.runs(c.issueId)).findIndex(run => run.id === waited!.id) + 1;
+    const next = await c.ended(c.issueId, answers ? at : at + 1), handoff = handoffOf((await records(next.id)).inputs[0]!.text!);
+    console.info("after a wait in vain", { unsaved: unsaved.id, waited: waited!.id, next: next.id, sameRun: next.id === waited!.id,
+      why: handoff.includes(anyReason), sentence: handoff.includes(refusal) });
+    expect(next.id === waited!.id).toBe(answers);
+    expect(next.responsibleUserId).toBe(waited!.responsibleUserId);
     expect(handoff.startsWith("## Fresh session handoff")).toBe(true);
-    expect(handoff.includes(unsavedReason)).toBe(false);
+    expect(handoff.includes(anyReason)).toBe(false);
     return next;
   }
   /** This Runner outlives its turn. The next case gets a new server and a free port. */
   async function endWarm() { await kill(); spawnSync("pkill", ["-KILL", "-f", join(root, "boxes")]); }
 
-  it("a run that waited for another person's unsaved turn is not told why its conversation is new", async () => {
+  it.each([["a run that only waited for another person's unsaved turn is no reason either", false],
+    ["a run that waited for another person's unsaved turn and goes on gets no reason either", true]] as const)("%s", async (_, answers) => {
     const c = await company("pi_rpc", false, true);
     await c.comment("CHOOSE-MARKERS for the first span.");
     const first = await c.ended(c.issueId, 1);
-    const next = await waitedInVain(c, first, 2, async () => { await c.reset(); await c.comment("Check the second span.", secondUser); });
+    const next = await waitedInVain(c, first, answers, async () => { await c.reset(); await c.comment("Check the second span.", secondUser); });
     expect(next.responsibleUserId).toBe(secondUser.id);
     await verifyRefused(c, next, [first]);
     await endWarm();
@@ -1135,7 +1162,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     const c = await company("pi_rpc", true, true);
     await c.comment("CHOOSE-MARKERS for the first span.");
     const first = await c.ended(c.issueId, 1);
-    const next = await waitedInVain(c, first, 3, async () => {
+    const next = await waitedInVain(c, first, false, async () => {
       await c.comment("/new");
       await c.ended(c.issueId, 2); // The reset command itself has no provider input.
       // Something for the new conversation to be handed.
