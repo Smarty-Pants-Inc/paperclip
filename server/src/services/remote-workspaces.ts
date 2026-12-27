@@ -26,7 +26,7 @@ import {
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
-import { loadSupersededSnapshotGraceMs } from "../storage/config.js";
+import { loadRemoteWorkspaceSnapshotCompression, loadSupersededSnapshotGraceMs } from "../storage/config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "./git-credentials.js";
@@ -1324,7 +1324,10 @@ export async function saveRemoteWorkspace(input: {
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+      operationId: operation.id, timing,
+      // Initial and repository captures can be on the path to a first turn.
+      compressFiles: boundary === "final" && loadRemoteWorkspaceSnapshotCompression(),
+      ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
     if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);

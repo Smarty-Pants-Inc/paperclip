@@ -22,7 +22,13 @@ import {
   sandboxSyncTimeoutMsForBytes,
   type SandboxSyncOperation,
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
-import { inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
+import {
+  COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES,
+  COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES,
+  inspectWorkspaceArchiveFile,
+  REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
+  workspaceArchiveFormat,
+} from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
@@ -935,6 +941,11 @@ export async function captureRemoteWorkspaceArchive(input: {
    * manifest is fetched (`archiveBodySkipped`); the returned archive then holds no file bodies.
    */
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
+  /**
+   * Only new captures in the sandbox may compress. A retry keeps its existing archive;
+   * the server's read-only fallback always writes v1.
+   */
+  compressFiles?: boolean;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1062,6 +1073,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
+  compressFiles?: boolean;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -1104,7 +1116,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive${input.compressFiles ? ",...process.argv.slice(5)" : ""}],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1133,8 +1145,10 @@ async function captureSandboxWorkspaceArchive(input: {
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
-  const runCapture = () => command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs);
+  // Keep both the capture program and its argument list unchanged when compression is off.
+  const args = ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)];
+  if (input.compressFiles) args.push(String(COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES), String(COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES));
+  const runCapture = () => command(input.target, "capture", args, undefined, captureTimeoutMs);
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
