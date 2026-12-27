@@ -72,16 +72,17 @@ process.stdout.write(JSON.stringify(present));
 async function missingRuntimeBundles(runner: CommandManagedRuntimeRunner, assets: StageAsset[], modes = true): Promise<StageAsset[]> {
   const identities = [];
   for (const asset of assets) identities.push({ targetPath: asset.targetPath, mode: asset.mode, modes, ...await runtimeBundleIdentity(asset.sourcePath, modes) });
-  const result = await runner.execute({ command: "node", args: ["-e", checkRuntimeBundles, JSON.stringify(identities)],
-    bypassSession: true, timeoutMs: 30_000 });
-  if (result.exitCode !== 0 || result.timedOut) {
-    throw remoteStagingFailure("runner_remote_directory_staging_failed", result);
-  }
-  const present: unknown = JSON.parse(result.stdout);
-  if (!Array.isArray(present) || present.length !== assets.length || present.some(value => typeof value !== "boolean")) {
-    throw new Error("runner_remote_directory_presence_invalid");
-  }
-  return assets.filter((_, index) => !present[index]);
+  try {
+    const result = await runner.execute({ command: "node", args: ["-e", checkRuntimeBundles, JSON.stringify(identities)],
+      bypassSession: true, timeoutMs: 30_000 });
+    if (result.exitCode === 0 && !result.timedOut) {
+      const present: unknown = JSON.parse(result.stdout);
+      if (Array.isArray(present) && present.length === assets.length && present.every(value => typeof value === "boolean")) {
+        return assets.filter((_, index) => !present[index]);
+      }
+    }
+  } catch { /* As upstream: a machine without a usable probe gets the normal transfer. */ }
+  return assets;
 }
 
 type LaunchAssetsInput = {
