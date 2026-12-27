@@ -2777,7 +2777,7 @@ function invalidateActivityQueries(
         options,
       );
       // A card can change who must act without changing the task. A search result draws the sign under its own key.
-      const cardChanged = !!action?.startsWith("issue.thread_interaction_");
+      const cardChanged = !!action?.startsWith("issue.thread_interaction_") || (action === "issue.comment_added" && payload.actorType === "user");
       if (cardChanged) queryClient.invalidateQueries({ queryKey: ["company-search", companyId] });
       if (action && (cardChanged || ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action))) {
         invalidateIssueDetailsEmbeddingRelation(queryClient, [entityId, ...issueRefs]);

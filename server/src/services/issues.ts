@@ -2971,6 +2971,18 @@ function isDoneBlockerPendingFinalizeSql(companyId: string, issueId: SQL, worksp
   )`;
 }
 
+/** Limit workspace history checks to explicit dependencies of the board's candidate tasks. */
+export async function boardTasksPendingFinalize(db: Pick<Db, "select">, companyId: string, ids: string[]) {
+  const rows = await db.select({ id: sql<string>`linked.related_issue_id` }).from(sql`(
+    select r.related_issue_id, child.id, child.execution_workspace_id
+    from issue_relations r join issues child on child.id = r.issue_id and child.company_id = r.company_id
+    where r.company_id = ${companyId} and r.type = 'blocks' and r.related_issue_id = any(${sql.param(ids)}::uuid[])
+      and child.status = 'done' and child.execution_workspace_id is not null
+    offset 0
+  ) linked`).where(isDoneBlockerPendingFinalizeSql(companyId, sql`linked.id`, sql`linked.execution_workspace_id`));
+  return new Set(rows.map(row => row.id));
+}
+
 async function listPendingFinalizeBlockerIssueIds(
   dbOrTx: Pick<Db, "select">,
   companyId: string,

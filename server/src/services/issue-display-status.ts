@@ -7,7 +7,7 @@ import {
   type IssueActionRequired,
   type IssueDisplayStatus,
 } from "@paperclipai/shared";
-import { recoveryActionAttentionCondition } from "./attention-source-eligibility.js";
+import { collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, recoveryActionAttentionCondition } from "./attention-source-eligibility.js";
 import { openChildBlockerCondition } from "./issue-blocker-attention-probe.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
@@ -25,8 +25,12 @@ export function issueStatusProjectionFields(companyId?: string) {
   };
 }
 
-/** `unsettled` is internal: `settleActionRequired` removes it before a response leaves. */
-type ProjectedActionRequired = IssueActionRequired & { unsettled?: boolean };
+/** Internal flags keep lower-priority reasons available if a card or a board action falls away. */
+type ProjectedActionRequired = IssueActionRequired & { cards?: boolean; board?: boolean; recovery?: boolean };
+
+const card = issueThreadInteractions;
+const forPerson = sql`(${card.effectiveResolverPolicy} = 'human_only' OR ${card.addresseeUserId} IS NOT NULL)`;
+const humanReview = sql`(${issues.status} = 'in_review' AND ${issues.reviewPolicy} = 'human_only')`;
 
 /**
  * Who must act on a task, said once for every screen: the words of the action, or
@@ -34,8 +38,7 @@ type ProjectedActionRequired = IssueActionRequired & { unsettled?: boolean };
  * stops or admits work. A read that selects it must pass its rows through
  * `settleActionRequired`.
  *
- * A read of many tasks names its company: the open cards, recoveries, runs and
- * blockers are then read once for the whole request, not once for each row.
+ * Collection reads name their company so the signal sets are built once per request.
  */
 export function issueActionRequiredSql(companyId?: string): SQL<ProjectedActionRequired | null> {
   const issueId = sql`"issues"."id"`;
@@ -50,62 +53,97 @@ export function issueActionRequiredSql(companyId?: string): SQL<ProjectedActionR
     : sql`EXISTS (SELECT 1 FROM ${from}
         WHERE ${company} = "issues"."company_id" AND ${task} = ${issueId} AND ${where})`;
   const hasLiveRun = has(sql`heartbeat_runs display_run`, sql`display_run.issue_id`, sql`display_run.company_id`, LIVE_RUN);
-  const hasOpenBlocker = sql`(${has(sql`issues child`, sql`child.parent_id`, sql`child.company_id`,
-    openChildBlockerCondition("child"))} OR ${has(
-    sql`issue_relations action_relation JOIN issues child
-      ON child.id = action_relation.issue_id AND child.company_id = action_relation.company_id`,
-    sql`action_relation.related_issue_id`, sql`action_relation.company_id`,
-    sql`action_relation.type = 'blocks' AND ${openChildBlockerCondition("child")}`)})`;
-  const hasCard = (which: SQL) => has(sql`${issueThreadInteractions}`,
+  const hasChild = has(sql`issues child`, sql`child.parent_id`, sql`child.company_id`, openChildBlockerCondition("child"));
+  // The board branch alone probes this task's explicit links. Check workspace history in a batch below.
+  const hasBlocker = (where: SQL) => sql`EXISTS (SELECT 1 FROM issue_relations r JOIN issues child
+    ON child.id = r.issue_id AND child.company_id = r.company_id
+    WHERE r.company_id = "issues"."company_id" AND r.related_issue_id = ${issueId} AND r.type = 'blocks' AND ${where})`;
+  const hasCard = (which: SQL) => has(sql`${card}`,
     sql`"issue_thread_interactions"."issue_id"`, sql`"issue_thread_interactions"."company_id"`,
-    sql`${issueThreadInteractions.status} = 'pending'
-      AND ${which}
-      AND ${activeIssueInteractionCondition()}`);
-  const toNoAgent = sql`${issueThreadInteractions.addresseeAgentId} IS NULL`;
+    sql`${card.status} = 'pending' AND (${which}) AND ${activeIssueInteractionCondition()}`);
+  const checkCards = sql`${hasCard(sql`(${card.addresseeAgentId} IS NOT NULL AND NOT ${forPerson})
+      OR (${card.kind} = 'request_confirmation' AND ${forPerson})`)}
+    OR (${humanReview} AND ${hasCard(sql`${card.kind} = 'request_confirmation'`)})`;
   const hasPendingApproval = has(
     sql`${issueApprovals} action_link JOIN ${approvals} action_approval
       ON action_approval.id = action_link.approval_id AND action_approval.company_id = action_link.company_id`,
     sql`action_link.issue_id`, sql`action_link.company_id`,
     sql`action_approval.status IN (${sql.join(PENDING_APPROVAL_STATUSES.map(status => sql`${status}`), sql`, `)})`);
-  // The Inbox leaves out a wait for a computer that goes on by itself and a provider limit whose work has
-  // resumed (attention.ts). Its own checks decide that for every open recovery: see `settleActionRequired`.
+  // An open hold may still be waiting quietly or already resumed.
   const hasRecovery = has(sql`${issueRecoveryActions}`,
     sql`"issue_recovery_actions"."source_issue_id"`, sql`"issue_recovery_actions"."company_id"`,
     recoveryActionAttentionCondition());
-  // Only a person can end a human-only review, whatever its confirmation card's own policy says,
-  // and a review assigned to a person waits for that person.
+  // Only agent handoffs and replaceable confirmations need the Inbox checks. Keep the
+  // fallback in the same projection; an empty action means there is no fallback.
   return sql<ProjectedActionRequired | null>`CASE
     WHEN ${issues.status} IN ('done', 'cancelled') THEN NULL
     WHEN ${issues.status} = 'blocked' AND ${descriptor} -> 'owner' ->> 'userId' IS NOT NULL THEN ${described}
-    WHEN ${issues.status} = 'blocked' AND ${descriptor} ->> 'owner' = 'board'
-      AND NOT ${hasOpenBlocker} AND NOT ${hasLiveRun} THEN ${described}
-    WHEN ${hasCard(sql`${toNoAgent} AND ${issueThreadInteractions.kind} = 'ask_user_questions'`)} THEN ${action("Answer question")}
-    WHEN ${hasCard(sql`${toNoAgent} AND ${issueThreadInteractions.kind} <> 'ask_user_questions'
-        AND (${issueThreadInteractions.effectiveResolverPolicy} = 'human_only'
-          OR ${issueThreadInteractions.addresseeUserId} IS NOT NULL)`)}
-      OR ${hasPendingApproval} THEN ${action("Decide approval")}
-    WHEN ${issues.status} = 'in_review' AND ${issues.reviewPolicy} = 'human_only'
-      AND ${hasCard(sql`${issueThreadInteractions.kind} IN ('request_confirmation', 'request_checkbox_confirmation')`)}
-      THEN ${action("Decide approval")}
-    WHEN ${issues.status} = 'in_review' AND ${issues.assigneeUserId} IS NOT NULL THEN ${action("Decide approval")}
-    WHEN ${hasRecovery} AND NOT ${hasLiveRun}
-      THEN jsonb_build_object('action', 'Resolve recovery', 'unsettled', true)
+    WHEN ${hasCard(sql`${card.kind} = 'ask_user_questions' AND (${card.addresseeAgentId} IS NULL OR ${forPerson})`)}
+      THEN ${action("Answer question")}
+    ELSE nullif(
+      CASE WHEN ${checkCards} THEN jsonb_build_object('cards', true, 'action', '') ELSE '{}'::jsonb END ||
+      CASE WHEN ${hasPendingApproval} OR (${issues.status} = 'in_review' AND ${issues.assigneeUserId} IS NOT NULL)
+          OR ${hasCard(sql`${card.kind} NOT IN ('ask_user_questions', 'request_confirmation') AND ${forPerson}`)}
+          OR (${humanReview} AND ${hasCard(sql`${card.kind} = 'request_checkbox_confirmation'`)})
+          THEN ${action("Decide approval")}
+        WHEN ${issues.status} = 'blocked' AND ${descriptor} ->> 'owner' = 'board' AND NOT ${hasChild} AND NOT ${hasLiveRun}
+          AND NOT ${hasBlocker(openChildBlockerCondition("child"))}
+          THEN ${described} || CASE WHEN ${hasBlocker(sql`child.status = 'done' AND child.execution_workspace_id IS NOT NULL`)}
+            THEN jsonb_build_object('board', true, 'recovery', ${hasRecovery}) ELSE '{}'::jsonb END
+        WHEN ${hasRecovery} AND NOT ${hasLiveRun} THEN jsonb_build_object('action', '', 'recovery', true)
+        ELSE '{}'::jsonb END, '{}'::jsonb)
   END`;
 }
 
-/**
- * Decides the open recoveries with the Inbox's own checks and clears the sign of those
- * that go on by themselves. Changes the rows in place, with one read for all of them.
- */
+async function cardActions(db: Db, companyId: string, ids: string[]) {
+  const actions = new Map<string, string>();
+  if (!ids.length) return actions;
+  const { cardsAwaitingAgent, interactionSummaryPayload } = await import("./attention-source-lanes.js");
+  const { id, issueId, kind, createdAt, addresseeAgentId, addresseeUserId } = card;
+  const rows = await db.select({
+    id, issueId, kind, createdAt, addresseeAgentId, addresseeUserId, payload: interactionSummaryPayload(),
+    active: activeIssueInteractionCondition(),
+    human: sql<boolean>`${forPerson} OR (${humanReview} AND ${kind} = 'request_confirmation')`,
+  }).from(card).innerJoin(issues, eq(issues.id, issueId)).where(and(
+    eq(issues.companyId, companyId), eq(card.companyId, companyId), inArray(issueId, ids), eq(card.status, "pending"),
+    sql`(${addresseeAgentId} IS NOT NULL OR ${kind} = 'request_confirmation')`));
+  const confirmations = rows.filter(row => row.kind === "request_confirmation").map(row => row.issueId);
+  const [awaitingAgent, settled] = await Promise.all([
+    cardsAwaitingAgent(db, companyId, rows.filter(row => row.active && !row.human)),
+    loadNewestSettledConfirmationAt(db, companyId, confirmations),
+  ]);
+  // As in Inbox, collapse before filtering out a dismissed replacement.
+  for (const row of collapsePendingConfirmationsToNewest(rows, settled)) {
+    if (!row.active || (!row.human && (!row.addresseeAgentId || awaitingAgent.has(row.id)))) continue;
+    const question = row.kind === "ask_user_questions";
+    if (question || !actions.has(row.issueId)) actions.set(row.issueId, question ? "Answer question" : "Decide approval");
+  }
+  return actions;
+}
+
+/** Follow the remaining reasons in order, in batches. Omitted projections stay omitted. */
 export async function settleActionRequired<T extends { actionRequired?: ProjectedActionRequired | null }>(
   db: Db,
   companyId: string,
   rows: readonly T[],
   taskId: (row: T) => string,
 ): Promise<void> {
-  const unsettled = rows.filter(row => row.actionRequired?.unsettled);
-  if (unsettled.length === 0) return;
-  const ids = unsettled.map(taskId);
+  const pending = rows.filter(({ actionRequired: a }) => a?.cards || a?.board || a?.recovery);
+  if (!pending.length) return;
+  const cards = await cardActions(db, companyId, pending.filter(row => row.actionRequired?.cards).map(taskId));
+  const boards = pending.filter(row => row.actionRequired?.board && !cards.has(taskId(row))).map(taskId);
+  const waiting = boards.length
+    ? await (await import("./issues.js")).boardTasksPendingFinalize(db, companyId, boards)
+    : new Set<string>();
+  const recoveries: T[] = [];
+  for (const row of pending) {
+    const id = taskId(row), fallback = row.actionRequired!;
+    const action = cards.get(id) ?? (waiting.has(id) ? "" : fallback.action);
+    if (!action && fallback.recovery) recoveries.push(row);
+    else row.actionRequired = action ? { action } : null;
+  }
+  if (!recoveries.length) return;
+  const ids = recoveries.map(taskId);
   const [{ tasksWithQuietSetupWait }, { providerHoldRuns }, { readSetupWait }] = await Promise.all([
     import("./recovery/quiet-setup-wait.fork.js"),
     import("./attention-provider-limits.js"),
@@ -133,8 +171,8 @@ export async function settleActionRequired<T extends { actionRequired?: Projecte
     const run = hold.cause === PROVIDER_LIMIT_CAUSE ? limitRuns.get(String(hold.evidence?.runId)) : undefined;
     return !(run?.taskId === hold.issueId && run.resumed);
   }).map(hold => hold.issueId));
-  for (const row of unsettled) {
-    row.actionRequired = needsPerson.has(taskId(row)) ? { action: row.actionRequired!.action } : null;
+  for (const row of recoveries) {
+    row.actionRequired = needsPerson.has(taskId(row)) ? { action: "Resolve recovery" } : null;
   }
 }
 
