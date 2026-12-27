@@ -1,5 +1,6 @@
 import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { mergeFreshSession } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -247,6 +248,9 @@ const LOW_TRUST_SENSITIVE_ENV_KEY_RE =
 //    the run env like any non-prefixed binding.
 const FORBIDDEN_ENV_BINDING_KEYS = new Set([
   "BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR",
+  "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+  "PYTHONPATH", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT", "ENV", "CDPATH",
   CONFIGURED_ENVIRONMENT_KEYS,
   "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
   "PAPERCLIP_RUNNER_NETWORK_ACCESS",
@@ -271,7 +275,7 @@ export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
   "PAPERCLIP_GIT_TOKEN",
 ]);
 
-function stripForbiddenEnvBindings(
+export function stripForbiddenEnvBindings(
   envValue: unknown,
   managedGitHubCredentials = false,
 ): Record<string, unknown> | null {
@@ -865,6 +869,11 @@ export interface WakeupOptions {
   requestedByActorId?: string | null;
   requestedByActorCompanyId?: string;
   contextSnapshot?: Record<string, unknown>;
+  /** Asked again under the task's lock, before a saved request changes. If it
+   * no longer holds, nothing is written and the request stays saved. */
+  stillAdmissible?: (tx: Db) => Promise<boolean>;
+  /** Recheck a saved message under the task lock. After a confirmed Stop there may be no recovery hold to find it by. */
+  savedMessage?: { at: Date; afterStopRunId?: string };
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string | null;
@@ -2044,6 +2053,7 @@ export function mergeCoalescedContextSnapshot(
     incoming.forceFreshSession === true
   ) {
     merged.forceFreshSession = true;
+    mergeFreshSession(merged, existing, incoming); // Fork: a new conversation that was asked for wins.
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
