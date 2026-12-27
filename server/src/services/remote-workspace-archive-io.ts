@@ -19,6 +19,12 @@ export const WORKSPACE_ARCHIVE_FORMAT = "paperclip.remote-workspace-archive.v1";
  */
 export const COMPRESSED_WORKSPACE_ARCHIVE_FORMAT = "paperclip.remote-workspace-archive.v2";
 
+/**
+ * The largest expanded size of a compressed archive that the server stores. Such an archive can expand to a
+ * thousand times its own size, on a disk the server keeps other work on. The first format has no such limit.
+ */
+export const COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES = 32 * 1024 ** 3;
+
 export const WORKSPACE_ARCHIVE_HEAD_BYTES = 10;
 export const COMPRESSED_ARCHIVE_TOTAL_BYTES = 8;
 export const COMPRESSED_ARCHIVE_ROW_BYTES = 7;
