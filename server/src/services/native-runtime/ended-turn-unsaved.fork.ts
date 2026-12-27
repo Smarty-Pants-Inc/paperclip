@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
@@ -8,7 +9,7 @@ import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js"
 import { personStoppedTurn } from "../person-stop-result.js";
 
 /** Never a whole second in between: the server that still holds the conversation asks its sandbox once a second, and looks in step with that would meet its command each time. */
-const LOOK_AGAIN_MS = [300, 700, 1_100, 1_700, 2_300];
+const LOOK_AGAIN_MS = [300, 700, 1_100, 1_700, 2_300, 4_100, 5_300, 7_700];
 
 /**
  * A run's last event about its turn. When only the connection to its Runner broke, a server writes a "turn.failed" itself: that one isn't
@@ -109,6 +110,12 @@ export async function stoppedTurnNeverEnded(db: Pick<Db, "select">, { companyId,
  * conversation's folder in its command or its environment. A sandbox that was stopped can go on where it stood when it is woken, so the
  * receipt of the stop is not enough. Only a full look says yes: a process that can't be read, or no answer, is a no. Another server can be
  * asking the same sandbox about that conversation just then, and its command names the folder as well. It is gone a moment later, a Runner isn't.
+ *
+ * A sandbox is a whole system, and some of its own services run as the Runner's user and hide their environment. The conversation's last Runner
+ * wrote down in which boot of the sandbox it started (runner-process.identity). In another boot than that no process is that Runner's or a tool's,
+ * so one that can't be read is the sandbox's own. Without that proof it stays a no: a tool can hide its environment too, and outlive its Runner.
+ * Every process is asked for the name before one that can't be read decides. A process that has ended and that nobody collected is nothing. The
+ * Runner's own helper shell lives on for up to 20 seconds.
  */
 export async function nothingLeftInSandbox(target: AdapterExecutionTarget | null | undefined, sessionId: string): Promise<boolean> {
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return false;
@@ -116,16 +123,19 @@ export async function nothingLeftInSandbox(target: AdapterExecutionTarget | null
   // A large sandbox that was just woken can read very slowly, and no answer costs the conversation. So this look has a whole minute.
   // The folder's name comes in two halves. So the command itself, and whatever the provider starts it with, doesn't name it.
   const runner = target.runner, look = () => runner.execute({ command: "sh", args: ["-c",
-    'set -u; name=$1$2; me=$(id -u); test "$(stat -c %u /proc/self/)" = "$me" && test -r /proc/self/environ || exit 3; for process in /proc/[0-9]*; do for part in cmdline environ; do '
+    'set -u; name=$1$2; me=$(id -u); test "$(stat -c %u /proc/self/)" = "$me" && test -r /proc/self/environ || exit 3; '
+    + 'now=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); own=unread; unread=; case "$(sed -n 5p "$3/$name/runner/runner-process.identity" 2>/dev/null)" in "linux:$now:"*) ;; '
+    + 'linux:????????-????-????-????-????????????:[0-9]*) test "${#now}" -ne 36 || own="nothing, in a new boot" ;; esac; for process in /proc/[0-9]*; do for part in cmdline environ; do '
     + 'if text=$(tr "\\000" "\\n" 2>/dev/null < "$process/$part"); then case "$text" in *"$name"*) echo "alive"; exit 0 ;; esac; '
     // The Runner is started as this command is. What another user of the sandbox runs keeps its environment to itself, and isn't the Runner's.
-    + 'elif test "$(stat -c %u "$process" 2>/dev/null)" = "$me"; then echo "unread"; exit 0; fi; done; done; echo "nothing"',
-    "paperclip-runner-left-in-sandbox", folder.slice(0, 32), folder.slice(32)], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
+    + 'elif test "$(stat -c %u "$process" 2>/dev/null)" = "$me"; then case "$(sed "s/.*) //" "$process/stat" 2>/dev/null)" in ""|Z*) ;; *) unread=$own ;; esac; fi; done; done; echo "${unread:-nothing}"',
+    "paperclip-runner-left-in-sandbox", folder.slice(0, 32), folder.slice(32), posix.join(target.remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions")], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
   for (let looks = 1; ; looks += 1) {
     const looked = await look(), said = looked?.exitCode === 0 && !looked.timedOut ? looked.stdout.trim() : null;
-    if (said === "nothing" || said === null || looks > LOOK_AGAIN_MS.length) {
+    const nothing = said?.startsWith("nothing") === true;
+    if (nothing || said === null || looks > LOOK_AGAIN_MS.length) {
       if (said !== "nothing" || looks > 1) logger.info({ sessionId, looks, said }, "looked for a conversation's Runner in its sandbox");
-      return said === "nothing";
+      return nothing;
     }
     await delay(LOOK_AGAIN_MS[looks - 1]!);
   }
