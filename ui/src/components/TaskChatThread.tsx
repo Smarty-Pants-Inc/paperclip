@@ -1927,24 +1927,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return segments.map(items => items.filter(item => item.kind !== "message" || kept.has(item.id)));
   };
 
-  // A saved answer to a question card waits in the queue as a receipt until a run reads it, while its answered bubble
-  // already shows in the thread. The status line does not call it a message on its way, and its queue row says what
-  // it is rather than reading like another sent message.
-  const { waitingAnswerIds, waitingAnswerCommentIds } = useMemo(() => {
+  // A card answer waits in the queue as a receipt while its answered bubble already shows. It is no new message on its
+  // way. With the bubble shown, a chat leaves it out of the strip (the bubble is its one place) and a task page relabels
+  // its row. Without the bubble the row stays as it is: the answer must never be nowhere.
+  const { waitingAnswerIds, waitingAnswerCommentIds, stripHiddenCommentIds } = useMemo(() => {
     const bubbles = new Set(projectedComments.map(comment => comment.id));
     const waitingAnswerIds = new Set<string>();
     const waitingAnswerCommentIds = new Set<string>();
+    let stripHiddenCommentIds = hiddenQueuedCommentIds;
     for (const { source, comment } of [...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? [])]) {
       if (source?.kind !== "interaction" || source.interactionKind !== "ask_user_questions") continue;
-      // IssueDetail reconciles the queue comment into the thread even when only the answer bubble is visible.
-      // Neither copy is a new send. Only relabel the row when its bubble is present.
       const bubbleId = `interaction-response:${source.interactionId}`;
-      waitingAnswerCommentIds.add(comment.id);
-      waitingAnswerCommentIds.add(bubbleId);
-      if (bubbles.has(bubbleId)) waitingAnswerIds.add(source.interactionId);
+      waitingAnswerCommentIds.add(comment.id).add(bubbleId);
+      if (!bubbles.has(bubbleId)) continue;
+      waitingAnswerIds.add(source.interactionId);
+      if (conversationMode) stripHiddenCommentIds = new Set(stripHiddenCommentIds).add(comment.id);
     }
-    return { waitingAnswerIds, waitingAnswerCommentIds };
-  }, [projectedComments, queuedMessageQueue]);
+    return { waitingAnswerIds, waitingAnswerCommentIds, stripHiddenCommentIds };
+  }, [projectedComments, queuedMessageQueue, hiddenQueuedCommentIds, conversationMode]);
   const answerReaderName = (issueAssigneeAgentId ? agentMap?.get(issueAssigneeAgentId)?.name : null) ?? "the agent";
   const commentItems = useMemo(
     () =>
@@ -6377,6 +6377,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     : undefined;
   const runLineShown = conversationMode && runStatusLine != null;
+  // Fork: where the strip says a saved answer in one sentence, with no row and no button, that sentence stays.
+  const chatAnswerReader = conversationMode && !stopPending && !stoppingReply && !executionRecoveryPending ? answerReaderName : undefined;
+  const answerSentenceShown = Boolean(chatAnswerReader) &&
+    [undefined, "first_turn_pending", "execution_recovery"].includes(queuedMessageQueue?.executionWait?.reason);
   const handleCancelRun = useMemo(() => {
     // Fork: wherever the line says that the agent works, the person can stop it.
     if (!onCancelRun || (liveRun ? tailEnded || (tailHasFinalResponse && !runLineShown) : !optimisticRunnerStartup)) return undefined;
@@ -7737,9 +7741,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           executionRecoveryPending={executionRecoveryPending}
                           key={issueId}
                           queue={visibleQueuedMessageQueue}
-                          chatAnswerReader={conversationMode && !stopPending && !stoppingReply && !executionRecoveryPending ? answerReaderName : undefined}
+                          chatAnswerReader={chatAnswerReader}
                           chatReplyUnderway={runLineShown && statusLineRun?.status === "running" && !statusLineBeforeTurn}
-                          hiddenCommentIds={hiddenQueuedCommentIds}
+                          hiddenCommentIds={answerSentenceShown ? hiddenQueuedCommentIds : stripHiddenCommentIds}
                           currentUserId={currentUserId}
                           agentMap={agentMap}
                           userLabelMap={userLabelMap}
