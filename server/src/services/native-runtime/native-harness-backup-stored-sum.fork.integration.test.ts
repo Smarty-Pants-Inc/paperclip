@@ -2,6 +2,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
@@ -41,11 +42,11 @@ describeEmbeddedPostgres("a saved conversation and the store's own SHA-256 of it
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", states);
     await mkdir(join(root, "runner"), { recursive: true });
     const providerLeaseId = randomUUID(), identity = { normalizedSessionId: randomUUID(), runnerInstanceId: randomUUID(), completedAt: new Date().toISOString() };
-    const save = async (bytes: Buffer, target: StorageService = storage) => {
+    const save = async (bytes: Buffer, target: StorageService = storage, transferIdleTimeoutMs?: number) => {
       await writeFile(join(root, session), bytes);
       await writeFile(join(root, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1", ...identity,
         sourceProviderLeaseId: providerLeaseId, revision: randomUUID() }));
-      await persistNativeHarnessBackup({ db, owner, storage: target, root, scopeDigest });
+      await persistNativeHarnessBackup({ db, owner, storage: target, root, scopeDigest, transferIdleTimeoutMs });
     };
     const rows = () => db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, scopeDigest));
     const statuses = async () => (await rows()).map(row => row.status).sort();
@@ -90,6 +91,25 @@ describeEmbeddedPostgres("a saved conversation and the store's own SHA-256 of it
     expect(f.store.bytesRead).toBe(0);
     expect((await f.restored()).equals(bytes)).toBe(true);
     expect((await f.current()).reference).toMatchObject({ storeCheck: { sha256: [...f.store.objects.values()][0]!.sum } });
+  }, 60_000);
+
+  it("goes on with a slow upload for as long as the store takes bytes, and ends one that stands still", async () => {
+    // All 17 MiB are one part, so nothing is answered before its last byte. At 2 MiB a second that takes longer than the limit.
+    const f = await fixture(), kept = randomBytes(LARGE), limitMs = 5_000, bytesPerMs = 2 * 1024 * 1024 / 1000;
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_FILE_PART_MIB", "128");
+    let first = 0, last = 0;
+    f.store.taking = async (taken, part) => {
+      if (part === null) return;
+      first ||= performance.now(); last = performance.now();
+      await delay(Math.max(0, taken / bytesPerMs - (last - first)));
+    };
+    await f.save(kept, f.storage, limitMs);
+    expect(last - first).toBeGreaterThan(limitMs);
+    expect(f.store.sent()).toEqual(["POST start sum", "PUT part sum", "POST complete", "HEAD version sum"]);
+    f.store.taking = (taken, part) => part !== null && taken > 4 * 1024 * 1024 ? new Promise(() => {}) : Promise.resolve();
+    await expect(f.save(randomBytes(LARGE), f.storage, limitMs)).rejects.toThrow("native_harness_storage_upload_stalled");
+    expect(await f.statuses()).toEqual(["current", "pending"]);
+    expect((await f.restored()).equals(kept)).toBe(true);
   }, 60_000);
 
   it.each([["whole", 200_000], ["in parts", LARGE]])("refuses a sealed file that changed on this server before it was sent: %s", async (_how, size) => {
