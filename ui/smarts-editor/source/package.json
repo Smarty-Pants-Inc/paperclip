@@ -1,0 +1,25 @@
+{
+  "name": "@paperclipai/smarts-editor",
+  "private": true,
+  "version": "0.0.0",
+  "description": "AFFiNE's MIT editor packages as one browser module. Built only inside a pinned AFFiNE tree by ../build.sh.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": { "build": "vite build" },
+  "dependencies": {
+    "@blocksuite/affine": "workspace:*",
+    "@blocksuite/data-view": "workspace:*",
+    "@blocksuite/icons": "^2.2.17",
+    "@blocksuite/integration-test": "workspace:*",
+    "@fontsource-variable/geist": "5.3.1",
+    "@fontsource-variable/geist-mono": "5.3.1",
+    "@preact/signals-core": "^1.8.0",
+    "@shikijs/engine-javascript": "3.19.0",
+    "@toeverything/theme": "^1.1.23",
+    "lit": "^3.2.0",
+    "rxjs": "^7.8.2",
+    "y-protocols": "^1.0.6",
+    "yjs": "^13.6.27"
+  },
+  "devDependencies": { "@vanilla-extract/vite-plugin": "~5.1.5", "vite": "^7.3.7", "vite-plugin-wasm": "^3.5.0" }
+}
