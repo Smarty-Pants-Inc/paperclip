@@ -215,6 +215,23 @@ async function getSandboxProviderConfigSchema(
   });
 }
 
+/**
+ * Fill an unset `reuseLease` with the default from the provider's own config
+ * schema. This must run before the config is parsed: the parser turns an unset
+ * value into `false`, and the provider then cannot tell it from a chosen `false`.
+ * A provider without a boolean default keeps the parser's `false`.
+ */
+async function withProviderReuseLeaseDefault(
+  db: Db,
+  input: Record<string, unknown> | null | undefined,
+): Promise<Record<string, unknown>> {
+  const raw = parseObject(input);
+  if (raw.reuseLease !== undefined) return raw;
+  const schema = await getSandboxProviderConfigSchema(db, getSandboxProvider(raw));
+  const providerDefault = parseObject(parseObject(schema?.properties).reuseLease).default;
+  return typeof providerDefault === "boolean" ? { ...raw, reuseLease: providerDefault } : raw;
+}
+
 export async function resolveSandboxProviderSecretRefPaths(
   db: Db,
   provider: string,
@@ -608,6 +625,8 @@ export function normalizeEnvironmentConfigForProbe(input: {
 export async function normalizeEnvironmentConfigForPersistence(input: {
   db: Db;
   operation?: "create" | "update";
+  /** The config is new, not an edit of a saved one, so unset values take the provider's defaults. */
+  applyProviderDefaults?: boolean;
   companyId: string;
   environmentName: string;
   driver: EnvironmentDriver;
@@ -664,7 +683,9 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
   }
 
   if (input.driver === "sandbox") {
-    const parsed = parseSandboxEnvironmentConfig(input.config);
+    const parsed = parseSandboxEnvironmentConfig(
+      input.applyProviderDefaults ? await withProviderReuseLeaseDefault(input.db, input.config) : input.config,
+    );
     if (!parsed.success) {
       throw unprocessable(toErrorMessage(parsed.error), {
         issues: parsed.error.issues,
