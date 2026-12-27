@@ -1,7 +1,7 @@
 // Fork: a later attempt prevents applying an accepted result, not preserving its files.
 import { randomUUID } from "node:crypto";
 import { matchesUnrecoveredFilesNotice, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
   environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
@@ -442,6 +442,10 @@ describe("continuing a chat after its saved result was overtaken", () => {
       error: "Failed to acquire lease for environment fixture: native_harness_storage_hash_mismatch" }).where(eq(heartbeatRuns.id, run!.id));
     expect.soft(await retryMetRefusedConversation(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
       sourceRunId: run!.id })).toBe(source === "person");
+    // A Retry about a run that is not among this task's own: that refusal is another run's and says nothing about it.
+    for (const sourceRunId of [randomUUID(), (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId),
+      isNull(heartbeatRuns.issueId))).limit(1))[0]!.id]) expect.soft(await retryMetRefusedConversation(db, { companyId: f.companyId,
+      agentId: f.agentId, issueId: f.issueId, sourceRunId }), "without the source run no refusal counts").toBe(false);
     await db.update(heartbeatRuns).set({ errorCode: "remote_workspace_restore_failed", error: "Store unavailable",
       resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId } } }).where(eq(heartbeatRuns.id, run!.id));
     const left = await saveNextRetryLeaves(db, { companyId: f.companyId, issueId: f.issueId,

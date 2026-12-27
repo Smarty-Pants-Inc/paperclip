@@ -30,7 +30,10 @@ export async function retryMetRefusedConversation(db: Db, input: { companyId: st
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), or(eq(heartbeatRuns.nativeIssueId, input.issueId),
       and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, input.issueId)))))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(LOOKED_AT);
-  for (const run of runs.slice(Math.max(0, runs.findIndex(({ id }) => id === input.sourceRunId)))) {
+  // Without the run that this Retry is about there is nothing to count from: another run's refusal says nothing about it.
+  const source = runs.findIndex(({ id }) => id === input.sourceRunId);
+  if (source < 0) return false;
+  for (const run of runs.slice(source)) {
     if (run.status !== "failed" || run.errorCode !== "setup_failed" || !NEVER_OPENS.test(run.error ?? "")) return false;
     if (run.retry) return true;
   }
