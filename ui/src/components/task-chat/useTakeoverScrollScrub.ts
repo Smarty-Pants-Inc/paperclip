@@ -14,6 +14,14 @@ const BOTTOM_RESET_PX = 12;
 const TOUCH_DRAG_SLOP_PX = 4;
 const FOLD_AFTER_PX = 78;
 const BODY_FADE_FRACTION = 0.7;
+// A question needs its header, one line of choices and its controls. Give the conversation at least as much room.
+const MIN_QUESTION_HEIGHT_PX = 144;
+const MIN_QUESTION_ROOM_PX = 2 * MIN_QUESTION_HEIGHT_PX;
+// In rem, because they grow with the reader's text. The card's least height and the room it leaves the chat stand in index.css too.
+const TWO_CHOICES_REM = 5.5;
+const CHOICE_WIDTH_REM = 12;
+const LEAST_CARD_REM = 9;
+const CHAT_ROOM_REM = 5.5;
 
 function lastRowEnters(scroller: HTMLElement, dockTop: number): boolean {
   let row = scroller.querySelector(":scope > .paperclip-mobile-thread")?.lastElementChild;
@@ -117,6 +125,7 @@ function findAbsorbingScroller(
 export interface UseTakeoverScrollScrubOptions {
   active: boolean;
   mobile: boolean;
+  fitQuestion?: boolean;
   reducedMotion: boolean;
   manualCollapsed: boolean;
   takeoverKey: string | null;
@@ -128,6 +137,8 @@ export interface UseTakeoverScrollScrubOptions {
 export interface UseTakeoverScrollScrubResult {
   /** True once the card has scrubbed past the compact threshold into a 1-line header bar. */
   scrubbedCompact: boolean;
+  /** Temporary keyboard-sized layout; never change the reader's own fold. */
+  shortQuestion: boolean;
   /** Expands a scrubbed-compact card in place without jumping the thread scroll position. */
   expandFromScrub: () => void;
   /** Scrolls the thread up by one scrub range to tuck the card, or returns false if no scroller exists. */
@@ -144,6 +155,7 @@ export interface UseTakeoverScrollScrubResult {
 export function useTakeoverScrollScrub({
   active,
   mobile,
+  fitQuestion = false,
   reducedMotion,
   manualCollapsed,
   takeoverKey,
@@ -152,6 +164,7 @@ export function useTakeoverScrollScrub({
   bodyRef,
 }: UseTakeoverScrollScrubOptions): UseTakeoverScrollScrubResult {
   const [scrubbedCompact, setScrubbedCompact] = useState(false);
+  const [shortQuestion, setShortQuestion] = useState(false);
 
   const foldedHeightRef = useRef(0);
   const foldAnimationRef = useRef<Animation | null>(null);
@@ -348,6 +361,7 @@ export function useTakeoverScrollScrub({
     progressRef.current = 0;
     spacingTokensRef.current = null;
     setScrubbedCompact(false);
+    setShortQuestion(false);
     clearInlineScrubStyles();
 
     if (!active) return;
@@ -364,11 +378,41 @@ export function useTakeoverScrollScrub({
     scrollerRef.current = scroller;
     thread.dataset.takeoverScrollScrub = "true";
 
+    // A phone question survives a send. Its spacer must give back the height of
+    // the draft and the status line when they shrink, even in the original UI.
+    const measureRoom = uiRefresh || fitQuestion;
     let expandedCardHeight = 0;
     let availableRoom: number | undefined;
+    let cramped = false;
+    // The header and the actions stay in sight only while two choices fit between them, or on a sideways phone
+    // beside them. Otherwise the card scrolls as a whole, so that large text, a long button or a keyboard never
+    // hides the choices or Submit.
+    const scrollWholeIfTight = (room: number) => {
+      const body = bodyRef.current;
+      if (!body) return;
+      // Measured without it: scrolling as a whole keeps the sideways layout from coming back.
+      const whole = "data-question-scrolls-whole";
+      const was = takeoverEl.hasAttribute(whole);
+      const scrollTop = takeoverEl.scrollTop;
+      takeoverEl.removeAttribute(whole);
+      const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const header = headerRef.current?.offsetHeight ?? 0;
+      const actions = (body.nextElementSibling as HTMLElement | null)?.offsetHeight ?? 0;
+      const limit = cramped ? room : Math.max(LEAST_CARD_REM * rem, room - CHAT_ROOM_REM * rem);
+      const tight = getComputedStyle(takeoverEl).flexDirection === "row"
+        ? Math.max(header, actions) > room || body.offsetWidth < CHOICE_WIDTH_REM * rem
+        : header + TWO_CHOICES_REM * rem + actions > Math.min(room, limit);
+      takeoverEl.toggleAttribute(whole, tight);
+      if (tight === was) {
+        takeoverEl.scrollTop = scrollTop;
+        return;
+      }
+      // The reader may be writing an answer of their own while the keyboard comes up.
+      if (body.contains(document.activeElement)) document.activeElement?.scrollIntoView?.({ block: "nearest" });
+    };
     const measureResting = () => {
       const expanded = !optsRef.current.manualCollapsed && progressRef.current <= 0.01;
-      if (uiRefresh) {
+      if (measureRoom) {
         const cardHeight = takeoverEl.getBoundingClientRect().height;
         const otherHeight = Math.round(dock.getBoundingClientRect().height - cardHeight);
         const room = scroller.clientHeight - otherHeight;
@@ -376,9 +420,19 @@ export function useTakeoverScrollScrub({
         if (roomChanged) {
           availableRoom = room;
           takeoverEl.style.setProperty("--tc-takeover-room", `${room}px`);
+          if (fitQuestion) takeoverEl.toggleAttribute("data-tight-question", room < MIN_QUESTION_HEIGHT_PX);
+          // Only on crossing the threshold: See more still works with a short
+          // viewport, and typing an answer inside the card must not hide it.
+          const short = fitQuestion && room < MIN_QUESTION_ROOM_PX;
+          if (short !== cramped) {
+            cramped = short;
+            takeoverEl.toggleAttribute("data-short-question", short);
+            setShortQuestion(short && !bodyRef.current?.contains(document.activeElement));
+          }
         }
-        const liveHeight = roomChanged ? takeoverEl.getBoundingClientRect().height : cardHeight;
-        const resting = expanded && foldAnimationRef.current?.playState !== "running";
+        if (fitQuestion) scrollWholeIfTight(room);
+        const liveHeight = roomChanged || fitQuestion ? takeoverEl.getBoundingClientRect().height : cardHeight;
+        const resting = (expanded || (fitQuestion && optsRef.current.manualCollapsed)) && foldAnimationRef.current?.playState !== "running";
         if (resting) expandedCardHeight = Math.round(liveHeight);
         const spacer = expandedCardHeight + otherHeight;
         if (spacer !== restingDockHeightRef.current) {
@@ -399,7 +453,7 @@ export function useTakeoverScrollScrub({
         const bodyH = renderedH > 0 ? renderedH : bodyEl.scrollHeight;
         if (bodyH > 0) naturalBodyHeightRef.current = Math.max(naturalBodyHeightRef.current, bodyH);
       }
-      if (uiRefresh) return;
+      if (measureRoom) return;
       const dockH = Math.round(dock.getBoundingClientRect().height);
       if (dockH > 0) {
         restingDockHeightRef.current = Math.max(restingDockHeightRef.current, dockH);
@@ -564,6 +618,14 @@ export function useTakeoverScrollScrub({
       touchTarget = null;
     };
 
+    // The footer stays outside this scroll area. A page change or a late
+    // image can change how many choices fit without resizing the dock.
+    const choices = fitQuestion ? bodyRef.current : null;
+    const markMoreChoices = () => {
+      for (const area of choices ? [choices, takeoverEl] : [])
+        area.toggleAttribute("data-overflow-bottom", area.scrollHeight - area.scrollTop - area.clientHeight > 1);
+    };
+
     // The first resize notification runs after layout and before paint.
     let firstMeasure = true;
     const measureDock = () => {
@@ -575,13 +637,20 @@ export function useTakeoverScrollScrub({
       const wasPinned = restore && distanceToBottom() <= 48;
       if (restore) lastScrollTop = scroller.scrollTop;
       measureResting();
+      markMoreChoices();
       if (!restore) return;
       if (wasPinned) scroller.scrollTop = scroller.scrollHeight;
       else syncFromScroll(0, true);
     };
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureDock);
     resizeObserver?.observe(dock);
-    if (uiRefresh) resizeObserver?.observe(scroller);
+    if (measureRoom) resizeObserver?.observe(scroller);
+    if (choices) {
+      choices.addEventListener("scroll", markMoreChoices, { passive: true });
+      takeoverEl.addEventListener("scroll", markMoreChoices, { passive: true });
+      resizeObserver?.observe(choices);
+      if (choices.firstElementChild) resizeObserver?.observe(choices.firstElementChild);
+    }
     const initialFrame = resizeObserver ? null : requestAnimationFrame(measureDock);
 
     scroller.addEventListener("scroll", onScroll, { passive: true });
@@ -596,20 +665,25 @@ export function useTakeoverScrollScrub({
       if (initialFrame !== null) cancelAnimationFrame(initialFrame);
       if (rafId !== null) cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
+      choices?.removeEventListener("scroll", markMoreChoices);
+      takeoverEl.removeEventListener("scroll", markMoreChoices);
+      for (const area of [choices, takeoverEl]) area?.removeAttribute("data-overflow-bottom");
+      for (const name of ["data-tight-question", "data-short-question", "data-question-scrolls-whole"]) takeoverEl.removeAttribute(name);
       scroller.removeEventListener("scroll", onScroll);
       takeoverEl.removeEventListener("wheel", onWheel);
       takeoverEl.removeEventListener("touchstart", onTouchStart);
       takeoverEl.removeEventListener("touchmove", onTouchMove);
       takeoverEl.removeEventListener("touchend", onTouchEnd);
       takeoverEl.removeEventListener("touchcancel", onTouchEnd);
-      if (uiRefresh) takeoverEl.style.removeProperty("--tc-takeover-room");
+      if (measureRoom) takeoverEl.style.removeProperty("--tc-takeover-room");
       clearInlineScrubStyles();
       dockRef.current = null;
       scrollerRef.current = null;
     };
-  }, [active, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
+  }, [active, fitQuestion, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
 
   const expandFromScrub = useCallback(() => {
+    setShortQuestion(false);
     pinnedExpandedRef.current = !uiRefresh;
     applyProgress(0, uiRefresh);
   }, [applyProgress]);
@@ -628,6 +702,7 @@ export function useTakeoverScrollScrub({
 
   return {
     scrubbedCompact,
+    shortQuestion,
     expandFromScrub,
     collapseOrScrubAway,
   };

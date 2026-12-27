@@ -1,4 +1,5 @@
-import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { handedOnRunnerBox } from "./environment-lease-handoff.js";
+import { diskRestoringNote, sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { runnerStageSyncMinimumTimeoutMs } from "./runner-stage-sync-budget.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import { environmentLeases, type Db } from "@paperclipai/db";
@@ -128,6 +129,7 @@ function sandboxLeaseAcquisitionFromMetadata(
       ? { previousProviderLeaseId: candidate.previousProviderLeaseId }
       : {}),
     ...(reason ? { reason } : {}),
+    ...diskRestoringNote(leaseMetadata), // Fork
     ...sandboxRestartMetadata({ metadata: { ...candidate,
       handledProcessRestartKey: leaseMetadata?.handledProcessRestartKey ?? candidate.handledProcessRestartKey } }),
   };
@@ -472,7 +474,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
           const [current] = await input.db.select({ id: environmentLeases.providerLeaseId }).from(environmentLeases)
             .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, input.lease!.id),
               eq(environmentLeases.environmentId, input.environment.id!), eq(environmentLeases.status, "active")));
-          return current?.id ?? null;
+          return current ? current.id : handedOnRunnerBox(input.db, input.lease!);
         },
       } : {}),
       // Attach the host duplex observability recorder next to the runner. The bridge

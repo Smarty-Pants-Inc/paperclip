@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, heartbeatRuns, issueDocuments, issues,
+import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues,
   issueThreadInteractions, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -38,6 +38,9 @@ describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
     first?: (result: PrpStructuredRunResult, agentId: string) => Partial<PrpStructuredRunResult>;
     /** The task is in its approval stage, and this agent is the one who decides it, when it makes that first report. */
     approver?: boolean;
+    /** What happens once nothing is queued any more. `sweeps` is the server looking for tasks without a next step, that many times. */
+    then?: (task: { db: ReturnType<typeof createDb>; heartbeat: ReturnType<typeof heartbeatService>; companyId: string; issueId: string; agentId: string; owner: string;
+      drain: () => Promise<void>; sweeps: (times: number) => Promise<void>; runs: () => Promise<(typeof heartbeatRuns.$inferSelect)[]> }) => Promise<void>;
     /** The database refuses the review card, with this text in its error. */
     cardRefused?: string };
 
@@ -155,8 +158,11 @@ child.on('exit', code => process.exit(code ?? 0));
     try {
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
         contextSnapshot: { issueId, taskId: issueId } });
-      await heartbeat.resumeQueuedRuns();
-      await heartbeat.drainActiveRunExecutions();
+      const drain = async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); };
+      await drain();
+      await input.then?.({ db, heartbeat, companyId, issueId, agentId, owner, drain,
+        runs: () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt)),
+        sweeps: async times => { for (let sweep = 0; sweep < times; sweep += 1) { await heartbeat.reconcileStrandedAssignedIssues(); await drain(); } } });
     } finally {
       for (const bundle of transports) await bundle.transport.close();
       if (input.cardRefused) await db.execute(sql`drop function refuse_review_card() cascade`);
@@ -266,6 +272,55 @@ child.on('exit', code => process.exit(code ?? 0));
       expect([task.plans, task.cards]).toEqual([[], []]);
     }, 120_000);
   }
+
+  // Each of the server's sweeps counted only its own runs in a row, and so did the reminder. In turn they started the agent without end.
+  const REASONS = (runs: { contextSnapshot: unknown }[]) => runs.map(run => (run.contextSnapshot as { wakeReason?: string }).wakeReason);
+  realProcessIt("waits for the person after that second run: no sweep starts the agent again", async () => {
+    let check: unknown, afterCrash: unknown;
+    const task = await runTask({ title: "Think about April", report: DONE, then: async t => {
+      await t.sweeps(4);
+      // The other sweep looks at a task only some time after its last run.
+      const earlier = new Date(Date.now() - 20 * 60_000);
+      await t.db.update(heartbeatRuns).set({ finishedAt: earlier }).where(eq(heartbeatRuns.agentId, t.agentId));
+      await t.db.update(issues).set({ updatedAt: earlier }).where(eq(issues.id, t.issueId));
+      check = await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+      await t.drain();
+      // A newer run that fell over isn't what the person was asked about: the sweep looks after it as ever.
+      await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "failed", errorCode: "process_lost", responsibleUserId: t.owner, runnerProfileJson: {},
+        startedAt: earlier, finishedAt: earlier, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "fell over" } });
+      afterCrash = await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+      await t.drain();
+    } });
+    expect(REASONS(task.runs).slice(0, 3)).toEqual(["manual", "issue_status_changed", "fell over"]);
+    expect(afterCrash).not.toMatchObject({ verdict: { clause: "waiting" } });
+    expect(check).toMatchObject({ verdict: { kind: "ok", clause: "waiting" } });
+    expect(task.status).toBe("in_progress");
+  }, 240_000);
+
+  realProcessIt("answers the person's next message, reminds once more and waits again", async () => {
+    const task = await runTask({ title: "Think about April", report: DONE, then: async t => {
+      await t.sweeps(2);
+      const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: "Is it done?" }).returning();
+      await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: t.owner,
+        payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+        contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      await t.drain();
+      await t.sweeps(4);
+    } });
+    expect(REASONS(task.runs)).toEqual(["manual", "issue_status_changed", "issue_commented", "issue_status_changed"]);
+    expect(task.turns[2]).toContain("Is it done?");
+  }, 240_000);
+
+  realProcessIt("goes on by itself when the person switches the task out of Plan mode", async () => {
+    const task = await runTask({ title: "Think about April", report: DONE, then: async t => {
+      await t.sweeps(2);
+      expect(await t.runs()).toHaveLength(2);
+      await t.db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, t.issueId));
+      await t.sweeps(2);
+    } });
+    expect(task.modes).toEqual(["plan", "plan", "default"]);
+    expect(task.status).toBe("done");
+  }, 240_000);
 
   realProcessIt("opens the review of the plan that the agent saves in that second run", async () => {
     const task = await runTask({ title: "Think about April", savedInTurn: 2, report: DONE });

@@ -124,19 +124,20 @@ export async function hasAnotherFolder(db: Db, storage: StorageService, missing:
 }
 
 /**
- * Whether a person pressed Retry on the start that ended for want of this very save. The task had told them that this Retry goes
- * on without it. Another task may have saved a newer one in the same folder since: that one nobody gave up. Neither does a Retry
+ * Whether a person chose, on the start that ended for want of this very save, to go on without it. A plain Retry gives nothing up: it
+ * looks again. Another task may have saved a newer one in the same folder since: that one nobody gave up. Neither does a Retry
  * that the server asks for itself, nor one from a key or a client: an agent with a grant asks that way. Only a person's own session counts.
+ * The choice can also have joined a Retry that was already waiting.
  */
 export async function askedByRetry(db: Db, input: { companyId: string; runId: string; snapshotId: string }): Promise<boolean> {
   const source = alias(heartbeatRuns, "retried_run"), intent = sql`${agentWakeupRequests.payload}->'taskRetry'`;
   const [retried] = await db.select({ error: source.error }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, heartbeatRuns.companyId),
-      sql`${agentWakeupRequests.id}::text = ${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'`,
-      eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user")))
+      sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' in (${agentWakeupRequests.id}::text, ${intent}->>'canonicalIntentId')`,
+      eq(agentWakeupRequests.agentId, heartbeatRuns.agentId), eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.requestedByActorType, "user")))
     .innerJoin(source, and(eq(source.companyId, heartbeatRuns.companyId), sql`${source.id}::text = ${intent}->>'sourceRunId'`))
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
-      sql`${intent}->>'actorSource' in ('session', 'local_implicit', 'cloud_tenant')`, sql`${intent}->>'initiatedBy' is null`)).limit(1);
+      sql`${intent}->'withoutSavedFiles' = 'true'::jsonb`, sql`${intent}->>'actorSource' in ('session', 'local_implicit', 'cloud_tenant')`, sql`${intent}->>'initiatedBy' is null`)).limit(1);
   return retryGoesOnWithout(retried?.error) === input.snapshotId;
 }
 
@@ -186,6 +187,17 @@ export async function recordMissingSave(db: Db, input: { companyId: string; work
   const { companyId, workspaceId, runId, ...details } = input;
   await persistActivity(db, { companyId, actorType: "system", actorId: "remote-workspaces", action: RECORDED,
     entityType: "execution_workspace", entityId: workspaceId, runId, details });
+}
+
+/** Whether an earlier start of this task looked for the same save, and a person was asked then. */
+export async function lookedBefore(db: Db, input: { companyId: string; workspaceId: string; runId: string; issueId?: string | null; snapshotId: string }): Promise<boolean> {
+  if (!input.issueId) return false;
+  const [earlier] = await db.select({ id: activityLog.id }).from(activityLog)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, activityLog.companyId), eq(heartbeatRuns.id, activityLog.runId)))
+    .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "execution_workspace"), eq(activityLog.entityId, input.workspaceId),
+      eq(activityLog.action, RECORDED), ne(activityLog.runId, input.runId), sql`${activityLog.details}->>'snapshotId' = ${input.snapshotId}`,
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)).limit(1);
+  return earlier !== undefined;
 }
 
 /**
