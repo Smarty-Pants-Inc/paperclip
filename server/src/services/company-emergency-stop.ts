@@ -13,7 +13,10 @@ import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityAfterCommit } from "./activity-log.js";
+import { resumeWorkspaceRecoveryClocks } from "./system-recovery.js";
+import { releasedSandboxWake } from "./sandbox-wake.fork.js";
+import { postgresErrorCode, retryDeadlockVictim } from "./transient-lock-contention.js";
 import type { CompanyActivityActor } from "./companies.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -24,6 +27,7 @@ import { notifyGitHubCompanyChange } from "./github-connection-notifications.js"
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { prepareEmergencySandboxStop, supportsEmergencySandboxStop } from "./sandbox-stop-and-retain.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -37,7 +41,8 @@ export interface EmergencyStopDependencies {
   releaseLease?: (
     leaseId: string,
     status: "released" | "pending_cleanup",
-    options?: { failureReason?: string; cleanupStatus?: "success" | "failed" | "pending" | "not_needed" },
+    options?: { failureReason?: string; cleanupStatus?: "success" | "failed" | "pending" | "not_needed";
+      expectedState?: { status: string; pendingCleanupAttemptId: string | null } },
   ) => Promise<unknown>;
 }
 
@@ -47,6 +52,7 @@ export function unconfirmedCompanyLease(companyId: string) {
     eq(environmentLeases.companyId, companyId),
     or(
       inArray(environmentLeases.status, ["active", "pending_cleanup"]),
+      releasedSandboxWake(),
       and(
         eq(environmentLeases.status, "retained"),
         or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
@@ -195,6 +201,89 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   };
 }
 
+// Never make the pause wait on a lease writer. The skipped rows are still
+// active/retained (so stop-status counts them), not ordinary cleanup. Capture
+// free rows and the list left to reconsider in the same transaction.
+async function reserveCompanyLeases(db: Db, tx: Db, companyId: string, closeFrom: Date, except?: Set<string>) {
+  const target = and(eq(environmentLeases.companyId, companyId), or(
+    eq(environmentLeases.status, "active"),
+    releasedSandboxWake(),
+    and(eq(environmentLeases.status, "retained"),
+      or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`)),
+  ));
+  const leases = await tx.select().from(environmentLeases).where(target)
+    .orderBy(environmentLeases.id).for("update", { skipLocked: true });
+  const locked = new Set(leases.map(lease => lease.id));
+  const candidates = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(target);
+  const busy = candidates.filter(row => !locked.has(row.id) && !except?.has(row.id));
+  const ordinary = [];
+  let closing = false;
+  for (const lease of leases) {
+    if (except?.has(lease.id)) continue;
+    if (!supportsEmergencySandboxStop(db, lease)) {
+      ordinary.push(lease);
+      continue;
+    }
+    // Only explicit policy, never contention or a lost comparison, selects destroy.
+    if (await prepareEmergencySandboxStop(tx, lease, closeFrom)) closing = true;
+  }
+  // The command guards hear of every press, also when it finds no free lease.
+  // A later pass only has news for the owners of what it reserved itself.
+  if (!except || closing) await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeEmergencyClose, companyId);
+  return { busy, ordinary, locked };
+}
+
+// Compare at the database's full precision, not a millisecond JS Date.
+// The company lock serializes the comparison and reservation with Resume
+// and a new press. Other company writes need not invalidate the stop.
+const stopGeneration = sql<string>`extract(epoch from ${companies.stoppedAt})::text`;
+
+async function reserveAfterWriters(db: Db, companyId: string, generation: string,
+  capture: Awaited<ReturnType<typeof reserveCompanyLeases>>) {
+  let { busy } = capture;
+  const handled = capture.locked;
+  while (busy.length) {
+    // Wait for a real writer without holding any other row. Limit each wait:
+    // a different writer can finish first, or the company can resume.
+    const waiting = busy[0]!;
+    try {
+      await db.transaction(async tx => {
+        await tx.execute(sql`set local lock_timeout = '1s'`);
+        await tx.select({ id: environmentLeases.id }).from(environmentLeases)
+          .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, waiting.id)))
+          .for("update");
+      });
+    } catch (error) {
+      if (postgresErrorCode(error) !== "55P03") throw error;
+    }
+    const next = await retryDeadlockVictim(() => db.transaction(async transaction => {
+      const tx = transaction as unknown as Db;
+      const [current] = await tx.select({ id: companies.id }).from(companies).where(and(
+        eq(companies.id, companyId), eq(companies.status, "paused"), eq(companies.pauseReason, "emergency_stop"),
+        eq(stopGeneration, generation),
+      )).for("share");
+      if (!current) return null;
+
+      // The writer may have retired the row in favor of a successor. Select
+      // current holders, never write back the old id. Only these late owners
+      // need a fresh close window: the original deadline can already be past.
+      const selected = await reserveCompanyLeases(db, tx, companyId, new Date(), handled);
+      for (const lease of selected.ordinary) {
+        // A positive non-stop policy still follows the ordinary path. Keep
+        // the generation fence through this DB-only transition as well.
+        await environmentService(tx).releaseLease(lease.id, lease.providerLeaseId ? "pending_cleanup" : "released", {
+          failureReason: "company_emergency_stop",
+          cleanupStatus: lease.providerLeaseId ? "pending" : "success",
+        });
+      }
+      return selected;
+    }));
+    if (!next) return;
+    for (const id of next.locked) handled.add(id);
+    busy = next.busy;
+  }
+}
+
 export async function emergencyStopCompany(
   db: Db,
   companyId: string,
@@ -212,7 +301,7 @@ export async function emergencyStopCompany(
     ? `Cancelled by company Emergency STOP: ${normalizedReason}`
     : "Cancelled by company Emergency STOP";
 
-  const captured = await db.transaction(async (tx) => {
+  const pause = () => db.transaction(async (tx) => {
     const [existing] = await tx
       .select({ id: companies.id, status: companies.status })
       .from(companies)
@@ -236,17 +325,21 @@ export async function emergencyStopCompany(
     await notifyChatInboundWakeNotices(tx, { companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);
 
-    await tx
+    const [stop] = await tx
       .update(companies)
       .set({
         status: "paused",
         pauseReason: "emergency_stop",
-        pausedAt: now,
+        // A repeated press changes the reservation generation, not the
+        // beginning of the uninterrupted recovery pause.
+        pausedAt: sql`case when ${companies.status} = 'paused' and ${companies.pauseReason} = 'emergency_stop'
+          then coalesce(${companies.pausedAt}, ${companies.stoppedAt}, clock_timestamp()) else clock_timestamp() end`,
         stopReason: normalizedReason,
-        stoppedAt: now,
+        stoppedAt: sql`clock_timestamp()`,
         updatedAt: now,
       })
-      .where(eq(companies.id, companyId));
+      .where(eq(companies.id, companyId))
+      .returning({ generation: stopGeneration });
 
     await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused");
 
@@ -353,27 +446,8 @@ export async function emergencyStopCompany(
         ),
       );
 
-    // Collect active and retained environment leases (Daytona sandboxes) to terminate post-commit.
-    const activeLeases = await tx
-      .select({
-        id: environmentLeases.id,
-        providerLeaseId: environmentLeases.providerLeaseId,
-      })
-      .from(environmentLeases)
-      .where(
-        and(
-          eq(environmentLeases.companyId, companyId),
-          or(
-            eq(environmentLeases.status, "active"),
-            and(
-              eq(environmentLeases.status, "retained"),
-              or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
-            ),
-          ),
-        ),
-      );
-
-    await logActivity(tx as unknown as Db, {
+    const capture = await reserveCompanyLeases(db, tx as unknown as Db, companyId, now);
+    await logActivityAfterCommit(tx as unknown as Db, {
       companyId,
       actorType: input.actor.actorType,
       actorId: input.actor.actorId,
@@ -386,18 +460,23 @@ export async function emergencyStopCompany(
         stopReason: normalizedReason,
         runsTargeted: runsToCancel.length,
         browserSessionsStopped: cancelledBrowserSessions.length,
-        environmentLeasesTargeted: activeLeases.length,
+        environmentLeasesTargeted: capture.locked.size + capture.busy.length,
+        environmentLeasesBusy: capture.busy.length,
       },
     });
 
-    return { runsToCancel, activeLeases };
+    return { runsToCancel, generation: stop!.generation, ...capture };
   });
 
-  // Post-commit external cancellation & lease teardown (never hold DB locks across provider I/O).
-  if (deps.cancelRun) {
-    for (const run of captured.runsToCancel) {
+  const captured = await retryDeadlockVictim(pause);
+  // The request owns the follow-up, but never ahead of cancellation. Even
+  // a cancellation that needs its own busy lease must not delay the others.
+  async function cancelRuns() {
+    const cancelRun = deps.cancelRun;
+    if (!cancelRun) return;
+    const cancel = async (run: { id: string }) => {
       try {
-        await deps.cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop" });
+        await cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop" });
       } catch (error) {
         logger.warn({ err: error, companyId, runId: run.id }, "Emergency STOP run cancellation failed; falling back to direct DB cancellation");
         await db
@@ -417,28 +496,43 @@ export async function emergencyStopCompany(
             ),
           );
       }
+    };
+    if (captured.busy.length) {
+      await Promise.all(captured.runsToCancel.map(cancel));
+    } else {
+      for (const run of captured.runsToCancel) await cancel(run);
     }
   }
 
   const releaseLease = deps.releaseLease ?? environmentService(db).releaseLease;
-  for (const lease of captured.activeLeases) {
-    try {
-      if (lease.providerLeaseId) {
-        await releaseLease(lease.id, "pending_cleanup", {
-          failureReason: "company_emergency_stop",
-          cleanupStatus: "pending",
-        });
-      } else {
-        await releaseLease(lease.id, "released", {
-          failureReason: "company_emergency_stop",
-          cleanupStatus: "success",
-        });
+  async function cancelAndRelease() {
+    await cancelRuns();
+    for (const lease of captured.ordinary) {
+      try {
+        if (lease.providerLeaseId) {
+          await releaseLease(lease.id, "pending_cleanup", {
+            failureReason: "company_emergency_stop",
+            cleanupStatus: "pending",
+            ...(lease.leasePolicy === "reuse_by_environment" ? { expectedState: { status: lease.status,
+              pendingCleanupAttemptId: typeof lease.metadata?.pendingCleanupAttemptId === "string"
+                ? lease.metadata.pendingCleanupAttemptId : null } } : {}),
+          });
+        } else {
+          await releaseLease(lease.id, "released", {
+            failureReason: "company_emergency_stop",
+            cleanupStatus: "success",
+          });
+        }
+      } catch (error) {
+        logger.warn({ err: error, companyId, leaseId: lease.id }, "Emergency STOP environment lease release failed");
       }
-    } catch (error) {
-      logger.warn({ err: error, companyId, leaseId: lease.id }, "Emergency STOP environment lease release failed");
     }
   }
 
+  await Promise.all([
+    cancelAndRelease(),
+    reserveAfterWriters(db, companyId, captured.generation, captured),
+  ]);
   return getCompanyStopStatus(db, companyId);
 }
 
@@ -447,12 +541,12 @@ export async function emergencyResumeCompany(
   companyId: string,
   input: { reason?: string | null; actor: CompanyActivityActor },
 ): Promise<CompanyStopStatus> {
-  const now = new Date();
   const normalizedReason = input.reason?.trim() || null;
 
   await db.transaction(async (tx) => {
     const [existing] = await tx
-      .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
+      .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason,
+        pausedAt: companies.pausedAt, stoppedAt: companies.stoppedAt })
       .from(companies)
       .where(eq(companies.id, companyId))
       .for("update");
@@ -466,6 +560,11 @@ export async function emergencyResumeCompany(
       );
     }
 
+    const now = new Date();
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeEmergencyClose, companyId);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
+    const pauseStart = existing.pausedAt ?? existing.stoppedAt;
+    if (pauseStart) await resumeWorkspaceRecoveryClocks(tx as unknown as Db, companyId, pauseStart, now);
     await notifyMuseContactVerification(tx, { companyId });
     await notifyRunDispatch(tx, { companyId, everyTask: true });
     await notifyGitHubCompanyChange(tx, companyId);

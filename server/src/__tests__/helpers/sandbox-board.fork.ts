@@ -19,6 +19,9 @@ export function sandboxBoard(db: Db, pluginWorkerManager: PluginWorkerManager,
   app.use(errorHandler);
   const path = `/api/issues/${task.issueId}`;
   return {
+    retryExport: (actionId: string, runId: string) => request(app).post(`${path}/recovery-actions/retry-workspace-export`)
+      .send({ actionId, runId, repairNote: "The saved files are ready for export." }).expect(202),
+    giveTo: (userId: string) => request(app).patch(path).send({ assigneeAgentId: null, assigneeUserId: userId }).expect(200),
     close: (status: "done" | "cancelled") => request(app).patch(path).send({ status }).expect(200),
     comment: (body: string, reopen = false) => request(app).post(`${path}/comments`)
       .send({ body, reopen }).expect(res => {

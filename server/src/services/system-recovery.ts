@@ -7,7 +7,7 @@ import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, typ
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, stopProofRearmPending, type SystemRecoveryState } from "./system-recovery-state.js";
-import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
+import { workspaceRecoveryActionEligible, workspaceRecoveryAllowed, workspaceRecoverySourceEligible, workspaceSaveOwed, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
 
@@ -177,6 +177,35 @@ export async function loadSystemRecovery(db: Db, source: WorkspaceRecoverySource
   return readSystemRecovery(row?.evidence);
 }
 
+// Keep the same indexed, guarded run lookup for Resume and the scheduler.
+function workspaceRecoveryRunId() {
+  return sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    then (${issueRecoveryActions.evidence}->>'runId')::uuid end`;
+}
+
+/** Called under the company's Emergency Resume lock, before the worker wakes.
+ * Move only the part of a live save's budget that overlapped this STOP. Do not
+ * reset attempts, postpone an already due retry or shorten a provider cooldown.
+ * Advancing the revision fences a stale worker's whole-generation write. */
+export async function resumeWorkspaceRecoveryClocks(tx: Db, companyId: string, stoppedAt: Date, resumedAt: Date) {
+  const start = stoppedAt.getTime(), end = resumedAt.getTime();
+  if (end <= start) return;
+  const recovery = sql`${issueRecoveryActions.evidence}->'systemRecovery'`;
+  const time = (key: string) => sql`case when jsonb_typeof(${recovery}->${key}) = 'number'
+    then (${recovery}->>${key})::numeric end`;
+  const first = time("firstFailureAt"), deadline = time("deadlineAt"), revision = time("revision");
+  const elapsed = sql`(${end}::numeric - greatest(${start}::numeric, ${first}))`;
+  await tx.update(issueRecoveryActions).set({
+    evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{systemRecovery}', ${recovery} || jsonb_build_object(
+      'firstFailureAt', ${first} + ${elapsed}, 'deadlineAt', ${deadline} + ${elapsed}, 'revision', ${revision} + 1))`,
+  }).where(and(
+    eq(issueRecoveryActions.companyId, companyId),
+    sql`${first} < ${end} and ${deadline} > ${start} and ${revision} >= 0`,
+    sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId}
+      and ${heartbeatRuns.id} = ${workspaceRecoveryRunId()} and ${workspaceSaveOwed()})`,
+  ));
+}
+
 export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
   const rows = await db.select({ at: sql<number>`case
     when ${retainedSourceFallbackPendingCondition()} then ${retainedSourceFallbackDueAt()}
@@ -186,11 +215,10 @@ export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
     then (${issueRecoveryActions.evidence}#>>'{systemRecovery,nextAttemptAt}')::bigint else 0 end` })
     .from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
-      eq(heartbeatRuns.id, sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        then (${issueRecoveryActions.evidence}->>'runId')::uuid end`),
+      eq(heartbeatRuns.id, workspaceRecoveryRunId()),
       sql`${heartbeatRuns.status} in ('failed', 'interrupted', 'timed_out', 'cancelled', 'succeeded')`,
     )).where(and(
-      workspaceRecoverySourceEligible(true),
+      workspaceRecoveryAllowed(), workspaceRecoverySourceEligible(true),
       sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
         or ${retainedSourceFallbackPendingCondition()}
         or ${stopProofRearmPendingCondition()}
