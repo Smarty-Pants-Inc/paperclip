@@ -2481,7 +2481,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [comments, commentsById, nativeReplyKeysByCommentId, rawTranscriptByRun, heardPoints, inputHeardPoints, requestCommentByRun, linkedRunMetaById, sealedHistoricalInputs]);
 
   const openingInputsByRun = useMemo(() => {
-    const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number }>();
+    const inputs = new Map<string, { questionIds: Set<string>; atMs: number; placementMs: number; read?: boolean }>();
     for (const run of runs) {
       const meta = linkedRunMetaById.get(run.id);
       const readMs = deliveryPointsByRun.get(run.id)?.opening?.atMs;
@@ -2492,6 +2492,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       inputs.set(run.id, {
         atMs,
         placementMs: atMs,
+        ...(readMs && Number.isFinite(readMs) ? { read: true } : {}),
         questionIds: new Set([requestCommentByRun.get(run.id), ...(meta?.firstTurnCommentIds ?? [])]
           .filter((id): id is string => Boolean(id))),
       });
@@ -2504,12 +2505,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // A retained session's first read (or admission) can predate this request.
     // Bound only opening placement by every loaded starting input's send time;
     // keep the read clock and all later session-read splits unchanged.
-    for (const input of inputs.values()) for (const id of input.questionIds) {
+    for (const [runId, input] of inputs) for (const id of input.questionIds) {
       const comment = commentsById.get(id);
-      if (comment && !comment.deletedAt) input.placementMs = Math.max(input.placementMs, toMs(comment.createdAt));
+      if (!comment || comment.deletedAt) continue;
+      // Until the run's own read of its opening input arrives, a chat follow-up that waited for this run is drawn
+      // at the run's start (its saved anchor, as commentAnchor places it), and the opening work after it. A read
+      // keeps its own position, as before.
+      const savedAnchorMs = !input.read && conversationMode && comment.followUpRequested && comment.consumedByRunId === runId &&
+        !comment.steeredIntoRunId && comment.conversationAnchorAt ? toMs(comment.conversationAnchorAt) : 0;
+      input.placementMs = Math.max(input.placementMs, toMs(comment.createdAt), Number.isFinite(savedAnchorMs) ? savedAnchorMs : 0);
     }
     return inputs;
-  }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById]);
+  }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById, conversationMode]);
 
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
@@ -2520,6 +2527,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ...(queuedMessageQueue?.entries ?? []), ...(queuedMessageQueue?.pendingQueue?.entries ?? []),
     ].map(entry => [entry.comment.id, queuedMessageQueue?.targetRunId]));
     const runsById = new Map(runs.map(run => [run.id, run]));
+    // Positive evidence that a run took its opening input: its read of it, agent work it drew, a saved answer, or
+    // its success. An end alone is not: a run can be cancelled or fail before its provider ever starts (a busy connection).
+    const runTookOpening = (runId: string) => Boolean(deliveryPointsByRun.get(runId)?.opening) ||
+      runsById.get(runId)?.status === "succeeded" || (replyCommentsByRun.get(runId)?.length ?? 0) > 0 ||
+      [rawTranscriptByRun.get(runId), nativeTranscriptByRun.get(runId)].some(entries => entries?.some(entry => !entry.steeringEvent &&
+        (entry.kind === "thinking" || entry.kind === "tool_call" || entry.kind === "tool_result" || entry.kind === "diff" ||
+          (entry.kind === "assistant" && Boolean(entry.text.trim())))));
     const pinned = new Set<string>();
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
@@ -2529,9 +2543,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
       const afterStop = queuedMessageQueue?.afterStopCommentIds?.has(comment.id);
       if (!afterStop && runId && finishedUnknownRunIds.has(runId)) continue;
-      const openingRunId = comment.consumedByRunId;
-      const heardOpening = openingRunId && deliveryPointsByRun.get(openingRunId)?.opening &&
-        openingInputsByRun.get(openingRunId)?.questionIds.has(comment.id);
+      // A run that took this message as its prompt has it once that run shows it took it: its read of the opening
+      // input, agent work it drew, or a saved answer. The read can come much later (a provider can publish it only
+      // once its history is saved), and the run-history row that names the consumer can lag or name an earlier
+      // attempt that never started (a retry then takes the message). So every run whose own snapshot names the
+      // message is judged on its evidence. No link, or no evidence, no release.
+      // (openingInputsByRun already holds the message for the run IssueDetail names as its consumer.)
+      const heardOpening = !comment.steeredIntoRunId && runs.some(candidate =>
+        openingInputsByRun.get(candidate.id)?.questionIds.has(comment.id) && runTookOpening(candidate.id));
       if (heardOpening) continue;
       const run = runId ? runsById.get(runId) : undefined;
       const midRun = run && !openingInputsByRun.get(run.id)?.questionIds.has(comment.id) &&
@@ -2544,7 +2563,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     }
     return pinned;
-  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds]);
+  }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds,
+    rawTranscriptByRun, nativeTranscriptByRun, replyCommentsByRun]);
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
