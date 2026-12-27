@@ -24,6 +24,8 @@ import {
   isObservedRunRefused,
   isStoppedAcceptedConfirmation,
   isSupersededChatCompletion,
+  isComputerWait,
+  retryWaitText,
 } from "./execution-blocker-policy";
 
 export { isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused, isPersonStoppedRun } from "./execution-blocker-policy";
@@ -217,10 +219,11 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
   const recoveryStopPassed = useRecoveryWindowPassed(props.blocker?.workspaceRecovery?.waitUntil);
   // Optimism is only a placeholder. Server-owned setup/access/repair facts
   // already have their own branches below, and must remain reachable.
-  const optimistic = props.optimistic && !(props.presentation?.projectAccess || props.presentation?.setupFailure || props.presentation?.workspaceFailure || props.presentation?.runtimeSecretFailure);
+  const computerWait = isComputerWait(props.presentation);
+  const optimistic = props.optimistic && !computerWait && !(props.presentation?.projectAccess || props.presentation?.setupFailure || props.presentation?.workspaceFailure || props.presentation?.runtimeSecretFailure);
   // Repair already has a visible branch during Retry. Keep its pending label;
   // only the slow-status placeholder needs to yield to that server fact.
-  const takingLonger = props.takingLonger && !hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait);
+  const takingLonger = props.takingLonger && !computerWait && !hasDecisiveStartupFact(props.presentation, props.blocker, props.queuedMessageWait);
   const repair = props.blocker?.workspaceRepairRequired || props.queuedMessageWait?.reason === "workspace_repair_required"
     || props.presentation?.retryWait?.reason === "workspace_repair_required";
   const stopped = isObservedPersonStop(props.presentation, { resultJson: props.observedResultJson, errorCode: props.observedErrorCode });
@@ -457,7 +460,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
         : cannotContinue
           ? `Couldn't resume this conversation.${savedPersonInput} This task is on hold and can't continue from here yet.`
           : <>This conversation paused after a problem on our side.{savedPersonInput}{newSession}</>;
-  const recovery = !workspaceRepairRequired && !savedMessageBlocked && isConversationRecovery(presentation,
+  const recovery = !workspaceRepairRequired && !savedMessageBlocked && !isComputerWait(presentation) && isConversationRecovery(presentation,
     observedStatus ?? (blocker?.workspaceRepairRequired ? "failed" : undefined));
   if (presentation?.projectAccess && !optimistic && !takingLonger) return <TaskProjectAccessNotice
     access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
@@ -634,8 +637,9 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     const dependencies = presentation.retryWait.reason === "dependency_blocked" ? blockers ?? [] : [];
     const unfinished = dependencies.filter(blocker => isLockedIssueStub(blocker) || blocker.status !== "done");
     const waitingOn = unfinished.length ? unfinished : dependencies;
-    return statusCopy(presentation.retryWait.message, <div role="status" aria-label="Task status" className={cn("text-sm text-muted-foreground", className)}>
-      <p>{presentation.retryWait.message}</p>
+    const waitText = retryWaitText(presentation);
+    return statusCopy(waitText, <div role="status" aria-label="Task status" className={cn("text-sm text-muted-foreground", className)}>
+      <p>{waitText}</p>
       {waitingOn.length ? <ul className="mt-1 space-y-0.5" data-testid="retry-waiting-on">
         {waitingOn.map(blocker => isLockedIssueStub(blocker)
           ? <li key={blocker.id} className="flex min-w-0 items-center gap-2"><LockedIssueChip identifier={blocker.identifier} /></li>

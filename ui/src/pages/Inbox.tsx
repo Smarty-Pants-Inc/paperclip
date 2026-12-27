@@ -10,6 +10,7 @@ import { topTaskTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChat
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
+import { retryWaitText } from "../components/execution-blocker-policy";
 import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -412,7 +413,7 @@ export function FailedRunInboxRow({
   const issue = issueId ? issueById.get(issueId) ?? null : null;
   const interruption = issue?.interruption;
   const displayError = isRetrying ? "Thinking"
-    : interruption?.retryWait ? interruption.retryWait.message
+    : interruption?.retryWait ? retryWaitText(interruption)
     : interruption?.state === "working" ? "Thinking"
     : interruption?.state === "retry_scheduled" ? "Trying again…"
       : interruption?.savedFilesMissing ? `${interruption.savedFilesMissing.title}. ${interruption.savedFilesMissing.message}`
