@@ -5466,6 +5466,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return true;
   }
 
+  /** Positive evidence for a live handoff: the held Runner is attached by exactly one authenticated connection,
+   * and nothing is closing, failed, released or mid-attachment. */
+  warmRunnerConnected(): boolean {
+    return !this.#closed && this.#failure === null && this.#startupComplete && this.#releaseEpisode === null
+      && this.#attachmentOperation === null && this.#core?.activeRunnerConnectionCount() === 1;
+  }
+
   attachRun(input: {
     runId: string;
     turnId: string;

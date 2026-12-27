@@ -153,6 +153,8 @@ type Lifecycle = ReturnType<typeof createHeartbeatLifecycle>;
 export interface HeartbeatRuntimeExecutionInput {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
+  /** The live-reply configuration fence, recorded on the warm entry this run registers. */
+  liveReply?: { resolveConfigurationStamp: () => Promise<string | null> };
   options: {
     nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup" }) => NativeSessionBackend;
     pluginWorkerManager?: PluginWorkerManager;
@@ -747,6 +749,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               conversationMode: isConversation(issueContext),
+              resolveConfigurationStamp: input.liveReply?.resolveConfigurationStamp,
               turnTimeoutMs: Math.max(0, asNumber(runtimeConfig.timeoutSec, 0)) * 1_000,
               runnerInstanceId: nativeRunnerInstanceId,
               pluginTaskDescription: input.runtime.pluginTaskDescription,

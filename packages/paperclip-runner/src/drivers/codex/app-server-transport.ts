@@ -136,6 +136,8 @@ export interface CodexAppServerTransport {
   recoversForStop?(): boolean;
   processInfo?(): CodexTransportProcessInfo;
   beginRunAttachment?(input: { runId: string }): boolean;
+  /** True only while a held Runner is attached by exactly one authenticated connection and is otherwise idle. */
+  warmRunnerConnected?(): boolean;
   attachRun?(input: {
     runId: string;
     turnId: string;

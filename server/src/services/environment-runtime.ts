@@ -43,7 +43,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, ORPHANED_SANDBOX_RECOVERY_KEY, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -560,6 +560,66 @@ export interface EnvironmentDriverAcquireInput {
    * behavior.
    */
   assertCompanyBinding?: boolean;
+  /** The conversation's live warm Runner holds this retained lease's sandbox now (see LiveRetainedLease). */
+  liveRetainedLease?: LiveRetainedLease;
+}
+
+/**
+ * A retained lease whose sandbox a live warm Runner of this process holds now: the conversation's one warm entry
+ * is idle there with its authenticated Runner transport open (native-session-executor liveWarmNativeSession, read
+ * at this message's admission). When ordinary selection picks exactly this row, unchanged since that Runner's run
+ * released it, acquisition asks the provider for a live handoff instead of re-proving the box; any other outcome is
+ * the ordinary resume. The row stays the ordinary handoff record: this run gets its own lease and the predecessor's
+ * row is expired in the same transaction.
+ */
+export type LiveRetainedLease = {
+  leaseId: string;
+  providerLeaseId: string;
+  environmentId: string;
+  /** The Runner's working directory on the sandbox, when the entry's target names one. */
+  remoteCwd?: string | null;
+  executionWorkspaceId?: string | null;
+  /** The run that registered the warm entry, when known: the row must still be that run's. */
+  priorRunId?: string | null;
+  /**
+   * Re-checks, in memory, that the same warm entry is still idle on this box with its Runner transport open. Called
+   * immediately before each live provider call, retries included: admission's answer alone is not reused.
+   */
+  isLive: () => boolean;
+};
+
+/** The live warm entry still holds the box now; a throw counts as no. */
+function liveRetainedLeaseStillLive(live: LiveRetainedLease | undefined): boolean {
+  try { return live?.isLive() === true; }
+  catch { return false; }
+}
+
+/** Why the selected reusable lease is not the live entry's retained lease, or null when it is. */
+export function liveRetainedLeaseMiss(lease: EnvironmentLease, input: Pick<EnvironmentDriverAcquireInput,
+  "liveRetainedLease" | "environment" | "executionWorkspaceId" | "heartbeatRunId">): string | null {
+  const live = input.liveRetainedLease;
+  if (!live || !input.heartbeatRunId) return "no_live_lease";
+  if (lease.id !== live.leaseId) return "lease";
+  if (lease.providerLeaseId !== live.providerLeaseId) return "provider_lease";
+  if (lease.environmentId !== live.environmentId || input.environment.id !== live.environmentId) return "environment";
+  if (lease.executionWorkspaceId !== input.executionWorkspaceId
+    || (live.executionWorkspaceId != null && live.executionWorkspaceId !== lease.executionWorkspaceId)) return "workspace";
+  if (live.priorRunId != null && lease.heartbeatRunId !== live.priorRunId) return "run";
+  if (lease.heartbeatRunId === input.heartbeatRunId) return "same_run";
+  // The idle warm row its run released with keep_running, as the live gate admits it (warm-configuration-stamp.ts).
+  if (lease.status !== "retained" || lease.cleanupStatus !== "success" || lease.releasedAt !== null
+    || lease.leasePolicy !== "reuse_by_environment" || lease.metadata?.agentId == null) return "status";
+  // A stored expiry that passed counts only when the provider does not renew the box for the row's run (the gate's
+  // and environment-run-orchestrator providerRenewsLeaseForRun's rule: a renewal is never written back).
+  const renewal = lease.metadata?.runLeaseRenewal as { runId?: unknown; until?: unknown } | undefined;
+  if (lease.expiresAt !== null && lease.expiresAt.getTime() <= Date.now() && !(renewal?.runId === lease.heartbeatRunId
+    && typeof renewal.until === "number" && Number.isFinite(renewal.until) && renewal.until > Date.now())) return "expired";
+  if (live.remoteCwd != null && typeof lease.metadata?.remoteCwd === "string" && lease.metadata.remoteCwd !== live.remoteCwd)
+    return "cwd";
+  if (readReplaceBeforeReuseMarker(lease.metadata) !== null || readWarmCloseOwed(lease) !== null || hasStopOnlyCleanup(lease)
+    || lease.metadata?.pendingCleanupInFlight === true || reusableSandboxKeptAfterReplacement(lease)
+    || Object.prototype.hasOwnProperty.call(lease.metadata ?? {}, ORPHANED_SANDBOX_RECOVERY_KEY)) return "cleanup";
+  return null;
 }
 
 export interface EnvironmentDriverReleaseInput {
@@ -2107,6 +2167,13 @@ function createSandboxEnvironmentDriver(
         const reusableLease = reusableProviderLeaseId
           ? reusableExistingLeases.find((lease) => lease.providerLeaseId === reusableProviderLeaseId)
           : null;
+        // Ordinary selection chose this row; a live warm Runner on it lets the provider skip re-proving the box.
+        const liveMiss = input.liveRetainedLease ? reusableLease ? liveRetainedLeaseMiss(reusableLease, input) : "no_selection" : null;
+        const liveHandoff = input.liveRetainedLease !== undefined && liveMiss === null;
+        if (input.liveRetainedLease && liveMiss) {
+          logger.info({ runId: input.heartbeatRunId, leaseId: input.liveRetainedLease.leaseId, reason: liveMiss },
+            "live retained lease not reused; ordinary resume");
+        }
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
@@ -2171,6 +2238,12 @@ function createSandboxEnvironmentDriver(
             const lastRun = await resumeLeaseLastRun(db, reusableLease);
             let resumed: PluginEnvironmentResumeLeaseResult;
             while (true) {
+              // Each attempt re-asks the live entry: one that went idle-closing or lost its transport is ordinary.
+              const liveNow = liveHandoff && liveRetainedLeaseStillLive(input.liveRetainedLease);
+              if (liveHandoff && !liveNow) {
+                logger.info({ runId: input.heartbeatRunId, leaseId: reusableLease.id, reason: "not_live" },
+                  "live retained lease not reused; ordinary resume");
+              }
               try {
                 resumed = await pluginWorkerManager.call(
                   pluginProvider.resolved.plugin.id,
@@ -2186,6 +2259,8 @@ function createSandboxEnvironmentDriver(
                     leaseMetadata: reusableLease.metadata ?? undefined,
                     leaseStatus: reusableLease.status,
                     lastRun,
+                    // A provider without live handoff, or one that declines it, performs this ordinary resume.
+                    ...(liveNow ? { liveHandoff: true } : {}),
                   },
                   Math.min(
                     configuredResumeTimeoutMs,
@@ -4610,6 +4685,7 @@ export function environmentRuntimeService(
        */
       assertCompanyBinding?: boolean;
       predecessorStopArbitration?: PredecessorStopArbitration;
+      liveRetainedLease?: LiveRetainedLease;
     }): Promise<EnvironmentRuntimeLeaseRecord> {
       if (input.environment.status !== "active") {
         throw new Error(`Environment "${input.environment.name}" is not active.`);
@@ -4642,6 +4718,7 @@ export function environmentRuntimeService(
         assertCompanyBinding: input.assertCompanyBinding,
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),
         ...(input.runnerReconnectGraceMs !== undefined ? { runnerReconnectGraceMs: input.runnerReconnectGraceMs } : {}),
+        ...(input.liveRetainedLease ? { liveRetainedLease: input.liveRetainedLease } : {}),
       }).catch(async error => {
         if (input.heartbeatRunId) {
           // A late on-demand create may have a provider handle but no attached
