@@ -8,7 +8,7 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA, type ReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import { ABANDONED_EPOCH_HISTORY, REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "./remote-workspace-epoch-abandonment.js";
 
-type Receipt = { schema: string; location: { providerLeaseId: string; remoteCwd: string } };
+type Receipt = { schema: string; released?: unknown; location: { providerLeaseId: string; remoteCwd: string } };
 type Metadata = Record<string, unknown> | null | undefined;
 
 /** What a start that has a saved conversation asks of its folder. No directory: it gets the folder it would get without this. */
@@ -61,6 +61,40 @@ export async function conversationFolder(db: Db, input: { companyId: string; wor
     && /^(?:-[1-9][0-9]*-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/.test(directory.slice(input.workspaceId.length)) ? directory : null;
 }
 
+/** The next start of this workspace takes another sandbox than these. They stay as they are. */
+async function leaveSandboxes(db: Db, input: { companyId: string; workspaceId: string; runId: string; providerLeaseIds: string[] }) {
+  const { companyId, providerLeaseIds } = input;
+  if (providerLeaseIds.length) await db.transaction(async tx => {
+    // A lease that is being released is locked by that release, which may wait for this workspace: never wait for it here.
+    const leases = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId), eq(environmentLeases.executionWorkspaceId, input.workspaceId),
+      inArray(environmentLeases.providerLeaseId, providerLeaseIds),
+      sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${REPLACE_BEFORE_REUSE_KEY})`)).for("update", { skipLocked: true });
+    if (!leases.length) return;
+    const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: input.runId, predecessorRunId: null,
+      recordedAt: new Date().toISOString() };
+    await tx.update(environmentLeases).set({ updatedAt: new Date(),
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb`,
+    }).where(and(eq(environmentLeases.companyId, companyId), inArray(environmentLeases.id, leases.map(lease => lease.id))));
+  });
+}
+
+/**
+ * For a start that has no saved conversation to go on in, for example a person's message while the files were being given up. It needs no
+ * folder of a certain name, only the last saved files, but a sandbox that still holds given-up files may give and take none any more: it
+ * gets another one. Reads and changes nothing where no folder of this workspace was given up.
+ */
+export async function leaveSandboxesWithGivenUpFiles(db: Db, input: { companyId: string; runId: string;
+  workspace: Pick<typeof executionWorkspaces.$inferSelect, "id" | "metadata"> }) {
+  const { metadata, id: workspaceId } = input.workspace, authority = readRemoteWorkspaceAuthority(metadata);
+  // Without a save there would be no files in another sandbox, and a migrated folder exists in its own one only.
+  if (!authority?.snapshotId || metadata?.nativeWorkspaceMigration !== undefined) return;
+  // Only while they are held: the hold is what keeps that sandbox from being removed once it is replaced.
+  const holding = new Set(abandonedFolders(metadata).filter(receipt => receipt.released == null).map(({ location }) => location.providerLeaseId));
+  holding.delete(authority.location?.providerLeaseId ?? "");
+  await leaveSandboxes(db, { companyId: input.companyId, workspaceId, runId: input.runId, providerLeaseIds: [...holding] });
+}
+
 /**
  * For a start that holds this workspace, before it takes a sandbox. Who may go on in the conversation is not asked here: the start
  * has this session only because the ordinary preparation (prepareHeartbeatSession) gave it to this person, as on any task. The folder
@@ -100,18 +134,6 @@ export async function conversationFolderForStart(db: Db, input: { companyId: str
   const { savedConversationOpensElsewhere } = await import("./native-runtime/native-retired-backup-source.js");
   const opensElsewhere = await savedConversationOpensElsewhere(db, { companyId, issueId, writerRunId: saved.id, sessionId });
   // Also when it opens nowhere else and a new one begins: a sandbox whose files were given up may be one that gives none out any more.
-  if (holding.length) await db.transaction(async tx => {
-    // A lease that is being released is locked by that release, which may wait for this workspace: never wait for it here.
-    const leases = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-      eq(environmentLeases.companyId, companyId), eq(environmentLeases.executionWorkspaceId, workspace.id),
-      inArray(environmentLeases.providerLeaseId, holding),
-      sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${REPLACE_BEFORE_REUSE_KEY})`)).for("update", { skipLocked: true });
-    if (!leases.length) return;
-    const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id, predecessorRunId: null,
-      recordedAt: new Date().toISOString() };
-    await tx.update(environmentLeases).set({ updatedAt: new Date(),
-      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb`,
-    }).where(and(eq(environmentLeases.companyId, companyId), inArray(environmentLeases.id, leases.map(lease => lease.id))));
-  });
+  await leaveSandboxes(db, { companyId, workspaceId: workspace.id, runId: run.id, providerLeaseIds: holding });
   return opensElsewhere ? { sessionId, directory, reason: "given_up" } : none("not_openable_elsewhere");
 }

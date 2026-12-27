@@ -27,7 +27,7 @@ import { reserveFreshPluginTaskWorkspace, stageProviderFreshWorkspace } from "..
 import { freshWorkspaceSchema, type PluginFreshWorkspace } from "@paperclipai/plugin-sdk";
 import { pluginRegistryService } from "../plugin-registry.js";
 import { attachPreservedWorkspaceSnapshots } from "../workspace-recovery-snapshot.js";
-import { conversationFolderForStart, type ConversationFolder } from "../kept-workspace-folder.fork.js";
+import { conversationFolderForStart, leaveSandboxesWithGivenUpFiles, type ConversationFolder } from "../kept-workspace-folder.fork.js";
 import { sayWhatFilesTheTurnHas } from "../last-save-notice.fork.js";
 import { describeRetainedPriorWorkspace, materializeFreshWorkspaceSeed } from "../fresh-workspace-seed.js";
 import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
@@ -1699,6 +1699,8 @@ async function prepareHeartbeatWorkspaceLocked(
       if (savedSessionId && agent.adapterType === "paperclip_runner" && !runOptions.nativeRestartRecovery) {
         savedConversationFolder = await conversationFolderForStart(db, { companyId: agent.companyId, agentId: agent.id, issueId,
           sessionId: savedSessionId, run, workspace: persistedExecutionWorkspace, model: readNonEmptyString(mergedConfig.model) });
+      } else if (agent.adapterType === "paperclip_runner" && !runOptions.nativeRestartRecovery) {
+        await leaveSandboxesWithGivenUpFiles(db, { companyId: agent.companyId, runId: run.id, workspace: persistedExecutionWorkspace });
       }
     } else persistedExecutionWorkspace =
       pluginPrepared

@@ -2,6 +2,7 @@
 // the task's folder cannot come along, the saved conversation cannot either: that run must answer in a new one. Real queue, worker, PostgreSQL,
 // executor and Runner; the provider is a stand-in at its plug-in's RPC edge.
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
@@ -9,6 +10,7 @@ import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agentTaskSessions, authUsers, companyMemberships, environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -230,16 +232,18 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     await t.db.insert(agentTaskSessions).values(saved!);
   }
 
-  /** A second turn whose folder never leaves its box, and the message after it. No other box takes files either, or only this one refuses. */
-  async function unsavedFolder(everyBox = true) {
+  /** A second turn whose folder never leaves its box, and the message after it. No other box takes files either, or only this one refuses.
+   * `copied`: whether the conversation of the first turn was saved outside the box before that. */
+  async function unsavedFolder(everyBox = true, copied = true) {
     // A real provider stops a box that is released, and says so. This stand-in says nothing, and then nobody can prove that stop.
     const call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager);
     t.pluginWorkerManager.call = ((plugin: string, method: string, ...rest: unknown[]) =>
       (call as (...args: unknown[]) => Promise<unknown>)(plugin, method === "environmentReleaseLease" ? "environmentStopLease" : method, ...rest)) as never;
+    if (!copied) t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/");
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     // Its conversation is saved a moment later. A busy machine needs longer, and then there would be none to lose.
-    await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+    if (copied) await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
       .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 60_000 }).toContain("current");
     const working = refuse(transfers, undefined, everyBox);
     await t.say("The second turn, never saved.");
@@ -264,6 +268,44 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(await newSessionNotes(last), "the person reads that a new conversation began").toHaveLength(1);
     expect(t.boxes.size).toBe(2);
     expect((await t.runs()).filter(run => run.errorCode === "remote_workspace_restore_failed")).toEqual([]);
+  }, 240_000);
+
+  // The person writes while the server still tries to save that box's files. No clock is moved before that. Her message gives the files up,
+  // and its start has no conversation to go on in. That box is no place for it either.
+  boxIt.each([["was saved", true], ["was never saved", false]])("answers a message that comes while the files of such a box are still being given up, where the conversation before %s", async (_what, copied) => {
+    await t.worksInFolder();
+    const { first } = await unsavedFolder(false, copied), [old] = [...t.boxes.keys()];
+    const place = (run: Run) => remoteWorkspaceRunReferenceSchema.parse(run.runnerProfileJson?.remoteWorkspace);
+    const ledger = (run: Run, box = place(run).providerLeaseId) => readFileSync(join(t.boxes.get(box)!.outside(place(run).remoteCwd), "ledger.txt"), "utf8");
+    const spent = async () => (await t.runs()).some(run => run.errorCode === "native_workspace_sync_out_retry_exhausted");
+    for (let n = 0; n < 6 && !await spent(); n++) {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+        .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.drainActiveRunExecutions();
+    }
+    expect(await spent(), "the save of the second turn is given up").toBe(true);
+    // What becomes of the old box. Until the message is there, the server's own tries to save its files wake it and put it to sleep again.
+    const calls: string[] = [], call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager);
+    t.pluginWorkerManager.call = ((plugin: string, method: string, params: { providerLeaseId?: string; lease?: { providerLeaseId?: string } }, ...rest: unknown[]) => {
+      if (method === "environmentAcquireLease") calls.push("another box");
+      else if (/(Resume|Stop|Release|Destroy)Lease$/.test(method) && (params.lease?.providerLeaseId ?? params.providerLeaseId) === old) calls.push(method);
+      return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest);
+    }) as never;
+    await t.say(MORE);
+    await t.drain();
+    for (let n = 0; n < 12 && !await t.heard(MORE); n++) await fiveMinutesLater();
+    const runs = await t.runs(), last = runs.at(-1)!, seen = JSON.stringify(runs.map(run => [run.status, run.errorCode, run.contextSnapshot?.forceFreshSession]));
+    expect([await t.heard(WORDS), await t.heard(MORE)], seen).toEqual([1, 1]);
+    expect(last.status, seen).toBe("succeeded");
+    expect(runs.filter(run => run.errorCode === "remote_workspace_restore_failed"), "no start in the box that takes no files").toEqual([]);
+    expect(t.boxes.size).toBe(2);
+    expect(place(last).providerLeaseId, "another box").not.toBe(old);
+    expect(place(last).workspaceId, "the same workspace").toBe(place(first!).workspaceId);
+    expect(ledger(last), "it began from the last saved files").toBe("turn 1\nturn 1\n");
+    expect(ledger(first!, old), "the old box stays, with what nobody could save").toBe("turn 1\nturn 2\n");
+    expect(calls, "the old box is not destroyed").not.toContain("environmentDestroyLease");
+    expect(calls.at(-1), "the new start neither wakes nor stops it").toBe("another box");
   }, 240_000);
 
   boxIt("the server's own next run answers in a new conversation when the unsaved folder stays behind", async () => {

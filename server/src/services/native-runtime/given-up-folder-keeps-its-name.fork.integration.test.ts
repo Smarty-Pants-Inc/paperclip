@@ -221,6 +221,9 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
     expect.soft(last.status, runs).toBe("succeeded");
     expect.soft(last.nativeSessionId, runs).not.toBe(saved.nativeSessionId);
     expect.soft(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
+    // The same box woke up in the folder that was given up. The new one stands beside it, not in it, so another box can have it too.
+    expect.soft(folder(last).providerLeaseId, runs).toBe(old.providerLeaseId);
+    expect.soft(dirname(folder(last).remoteCwd), runs).toBe(dirname(old.remoteCwd));
     expect.soft(await t.heard(WORDS)).toBe(1);
     expect(bytes(outside(old)), "the old box keeps the unchecked files byte for byte").toEqual(before);
   }), 240_000);
@@ -234,8 +237,8 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
     expect.soft(last.nativeSessionId, runs).not.toBe(saved.nativeSessionId);
     expect.soft((await t.turns()).at(-1)!.before, "the turns it knows").toBe(0);
     expect.soft(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
-    // The box woke up in the folder that was given up. The new one stands beside it, not in it, so another box can have it too.
-    expect.soft(dirname(folder(last).remoteCwd), runs).toBe(dirname(old.remoteCwd));
+    // A new conversation needs no folder of a certain name, only the saved files. It leaves the box of the unchecked ones.
+    expect.soft(folder(last).providerLeaseId, runs).not.toBe(old.providerLeaseId);
     expect.soft(bytes(outside(old)), "the old box keeps the unchecked files byte for byte").toEqual(before);
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     t.provider.resume = () => "expired";
