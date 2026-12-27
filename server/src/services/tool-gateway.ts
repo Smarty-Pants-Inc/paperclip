@@ -553,6 +553,12 @@ export function toolResultErrorDetails(result: Record<string, unknown>): { toolC
   return { ...(toolCode ? { toolCode } : {}), ...(retryable ? { retryable: true as const } : {}) };
 }
 
+/** A refusal no approval can lift: the action cannot use Ask first at all (a 1Password value read). A passing refusal,
+ * such as a rate limit, leaves the card pending. */
+function cardCanNeverRun(decision: { reasonCode?: string | null }): boolean {
+  return decision.reasonCode === "deny_ask_first_secret_read";
+}
+
 const TOOL_ERROR_WITHHELD = "The tool call failed. Its error text was withheld because it could not be checked for secret values.";
 
 /** A copy of an error with the scrubbed text: the same class and fields when its message is a plain own field (every
@@ -11825,41 +11831,55 @@ export function createToolGatewayService(
       pendingRequest.expiresAt !== null &&
       pendingRequest.expiresAt.getTime() <= Date.now();
     if (pendingUnsigned || pendingExpired) {
-      const now = new Date();
-      await writeToolReviewChange(db, pendingRequest.companyId, tx => tx
-        .update(toolActionRequests)
-        .set({ status: "expired", resolvedAt: now, updatedAt: now })
-        .where(
-          and(
-            eq(toolActionRequests.id, match.actionRequest.id),
-            eq(toolActionRequests.status, "pending"),
-          ),
-        ));
-      await db
-        .update(toolInvocations)
-        .set({
-          approvalState: "expired",
-          idempotencyKey: null,
-          updatedAt: now,
-        })
-        .where(eq(toolInvocations.id, match.invocation.id));
-      await reflectToolActionInteractionLifecycle({
-        actionRequestId: match.actionRequest.id,
-        status: "expired",
-      });
+      await expirePendingActionRequest(pendingRequest, match.invocation.id);
       return null;
     }
     return match;
   }
 
+  /** Expire a pending card (and free its invocation's idempotency key) so the review queue no longer offers it. */
+  async function expirePendingActionRequest(actionRequest: typeof toolActionRequests.$inferSelect, invocationId: string) {
+    const now = new Date();
+    await writeToolReviewChange(db, actionRequest.companyId, tx => tx
+      .update(toolActionRequests)
+      .set({ status: "expired", resolvedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(toolActionRequests.id, actionRequest.id),
+          eq(toolActionRequests.status, "pending"),
+        ),
+      ));
+    await db
+      .update(toolInvocations)
+      .set({
+        approvalState: "expired",
+        idempotencyKey: null,
+        updatedAt: now,
+      })
+      .where(eq(toolInvocations.id, invocationId));
+    await reflectToolActionInteractionLifecycle({
+      actionRequestId: actionRequest.id,
+      status: "expired",
+    });
+  }
+
   async function replayMatchingAgentAction(input: {
     session: ToolGatewaySession;
+    tool: ToolGatewayDescriptor;
     toolName: string;
     argumentsHash: string;
     parameters: unknown;
   }) {
     const match = await matchingAgentActionRequest(input);
     if (!match) return null;
+    // A card decided under an earlier policy replays only while the current policy still lets this call run or ask
+    // first. Otherwise the call takes the ordinary path, which refuses it with the current reason and runs nothing.
+    const current = await policyService.decide(policyInputForTool({ session: input.session, tool: input.tool, parameters: input.parameters, consumeRateLimit: false }));
+    if (!current.allowed && current.decision !== "require_approval") {
+      // A pending card that can never be approved under the current policy leaves the review queue.
+      if (match.actionRequest.status === "pending" && cardCanNeverRun(current)) await expirePendingActionRequest(match.actionRequest, match.invocation.id);
+      return null;
+    }
     const { actionRequest, invocation } = match;
     if (actionRequest.status === "failed") {
       throw new ToolGatewayHttpError(409,
@@ -13720,12 +13740,15 @@ export function createToolGatewayService(
                   .includes(actionRequest.canonicalArgumentsHash) ? previewHash : undefined,
             },
           );
-          if (!access.allowed && access.decision !== "require_approval")
+          if (!access.allowed && access.decision !== "require_approval") {
+            // A card that can never be approved under the current policy is expired before the approval is refused.
+            if (actionRequest.status === "pending" && cardCanNeverRun(access)) await expirePendingActionRequest(actionRequest, invocation.id);
             throw new ToolGatewayHttpError(
               403,
               access.explanation,
               access.reasonCode,
             );
+          }
         } catch (error) {
           // Save the human decision even if the existing authorization needs
           // repair. Dispatch revalidates the signed target after reconnection.
@@ -14051,6 +14074,7 @@ export function createToolGatewayService(
       if (!input.approvedActionRequestId) {
         const replay = await replayMatchingAgentAction({
           session,
+          tool,
           toolName: tool.name,
           argumentsHash: toolRequestIdentityHash(requestedParameters, options.toolActionSigningSecret),
           parameters: requestedParameters,
@@ -14565,7 +14589,8 @@ export function createToolGatewayService(
           }
         }
         if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
-          if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
+          // A recorded call replays only while the current policy still lets it run or ask first.
+          if (gitHubPublicationReplay ? !gitHubReplayPolicyAllowed : !accessDecision.allowed && accessDecision.decision !== "require_approval")
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           await writeAudit({
             session,
