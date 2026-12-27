@@ -537,7 +537,7 @@ function TaskChatBubbleContent({
       {footer === undefined ? seenCard : null}
       {!item.hasContinuation && footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined || (item.hasContinuation && !attachedTurn) ? null : item.optimistic ? (
-        <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
+        <span className="flex min-h-7 items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{queuedLabelFor?.(item) ?? (item.optimistic === "queued" ? queuedLabel : "Sending…")}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
