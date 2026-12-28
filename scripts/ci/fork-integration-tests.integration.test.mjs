@@ -44,7 +44,7 @@ function repository() {
     "edit.integration.test.ts": real,
     "existing.integration.test.ts": replace + real,
     [nativeList]: "[]",
-    [stableList]: "export default [];",
+    [stableList]: "const nativeRunnerSuites = [];",
   });
   function check(head, line, now, ...options) {
     const run = spawnSync(process.execPath, [rule, "--base", base, "--head", head, "--now", now, ...options], {
@@ -59,7 +59,7 @@ function repository() {
       const [verdict, path, why] = row.split("\t");
       files[JSON.parse(path)] = verdict + " " + why;
     }
-    return { status: run.status, files, summary: lines.at(-1) };
+    return { status: run.status, files, summary: lines.at(-1), output: run.stdout };
   }
   return { git, commit, check };
 }
@@ -73,8 +73,7 @@ test("only additions count; fix-line reports until the cutoff, other lines refus
     "different.test.ts": 'vi.mock("./other.js");',
     "whole.integration.test.ts": real + 'vi.mock(/* store */ "../store.js", () => ({}));',
     "page.integration.test.tsx": real + 'vi.doMock(import("@/lib/page"), () => ({}));',
-    "both.integration.test.mts":
-      replace + 'vi.mock("@paperclipai/db", async original => ({ ...await original() }));',
+    "both.integration.test.mts": replace + 'vi.mock("@paperclipai/db", async original => ({ ...await original() }));',
     "comments.integration.test.ts": '// vi.mock("./store");\n/* vi.doMock("@/store"); boxSupported */\n' + real,
     "string.integration.test.js":
       'const example = \'vi.mock("./store")\'; const template = `vi.mock("@/store")`;\n' + real,
@@ -83,7 +82,8 @@ test("only additions count; fix-line reports until the cutoff, other lines refus
     "listed.integration.test.ts": "realProcessIt('works', run);",
     "stable.integration.test.ts": "if (binariesAvailable) spawn(binary);",
     [nativeList]: JSON.stringify(["listed.integration.test.ts"]),
-    [stableList]: '// "unlisted.integration.test.ts"\nexport default ["stable.integration.test.ts"];',
+    [stableList]:
+      'const nativeRunnerSuites = [\n  // "unlisted.integration.test.ts"\n  "stable.integration.test.ts",\n];',
     "quiet.integration.test.ts": "/* fetch() */\nassert.equal(sum(1, 2), 3);",
   });
   for (const line of ["future-line", "fix-line", "other"]) {
@@ -106,11 +106,92 @@ test("only additions count; fix-line reports until the cutoff, other lines refus
       });
       assert.equal(
         result.summary,
-        "RESULT added=10 upstream=0 ok=5 replaces-own-module=3 partial=0 needs-runner-but-unlisted=1 nothing-real=2 named=1 " +
+        "RESULT added=10 upstream=0 ok=5 replaces-own-module=3 partial=0 needs-runner-but-unlisted=1 runner-list-unread=0 nothing-real=2 named=1 " +
           (report ? "reported=4 refused=0" : "reported=0 refused=4"),
       );
     }
   }
+});
+
+test("a part counts only when the factory starts from the module it replaces", () => {
+  const { commit, check } = repository();
+  const file = (name) => "server/src/__tests__/" + name + ".integration.test.ts";
+  const mock = (name, body, param = "") => real + `vi.mock("${name}", async (${param}) => { ${body} });`;
+  const issues = "../services/issues.js";
+  const spread = (name) => `const actual = await vi.importActual("${name}"); return { ...actual, list: () => [] };`;
+  const refused = {
+    "other-own-module": mock(issues, spread("../services/other.js")),
+    "outside-module": mock(issues, spread("node:path")),
+    "other-with-type": mock(issues, spread("../services/other.js").replace("Actual(", 'Actual<typeof import("./x")>(')),
+    "alias-other": mock("@/lib/router", spread("react-router-dom")),
+    "package-other": mock("@paperclipai/db", spread(issues)),
+    "package-entry": mock("@paperclipai/db", spread("@paperclipai/db/client")),
+    // The original is loaded and thrown away.
+    "bare-original": mock(issues, "await orig(); return { list: () => [] };", "orig"),
+    "bare-original-line": mock(issues, "\n await orig()\n return { list: () => [] }\n", "orig"),
+    "bare-actual": mock(issues, `await vi.importActual("${issues}"); return {};`),
+    "unread-original": mock(issues, "const actual = await orig(); return { list: () => [] };", "orig"),
+    "other-beside-bare": mock(issues, `await orig(); ${spread("node:path")}`, "orig"),
+  };
+  const named = {
+    same: mock(issues, spread(issues)),
+    "same-with-type": mock(issues, spread(issues).replace("Actual(", `Actual<typeof import("${issues}")>(`)),
+    "same-beside-other": mock(issues, `await vi.importActual("node:path"); ${spread(issues)}`),
+    "no-extension": mock(issues, spread("../services/issues")),
+    "other-way-there": mock(issues, spread("../../src/services/issues.ts")),
+    "folder-index": mock("../services", spread("../services/index.js")),
+    "alias-for-path": mock("@/services/issues", spread(issues)),
+    "path-for-alias": mock(issues, spread("@/services/issues.js")),
+    "package-for-path": mock("@paperclipai/db", spread("../../../packages/database/src/index.js")),
+    "package-for-copy": mock("@paperclipai/runner", spread("../vendor/runner/index.js")),
+    "name-in-variable": mock(issues, spread(issues).replace(`"${issues}"`, "name")),
+    "original-returned": mock(issues, "return await orig();", "orig"),
+    "original-then": mock(issues, "await orig().then((m) => { kept = m; }); return kept;", "orig"),
+    "original-assigned": mock(issues, "let m; m = await orig(); return { ...m };", "orig"),
+    "original-twice": mock(issues, "await orig(); const m = await orig(); return { ...m };", "orig"),
+    "original-short": real + `vi.mock("${issues}", (orig) => orig());`,
+    "original-in-template": mock(issues, "return { text: `${await orig()}` };", "orig"),
+  };
+  const files = Object.entries({ ...refused, ...named }).map(([name, source]) => [file(name), source]);
+  const head = commit("mocks", {
+    "package.json": '{ "name": "root" }',
+    "server/package.json": '{ "name": "@paperclipai/server" }',
+    "packages/database/package.json": '{ "name": "@paperclipai/db" }',
+    ...Object.fromEntries(files),
+  });
+  const expected = {};
+  for (const name of Object.keys(refused)) expected[file(name)] = "REFUSED replaces-own-module";
+  for (const name of Object.keys(named)) expected[file(name)] = "NAMED partial";
+  assert.deepEqual(check(head, "future-line", before).files, expected);
+});
+
+test("only the two Runner lists count, and a list that can't be read is said", () => {
+  const { commit, check } = repository();
+  const path = "needs.integration.test.ts";
+  const other = 'const additionalSerializedServerTests = new Set(["needs.integration.test.ts"]);\n';
+  const judge = (stable, native = "[]") =>
+    check(
+      commit("lists", { [path]: "if (boxSupported) spawn(binary);", [stableList]: stable, [nativeList]: native }),
+      "other",
+      before,
+    );
+  const verdict = (...lists) => judge(...lists).files[path];
+  const listed = `const nativeRunnerSuites = ["${path}"];`;
+
+  assert.equal(verdict(other + "const nativeRunnerSuites = [];"), "REFUSED needs-runner-but-unlisted");
+  assert.equal(verdict("const nativeRunnerSuites = [];\n" + other), "REFUSED needs-runner-but-unlisted");
+  assert.equal(verdict(other + listed), "PASS ok");
+  assert.equal(verdict(other, JSON.stringify([path])), "PASS ok");
+
+  const spread = 'const nativeRunnerSuites = ["a.test.ts", ...more];';
+  for (const stable of [other, listed.replace("native", "renamed"), "", spread]) {
+    const result = judge(stable);
+    assert.equal(result.files[path], "NAMED runner-list-unread");
+    assert.equal(result.status, 0);
+    assert.match(result.output, /Could not read .* nativeRunnerSuites in scripts\/run-vitest-stable\.mjs\./);
+    assert.match(result.summary, / needs-runner-but-unlisted=0 runner-list-unread=1 .* named=1 /);
+  }
+  assert.equal(verdict("const nativeRunnerSuites = [];", "{}"), "NAMED runner-list-unread");
 });
 
 test("partial replacements can be named for review or refused", () => {

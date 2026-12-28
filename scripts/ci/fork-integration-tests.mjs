@@ -3,11 +3,14 @@
 // node fork-integration-tests.mjs --base <merge-base> --head <sha> [--upstream-ref <ref>]
 // The workflow uses the base tip's copy, including these settings. --now and --partial exercise them locally.
 import { execFileSync, spawnSync } from "node:child_process";
+import { posix } from "node:path";
 import { parseArgs } from "node:util";
 
 const FIX_STRICT_FROM = "2027-01-04T12:00:00Z";
 const PARTIAL = "name"; // "refuse" to treat partial replacements like whole ones.
-const LISTS = ["scripts/run-vitest-stable-fork-native-suites.json", "scripts/run-vitest-stable.mjs"];
+// Only these two lists give a test the Runner. The .mjs file holds other lists too, which don't.
+const FORK_LIST = "scripts/run-vitest-stable-fork-native-suites.json";
+const STABLE_LIST = { file: "scripts/run-vitest-stable.mjs", name: "nativeRunnerSuites" };
 const SKIPS_WITHOUT_RUNNER = /\b(?:realProcessIt|boxSupported|binariesAvailable)\b/;
 // Helpers can hide the real work. This is a prompt for review, not a reason to refuse.
 const SHOWS_SOMETHING_REAL =
@@ -156,7 +159,87 @@ function views(src) {
 
 const MOCK = /\bvi\s*\.\s*(?:mock|doMock)\s*(?:<[^()]*>)?\(\s*(?:import\s*\(\s*)?(["'\x60])/g;
 
-function mocks({ code, text }) {
+// The place after the bracket that closes the one at `open`, counted on the code view. -1 if it never closes.
+function afterBracket(code, open) {
+  const close = { "(": ")", "[": "]", "<": ">" }[code[open]];
+  for (let i = open, depth = 0; i < code.length; i++) {
+    if (code[i] === code[open]) depth++;
+    else if (code[i] === close && !(close === ">" && code[i - 1] === "=") && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+// The arguments of a call whose name ends at `at`: name<Type>(...). Undefined if this is no call.
+function callArguments(code, at) {
+  const next = (i) => i + /^\s*/.exec(code.slice(i))[0].length;
+  let open = next(at);
+  if (code[open] === "<") {
+    open = afterBracket(code, open);
+    if (open < 0) return undefined;
+    open = next(open);
+  }
+  if (code[open] !== "(") return undefined;
+  const end = afterBracket(code, open);
+  return end < 0 ? undefined : { open, end };
+}
+
+// The module a call names, if its first argument is one plain string.
+function moduleName({ code, text }, { open }) {
+  const m = /^\(\s*(?:import\s*\(\s*)?((["'\x60])[^"'\x60]*\2)\s*[,)]/.exec(code.slice(open));
+  if (!m) return undefined;
+  const at = open + m[0].indexOf(m[2]) + 1;
+  const name = text.slice(at, at + m[1].length - 2);
+  return name.includes("${") ? undefined : name;
+}
+
+const packages = new Map();
+function packageOf(dir) {
+  if (!packages.has(dir)) {
+    const file = posix.join(dir, "package.json");
+    const run = spawnSync("git", ["show", head + ":" + file], { encoding: "utf8" });
+    const name = run.status === 0 ? /"name"\s*:\s*"([^"]+)"/.exec(run.stdout)?.[1] : undefined;
+    const up = posix.dirname(dir);
+    packages.set(dir, name ?? (up === dir ? undefined : packageOf(up)));
+  }
+  return packages.get(dir);
+}
+
+// Can two names in this test stand for one module? In doubt yes: the review then looks at a named file,
+// but a good test is never refused for its spelling.
+function maybeSame(test, one, other) {
+  const read = (name) => {
+    const stem = (path) =>
+      path
+        .replace(/\/+$/, "")
+        .replace(/\.[cm]?[jt]sx?$/, "")
+        .replace(/(?:^|\/)index$/, "");
+    const plain = name.replace(/\?.*$/, "");
+    if (/^\.{1,2}(?:\/|$)/.test(plain)) return { kind: "path", at: stem(posix.join(posix.dirname(test), plain)) };
+    if (/^(?:@|file:\/)?\//.test(plain)) return { kind: "alias", at: stem(plain.replace(/^[^/]*\/+/, "")) };
+    return { kind: "package", at: stem(plain) };
+  };
+  const [a, b] = [read(one), read(other)].sort((x, y) => x.kind.localeCompare(y.kind)); // alias, package, path
+  if (a.at === b.at) return true;
+  // What "@/" stands for is configured elsewhere, so compare the part after it.
+  if (a.kind === "alias") return !a.at || ("/" + b.at).endsWith("/" + a.at) || ("/" + a.at).endsWith("/" + b.at);
+  if (a.kind === b.kind) return false;
+  // A package against a path: the same only if the path lies in that package, or in a copy with its name.
+  const name = /^(?:@[^/]+\/)?[^/]+/.exec(a.at)?.[0];
+  const copy = name?.startsWith("@paperclipai/") && b.at.split("/").includes(name.slice("@paperclipai/".length));
+  return copy || packageOf(b.at) === name;
+}
+
+// Is the result of the call from `start` to `end` thrown away? Only two plain forms count, the bare statement
+// and a constant that nothing reads. Everything else may use it.
+function thrownAway(body, start, end) {
+  if (!/^\s*(?:[;}]|$)|^[^\S\n]*\n\s*[\w$]/.test(body.slice(end))) return false;
+  const before = body.slice(0, start).replace(/\b(?:await|void)\s*$/, "");
+  if (/(?:^|[^$])\{\s*$|[;})]\s*$/.test(before)) return true;
+  const constant = /\b(?:const|let|var)\s+(\w+)\s*=\s*$/.exec(before)?.[1];
+  return Boolean(constant) && body.match(new RegExp("\\b" + constant + "\\b", "g")).length === 1;
+}
+
+function mocks({ code, text }, test) {
   const found = [];
   for (const m of code.matchAll(MOCK)) {
     const at = m.index + m[0].length;
@@ -166,22 +249,30 @@ function mocks({ code, text }) {
     if (!/^(?:\.{1,2}\/|@\/|@paperclipai\/)/.test(name) || name.includes("${")) continue;
 
     // Look only inside this call, not at a neighbouring mock's factory.
-    let j = code.indexOf("(", m.index),
-      depth = 0;
-    for (; j < code.length; j++) {
-      if (code[j] === "(") depth++;
-      else if (code[j] === ")" && --depth === 0) break;
-    }
-    const rest = code.slice(end + 1, j);
+    const close = afterBracket(code, code.indexOf("(", m.index));
+    const from = end + 1,
+      rest = code.slice(from, close < 0 ? code.length : close - 1);
     // A bare parameter must be followed by =>. In async () => ..., "async" isn't a parameter.
-    const factory =
-      /^\s*\)?\s*,\s*(?:async\s*)?(?:function\s*\w*\s*)?(?:<[^>]*>)?\s*(?:\(\s*(\w+)|(\w+)\s*=>)/.exec(rest);
+    const factory = /^\s*\)?\s*,\s*(?:async\s*)?(?:function\s*\w*\s*)?(?:<[^>]*>)?\s*(?:\(\s*(\w+)|(\w+)\s*=>)/.exec(
+      rest,
+    );
     const parameter = factory && (factory[1] ?? factory[2]);
-    const usesOriginal =
-      parameter && new RegExp("\\b" + parameter + "\\s*(?:<|\\()").test(rest.slice(factory[0].length));
+    // A part is changed only if the factory loads the module it replaces, and does something with it.
+    const uses = (pattern, skip, isSame) =>
+      [...rest.slice(skip).matchAll(pattern)].some((load) => {
+        const start = skip + load.index;
+        const call = callArguments(rest, start + load[0].length);
+        return call && isSame(call) && !thrownAway(rest, start, call.end);
+      });
+    const usesOriginal = parameter && uses(new RegExp("\\b" + parameter + "\\b", "g"), factory[0].length, () => true);
+    const view = { code: rest, text: text.slice(from, from + rest.length) };
+    const usesActual = uses(/\bvi\s*\.\s*importActual\b/g, 0, (call) => {
+      const actual = moduleName(view, call);
+      return actual === undefined || maybeSame(test, name, actual);
+    });
     // With { spy: true } Vitest keeps the real module and only records its calls.
     const spies = /^\s*\)?\s*,\s*\{\s*spy\s*:\s*true\s*,?\s*\}/.test(rest);
-    const keeps = Boolean(usesOriginal || spies || /\bvi\s*\.\s*importActual\s*(?:<|\()/.test(rest));
+    const keeps = Boolean(usesOriginal || usesActual || spies);
     found.push({ name, keeps });
   }
   return found;
@@ -239,14 +330,39 @@ function fromUpstream(path) {
   );
 }
 
-let lists;
-function listed(path) {
-  lists ??= LISTS.map((file) => {
-    if (!git("ls-tree", head, "--", file)) return "";
-    const src = git("show", head + ":" + file);
-    return file.endsWith(".mjs") ? views(src).text : src;
+const show = (file) => (git("ls-tree", head, "--", file) ? git("show", head + ":" + file) : "");
+
+function forkList() {
+  try {
+    const paths = JSON.parse(show(FORK_LIST));
+    if (Array.isArray(paths)) return { paths, whole: true };
+  } catch {
+    // Missing or broken: said below, like a list that was renamed.
+  }
+  return { paths: [], whole: false };
+}
+
+// The strings in the one array that gives a test the Runner. `whole` is false if the array isn't there,
+// or holds something besides strings.
+function stableList() {
+  const { code, text } = views(show(STABLE_LIST.file));
+  const start = new RegExp("\\b(?:const|let|var)\\s+" + STABLE_LIST.name + "\\s*=\\s*(?=\\[)").exec(code);
+  const open = start ? start.index + start[0].length : -1;
+  const end = start ? afterBracket(code, open) : -1;
+  if (end < 0) return { paths: [], whole: false };
+  const paths = [];
+  const others = code.slice(open + 1, end - 1).replace(/(["'\x60]) *\1/g, (quoted, _, at) => {
+    paths.push(text.slice(open + 2 + at, open + at + quoted.length));
+    return "";
   });
-  return lists.some((list) => list.includes(JSON.stringify(path)) || list.includes("'" + path + "'"));
+  return { paths, whole: !/[^\s,]/.test(others) };
+}
+
+let lists;
+function runnerList(path) {
+  lists ??= [forkList(), stableList()];
+  if (lists.some((list) => list.paths.includes(path))) return "listed";
+  return lists.every((list) => list.whole) ? "unlisted" : "unread";
 }
 
 // Diff the whole tree so that renames from outside the test pattern still count as moves.
@@ -260,6 +376,7 @@ const counts = {
   "replaces-own-module": 0,
   partial: 0,
   "needs-runner-but-unlisted": 0,
+  "runner-list-unread": 0,
   "nothing-real": 0,
   named: 0,
   reported: 0,
@@ -272,7 +389,7 @@ for (const path of added) {
     reasons.push("upstream");
   } else {
     const source = views(git("show", head + ":" + path));
-    const calls = mocks(source);
+    const calls = mocks(source, path);
     if (calls.some((call) => !call.keeps)) {
       reasons.push("replaces-own-module");
       fault = true;
@@ -281,10 +398,12 @@ for (const path of added) {
       fault = partial === "refuse";
     }
     // A fixture that only quotes the helper's name does not need the Runner.
-    if (SKIPS_WITHOUT_RUNNER.test(source.code) && !listed(path)) {
+    const list = SKIPS_WITHOUT_RUNNER.test(source.code) ? runnerList(path) : "not needed";
+    if (list === "unlisted") {
       reasons.push("needs-runner-but-unlisted");
       fault = true;
     }
+    if (list === "unread") reasons.push("runner-list-unread");
     if (!SHOWS_SOMETHING_REAL.test(source.text)) reasons.push("nothing-real");
     if (!reasons.length) reasons.push("ok");
   }
@@ -300,7 +419,13 @@ for (const path of added) {
   console.log([verdict.toUpperCase(), JSON.stringify(path), reasons.join(",")].join("\t"));
 }
 if (counts["replaces-own-module"]) console.log("Run the real module; use stand-ins only at an outside edge.");
-if (counts["needs-runner-but-unlisted"]) console.log("Add the test to the Runner suite: " + LISTS[0]);
+if (counts["needs-runner-but-unlisted"]) console.log("Add the test to the Runner suite: " + FORK_LIST);
+if (counts["runner-list-unread"])
+  console.log(
+    "Could not read a Runner list in full: " +
+      [FORK_LIST, STABLE_LIST.name + " in " + STABLE_LIST.file].filter((_, i) => !lists[i].whole).join(", ") +
+      ". Check by hand that these tests get the Runner.",
+  );
 if (reportOnly) console.log("Report only on fix-line until " + FIX_STRICT_FROM);
 console.log(
   "RESULT " +
