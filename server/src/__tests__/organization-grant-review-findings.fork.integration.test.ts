@@ -4008,4 +4008,55 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
   });
+
+  // A server may take several keys, each in a header of its own. They are the
+  // connection's equals: its settings name none of them.
+  describe("57: a connection with three header keys", () => {
+    const HEADERS = [
+      { path: "headers.x-account-key", key: "x-account-key" }, { path: "headers.x-project-key", key: "x-project-key" }, { path: "headers.x-user-key", key: "x-user-key" },
+    ] as const;
+    const replaced = HEADERS[1];
+
+    it.each((["as it was made", "after an edit of the second key", "after a reconnect of the second key"] as const)
+      .flatMap((step) => policies.map((policy) => [step, policy] as const)))("(%s, %s) an agent call, a health check and a catalog refresh carry all three, each with its own value", async (step, policy) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const values = HEADERS.map(() => synthetic());
+        const ids: string[] = [];
+        for (const value of values) ids.push((await createSecretThroughRoute(db, company.id, value)).id);
+        const lists = (secretIds: string[]) => ({
+          credentialRefs: HEADERS.map(({ path, key }, index) => headerRef(secretIds[index]!, path, key, null)),
+          credentialSecretRefs: HEADERS.map(({ path }, index) => secretRef(secretIds[index]!, path)),
+        });
+        const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, credentialPolicy: policy, ...lists(ids) });
+        // What each request carried, as the place of the value among the ones named here: never the value itself.
+        const carried = async (send: () => PromiseLike<{ status: number }>) => {
+          const before = remote.requestCount();
+          const { status } = await send();
+          const sent = remote.requestsSince(before).map((entry) => HEADERS.map(({ key }) => named.indexOf(String(entry.headers[key]))).join(" "));
+          return { status, sent: [...new Set(sent)] };
+        };
+        const named = [...values];
+        const expectAll = async (places: string) => {
+          const check = (route: string) => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
+          const call = await prepareAgentCall(db, company.id, connection.id);
+          expect({
+            call: await carried(() => call()), health: await carried(() => check("health-check")), refresh: await carried(() => check("catalog/refresh")),
+          }).toEqual({ call: { status: 200, sent: [places] }, health: { status: 200, sent: [places] }, refresh: { status: 200, sent: [places] } });
+        };
+        expect((await refreshCatalog(db, connection.id)).status).toBe(200);
+        await expectAll("0 1 2");
+        if (step === "as it was made") return;
+        named.push(synthetic());
+        if (step.includes("edit")) {
+          const next = await createSecretThroughRoute(db, company.id, named[3]!);
+          expect((await patchConnection(db, connection.id, lists([ids[0]!, next.id, ids[2]!]))).status).toBe(200);
+        } else await reconnect(db, connection.id, { [replaced.path]: named[3]! });
+        await expectAll("0 3 2");
+      } finally {
+        await remote.close();
+      }
+    });
+  });
 });
