@@ -42,7 +42,8 @@ export function directBoardWake(binding: Binding, requestId: string | typeof hea
     eq(agentWakeupRequests.agentId, binding.agentId),
     eq(agentWakeupRequests.runId, binding.runId),
     eq(agentWakeupRequests.source, "automation"),
-    inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment"]),
+    // Fork: a comment that had to wait behind another turn carries the third reason once it is let through.
+    inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment", "issue_execution_promoted"]),
     eq(agentWakeupRequests.requestedByActorType, "user"),
   );
 }
