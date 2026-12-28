@@ -1,6 +1,6 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, chatActions, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, heartbeatRuns, issues } from "@paperclipai/db";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import { parseObject } from "../../adapters/utils.js";
 
@@ -13,6 +13,8 @@ export type ClaimedAgentRow = typeof agents.$inferSelect;
 export type ConversationIdentityRow = {
   conversationAgentId: string | null;
   conversationUserId: string | null;
+  /** Fork: a message waits for the next turn, because its own start failed (native-predispatch-input.ts). */
+  inputWaits?: boolean;
 };
 
 export interface ClaimedRunPrefetchEntry {
@@ -89,6 +91,9 @@ export async function readIssueConversationIdentity(
     .select({
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
+      // Fork: in this one read, by the index of a task's open requests. The preparation itself judges them. An outside chat has its own Retry.
+      inputWaits: sql<boolean>`${issues.originKind} <> 'chat_channel' and exists (select 1 from ${agentWakeupRequests} waits where waits.company_id = ${companyId}::uuid
+        and waits.payload->>'issueId' = ${issueId}::text and waits.status = 'deferred_issue_execution' and waits.payload->'preDispatchInputOnly' = 'true'::jsonb)`,
     })
     .from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))

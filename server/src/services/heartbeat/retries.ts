@@ -1,5 +1,6 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
+import { isWorkspacePreparationWait } from "../pre-dispatch-execution-evidence.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { beforeCapTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
@@ -50,6 +51,7 @@ import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_R
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
+import { PLACE_IN_LINE_KEY, placeInLineAfter } from "./place-in-line.fork.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderUnavailableUntil, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -949,6 +951,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot[CAP_START_RETRY_KEY];
     if (beforeCapTurn(run)) retryContextSnapshot[CAP_START_RETRY_KEY] = run.id;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
+    delete retryContextSnapshot[PLACE_IN_LINE_KEY]; // Fork
+    const place = placeInLineAfter(run, retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON);
+    if (place) retryContextSnapshot[PLACE_IN_LINE_KEY] = place;
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
       retryContextSnapshot,
@@ -1308,7 +1313,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            // Fork: a run that found the task's folder held never started. Without a next try the person's message would end with it.
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON
+            || (retryReason === WORKSPACE_BUSY_RETRY_REASON && isWorkspacePreparationWait(run)))
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,

@@ -175,7 +175,8 @@ describeEmbeddedPostgres("a comment that breaks a running turn off", () => {
     await breakOff("Only April, please.", await manager());
     await expect.poll(async () => (await t.opens()).length, { timeout: 120_000 }).toBeGreaterThan(opened);
     const carrier = (await t.runs()).at(-1)!;
-    await stop(carrier.id);
+    // The carrier goes on in the conversation of the broken-off turn, and that is still being opened: the Stop is recorded and waits for it.
+    await stop(carrier.id).catch(error => expect(String(error)).toContain("native_stop_pending"));
     await staysQuiet(90_000);
     expect(await t.turns(), await report()).toHaveLength(2);
     expect(await t.heard("Only April, please."), await report()).toBe(0);

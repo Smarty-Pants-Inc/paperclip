@@ -71,12 +71,6 @@ export function AdvancedPanel({
   return (
     <div className="space-y-4 border-t border-border pt-8">
       <TechnicalDetails connection={connection} />
-      {connection.config?.repeatableWrites === true ? (
-        <div className="py-1">
-          <p className="text-sm font-medium text-foreground">Repeatable writes</p>
-          <p className="text-xs text-muted-foreground">Writes here may be repeated: a double entry does no harm.</p>
-        </div>
-      ) : null}
       {changeAuthHref ? (
         <div className="flex flex-wrap items-center justify-between gap-3 py-1">
           <div className="min-w-0">

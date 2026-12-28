@@ -27,6 +27,7 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { isHeartbeatRunRuntimeStatusActive } from "../services/heartbeat/terminal-status.js";
 import { callersLinkThread, loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
@@ -508,7 +509,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
       const [agentRecord, [identityRun]] = await Promise.all([
         loadAgentAuthentication(db, claims.sub),
-        runHeaderMismatch ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
+        runHeaderMismatch || !isUuidLike(claims.run_id) ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
           runId: claims.run_id,
           companyId: claims.company_id,
           agentId: claims.sub,
@@ -552,9 +553,15 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      if (agentRunWritesRevoked(identityRun)
-        && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-        const conversation = identityRun?.contextSnapshot?.conversationMode === true;
+      if (!identityRun) {
+        next(unauthorized("Agent run is missing or belongs to another company; obtain fresh credentials and retry"));
+        return;
+      }
+
+      const isReadMethod = ["GET", "HEAD", "OPTIONS"].includes(req.method);
+      const runIsActiveStatus = isHeartbeatRunRuntimeStatusActive(identityRun.status);
+      if (agentRunWritesRevoked(identityRun) && (!isReadMethod || !runIsActiveStatus)) {
+        const conversation = identityRun.contextSnapshot?.conversationMode === true;
         if (agentRunSupersededByFreshContinuation(identityRun)) {
           _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
           return;
@@ -563,10 +570,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
         return;
       }
-      if (identityRun) {
-        Object.assign(identityRun, await resolveRequestRunIdentity(db,
-          { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
+      if (!runIsActiveStatus) {
+        next(unauthorized("Agent run is no longer active; obtain fresh credentials and retry"));
+        return;
       }
+      Object.assign(identityRun, await resolveRequestRunIdentity(db,
+        { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
       if (claims.authorizing_user_id) {
         // This signed projection exists only for internal native tools. Recheck
         // the admitted run and current immutable binding on every API call.
