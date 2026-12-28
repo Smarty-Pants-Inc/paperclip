@@ -122,6 +122,26 @@ between attempts. Other pull failures stop immediately. The container probe runs
 once against the pulled digest with `--pull never`; a failed probe still blocks
 image publication.
 
+## Setting `ci-count` from a comment
+
+`ci-count` is one of the marks that the merge queue of `fix-line` and `future-line` waits for. It says that a whole test run of exactly this commit has been read by name, and that no red in it belongs to the change. The workflow `set-ci-count.yml` on `master` sets it for a comment on the pull request:
+
+```
+/ci-count
+commit: <full 40 characters>
+run: <number of the whole run>
+asked-by: <id of the one who asks, its first 8 characters>
+read-by: <id of the one who has read the run, somebody else>
+reasons: <id of the message that holds the reason for each red>
+```
+
+- `/ci-count dry` checks the same and sets nothing.
+- The run has to be of the pull request's own head, as the `count-start` workflow makes it. A run of the change joined with its base isn't accepted.
+- `land: yes` as one more line is needed when the pull request is ready and has no `hold`, because it can land within a minute.
+- A pull request that changes `.github/` or `scripts/ci/` gets its mark by hand.
+
+What it checks stands in `scripts/ci/set-ci-count.mjs` on `master`.
+
 ## Dependency Lockfile Policy
 
 GitHub Actions owns every managed pnpm lockfile:
