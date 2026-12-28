@@ -158,8 +158,8 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
   const killed = async (server: Server) => { if (server.child.signalCode) return; const ended = new Promise(done => server.child.once("exit", done)); server.child.kill("SIGKILL"); await ended; };
 
   /** The last turn was answered and saved on another server. That server is gone, and so is the Runner. Since then the Runner was started
-   * once more, and nobody heard it. */
-  async function leftBehind(beforeItsEnd?: (first: Run) => Promise<unknown>) {
+   * once more, and nobody heard it. By its own command line: then its marker and the record of its processes are still those of the turn. */
+  async function leftBehind(beforeItsEnd?: (first: Run) => Promise<unknown>, byItsOwnCommandLine = false) {
     let launch: Order | undefined;
     t.provider.beforeOrder = async order => {
       if (order.args?.[2] === "paperclip-runner-launch") launch ??= structuredClone(order);
@@ -181,7 +181,8 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     delete t.provider.beforeOrder;
     asleep();
     const { ackedSourceSeq } = await left();
-    await inBox(launch!);
+    // The program and its arguments stand behind what the server's launch is told: marker, nonce, Runner, script and folder for diagnostics.
+    await inBox(byItsOwnCommandLine ? { ...launch!, args: ["-c", 'setsid "$@" </dev/null >/dev/null 2>&1 &', "test", ...launch!.args!.slice(8)] } : launch!);
     await expect.poll(async () => (await left()).outbox, { timeout: 30_000 }).toMatchObject([{ eventType: "runner.reconciled", sourceSeq: ackedSourceSeq + 1 }]);
     asleep();
     return first;
@@ -201,10 +202,25 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     }
     return (await t.drain()).slice(1);
   }
+  /** What the server wrote into the run's log itself. */
+  const said = async (run: Run) => (await t.heartbeat.readLog(run.id, { limitBytes: 1_000_000 })).content.split("\n").filter(line => line.includes("[paperclip-runner]")).join("\n");
   const story = (runs: Run[]) => JSON.stringify(runs.map(run => [run.status, run.nativeSessionId, run.error]));
 
+  // A real sandbox is a whole system: its own services run as the Runner's user, belong to its first process, and begin at each waking.
+  const ownServiceBegins = () => inBox({ command: "sh", args: ["-c", "setsid tail -f /dev/null </dev/null >/dev/null 2>&1 &"] });
+
+  boxIt("goes on from its save at the first start when the sandbox booted anew and its own services began after that", async () => {
+    const first = await leftBehind(undefined, true);
+    await ownServiceBegins();
+    await t.say(WORDS);
+    const later = (await t.drain()).slice(1);
+    expect(later.map(run => [run.status, run.nativeSessionId]), `${story(later)} ${await said(later[0]!)}`).toEqual([["succeeded", first.nativeSessionId]]);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
   const event = (state: State, eventType: string, sourceSeq = state.nextSourceSeq) => ({ ...structuredClone(state.outbox[0]!), eventType, sourceSeq });
-  const NEWER: Record<string, { before?: (first: Run) => Promise<unknown>; after?: (first: Run) => unknown }> = {
+  const NEWER: Record<string, { before?: (first: Run) => Promise<unknown>; after?: (first: Run) => unknown; byItsOwnCommandLine?: boolean; says?: string }> = {
     "work of the turn was never delivered": { after: () => change(state => { state.outbox.push(event(state, "item.completed")); state.nextSourceSeq++; }) },
     "a number is missing in what was never delivered": { after: () => change(state => { state.outbox = [event(state, "runner.reconciled")]; state.nextSourceSeq++; }) },
     "an order is still open in the Runner's file": { after: () => change(state => { Object.values(state.processedCommands).at(-1)!.status = "pending"; }) },
@@ -224,6 +240,13 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     // It never slept, and such a tool looks like one of its services.
     "a tool that hides its environment is left": { before: async () => { t.provider.bootsAnew = false; },
       after: () => inBox({ command: "sh", args: ["-c", "setsid perl -e 'syscall(157, 4, 0, 0, 0, 0); sleep 300' </dev/null >/dev/null 2>&1 &"] }) },
+    // A tool of the Runner could be among them.
+    "the sandbox never slept and something in it began after the Runner's last look": { before: async () => { t.provider.bootsAnew = false; },
+      after: ownServiceBegins, byItsOwnCommandLine: true, says: "lineage_unattributed_orphan count=1" },
+    "work of the turn was never delivered, and the sandbox's own services began after a new boot": { after: async () => {
+      await change(state => { state.outbox.push(event(state, "item.completed")); state.nextSourceSeq++; });
+      await ownServiceBegins();
+    }, byItsOwnCommandLine: true, says: "The saved turn does not take the place of what the gone Runner left: turn_left_open" },
   };
   boxIt.each(Object.keys(NEWER))("doesn't go on as if nothing were missing when %s", async what => {
     const home = what.includes("home");
@@ -232,7 +255,7 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
       const limit = `import { nativeHomeLimit } from ${JSON.stringify(new URL("./native-home-limit.fork.ts", import.meta.url).href)}; nativeHomeLimit.maxBytes = 5_000_000;`;
       vi.stubEnv("NODE_OPTIONS", `--import=${createRequire(import.meta.url).resolve("tsx")} --import=data:text/javascript,${encodeURIComponent(limit)}`);
     }
-    const first = await leftBehind(NEWER[what]!.before).finally(() => { if (home) vi.stubEnv("NODE_OPTIONS", undefined); });
+    const first = await leftBehind(NEWER[what]!.before, NEWER[what]!.byItsOwnCommandLine).finally(() => { if (home) vi.stubEnv("NODE_OPTIONS", undefined); });
     await NEWER[what]!.after?.(first);
     const [file] = await inSandbox("/runner/runner-state.json"), before = await readFile(file!, "utf8");
     await t.say(WORDS);
@@ -242,6 +265,7 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     expect((await t.turns()).at(-1)!.text, story(later)).toContain("Why this conversation is new");
     expect((await readdir(disk(), { recursive: true })).filter(path => /\.(?:crashed-before|save-for)-/.test(path)), story(later)).toEqual([]);
     expect(await readFile(file!, "utf8")).toBe(before);
+    if (NEWER[what]!.says) expect(await said(later[0]!)).toContain(NEWER[what]!.says);
     if (home) {
       expect(await inSandbox("/pi-home/big/only.txt")).toHaveLength(1);
       const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first.id));
