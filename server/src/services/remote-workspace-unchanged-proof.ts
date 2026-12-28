@@ -11,8 +11,11 @@ import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherite
 import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
+import { startCouldNotReadSave } from "./native-runtime/unread-saved-conversation.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
+import { attachmentNeverLeft } from "./native-runtime/undelivered-attachment.fork.js";
 import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
+import { runNeverBeganAfterItsWait } from "./native-runtime/refused-waiter-end-receipt.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
 
@@ -100,7 +103,9 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   // A follow-up stopped before its first turn has the same proof in its own journal.
   const stoppedFollower = failedBeforeTurn === null
     && await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  if (input.retiredAttachmentOnly) {
+  // Fork: no Runner ever signed in for this start. Without an order nobody touched a file.
+  const neverHadRunner = await attachmentNeverLeft(tx, { companyId: workspace.companyId, runId });
+  if (input.retiredAttachmentOnly && !neverHadRunner) {
     const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
     const proof = await preTurnFailure(tx, { companyId: workspace.companyId, runId });
     const location = authority.location;
@@ -108,7 +113,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
       lease.id === location.leaseId && lease.providerLeaseId === location.providerLeaseId)) return { proven: false, reason: "runner_commanded" };
   }
   const beforeProviderTurn = input.retiredAttachmentOnly || failedBeforeTurn !== null || stoppedFollower
-    || await runnerEndpointNeverAcquired(tx, run);
+    || neverHadRunner || await runnerEndpointNeverAcquired(tx, run);
   // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
   // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any
   // provider work and its rebound checkpoint had already recorded that inherited session (stopped-follower.ts).
@@ -150,7 +155,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
     // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
-    ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
+    ...(input.retiredAttachmentOnly || neverHadRunner || stoppedBeforeRunner || await startCouldNotReadSave(tx, run)
+      || await runNeverBeganAfterItsWait(tx, run) ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
       and ${workspaceOperations.status} = 'succeeded')`] : []),
     // Fork: workspace_recovery_quarantine records a copy that was only read from the folder (workspace-recovery-fallback.ts).
     // Only an explicit false says so. Without it the comparison is null, and the record would drop out of the search.

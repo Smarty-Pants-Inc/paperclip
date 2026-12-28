@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, companies, completionContracts, createDb, heartbeatRuns, issueRecoveryActions,
+  activityLog, agents, agentWakeupRequests, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
   issues, nativeRunFinalizations, nativeRunResults,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -14,6 +14,9 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { recordNativeLocalProcessStop } from "../services/native-local-process-stop.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS, nextNativeTerminalHoldHandOffAt } from "../services/native-runtime/native-terminal-hold.js";
+import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+import { loadSystemRecovery, updateSystemRecovery } from "../services/system-recovery.js";
+import { adoptHistoricalWorkspaceRecoveries } from "../services/workspace-recovery-backfill.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -142,6 +145,45 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.blocker()).toBeNull();
     expect((await f.task()).status).toBe("in_progress");
     expect(await f.blockedChanges()).toEqual([]);
+  });
+
+  // The sandbox of a stopped review was kept for its files, and its stop is confirmed minutes later. The save of the files can stand on the
+  // hold of the review itself. Nothing but the end of that save looks at the hold afterwards.
+  it.each([
+    ["alone", ["stop"]], ["with a save that ends after the stop", ["adopt", "stop", "save"]], ["with a save that ended before the stop", ["adopt", "save", "stop"]],
+  ] as const)("lets the newer review go when the stop of its sandbox is confirmed late: the hold stands %s", async (_how, order) => {
+    const f = await stoppedReview();
+    await end(f.child);
+    await db.update(heartbeatRuns).set({ processPid: null, processStartedAt: null }).where(eq(heartbeatRuns.id, f.runId));
+    const [environment] = await db.insert(environments).values({ name: `Sandbox ${f.runId}`, driver: "sandbox" }).returning();
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.runId, environmentId: environment!.id,
+      provider: "sandbox-test", providerLeaseId: randomUUID(), status: "pending_cleanup", cleanupStatus: "failed", failureReason: "sandbox_stop_pending",
+      leasePolicy: "retain_on_failure", releasedAt: new Date(), metadata: { driver: "sandbox" } }).returning();
+    await f.release();
+    const [hold] = await f.holds();
+    expect(hold).toMatchObject({ status: "active", ownerType: "system", fingerprint: `native-continuation:${f.runId}` });
+    const source = { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: hold!.id };
+    const steps = {
+      adopt: async () => {
+        await adoptHistoricalWorkspaceRecoveries(db);
+        expect(await loadSystemRecovery(db, source)).toMatchObject({ state: "scheduled", attempts: 0, nextAttemptAt: null });
+      },
+      save: async () => {
+        const saving = (await loadSystemRecovery(db, source))!;
+        expect(await updateSystemRecovery(db, source, saving, { ...saving, revision: saving.revision + 1, attempts: 1, phase: "reconcile_effects", state: "complete" })).toBe(true);
+      },
+      stop: () => db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", failureReason: null, metadata: { ...lease!.metadata,
+        remoteExecutionTermination: remoteTerminationReceipt(lease!, { providerLeaseId: lease!.providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, lease!.id)),
+    };
+    for (const step of order) {
+      expect(await f.blocker(), `held before: ${step}`).not.toBeNull();
+      await steps[step]();
+      // The cleanup's pass and the end of a save both do this.
+      await f.resume();
+    }
+    expect(await f.holds()).toEqual([expect.objectContaining({ id: hold!.id, status: "resolved", outcome: "cancelled", ownerType: "system" })]);
+    expect(await f.blocker()).toBeNull();
+    expect((await f.task()).status).toBe("in_progress");
   });
 
   it("clears a hold that the recovery pass had already closed for replay", async () => {
