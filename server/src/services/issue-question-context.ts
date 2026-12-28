@@ -162,9 +162,10 @@ export function activeIssueInteractionCondition(input: {
 
 /**
  * Fork: an explicit false keeps even unaddressed questions in the Inbox after
- * a comment. Otherwise a named question stays until the addressee comments on
- * the task; chat messages do not count. Waiting and completion still use
- * activeIssueInteractionCondition.
+ * a comment. Without the field, a named question stays until the addressee
+ * comments on the task. With true, any person's comment on a task has already
+ * expired the question. In a chat, a named question stays after any message.
+ * Waiting and completion still use activeIssueInteractionCondition.
  */
 export function listedForPersonCondition() {
   const historicalForAddressee = sql.raw(historicalQuestionExpr("issue_thread_interactions", true));
