@@ -12,18 +12,16 @@ name: Review sign
 #
 # It runs the script as it stands on `master`, and only asks GitHub's API. No file of a pull request is fetched or run.
 #
-# Count sign writes with GITHUB_TOKEN, so listen for its completion, not just status events.
-# Review start on a line cannot see every close, retarget away or new pull into a side branch.
+# Review start on a line cannot see every close, retarget away or new pull into a side branch. The schedule finds those.
 on:
   schedule:
     - cron: '7,17,27,37,47,57 * * * *'
-  status:
   check_run:
     types: [created, completed]
   issue_comment:
     types: [created]
   workflow_run:
-    workflows: [Review start, Count sign]
+    workflows: [Review start]
     types: [completed]
 
 permissions: {}
@@ -34,7 +32,6 @@ jobs:
     # The Apps are those of the two reviews, and the user is that of our own App.
     if: >-
       github.event_name == 'schedule' ||
-      (github.event_name == 'status' && (github.event.context == 'ci-count-trial' || github.event.context == 'ci-count-trial-future-line')) ||
       (github.event_name == 'check_run' && startsWith(github.event.check_run.name, 'Paperclip Review') &&
       contains(fromJSON('[6092669, 6340618]'), github.event.check_run.app.id)) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' &&
@@ -59,21 +56,12 @@ jobs:
           ref: ${{ github.sha }} # for these events the newest commit on `master`
           persist-credentials: false
           sparse-checkout: .github/scripts
-      # The scheduled run builds a shared index in small batches. Only public
-      # branch movements and pull metadata go into it, never a verdict or token.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .review-history.json
-          key: review-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: review-history-v1-
       - name: Read and sign
-        id: sign
         env:
           GH_TOKEN: ${{ github.token }}
+          # The numbers of the two review bots, from two repository variables. They are labels, not keys. A bot that is set up
+          # anew needs its variable changed. If one is missing or malformed, the script signs nothing and the run ends red.
+          PAPERCLIP_REVIEW_BOT: ${{ vars.PAPERCLIP_REVIEW_BOT }}
+          PAPERCLIP_REVIEW_SECOND_READER_BOT: ${{ vars.PAPERCLIP_REVIEW_SECOND_READER_BOT }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: node .github/scripts/review-sign.mjs
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'schedule' && steps.sign.outputs.changed == 'true'
-        with:
-          path: .review-history.json
-          key: review-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
