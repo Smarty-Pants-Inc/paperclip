@@ -599,7 +599,10 @@ For ordinary usage waits, the first three retries follow the provider clock,
 then retries wait at least 15 minutes and, after six missed resets, an hour.
 Daily checks before a reported reset and work held before dispatch do not
 count. A successful turn, an account change, a person's reply or Retry resets
-the task's pace. These waits do not exhaust a retry budget. Exhausted retries
+the task's pace. A reply or Retry lifts the extra wait until the next turn
+starts. If the provider moves the reset before then, the task still waits for
+that reset. A refusal on that turn starts a new count. These waits do not
+exhaust a retry budget. Exhausted retries
 return to Needs attention when someone must act. Resumed or closed tasks leave the
 group. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
