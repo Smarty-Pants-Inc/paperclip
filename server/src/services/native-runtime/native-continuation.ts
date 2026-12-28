@@ -223,12 +223,15 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: the task's saved files were missing, so its folder is a new one. Said until a turn with it has succeeded.
   const savedFolderNotice = asString(rawWake.savedFolderNotice, "").trim();
   const finishedCalls = asString(rawWake.finishedCalls, "").trim();
+  const answersOnTheWay = asString(rawWake.answersOnTheWay, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(savedFolderNotice ? { savedFolderNotice } : {}),
     // Fork: what the refused turns before this one had finished (native-provider-failure-evidence.ts).
     ...(finishedCalls ? { finishedCalls } : {}),
+    // Fork: cards that a person has answered while this turn waited (answers-not-brought.fork.ts).
+    ...(answersOnTheWay ? { answersOnTheWay } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
