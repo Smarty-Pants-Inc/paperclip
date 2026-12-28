@@ -1,4 +1,4 @@
-import type { AgentAdapterType, JoinRequest, PermissionKey } from "@paperclipai/shared";
+import type { AgentAdapterType, JoinRequest, OwnComputerTarget, PermissionKey, ResolveCliAuthChallenge } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
 export type HumanCompanyRole = "owner" | "admin" | "operator" | "viewer";
@@ -97,6 +97,7 @@ type CliAuthChallengeStatus = {
   command: string;
   clientName: string | null;
   challengeKind?: "board" | "agent_key" | "own_computer";
+  ownComputerTargets?: OwnComputerTarget[];
   requestedAccess: "board" | "instance_admin_required";
   requestedCompanyId: string | null;
   requestedCompanyName: string | null;
@@ -428,10 +429,10 @@ export const accessApi = {
   getCliAuthChallenge: (id: string, token: string) =>
     api.get<CliAuthChallengeStatus>(`/cli-auth/challenges/${id}?token=${encodeURIComponent(token)}`),
 
-  approveCliAuthChallenge: (id: string, token: string) =>
+  approveCliAuthChallenge: (id: string, token: string, ownComputer?: ResolveCliAuthChallenge["ownComputer"]) =>
     api.post<{ approved: boolean; status: string; userId: string; keyId: string | null; expiresAt: string }>(
       `/cli-auth/challenges/${id}/approve`,
-      { token },
+      { token, ownComputer },
     ),
 
   cancelCliAuthChallenge: (id: string, token: string) =>

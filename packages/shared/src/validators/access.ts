@@ -88,7 +88,22 @@ export type CreateCliAuthChallenge = z.infer<typeof createCliAuthChallengeSchema
 
 export const resolveCliAuthChallengeSchema = z.object({
   token: z.string().min(16).max(256),
+  ownComputer: z.object({
+    companyId: z.string().guid(),
+    agentId: z.string().guid().nullable(),
+    replacesBindingId: z.string().guid().nullable(),
+    replacesRevision: z.number().int().positive().optional(),
+  }).optional(),
 });
+
+export type OwnComputerTarget = {
+  companyId: string;
+  companyName: string;
+  agentId: string | null;
+  agentName: string | null;
+  connected: { bindingId: string; name: string; revision: number } | null;
+  unavailable: string | null;
+};
 
 export type ResolveCliAuthChallenge = z.infer<typeof resolveCliAuthChallengeSchema>;
 

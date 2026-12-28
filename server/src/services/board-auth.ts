@@ -21,11 +21,12 @@ import {
   type AgentRole,
   type ClientScopes,
   type PermissionKey,
+  type ResolveCliAuthChallenge,
 } from "@paperclipai/shared";
-import { badRequest, conflict, forbidden, notFound } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { createHeadlessAgentInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { connectOwnComputerInTransaction, personsOwnAgentId } from "./own-computer-connection.js";
+import { connectOwnComputerInTransaction, listOwnComputerTargets, personsOwnAgentId } from "./own-computer-connection.js";
 import { museRunnerBroker } from "./muse-runner-broker.js";
 import { authorizationService } from "./authorization.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
@@ -636,8 +637,14 @@ export function boardAuthService(db: Db) {
       : null;
 
     const status = challengeStatusForRow(challenge);
+    const ownComputerTargets = challenge.challengeKind === "own_computer" && status === "pending" && access?.user
+      ? challenge.requestedAccess === "instance_admin_required" && !access.isInstanceAdmin
+        ? [] : await listOwnComputerTargets(db, access.user.id, challenge.requestedCompanyId,
+          access.memberships.filter(m => m.permissionKeys.includes("agents:create")).map(m => m.companyId))
+      : undefined;
     return {
       id: challenge.id,
+      ...(ownComputerTargets ? { ownComputerTargets } : {}),
       status,
       command: challenge.command,
       clientName: challenge.clientName ?? null,
@@ -661,7 +668,7 @@ export function boardAuthService(db: Db) {
     };
   }
 
-  async function approveCliAuthChallenge(id: string, token: string, userId: string) {
+  async function approveCliAuthChallenge(id: string, token: string, userId: string, ownComputer?: ResolveCliAuthChallenge["ownComputer"]) {
     const publications: ActivityPublication[] = [];
     let replacedRuns: string[] = [];
     let connectedAgentId: string | null = null;
@@ -708,7 +715,16 @@ export function boardAuthService(db: Db) {
         }
 
         let targetCompanyId = challenge.requestedCompanyId;
-        if (!targetCompanyId) {
+        if (challenge.challengeKind === "own_computer") {
+          if (!ownComputer?.companyId) {
+            throw unprocessable("Choose an organization before allowing this computer.", { code: "own_computer_organization_required" });
+          }
+          if (targetCompanyId && ownComputer.companyId !== targetCompanyId) {
+            throw conflict("This request names a different organization.", { code: "own_computer_target_changed" });
+          }
+          targetCompanyId = ownComputer.companyId;
+          if (!access.companyIds.includes(targetCompanyId)) throw forbidden("An active organization membership is required.");
+        } else if (!targetCompanyId) {
           const candidateCompanies =
             access.companyIds.length > 0
               ? await tx
@@ -770,7 +786,8 @@ export function boardAuthService(db: Db) {
         }
 
         if (challenge.challengeKind === "own_computer") {
-          const connected = await connectOwnComputerInTransaction(tx, publications, { companyId: targetCompanyId, userId,
+          const connected = await connectOwnComputerInTransaction(tx, publications, {
+            companyId: targetCompanyId, userId, actor: authActor, choice: ownComputer!,
             name: requestedName, role: normalizeAgentRole(challenge.requestedAgentRole),
             keyName: challenge.pendingKeyName, keyHash: challenge.pendingKeyHash });
           replacedRuns = connected.replacedRuns;

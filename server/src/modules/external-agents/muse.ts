@@ -260,11 +260,20 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       return {bindingId:b.id,generation:b.generation,revision:b.revision,ticket,expiresAt:b.ticketExpiresAt!.toISOString(),assetVersion:MUSE_ASSET_VERSION,setupInstruction};
     },
     /** Connects a person's own computer to their agent. An older computer of this agent is disconnected in the same step. */
-    async bindOwnComputerInTransaction(tx:ExternalAdmissionTransaction,input:{companyId:string;agentId:string;ownerId:string;apiKeyId:string}) {
+    async bindOwnComputerInTransaction(tx:ExternalAdmissionTransaction,input:{
+      companyId:string;agentId:string;ownerId:string;apiKeyId:string;replacesBindingId:string|null;replacesRevision?:number;
+    }) {
       return withExternalAdmissionGuard(tx,input.companyId,input.agentId,async()=>{
         const [agent]=await tx.select().from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId))).for("update");
         if(!agent||agent.adapterType!=="paperclip_runner"||agent.adapterConfig.provider!=="own_computer")throw conflict("This agent does not work on a person's own computer.");
         const [old]=await tx.select().from(bindings).where(and(eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId),isNull(bindings.revokedAt))).for("update");
+        // A computer gets a new binding id on every pairing. Never consume a Muse pairing
+        // or someone else's connection, even when the caller supplies its id.
+        if ((old?.id ?? null) !== input.replacesBindingId ||
+            (old && (old.kind !== "own_computer" || old.operatorId !== input.ownerId ||
+              (input.replacesRevision !== undefined && old.revision !== input.replacesRevision)))) {
+          throw conflict("The connection changed. Review it again.", { code: "own_computer_target_changed" });
+        }
         const replacedRuns=old?await revokeBinding(tx,old,input.ownerId,"reconnect"):[];
         const [latest]=await tx.select({generation:bindings.generation}).from(bindings).where(and(eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId))).orderBy(desc(bindings.generation)).limit(1);
         const now=new Date();

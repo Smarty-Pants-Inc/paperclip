@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, ne, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, type SQL } from "drizzle-orm";
 import { agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
@@ -13,13 +13,14 @@ const preferenceWhere = (companyId: string, userId: string) => and(
 
 /** Call inside the transaction that creates the human's agent. The unique key
  * arbitrates concurrent first creations; an explicit or cleared choice wins. */
-export async function initializePrimaryAgent(db: Db, companyId: string, userId: string, agentId: string) {
+export async function initializePrimaryAgent(db: Db, companyId: string, userId: string, agentId: string,
+  options?: { explicitIfEmpty: boolean }) {
   const [row] = await db.insert(userCompanyPreferences).values({
     companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true,
   }).onConflictDoUpdate({
     target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
     set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
-    setWhere: eq(userCompanyPreferences.primaryAgentInitialized, false),
+    setWhere: options?.explicitIfEmpty ? isNull(userCompanyPreferences.primaryAgentId) : eq(userCompanyPreferences.primaryAgentInitialized, false),
   }).returning();
   if (row) await persistActivity(db, {
     companyId, actorType: "user", actorId: userId, action: "primary_agent.initialized",

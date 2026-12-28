@@ -2814,15 +2814,14 @@ export function accessRoutes(
       typeof req.query.token === "string" ? req.query.token.trim() : "";
     if (!id || !token) throw notFound("CLI auth challenge not found");
     if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
-    const challenge = await boardAuth.describeCliAuthChallenge(id, token, {
-      viewerUserId: req.actor.type === "board" ? req.actor.userId : undefined,
-    });
-    if (!challenge) throw notFound("CLI auth challenge not found");
-
     const isSignedInBoardUser =
       req.actor.type === "board" &&
       (req.actor.source === "session" || req.actor.source === "cloud_tenant" || isLocalImplicit(req)) &&
       Boolean(req.actor.userId);
+    const challenge = await boardAuth.describeCliAuthChallenge(id, token, {
+      viewerUserId: isSignedInBoardUser ? req.actor.userId : undefined,
+    });
+    if (!challenge) throw notFound("CLI auth challenge not found");
     const canApprove =
       isSignedInBoardUser &&
       (!challenge.requestedCompanyId || Boolean(req.actor.isInstanceAdmin) || isLocalImplicit(req)
@@ -2901,11 +2900,9 @@ export function accessRoutes(
       if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
 
       const userId = req.actor.userId ?? "local-board";
-      const approved = await boardAuth.approveCliAuthChallenge(
-        id,
-        req.body.token,
-        userId,
-      );
+      const approved = req.body.ownComputer
+        ? await boardAuth.approveCliAuthChallenge(id, req.body.token, userId, req.body.ownComputer)
+        : await boardAuth.approveCliAuthChallenge(id, req.body.token, userId);
 
       res.json({
         approved: approved.status === "approved",

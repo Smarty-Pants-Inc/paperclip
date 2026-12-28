@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import type { OwnComputerTarget } from "@paperclipai/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
@@ -53,11 +54,20 @@ export function CliAuthPage() {
       return Date.now() + cliAuthRetryDelay(error) < deadline;
     },
     retryDelay: (_failureCount, error) => cliAuthRetryDelay(error),
+    // Do not swap in a different agent or replacement while the person is deciding.
+    refetchOnWindowFocus: query => query.state.data?.challengeKind !== "own_computer",
+    refetchOnReconnect: query => query.state.data?.challengeKind !== "own_computer",
   });
   const challengeView = useQueryView(challengeQuery);
 
   const approveMutation = useMutation({
-    mutationFn: () => accessApi.approveCliAuthChallenge(challengeId, token),
+    mutationFn: (target?: OwnComputerTarget) => accessApi.approveCliAuthChallenge(challengeId, token, target && {
+      companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected?.bindingId ?? null,
+      replacesRevision: target.connected?.revision,
+    }),
+    onError: async (error, target) => {
+      if (target && error instanceof ApiError && error.status === 409) await challengeQuery.refetch();
+    },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
       await challengeQuery.refetch();
@@ -158,11 +168,13 @@ export function CliAuthPage() {
 
   if (ownComputer) {
     const failure = approveMutation.error ?? cancelMutation.error;
-    return <OwnComputerApproval computerName={computerName} organizationName={challenge.requestedCompanyName ?? "your organization"}
-      command={challenge.command} canApprove={challenge.canApprove}
+    return <OwnComputerApproval key={challenge.id} computerName={computerName}
+      targets={challenge.ownComputerTargets ?? []} requestedCompanyId={challenge.requestedCompanyId}
+      command={challenge.command} canApprove={challenge.canApprove && !challengeQuery.isRefetchError}
       busy={approveMutation.isPending ? "allow" : cancelMutation.isPending ? "refuse" : null}
-      error={failure ? describeError(failure as unknown).body : undefined}
-      onAllow={() => approveMutation.mutate()} onRefuse={() => cancelMutation.mutate()} />;
+      error={failure instanceof ApiError && failure.status === 409 ? "Something changed since this page was opened. Review the details again."
+        : failure ? describeError(failure as unknown).body : undefined}
+      onAllow={target => approveMutation.mutate(target)} onRefuse={() => cancelMutation.mutate()} />;
   }
 
   return (
@@ -210,7 +222,7 @@ export function CliAuthPage() {
 
         <div className="mt-5 flex gap-3">
           <Button
-            onClick={() => approveMutation.mutate()}
+            onClick={() => approveMutation.mutate(undefined)}
             disabled={!challenge.canApprove || approveMutation.isPending || cancelMutation.isPending}
           >
             {approveMutation.isPending ? "Approving..." : "Approve CLI access"}

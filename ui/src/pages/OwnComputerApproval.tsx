@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import type { OwnComputerTarget } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 
@@ -26,51 +27,70 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
  * It opens on the computer that is being connected. Each sentence is a promise,
  * so a change of behavior changes this page too.
  */
-export function OwnComputerApproval({ computerName, organizationName, command, canApprove, busy, error, onAllow, onRefuse }: {
-  computerName: string; organizationName: string; command: string; canApprove: boolean; busy: "allow" | "refuse" | null;
-  error?: string; onAllow: () => void; onRefuse: () => void;
+export function OwnComputerApproval({ computerName, targets, requestedCompanyId, command, canApprove, busy, error, onAllow, onRefuse }: {
+  computerName: string; targets: OwnComputerTarget[]; requestedCompanyId: string | null; command: string;
+  canApprove: boolean; busy: "allow" | "refuse" | null;
+  error?: string; onAllow: (target: OwnComputerTarget) => void; onRefuse: () => void;
 }) {
   const program = ownComputerProgram(command);
+  const [chosenId, setChosenId] = useState<string | null>(null);
+  const target = targets.find(row => row.companyId === (requestedCompanyId ?? chosenId));
+  const organization = target?.companyName ?? "an organization";
   return (
     <div className="mx-auto max-w-xl py-10">
       <Card className="block p-6">
-        <h1 className="text-xl font-semibold">Let {computerName} work for {organizationName}?</h1>
+        <h1 className="text-xl font-semibold">Let {computerName} work for {organization}?</h1>
         <p className="mt-2 text-sm text-muted-foreground">
-          You asked for this by pasting a line on this Mac. If that wasn&apos;t you, press Don&apos;t allow.
+          Only allow this if you started the request on a computer you trust.
         </p>
+
+        {!requestedCompanyId && targets.length > 0 && (
+          <fieldset className="mt-5 space-y-2 text-sm" disabled={busy !== null}>
+            <legend className="font-medium">Choose an organization</legend>
+            {targets.map(row => (
+              <label key={row.companyId} className="flex items-center gap-2">
+                <input type="radio" name="organization" checked={chosenId === row.companyId}
+                  onChange={() => setChosenId(row.companyId)} />
+                {row.companyName}
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {target && (
+          <Section title="What will change">
+            {target.unavailable ? <p role="alert">{target.unavailable}</p> : <>
+              <p>{target.agentId
+                ? `${target.agentName} in ${organization} will move to ${computerName}.`
+                : `You get a Smarty of your own in ${organization}.`}</p>
+              {target.connected && <p>{target.connected.name} will be disconnected from {organization}.</p>}
+            </>}
+          </Section>
+        )}
 
         <Section title="What it will do">
           <ul className="list-disc space-y-1 pl-5">
-            <li>Do the work you give your Smarty, using your {program.name}. This counts toward your {program.account} plan&apos;s limits. If you turned on paid extra usage at {program.account}, it can use that too.</li>
-            <li>Work in one folder on this Mac, named &quot;{organizationName}&quot;.</li>
-            <li>Work in the background while your Mac is on, even when this page is closed.</li>
-            <li>Save your chats, the results and a record of the work in {organizationName}.</li>
-          </ul>
-        </Section>
-
-        <Section title="What it never does">
-          <ul className="list-disc space-y-1 pl-5">
-            <li>Work for anyone else. Teammates can&apos;t use your Mac or your plan.</li>
-            <li>Open your files outside that folder.</li>
-            <li>Use your email, calendar or other apps. For GitHub, it asks you first.</li>
-            <li>See your {program.account} password or sign-in.</li>
+            <li>Only work you start goes to this computer. It can continue in the background after you close this page.</li>
+            <li>Work uses your {program.name} sign-in and counts toward your {program.account} plan. Paid extra usage may apply if enabled on that account.</li>
+            <li>{program.name} can access files and tools its permissions allow, including files outside the work folder.</li>
+            <li>Chats, results and a record of the work are saved in the organization.</li>
           </ul>
         </Section>
 
         <Section title="How to stop it">
-          <p>
-            Press Pause under your Smarty&apos;s name. Work stops within 10 seconds while your Mac is online.
-            Disconnect removes this Mac from {organizationName}. The folder stays yours.
-          </p>
-          <p className="mt-3">Like any AI, it can make mistakes. Don&apos;t keep your only copy of anything in that folder.</p>
+          <p>Choose Pause in the menu on your Smarty&apos;s page to stop new work. Work already running may continue for a while.</p>
+          <p className="mt-2">To end this computer&apos;s access, revoke its key on your Smarty&apos;s API keys page.</p>
         </Section>
 
         {error && <p role="alert" className="mt-4 text-sm text-destructive">{error}</p>}
-        {!canApprove && <p className="mt-4 text-sm text-destructive">You do not have access to the requested organization.</p>}
+        {(!canApprove || !targets.length) && (
+          <p className="mt-4 text-sm text-destructive">No organization is available for this request.</p>
+        )}
 
-        <div className="mt-5 flex gap-3">
-          <Button onClick={onAllow} disabled={!canApprove || busy !== null}>{busy === "allow" ? "Allowing..." : "Allow"}</Button>
+        <div className="mt-5 flex items-center justify-between gap-3">
           <Button type="button" variant="outline" onClick={onRefuse} disabled={busy !== null}>Don&apos;t allow</Button>
+          <Button onClick={() => target && onAllow(target)} disabled={!canApprove || !target || !!target.unavailable || busy !== null}>
+            {busy === "allow" ? "Allowing..." : "Allow"}
+          </Button>
         </div>
       </Card>
     </div>
