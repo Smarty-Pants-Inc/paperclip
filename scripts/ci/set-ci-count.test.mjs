@@ -4,8 +4,8 @@ import test from "node:test";
 import { CONTEXT, handle, readComment, reply } from "./set-ci-count.mjs";
 
 const COMMIT = "a".repeat(40), OTHER = "b".repeat(40);
-const comment = (change = {}, first = "/ci-count") => [first, ...Object.entries({ commit: COMMIT, run: "123", "asked-by": "First Agent", "read-by": "Second Agent",
-  reasons: "the list in comment 2", ...change }).filter(([, value]) => value !== null).map(([name, value]) => `${name}: ${value}`)].join("\n");
+const comment = (change = {}, first = "/ci-count") => [first, ...Object.entries({ commit: COMMIT, run: "123", "asked-by": "0123abcd", "read-by": "89abcdef",
+  reasons: "5555aaaa", ...change }).filter(([, value]) => value !== null).map(([name, value]) => `${name}: ${value}`)].join("\n");
 const green = ["policy", "Typecheck + Release Registry", "Build"].map((name) => ({ name, conclusion: "success", status: "completed" }));
 const shards = (total, conclusion = "failure") => Array.from({ length: total }, (_, index) => ({ name: `General tests (server (${index + 1}/${total}))`, conclusion, status: "completed" }));
 
@@ -39,9 +39,8 @@ test("a whole count that somebody else has read sets ci-count on that commit, an
 
 test("no comment can name another status", async () => {
   assert.equal(CONTEXT, "ci-count");
-  refused(await ask(`${comment()}\ncontext: review`), /can't read this line/);
-  const result = await ask(comment({ "read-by": "x -f context=review", reasons: "context=lane-b-release" }));
-  assert.deepEqual(result.written[0].filter((arg) => arg.startsWith("context=")), ["context=ci-count"]);
+  refused(await ask(`${comment()}\ncontext: review`), /can't read line 7/);
+  refused(await ask(comment({ "read-by": "x -f context=review" })), /must be an id/);
 });
 
 test("a dry run checks and sets nothing", async () => {
@@ -50,9 +49,17 @@ test("a dry run checks and sets nothing", async () => {
 });
 
 test("asker and reader have to be two", async () => {
-  refused(await ask(comment({ "read-by": "first-agent" })), /are the same/);
+  refused(await ask(comment({ "read-by": "0123abcd" })), /are the same/);
   refused(await ask(comment({ "read-by": null })), /`read-by` is missing/);
-  refused(await ask(comment({ "read-by": "..." })), /must be names/);
+});
+
+test("names and words are refused and never repeated on the public page", async () => {
+  for (const field of ["asked-by", "read-by", "reasons"]) {
+    const result = await ask(comment({ [field]: "Some Name" }));
+    refused(result, /must be an id/); assert.doesNotMatch(reply(result), /Some Name/);
+  }
+  const result = await ask(`${comment()}\nSome Name wrote this`);
+  refused(result, /can't read line 7/); assert.doesNotMatch(reply(result), /Some Name/);
 });
 
 test("only the head of now, only an open pull request", async () => {

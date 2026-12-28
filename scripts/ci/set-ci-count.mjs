@@ -8,12 +8,12 @@
  *   /ci-count
  *   commit: <full 40 characters>
  *   run: <number of the whole run>
- *   asked-by: <who asks>
- *   read-by: <who has read the run, somebody else>
- *   reasons: <where the reason for each red stands>
+ *   asked-by: <id of the one who asks, its first 8 characters>
+ *   read-by: <id of the one who has read the run, somebody else>
+ *   reasons: <id of the message that holds the reason for each red>
  *   land: yes          only if the pull request is ready, has no `hold`, and may land at once
  *
- * `/ci-count dry` checks the same and sets nothing.
+ * `/ci-count dry` checks the same and sets nothing. This page is public, so the three are ids and never names or words.
  *
  * It refuses, and says why, unless: the pull request is open; the commit is its head now; the run belongs to that commit,
  * is finished and whole (no job cancelled, missing or skipped without need); policy, types and build are green; asker and
@@ -37,20 +37,19 @@ export function readComment(body) {
   const command = /^\/ci-count(?:\s+(dry))?$/.exec(lines[0] ?? "");
   if (!command) return { problems: ["The first line must be `/ci-count` or `/ci-count dry`."] };
   const fields = {}, problems = [];
-  for (const line of lines.slice(1)) {
+  for (const [index, line] of lines.slice(1).entries()) {
     const match = /^([a-z-]+):\s*(.+)$/.exec(line);
-    if (!match || !FIELDS.has(match[1])) problems.push(`I can't read this line: \`${line.replaceAll("`", "'").slice(0, 80)}\``);
+    if (!match || !FIELDS.has(match[1])) problems.push(`I can't read line ${index + 2}. Allowed are only: ${[...FIELDS].join(", ")}.`);
     else if (match[1] in fields) problems.push(`\`${match[1]}\` stands there twice.`);
     else fields[match[1]] = match[2].trim();
   }
   if (!/^[0-9a-f]{40}$/.test(fields.commit ?? "")) problems.push("`commit` must be the full commit, 40 characters.");
   if (!/^[1-9]\d{0,14}$/.test(fields.run ?? "")) problems.push("`run` must be the number of the run.");
-  for (const name of ["asked-by", "read-by", "reasons"]) if (!fields[name]) problems.push(`\`${name}\` is missing.`);
-  const person = (name) => (name ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (fields["asked-by"] && fields["read-by"]) {
-    if (!person(fields["asked-by"]) || !person(fields["read-by"])) problems.push("`asked-by` and `read-by` must be names.");
-    else if (person(fields["asked-by"]) === person(fields["read-by"])) problems.push("Asker and reader are the same. Nobody answers for a count they ask for themselves.");
+  for (const name of ["asked-by", "read-by", "reasons"]) {
+    if (!fields[name]) problems.push(`\`${name}\` is missing.`);
+    else if (!/^[0-9a-f]{8}$/.test(fields[name])) problems.push(`\`${name}\` must be an id, 8 characters of 0-9 and a-f. No names here, this page is public.`);
   }
+  if (fields["asked-by"] && fields["asked-by"] === fields["read-by"]) problems.push("Asker and reader are the same. Nobody answers for a count they ask for themselves.");
   if (fields.land !== undefined && fields.land !== "yes") problems.push("`land` can only be `yes`.");
   return { problems, dry: command[1] === "dry", commit: fields.commit, run: fields.run, askedBy: fields["asked-by"], readBy: fields["read-by"],
     reasons: fields.reasons, land: fields.land === "yes" };
