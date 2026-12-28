@@ -5365,6 +5365,8 @@ export function recoveryService(
     if (!waiting.length) return handled;
     const stopped = await db.select({ id: heartbeatRuns.id, issueId: heartbeatRuns.issueId,
       contextIssueId: sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'` }).from(heartbeatRuns).where(and(
+      // Fork: the tasks' own companies. The index by company and task starts with the company: without it PostgreSQL 17 walks all of it.
+      inArray(heartbeatRuns.companyId, [...new Set(waiting.map(issue => issue.companyId))]),
       inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, waiting.map(issue => issue.id)),
       eq(heartbeatRuns.status, "interrupted"), eq(heartbeatRuns.errorCode, "server_shutdown_interrupted"),
       eq(heartbeatRuns.runtimeMode, "legacy"),
