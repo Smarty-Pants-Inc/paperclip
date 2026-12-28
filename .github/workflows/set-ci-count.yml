@@ -1,0 +1,46 @@
+name: Set ci-count
+
+# Sets the commit status `ci-count`, and no other, after somebody has read a whole count by name. The form of the comment
+# and everything it checks stand in scripts/ci/set-ci-count.mjs. A comment event always runs the default branch's copy of
+# this file, so a pull request can't change its own gate.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: set-ci-count-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  mark:
+    name: Set ci-count
+    # Only comments that our own app writes. Everybody can comment on a public repository.
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.user.type == 'Bot' &&
+      github.event.comment.user.login == 'smarty-fleet-write[bot]' &&
+      startsWith(github.event.comment.body, '/ci-count')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      # The answer on the pull request.
+      issues: write
+      pull-requests: write
+      # The mark itself.
+      statuses: write
+    steps:
+      - name: Check out the trusted script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      # The comment reaches the script as a file, never as part of a command.
+      - name: Check the count and set the mark
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/set-ci-count.mjs
