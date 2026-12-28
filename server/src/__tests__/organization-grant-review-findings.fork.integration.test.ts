@@ -3947,4 +3947,33 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
   });
+
+  // The key that Arcade's account list is read with stands in the connection's
+  // settings, as a value of the person who entered it, and not in a ref.
+  describe("55: Remove and the key of an account list", () => {
+    it("deletes it with the connection, and leaves the one of another connection", async () => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const app = boardApp(toolAccessRoutes(db, {
+          remoteHttpEndpointLookup: async () => [{ address: "203.0.113.7", family: 4 as const }],
+          remoteHttpRequest: async (_url: string, init: RequestInit) => fetch(remote.url, init),
+        }));
+        const withAccountKey = async () => {
+          const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url, sourceTemplateKey: "arcade" } });
+          const saved = await request(app).put(`/api/tool-connections/${connection.id}/aggregator/discovery`).send({ userId: "person@example.com", apiKey: synthetic() });
+          expect(saved.status, JSON.stringify(saved.body?.error ?? null)).toBe(200);
+          const { config } = await connectionRow(db, connection.id);
+          return { id: connection.id, secretId: (config.aggregatorDiscovery as Record<string, { secretId: string }>)[BOARD_USER]!.secretId };
+        };
+        const [removed, kept] = [await withAccountKey(), await withAccountKey()];
+        await removeThroughRoute(removed.id);
+        const left = (await db.select({ id: companySecrets.id }).from(companySecrets)
+          .where(and(inArray(companySecrets.id, [removed.secretId, kept.secretId]), ne(companySecrets.status, "deleted")))).map((row) => row.id);
+        expect(left).toEqual([kept.secretId]);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
 });
