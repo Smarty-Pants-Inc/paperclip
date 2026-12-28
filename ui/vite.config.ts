@@ -7,11 +7,13 @@ import { createApiProxy } from "./src/lib/vite-api-proxy";
 import { serviceWorkerBuildIdPlugin } from "./src/lib/vite-sw-build-id";
 import { preloadIssueDetail } from "./src/lib/vite-issue-detail-preload";
 import { timeHardOpens } from "./src/lib/vite-hard-open.fork";
+import { summarizeAppCatalog } from "./src/lib/vite-app-catalog-summary";
 
 const apiProxy = createApiProxy();
 
 export default defineConfig(({ mode }) => ({
   plugins: [react(), tailwindcss(), serviceWorkerBuildIdPlugin(), preloadIssueDetail(), timeHardOpens()],
+  define: { __PAPERCLIP_APP_CATALOG_SUMMARY__: JSON.stringify(summarizeAppCatalog()) },
   build: {
     minify: "esbuild",
     rolldownOptions: {

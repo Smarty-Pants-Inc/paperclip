@@ -14,7 +14,8 @@ import {
 import { queryKeys } from "@/lib/queryKeys";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { AiProviderSetup } from "./AiProviderSetup";
+import { AiProviderSetup } from "@/features/connections/DeferredConnectionSetup";
+import { SETUP_DIALOG_ANCHOR } from "@/features/connections/SetupDialogFrame";
 
 export const AI_PROVIDER_CONNECT_EVENT = "paperclip:connect-ai-provider" as const;
 
@@ -157,7 +158,7 @@ export function AiProviderConnectHostDialog() {
       }}
     >
       <DialogContent
-        className={cn("max-h-(--sz-85dvh) overflow-y-auto p-6 sm:max-w-xl", ANALYTICS_MASK_CLASS)}
+        className={cn("max-h-(--sz-85dvh) overflow-y-auto p-6 sm:max-w-xl", SETUP_DIALOG_ANCHOR, ANALYTICS_MASK_CLASS)}
         showCloseButton={phase !== "applying"}
         onEscapeKeyDown={(event) => {
           if (phase === "applying") event.preventDefault();

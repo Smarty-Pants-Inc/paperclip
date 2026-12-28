@@ -12,6 +12,8 @@ import { queryKeys } from "@/lib/queryKeys";
 import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
 import { ApiError } from "../api/client";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
+// A card fetches connection setup when it opens. Load it with this file, so that no case waits for its first import.
+import "@/features/connections/ConnectionSetupFlow";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
 import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";
 import { interactionQuestionDraftKey } from "@/lib/question-draft";
