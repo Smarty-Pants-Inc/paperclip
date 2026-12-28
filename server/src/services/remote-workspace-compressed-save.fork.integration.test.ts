@@ -1,19 +1,21 @@
 // test-budget:allow-standalone-db: saves, restores and saved-file reads need the real snapshot ledger and object store.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { deflateRawSync } from "node:zlib";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, aroundEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, authUsers, closeRegisteredClients, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments,
-  executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
-  workspaceOperations } from "@paperclipai/db";
+  executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
+  projects, projectWorkspaces, workspaceOperations } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { completingBackend } from "../__tests__/helpers/completing-native-backend.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -40,6 +42,7 @@ import { beginWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArch
   retireWorkspaceSnapshot, uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
 import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { inspectWorkspaceArchiveFile } from "./remote-workspace-archive-io.js";
+import { getRunLogStore } from "./run-log-store.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
 import { workspaceFileResourceService } from "./workspace-file-resources.js";
@@ -73,6 +76,31 @@ async function tree(root: string, relative = ""): Promise<string[]> {
 const gitState = async (repository: string) => Promise.all([["for-each-ref"], ["status", "--porcelain=v2", "--branch"], ["show", "refs/stash"],
   ["log", "--all", "--format=%H %s"], ["diff"], ["diff", "--cached"], ["ls-files", "--stage"],
   ["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"]].map(args => git(repository, ...args)));
+
+/** A Git server on this machine with one repository that holds one commit, as a project's repository on the network. */
+async function gitServer(directory: string) {
+  const base = await fs.mkdtemp(path.join(directory, "origins-")), repository = path.join(base, "project");
+  await fs.mkdir(repository);
+  await git(repository, "init", "--quiet", "--initial-branch=main");
+  await fs.writeFile(path.join(repository, "readme"), "from the project's repository\n");
+  await git(repository, "add", "."); await git(repository, "commit", "--quiet", "-m", "First");
+  const listener = net.createServer();
+  listener.listen(0, "127.0.0.1"); await once(listener, "listening");
+  const { port } = listener.address() as net.AddressInfo;
+  listener.close(); await once(listener, "close");
+  const daemon = spawn("git", ["daemon", "--reuseaddr", "--export-all", `--base-path=${base}`, "--listen=127.0.0.1", `--port=${port}`, "--verbose", repository],
+    { stdio: ["ignore", "ignore", "pipe"] });
+  const exited = once(daemon, "exit");
+  const stop = async () => { daemon.kill(); await exited; };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      daemon.once("error", reject);
+      daemon.once("exit", code => reject(new Error(`the Git server exited: ${code}`)));
+      daemon.stderr.on("data", chunk => { if (String(chunk).includes("Ready to rumble")) resolve(); });
+    });
+  } catch (error) { await stop(); throw error; }
+  return { url: `git://127.0.0.1:${port}/project`, stop };
+}
 
 /** The parts of a compressed archive, by its documented layout, so that a test can hand the server a bad one. */
 function openCompressed(bytes: Buffer) {
@@ -144,7 +172,6 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     vi.stubEnv("AWS_ACCESS_KEY_ID", "owned-fixture");
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", "owned-fixture");
     vi.stubEnv("AWS_SESSION_TOKEN", undefined);
-    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "maintenance-test");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
@@ -154,6 +181,11 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     vi.stubEnv("DATABASE_URL", database.connectionString);
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+    // The server makes its run log store once and keeps it, and each test's object store is gone after that test.
+    // So the run logs stay on this disk, and more than one test can go through the server's own run.
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    getRunLogStore();
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
   }, 120_000);
   afterAll(async () => {
     if (database) await closeRegisteredClients(database.connectionString);
@@ -420,8 +452,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(await savesOf(first.workspaceId)).toEqual([["initial", PLAIN, "superseded"], ["final", COMPRESSED, "committed"]]);
   }, 120_000);
 
-  it("compresses the save when a run ends, and not the first one, through the server's own run", async () => {
-    compression("on");
+  /** One run of the task through the server's own run, which writes one file. Answers the task's workspace. */
+  async function runTask() {
     await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -441,9 +473,37 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     const finished = await heartbeat.getRun(run!.id);
     expect(finished?.status, JSON.stringify([finished?.errorCode, finished?.error])).toBe("succeeded");
     const [issue] = await db.select().from(issues).where(eq(issues.id, ids.issue));
-    expect(await savesOf(issue!.executionWorkspaceId!)).toEqual([["initial", PLAIN, "superseded"], ["final", COMPRESSED, "committed"]]);
+    return { runId: run!.id, workspaceId: issue!.executionWorkspaceId! };
+  }
+
+  it("compresses the save when a run ends, and not the first one, through the server's own run", async () => {
+    compression("on");
+    const { workspaceId } = await runTask();
+    expect(await savesOf(workspaceId)).toEqual([["initial", PLAIN, "superseded"], ["final", COMPRESSED, "committed"]]);
     expect((await download("notes.txt")).toString()).toBe("written by the run\n".repeat(2000));
   }, 120_000);
+
+  it.each([["on", COMPRESSED], ["off", PLAIN]] as const)(
+    "saves a new task on a project's checkout only when its first run ends, with the switch %s", async (value, format) => {
+      compression(value);
+      const origin = await gitServer(directory);
+      try {
+        const projectId = randomUUID();
+        await db.insert(projects).values({ id: projectId, companyId: ids.company, name: "TEST project" });
+        const [checkout] = await db.insert(projectWorkspaces).values({ companyId: ids.company, projectId, name: "main",
+          sourceType: "git_repo", repoUrl: origin.url, repoRef: "main", isPrimary: true }).returning();
+        await db.update(issues).set({ projectId, projectWorkspaceId: checkout!.id, executionWorkspaceSettings: { mode: "isolated_workspace" } })
+          .where(eq(issues.id, ids.issue));
+        const { runId, workspaceId } = await runTask();
+        // The first save was put off: the turn began with nothing saved, and the run's end made the only save.
+        const notes = await db.select({ message: heartbeatRunEvents.message }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "workspace.initial_save")));
+        expect(notes).toEqual([{ message: "Initial workspace save: overlap" }]);
+        expect(await savesOf(workspaceId)).toEqual([["final", format, "committed"]]);
+        expect((await download("readme")).toString()).toBe("from the project's repository\n");
+        expect((await download("notes.txt")).toString()).toBe("written by the run\n".repeat(2000));
+      } finally { await origin.stop(); }
+    }, 120_000);
 
   it.each([["compressed after a turn", true, COMPRESSED], ["in the first format when no turn began", false, PLAIN]] as const)(
     "saves a finished run's folder %s, when the server takes up its end again", async (_, turn, format) => {

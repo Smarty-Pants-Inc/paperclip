@@ -546,6 +546,11 @@ Every other save uses the first format:
   after a stopped SSH writer;
 - seeds, imports and the server's fallback copy when the sandbox disk is full.
 
+A new Runner task on a project's checkout in a sandbox can begin its first turn
+before anything is saved, and its first save can then be the one at the end of
+that run: with `on`, that save is compressed like any other run's, with no save
+in the first format behind it.
+
 A retry, a recovery's too, reuses an archive that an earlier try of the same save
 already captured, in its original format. An unchanged workspace may be saved
 once more when the format changes.
