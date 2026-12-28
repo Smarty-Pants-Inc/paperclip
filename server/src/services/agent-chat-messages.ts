@@ -20,10 +20,9 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
  * victim (40P01) or a serialization failure (40001) completely, and the
  * idempotency key turns a replay of a committed send into its receipt. */
 export const CHAT_MESSAGE_TRANSACTION_ATTEMPTS = 3;
-/** Every attempt of this send rolled back, so it saved nothing. A rollback
- * undoes only this send's own writes: it cannot rule out that an earlier send
- * with the same key committed the message. So delivery is unconfirmed, not
- * denied. */
+/** Every attempt of this send rolled back, so it saved nothing. An earlier
+ * send with the same key may still have posted the message: this send's
+ * receipt lookup never ran, so delivery is unconfirmed, not denied. */
 export const CHAT_MESSAGE_CONTENTION_MESSAGE = "The chat message could not be confirmed: other database writes kept "
   + "conflicting with this send, and it saved nothing. An earlier send with the same idempotencyKey may have posted it. "
   + "Send it again with the same idempotencyKey: that posts it at most once and returns its receipt.";

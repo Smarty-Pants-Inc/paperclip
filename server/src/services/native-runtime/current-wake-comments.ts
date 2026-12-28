@@ -628,6 +628,12 @@ function buildPage(
   };
 }
 
+// Fork: match steering's issue-first order. Lock only the run in each join so FK checks still pass on the issue.
+async function lockWakeIssue(tx: Pick<Db, "select">, { companyId, issueId }: { companyId: string; issueId: string }) {
+  await tx.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update");
+}
+
 export async function readCurrentWakeComments(
   db: Db,
   binding: CurrentWakeCommentsBinding,
@@ -647,6 +653,7 @@ export async function readCurrentWakeComments(
   const inputCursor = request.cursor ?? null;
 
   return db.transaction(async (tx) => {
+    await lockWakeIssue(tx, binding);
     const locked = await tx
       .select({
         run: heartbeatRuns,
@@ -669,7 +676,7 @@ export async function readCurrentWakeComments(
           eq(heartbeatRuns.nativeIssueId, binding.issueId),
         ),
       )
-      .for("update")
+      .for("update", { of: heartbeatRuns })
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (
@@ -776,6 +783,7 @@ export async function assertCurrentWakeCommentsRead(
   expectedBinding?: CurrentWakeCommentsBinding | null,
 ): Promise<void> {
   await db.transaction(async (tx) => {
+    await lockWakeIssue(tx, input);
     const locked = await tx
       .select({
         resultJson: heartbeatRuns.resultJson,
@@ -801,7 +809,7 @@ export async function assertCurrentWakeCommentsRead(
           eq(heartbeatRuns.status, "running"),
         ),
       )
-      .for("update")
+      .for("update", { of: heartbeatRuns })
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!locked) throw new CurrentWakeCommentsFenceError("run_missing_or_not_running");

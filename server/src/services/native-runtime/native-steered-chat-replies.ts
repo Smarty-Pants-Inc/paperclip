@@ -15,7 +15,7 @@ export function acknowledgedSteering(resultJson: unknown) {
     const ack = parseObject(value);
     return isCommentId(id) && ack.status === "acknowledged" && typeof ack.turnId === "string" &&
       typeof ack.afterEventSeq === "number" && Number.isSafeInteger(ack.afterEventSeq)
-      ? [{ id, turnId: ack.turnId, seq: ack.afterEventSeq }] : [];
+      ? [{ id, turnId: ack.turnId, seq: ack.afterEventSeq, combinedOpeningId: isCommentId(ack.combinedOpeningId) ? ack.combinedOpeningId : null }] : [];
   });
 }
 
@@ -92,7 +92,9 @@ export async function readSteeredChatReplies(tx: Db, input: {
   const person = new Set(people.map(({ id }) => id));
   const replies = [];
   const seen = new Set<string>();
-  let answeredSteer = false;
+  let answeredSteer = false, openingAnswered = false;
+  /** The messages the last block that named steered messages answered: a later block with an empty list continues it (the driver drains its list per block). */
+  let continuing: string[] | null = null;
   for (const row of [...input.finals].sort((a, b) => a.seq - b.seq)) {
     const event = item(row);
     if (event?.payload.kind !== "agentMessage" || event.payload.channel !== "final") continue;
@@ -109,12 +111,22 @@ export async function readSteeredChatReplies(tx: Db, input: {
     let questionCommentIds: string[];
     if (answers.length) {
       if (!answers.every(id => isCommentId(id) && person.has(id) && (applied.get(id) ?? Infinity) < row.seq)) return null;
-      questionCommentIds = [...new Set(answers as string[])];
+      // A steer whose delivered copy asked for one answer with the turn's sole opening (combinedOpeningId) shares
+      // the first final that names it with that opening, as in steered-reply-coverage.ts.
+      const opening: string[] = !openingAnswered && firstTurn?.id === input.turnId && openIds.length === 1 && person.has(openIds[0]!) &&
+        acks.some(ack => answers.includes(ack.id) && ack.combinedOpeningId === openIds[0]) ? [openIds[0]!] : [];
+      questionCommentIds = [...new Set([...opening, ...answers as string[]])];
+      openingAnswered ||= opening.length > 0;
       answeredSteer = true;
+      continuing = questionCommentIds;
+    } else if (continuing) {
+      // The tail of the answer to the steered messages: its own block, presented with them, never a separate answer.
+      questionCommentIds = continuing;
     } else {
       // ACK can precede the opening answer. The actual user item, not the ACK, changes attribution.
       if (firstTurn?.id !== input.turnId || openIds.length !== 1 || !person.has(openIds[0]) || row.seq >= nextInputSeq) return null;
       questionCommentIds = openIds;
+      openingAnswered = true;
     }
     replies.push({ key: final.replyKey, sourceEventId: final.sourceEventId, text: resolved.text, questionCommentIds });
   }

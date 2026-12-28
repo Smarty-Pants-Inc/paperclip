@@ -236,6 +236,8 @@ function runCommand(command, args, timeoutMs = 20_000) {
   return spawnSync(command, args, {
     encoding: "utf8",
     timeout: timeoutMs,
+    // `git ls-files` of the whole tree is over the 1 MiB default.
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
 }

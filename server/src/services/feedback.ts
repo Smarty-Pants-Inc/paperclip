@@ -335,6 +335,7 @@ async function findMatchingFile(
 async function readFullRunLog(db: Db, run: {
   logStore: string | null;
   logRef: string | null;
+  logBytes: number | null;
 }) {
   if (!isRunLogStoreType(run.logStore) || !run.logRef) return null;
   const store = getRunLogStore();
@@ -346,6 +347,7 @@ async function readFullRunLog(db: Db, run: {
     const result = await store.read({ store: run.logStore, logRef: run.logRef }, {
       offset,
       limitBytes: 512_000,
+      recordedBytes: run.logBytes ?? undefined,
     }).catch((error) => {
       if (isObjectJournalBusyError(error)) throw error;
       return null;

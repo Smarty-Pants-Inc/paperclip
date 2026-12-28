@@ -24,7 +24,7 @@ export async function antigravityPrivateEnvironment(home: string): Promise<NodeJ
     PATH: "/usr/bin:/bin", HOME: join(home, "host-home"), GEMINI_HOME: home,
     XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), TMPDIR: join(home, "tmp"),
     // Success prevents browser openers from trying OS controllers; force file-backed token storage on both macOS and Linux.
-    BROWSER: "/usr/bin/true", AGY_ACP_FORCE_FILE_STORAGE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+    BROWSER: "/usr/bin/true", AGY_ACP_FORCE_FILE_STORAGE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     NO_COLOR: "1", LANG: "en_US.UTF-8",
   };
 }

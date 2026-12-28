@@ -1,4 +1,5 @@
 import { redactedVercelGrant } from "../vercel-credentials.js";
+import { connectionContentDeletionDisabled } from "./content-deletion-policy.js";
 import { connectionPurposeTransportSchema } from "@paperclipai/shared";
 import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import type { ToolConnection, ToolConnectionInstall } from "@paperclipai/shared";
@@ -23,6 +24,7 @@ export function toConnection(row: typeof toolConnections.$inferSelect): ToolConn
     credentialPolicy: row.credentialPolicy,
     status: row.status,
     enabled: row.enabled && !retired,
+    ...(connectionContentDeletionDisabled() ? { contentDeletionDisabled: true } : {}),
     agentInstructions: row.agentInstructions ?? null,
     config: row.config ?? {},
     transportConfig: row.transportConfig ?? {},

@@ -3,12 +3,12 @@
 ## Current profile identity
 
 Pi runs as **profile 37** on `pi-acp` 0.0.33 with the source build
-`1.10.0-snapshot.3949068b1b48`. This unreleased snapshot is commit
-`3949068b1b48f002564b2d232b759803d0bb6aa8`: upstream Pi `a7a798eb`
-(beyond the 1.10.0 tag) plus five changes on our fork. It is not the npm
+`1.10.0-snapshot.50c8fb1c0bd2`. This unreleased snapshot is commit
+`50c8fb1c0bd216cc29052a6ef12db3efd4ff7e61`: upstream Pi `a7a798eb`
+(beyond the 1.10.0 tag) plus three changes on our fork. It is not the npm
 1.10.0 release. The archives retain their upstream package versions, but
 the `@earendil-works/pi-coding-agent` archive has a different
-SHA-512 checksum (`hQb5YfTk…` here, `9300XHCA…` on npm). The qualification
+SHA-512 checksum (`fz8SNyE6…` here, `9300XHCA…` on npm). The qualification
 ID identifies the snapshot. Its `commandDigest` attests the snapshot label,
 wrapper version, Node version and complete distribution closure for each
 qualified platform. The closure includes the
@@ -31,15 +31,8 @@ Pi pins minimatch 11.0.9 directly. No override is needed.
 
 For a source change, verify the archive set and consumer lock together, update
 all platform closure pins and run `pnpm --filter @paperclipai/paperclip-runner generate:acpx-profiles`.
-To rebuild the archives from the Pi source, run under `umask 022` from the
-clone onwards, since tar records each file's mode. Seed the git-ignored
-`packages/ai/src/providers/data/` with `package/dist/providers/data/` from the
-committed `pi-ai` archive, because the model data is otherwise fetched live.
-Then run `npm ci` and `npm run pack:packages -- --offline-model-data --out <dir>`.
-Each archive's name suffix is the first 12 hex digits of its SHA-512.
-A session saved with an earlier digest (1.7.0 or snapshot `50c8fb1c`), including
-an interrupted turn, is retained but refused as `provider_state_incompatible`.
-Use a fresh Pi session.
+A session saved with the 1.7.0 digest, including an interrupted turn, is retained
+but refused as `provider_state_incompatible`. Use a fresh Pi session.
 
 ## Profile chronology
 

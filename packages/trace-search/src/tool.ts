@@ -1,5 +1,5 @@
 import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
-import { assumeRoleCredentials } from "./credentials.js";
+import { assumeRoleCredentials, type RoleCredentials } from "./credentials.js";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import type { VectorsClient } from "./ingest.js";
 import { credentialMatches } from "./credential-check.js";
@@ -156,20 +156,45 @@ let defaultDeps: Omit<SearchTracesDeps, "resolveLink"> | null = null;
 /** The STS session name under which the server assumes the query role. */
 export const QUERY_SESSION_NAME = "pi-trace-query-server";
 
+export type TraceSearchQueryIdentity = {
+  region: string;
+  /** The assumed query-role provider, or undefined to use the default AWS chain. */
+  credentials?: () => Promise<RoleCredentials>;
+};
+
+let sharedQueryIdentity: { roleArn: string; region: string; identity: TraceSearchQueryIdentity } | null = null;
+
+/**
+ * The query identity shared by every AWS request trace search makes (S3 Vectors queries and the
+ * deny-list S3 GetObject). The query role is assumed from the host's own role (the role trusts it);
+ * without one, the default chain is used. The session name starts with "pi-trace-query-": the role's
+ * trust policy admits the host role only under that prefix (sts:RoleSessionName), so another name is
+ * denied. One provider instance is reused so both clients share its cached credentials.
+ */
+export function traceSearchQueryIdentity(env: NodeJS.ProcessEnv = process.env): TraceSearchQueryIdentity {
+  const region = env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
+  const roleArn = env.PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN?.trim();
+  if (!roleArn) return { region };
+  if (!sharedQueryIdentity || sharedQueryIdentity.roleArn !== roleArn || sharedQueryIdentity.region !== region) {
+    sharedQueryIdentity = {
+      roleArn,
+      region,
+      identity: { region, credentials: assumeRoleCredentials(roleArn, QUERY_SESSION_NAME, region) },
+    };
+  }
+  return sharedQueryIdentity.identity;
+}
+
 /**
  * The server's search dependencies: the query role's credentials come from the
  * default AWS chain (the host role); the embedder loads on the first vector or
  * hybrid call, never for bm25.
  */
 export function defaultSearchTracesDeps(): Omit<SearchTracesDeps, "resolveLink"> {
-  const region = process.env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
-  // The query role is assumed from the host's own role (the role trusts it); without one, the default chain is used.
-  // The session name starts with "pi-trace-query-": the role's trust policy admits the host role only under that
-  // prefix (sts:RoleSessionName), so another name is denied.
-  const roleArn = process.env.PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN;
+  const identity = traceSearchQueryIdentity();
   return defaultDeps ??= {
-    client: new S3VectorsClient({ region,
-      ...(roleArn ? { credentials: assumeRoleCredentials(roleArn, QUERY_SESSION_NAME, region) } : {}) }),
+    client: new S3VectorsClient({ region: identity.region,
+      ...(identity.credentials ? { credentials: identity.credentials } : {}) }),
     embedder: createLocalEmbedder({ threads: 1, cacheDir: process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined }),
     bucket: traceSearchBucket(),
   };

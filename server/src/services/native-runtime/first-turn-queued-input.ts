@@ -2,11 +2,12 @@ import { providerInputRedactor } from "../provider-input-redaction.js";
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { answerCustody, type SealedAnswer } from "../question-response-delivery.js";
 import { usersWithStopHeldAnswers } from "../../lib/person-stop-answer-hold.js";
+import { isConversationReset } from "../agent-conversations.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -47,6 +48,9 @@ export type FirstTurnQueuedInputReceipt = {
   /** Card answers are typed receipts, not editable issue comments. Optional for v1 readers. */
   interactionIds?: string[];
   answers?: SealedAnswer[];
+  /** The sealed comments the turn carried whole (not cut at the per-message or total limit). Absent on older receipts:
+   * none counts as carried whole. */
+  wholeCommentIds?: string[];
   claimedAt: string;
 };
 
@@ -78,6 +82,7 @@ export function readFirstTurnQueuedInputReceipt(run: { id: string; contextSnapsh
     commentIds: stringIds(receipt.commentIds),
     interactionIds: stringIds(receipt.interactionIds),
     ...(Array.isArray(receipt.answers) ? { answers: receipt.answers as SealedAnswer[] } : {}),
+    ...(Array.isArray(receipt.wholeCommentIds) ? { wholeCommentIds: stringIds(receipt.wholeCommentIds) } : {}),
     claimedAt,
   };
 }
@@ -112,6 +117,29 @@ export class ParkedOpeningNotSealedError extends Error {
   }
 }
 
+/** A quota retry belongs to the people whose input it holds, even if fallback
+ * is disabled after parking. Check the same saved input at admission and at
+ * the first-turn seal: the responsible user need not be the questioner.
+ * A run of a Google Antigravity agent with the quota fallback set may become
+ * that retry before its first turn, so its input is kept to one person from
+ * the first wake on. */
+export function quotaInputHasOtherAuthor(companyId: string, issueId: string, user: string | typeof heartbeatRuns.responsibleUserId) {
+  const context = heartbeatRuns.contextSnapshot;
+  return sql<boolean>`case when ${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb or exists (
+      select 1 from ${agents} where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.companyId} = ${heartbeatRuns.companyId}
+      and ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' = 'acpx'
+      and ${agents.adapterConfig}->>'acpxAgent' = 'antigravity'
+      and coalesce(${agents.runtimeConfig}->'quotaFallbackAgentId', 'null'::jsonb) <> 'null'::jsonb
+    ) then
+    coalesce(${context}->>'annotationReactionUserId' <> ${user}, false) or exists (
+      select 1 from ${issueComments} where ${issueComments.companyId} = ${companyId}
+      and ${issueComments.issueId} = ${issueId} and ${issueComments.authorType} = 'user'
+      and ${issueComments.authorUserId} is distinct from ${user}
+      and (${context}->'wakeCommentIds' ? ${issueComments.id}::text
+        or ${issueComments.id}::text in (${context}->>'wakeCommentId', ${context}->>'commentId'))
+    ) else false end`;
+}
+
 /**
  * Whether a deferred wake is plain user input that the run's first turn may
  * take. Interaction answers, interrupt intents, independent continuations and
@@ -124,10 +152,17 @@ export class ParkedOpeningNotSealedError extends Error {
  * the wake's origin, carry the authority: every caller also requires each one
  * to be the responsible user's own (`firstTurnEligibleComment`). Another
  * user's or an agent's wake keeps its own delivery.
+ *
+ * In a chat, only the report run of a task the chat started (chat_task_completed,
+ * chat-completion-delivery.ts) takes queued input, and only the chat person's own
+ * messages of the chat's current session. A chat runs one run at a time, so a
+ * message sent before that run's first turn would otherwise wait for the whole
+ * report run and then a run of its own. Every other chat run keeps the message on
+ * its own delivery.
  */
 export function deferredWakeJoinsFirstTurn(
   wake: { agentId: string; status: string; requestedByActorType: string | null; requestedByActorId: string | null; reason: string | null; payload: unknown },
-  run: { agentId: string; responsibleUserId: string | null },
+  run: { agentId: string; responsibleUserId: string | null; otherQuotaAuthor?: boolean; contextSnapshot?: unknown },
   issue?: { conversationAgentId: string | null; conversationUserId: string | null; conversationSessionGeneration: number | null },
 ): boolean {
   const payload = record(wake.payload);
@@ -138,8 +173,8 @@ export function deferredWakeJoinsFirstTurn(
     : wake.requestedByActorType === "system" || wake.requestedByActorType === null;
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
-    Boolean(run.responsibleUserId) && requester &&
-    !issue?.conversationAgentId && payload.preDispatchInputOnly !== true &&
+    Boolean(run.responsibleUserId) && requester && !run.otherQuotaAuthor &&
+    (!issue?.conversationAgentId || chatReportRunTakesPersonMessage(wake, run, issue)) && payload.preDispatchInputOnly !== true &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
     !payload.queuedCommentInterrupt && context.resumeIntent !== true &&
@@ -174,6 +209,31 @@ export async function queuedWakeJoinsFirstTurn(tx: Pick<Db, "select">, input: { 
   wake: JoiningWake; run: Parameters<typeof deferredWakeJoinsFirstTurn>[1]; issue?: Parameters<typeof deferredWakeJoinsFirstTurn>[2] }) {
   return joinsFirstTurn(input.wake, input.run, input.issue, await usersWithHeldAnswers(tx,
     { companyId: input.companyId, issueId: input.issueId, agentId: input.wake.agentId }));
+}
+
+/**
+ * A chat's report run takes the person's message only when it is the one message waiting in the chat: one turn
+ * answers it with one reply. With two or more, none joins and they keep their own run (the owed-input and reply
+ * readers name one question per reply). Read under the seal's issue and wake locks, so a message saved meanwhile
+ * either is counted here or waits for the turn boundary.
+ */
+function chatJoinHasOneMessage(issue: { conversationAgentId: string | null } | undefined, waiting: Array<{ payload: unknown }>) {
+  return !issue?.conversationAgentId || new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))).size === 1;
+}
+
+/** The chat's own report run (chat-completion-delivery.ts) and a message of the chat's person, in the chat's current session. */
+function chatReportRunTakesPersonMessage(
+  wake: { requestedByActorType: string | null; requestedByActorId: string | null },
+  run: { agentId: string; responsibleUserId: string | null; contextSnapshot?: unknown },
+  issue: { conversationAgentId: string | null; conversationUserId: string | null; conversationSessionGeneration: number | null },
+): boolean {
+  const context = record(run.contextSnapshot);
+  const deliveries = context.chatCompletionDeliveryIds;
+  return issue.conversationAgentId === run.agentId && Boolean(issue.conversationUserId) &&
+    run.responsibleUserId === issue.conversationUserId &&
+    wake.requestedByActorType === "user" && wake.requestedByActorId === issue.conversationUserId &&
+    context.wakeReason === "chat_task_completed" && Array.isArray(deliveries) && deliveries.length > 0 &&
+    Number(context.conversationSessionGeneration ?? 0) === (issue.conversationSessionGeneration ?? 0);
 }
 
 /**
@@ -220,6 +280,16 @@ function ownsFirstTurnIssue(issue: { executionRunId: string | null; assigneeAgen
       record(run.contextSnapshot).conversationSessionGeneration === issue.conversationSessionGeneration)));
 }
 
+/** The messages the rendered first-turn input carries whole: each within its own limit and the total that remains. */
+export function firstTurnWholeMessageIds(messages: readonly Pick<QueuedMessage, "id" | "body">[]): string[] {
+  let remaining = MAX_TOTAL_CHARS;
+  return messages.flatMap(message => {
+    const limit = Math.max(0, Math.min(MAX_COMMENT_CHARS, remaining));
+    remaining -= Math.min(message.body.length, limit);
+    return message.body.length > limit ? [] : [message.id];
+  });
+}
+
 export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): string | null {
   if (messages.length === 0) return null;
   let remaining = MAX_TOTAL_CHARS;
@@ -246,11 +316,14 @@ export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): 
  * prompt carries text only; a message with files keeps its own delivery, which
  * stages those files for the turn that reads it.
  */
-function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string }) {
+function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string; chat: boolean }) {
   return and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     eq(issueComments.authorUserId, input.responsibleUserId),
     isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt),
+    // A chat saves Queue or Interrupt before planning. On a task the route can instead
+    // promise this first turn, then record the Interrupt without cancelling the run.
+    input.chat ? isNull(issueComments.chatDeliveryIntent) : undefined,
     sql`btrim(${issueComments.body}) <> '/new'`,
     sql`not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
       and ${issueAttachments.issueCommentId} = ${issueComments.id})`);
@@ -258,7 +331,7 @@ function firstTurnEligibleComment(input: { companyId: string; issueId: string; r
 
 async function readQueuedMessages(
   tx: Db,
-  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean },
+  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean; chat: boolean },
 ): Promise<QueuedMessage[]> {
   if (input.commentIds.length === 0) return [];
   const rows = await tx.select({
@@ -272,7 +345,7 @@ async function readQueuedMessages(
   const byId = new Map(rows.map(row => [row.id, row]));
   return input.commentIds.flatMap((id) => {
     const row = byId.get(id);
-    if (!row || delivered.has(id)) return [];
+    if (!row || delivered.has(id) || (input.chat && isConversationReset(row.body))) return [];
     const safe = sanitizeQuarantinedCommentForHigherTrust({ ...row, sourceTrust: row.sourceTrust as SourceTrustMetadata | null });
     return [{ id, body: safe.body, createdAt: row.createdAt }];
   });
@@ -339,6 +412,7 @@ export async function claimFirstTurnQueuedInputInTransaction(
       runtimeMode: heartbeatRuns.runtimeMode, responsibleUserId: heartbeatRuns.responsibleUserId,
       contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson,
+      otherQuotaAuthor: quotaInputHasOtherAuthor(binding.companyId, binding.issueId, heartbeatRuns.responsibleUserId),
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(heartbeatRuns.agentId, binding.agentId))).for("update").limit(1);
@@ -349,13 +423,13 @@ export async function claimFirstTurnQueuedInputInTransaction(
     if (receipt) {
       if (receipt.answers?.length) await answerCustody.release(tx, { ...run, companyId: binding.companyId });
       const messages = await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-        commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false });
+        commentIds: receipt.commentIds.filter(id => !opening.includes(id)), excludeDelivered: false, chat: Boolean(issue?.conversationAgentId) });
       return renderFirstTurnQueuedInput(await redact(messages));
     }
     // A swarm run's instruction is only its recorded request; nothing joins it (upstream).
     const ownsIssue = ownsFirstTurnIssue(issue, run) && !isAntigravitySwarmRun(run);
     const awaitingAdoption = usersWithStopHeldAnswers(wakes);
-    const joining = !ownsIssue ? [] : wakes.filter(wake => joinsFirstTurn(wake, run, issue, awaitingAdoption));
+    const joining = !ownsIssue || !chatJoinHasOneMessage(issue, wakes) ? [] : wakes.filter(wake => joinsFirstTurn(wake, run, issue, awaitingAdoption));
     const ownInput = new Set([
       ...queuedCommentIdsFromWakePayload({ _paperclipWakeContext: run.contextSnapshot }),
       record(run.contextSnapshot).wakeCommentId,
@@ -377,7 +451,7 @@ export async function claimFirstTurnQueuedInputInTransaction(
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
-      commentIds, excludeDelivered: true })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
+      commentIds, excludeDelivered: true, chat: Boolean(issue?.conversationAgentId) })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));
     // Render before sealing: once the receipt commits, nothing can fail
     // between it and the turn input that the receipt describes.
     const selected = await redact(taken);
@@ -392,6 +466,7 @@ export async function claimFirstTurnQueuedInputInTransaction(
       wakeupRequestIds: joining.filter(wake => queuedCommentIdsFromWakePayload(wake.payload)
         .some(id => selected.some(message => message.id === id))).map(wake => wake.id),
       commentIds: [...new Set([...opening, ...selected.map(message => message.id)])],
+      wholeCommentIds: firstTurnWholeMessageIds(selected),
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({
@@ -487,10 +562,13 @@ export async function firstTurnQueuedCommentIds(
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
     runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt, responsibleUserId: heartbeatRuns.responsibleUserId,
+    otherQuotaAuthor: quotaInputHasOtherAuthor(input.companyId, input.issueId, heartbeatRuns.responsibleUserId),
     dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`,
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
+    wakeReason: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeReason'`,
+    chatCompletionDeliveryIds: sql<unknown>`${heartbeatRuns.contextSnapshot}->'chatCompletionDeliveryIds'`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
     assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
     conversationSessionGeneration: issues.conversationSessionGeneration,
@@ -500,6 +578,7 @@ export async function firstTurnQueuedCommentIds(
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
     contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
+      wakeReason: row.wakeReason, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {
@@ -507,12 +586,18 @@ export async function firstTurnQueuedCommentIds(
     return wakeIds.filter(id => sealed.has(id));
   }
   if (!ownsFirstTurnIssue(row, run) || !run.responsibleUserId) return [];
+  if (row.conversationAgentId && !chatJoinHasOneMessage(row, await tx.select({ payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
+      eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS), sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`)))) return [];
   if (!await queuedWakeJoinsFirstTurn(tx, { companyId: input.companyId, issueId: input.issueId, wake, run, issue: row })) return [];
   if (!(await runAcceptsFirstTurnQueuedInput(tx, run))) return [];
-  const eligible = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+  // Only the single chat candidate needs the same whitespace-aware reset check as the seal.
+  const eligible = await tx.select({ id: issueComments.id, ...(row.conversationAgentId ? { body: issueComments.body } : {}) })
+    .from(issueComments).where(and(
     inArray(issueComments.id, wakeIds),
-    firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId })));
-  const ids = new Set(eligible.map(row => row.id));
+    firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId,
+      chat: Boolean(row.conversationAgentId) })));
+  const ids = new Set(eligible.filter(comment => !comment.body || !isConversationReset(comment.body)).map(comment => comment.id));
   return wakeIds.filter(id => ids.has(id));
 }
 
@@ -528,7 +613,7 @@ export async function firstTurnTakesAllQueuedComments(
   if (input.commentIds.length === 0 || !input.responsibleUserId) return false;
   const rows = await tx.select({
     id: issueComments.id,
-    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId })}), false)`,
+    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId, chat: false })}), false)`,
   }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     inArray(issueComments.id, input.commentIds), isNull(issueComments.deletedAt)));
   return rows.length > 0 && rows.every(row => row.eligible === true);

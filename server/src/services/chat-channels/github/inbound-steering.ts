@@ -1,12 +1,13 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import {
-  agentWakeupRequests, chatActions, chatEndpoints, chatGitHubReviews, heartbeatRuns,
+  agents, agentWakeupRequests, chatActions, chatEndpoints, chatGitHubReviews, heartbeatRuns,
   issueAttachments, issueComments, issues, runIdentityContexts, type Db,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { logActivity } from "../../activity-log.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
+import { chatMessageSteers } from "../../agent-chat-delivery.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
 import { keepAdmittedReviewOpening } from "../../../lib/queued-comment-context.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
@@ -176,6 +177,10 @@ export async function steerGitHubInboundWake(
       Object.values(entry.reasons).some(count => typeof count === "number" && count > 0))) return null;
     const current = await authorize(tx, action);
     if (!current.issue.executionRunId) return null;
+    // The agent's own chat default: 'queue' holds a GitHub message for the next run, like every message into its chat.
+    const [receiver] = await tx.select({ adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig }).from(agents)
+      .where(and(eq(agents.id, request.agentId), eq(agents.companyId, request.companyId))).limit(1);
+    if (!chatMessageSteers({ agent: receiver, inChat: true, source: "external" })) return null;
     const [run] = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode,
       responsibleUserId: heartbeatRuns.responsibleUserId, activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
       nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,

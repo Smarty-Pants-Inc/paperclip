@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { and, asc, eq, gt, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../../database-id-filter.js";
 import {
   agentTaskSessions,
   environmentLeases,
@@ -22,8 +23,8 @@ import { nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeHarnessBackupExpirationScope } from "../native-harness-backup-expiration-notifications.js";
-import { deleteRetiredNativeHarnessBackup, durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
-import { retireObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
+import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
+import { isObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
 import type { StorageService } from "../../storage/types.js";
 import { releaseExpiredNativeProviderArtifactRun } from "./native-provider-artifacts.js";
 
@@ -37,7 +38,7 @@ const SCOPE_PATTERN = /^[0-9a-f]{64}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CONTINUITY_ARCHIVE_PATTERN = /^(\d{1,15})-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const QUARANTINE_PATTERN =
-  /^([0-9a-f]{64})\.(?:identity_indeterminate|identity_mismatch)\.(\d{1,15})\.\d{1,10}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  /^([0-9a-f]{64})\.(?:identity_indeterminate|identity_mismatch|retired_unavailable)\.(\d{1,15})\.\d{1,10}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const QUARANTINE_CLEANUP_PATTERN = /^[0-9a-f]{64}\.identity_indeterminate\.cleanup\./;
 const EXPIRED_PREFIX = ".expired-";
 const RETIRING_PREFIX = ".retiring-";
@@ -303,12 +304,13 @@ export function nativeHarnessBackupExpirationService(
   let durableBackupCursor: string | null = null;
   let checkpointsEnumerated = false;
 
-  async function expireDurableBackups(options: {
-    closedBefore: Date; dryRun: boolean; maxEntries: number; maxRemovals: number; shouldContinue: () => boolean;
+  // Age and supersession are not proof of a complete, independently readable copy.
+  // Report from the database only, even for rows retired by a previous release.
+  async function reportDurableBackups(options: {
+    closedBefore: Date; maxEntries: number; shouldContinue: () => boolean;
   }, result: NativeHarnessBackupExpirationResult) {
-    const storage = defaults.storage ?? durableNativeHarnessStorage();
-    if (!storage) return;
     const candidates = await db.select({ id: nativeHarnessBackups.id, scopeDigest: nativeHarnessBackups.scopeDigest,
+      manifestSha256: nativeHarnessBackups.manifestSha256, updatedAt: nativeHarnessBackups.updatedAt,
       companyId: nativeHarnessBackups.companyId, runId: nativeHarnessBackups.runId, survivingRunId: heartbeatRuns.id,
       sessionId: heartbeatRuns.nativeSessionId, status: nativeHarnessBackups.status })
       .from(nativeHarnessBackups).leftJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId))
@@ -322,53 +324,32 @@ export function nativeHarnessBackupExpirationService(
     { closedBefore: options.closedBefore, checkpoint: true });
     let processed = 0;
     for (const candidate of candidates) {
-      if (!options.shouldContinue() || processed++ >= options.maxEntries || result.expired >= options.maxRemovals) {
+      if (!options.shouldContinue() || processed++ >= options.maxEntries) {
         result.truncated = true; return;
       }
       durableBackupCursor = candidate.id;
+      result.checked++;
+      if (candidate.status === "retired") {
+        result.skipped.already_retired = (result.skipped.already_retired ?? 0) + 1;
+        continue;
+      }
       if (candidate.survivingRunId && !candidate.sessionId) continue;
-      if (assessments.get(candidate.id)?.reason) continue;
       try {
-        const retired = candidate.status === "retired" || await db.transaction(async tx => {
-          if (["pending", "superseded"].includes(candidate.status)) {
-            const obsolete = await retireObsoleteNativeHarnessBackup(tx, { ...candidate,
-              closedBefore: options.closedBefore, dryRun: options.dryRun });
-            if (obsolete) result.candidates++;
-            return obsolete && !options.dryRun;
-          }
-          if (!candidate.survivingRunId) {
-            result.candidates++;
-            if (options.dryRun) return false;
-            await tx.update(nativeHarnessBackups).set({ status: "retired", updatedAt: new Date() })
-              .where(eq(nativeHarnessBackups.id, candidate.id));
-            return true;
-          }
-          const blocker = await sessionRetentionBlocker(tx, { scopeDigest: candidate.scopeDigest, checkpoint: true,
-            closedBefore: options.closedBefore,
-            identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null } });
-          if ("reason" in blocker) return false;
-          const [recent] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
-            eq(nativeHarnessBackups.companyId, blocker.companyId), eq(nativeHarnessBackups.scopeDigest, candidate.scopeDigest),
+        if (candidate.status === "pending" || candidate.status === "superseded") {
+          if (await isObsoleteNativeHarnessBackup(db, candidate, options.closedBefore)) result.candidates++;
+          continue;
+        }
+        if (candidate.survivingRunId) {
+          if (assessments.get(candidate.id)?.reason) continue;
+          const [recent] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+            eq(nativeHarnessBackups.companyId, candidate.companyId), eq(nativeHarnessBackups.scopeDigest, candidate.scopeDigest),
             gte(nativeHarnessBackups.createdAt, options.closedBefore))).limit(1);
-          if (recent) return false;
-          result.candidates++;
-          if (options.dryRun) return false;
-          await notifyExternalConversationSettlement(tx, { companyId: blocker.companyId });
-          await tx.update(nativeRunFinalizations).set({ controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1` })
-            .where(inArray(nativeRunFinalizations.runId, blocker.runIds));
-          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${blocker.companyId}:${candidate.scopeDigest}`}, 0))`);
-          const cleared = await tx.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, blocker.companyId),
-            eq(agentTaskSessions.agentId, blocker.agentId), or(inArray(agentTaskSessions.lastRunId, blocker.runIds),
-              sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${candidate.sessionId}`))).returning({ id: agentTaskSessions.id });
-          result.clearedTaskSessions += cleared.length;
-          await tx.update(nativeHarnessBackups).set({ status: "retired", updatedAt: new Date() }).where(and(
-            eq(nativeHarnessBackups.companyId, blocker.companyId), eq(nativeHarnessBackups.scopeDigest, candidate.scopeDigest)));
-          return true;
-        });
-        if (retired && !options.dryRun && await deleteRetiredNativeHarnessBackup(db, storage, candidate.id, AbortSignal.timeout(60_000))) result.expired++;
+          if (recent) continue;
+        }
+        result.candidates++;
       } catch (err) {
         result.failed++;
-        logger.warn({ err, backupId: candidate.id }, "durable native harness backup expiration skipped an object");
+        logger.warn({ err, backupId: candidate.id }, "could not assess durable native harness backup");
       }
     }
     durableBackupCursor = null;
@@ -377,21 +358,71 @@ export function nativeHarnessBackupExpirationService(
   async function expireCheckpoints(options: {
     closedBefore: Date; dryRun: boolean; maxEntries: number; maxRemovals: number; shouldContinue: () => boolean;
   }, result: NativeHarnessBackupExpirationResult) {
-    // The partial header index enumerates retained checkpoints without reading
-    // event payloads or scanning runs that have no checkpoint left to expire.
-    const candidates = await db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, sessionId: heartbeatRuns.nativeSessionId,
-      retirement: sql<Record<string, unknown> | null>`case when ${nativeRunnerCheckpoints.material}->>'schema' like 'paperclip.native-runner-checkpoint-retirement.%' then ${nativeRunnerCheckpoints.material} else null end` })
-      .from(nativeRunnerCheckpoints)
-      .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, nativeRunnerCheckpoints.runId))
-      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
-      .where(and(
-        sql`${nativeRunnerCheckpoints.part} = 'header'`,
-        checkpointCursor ? gt(nativeRunnerCheckpoints.runId, checkpointCursor) : undefined,
-        lt(heartbeatRuns.finishedAt, options.closedBefore),
-        inArray(nativeRunFinalizations.phase, SETTLED_FINALIZATION_PHASES),
-        isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.recoveryState),
-      ))
-      .orderBy(asc(nativeRunnerCheckpoints.runId)).limit(options.maxEntries + 1);
+    // Enumerate retained header checkpoints in bounded run_id pages through the
+    // partial header index, then probe native_run_finalizations and heartbeat_runs
+    // by primary key. A single 3-way join lets PostgreSQL hash-join and Seq Scan
+    // all settled finalizations + runs on every page.
+    type CheckpointCandidate = {
+      runId: string;
+      companyId: string;
+      sessionId: string | null;
+      retirement: Record<string, unknown> | null;
+    };
+    const targetCount = options.maxEntries + 1;
+    const headerBatchSize = Math.max(targetCount, 250);
+    const candidates: CheckpointCandidate[] = [];
+    let scanCursor = checkpointCursor;
+    while (candidates.length < targetCount) {
+      if (!options.shouldContinue()) {
+        // Only persist scanCursor when no unprocessed candidates were collected;
+        // otherwise break so the loop below truncates without advancing past them.
+        if (candidates.length > 0) break;
+        checkpointCursor = scanCursor;
+        result.truncated = true;
+        return;
+      }
+      const headers = await db.select({
+        runId: nativeRunnerCheckpoints.runId,
+        retirement: sql<Record<string, unknown> | null>`case when ${nativeRunnerCheckpoints.material}->>'schema' like 'paperclip.native-runner-checkpoint-retirement.%' then ${nativeRunnerCheckpoints.material} else null end`,
+      })
+        .from(nativeRunnerCheckpoints)
+        .where(and(
+          sql`${nativeRunnerCheckpoints.part} = 'header'`,
+          scanCursor ? gt(nativeRunnerCheckpoints.runId, scanCursor) : undefined,
+        ))
+        .orderBy(asc(nativeRunnerCheckpoints.runId))
+        .limit(headerBatchSize);
+      if (headers.length === 0) break;
+      scanCursor = headers[headers.length - 1]!.runId;
+      const retirementByRunId = new Map(headers.map((header) => [header.runId, header.retirement]));
+      const runIds = headers.map((header) => header.runId);
+      const matched = await db.select({
+        runId: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+        sessionId: heartbeatRuns.nativeSessionId,
+      })
+        .from(nativeRunFinalizations)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
+        .where(and(
+          inUuidArray(nativeRunFinalizations.runId, runIds),
+          inUuidArray(heartbeatRuns.id, runIds),
+          lt(heartbeatRuns.finishedAt, options.closedBefore),
+          sql`${nativeRunFinalizations.phase} IN ('committed', 'terminal_failure')`,
+          isNull(nativeRunFinalizations.leaseOwner),
+          isNull(nativeRunFinalizations.recoveryState),
+        ))
+        .orderBy(asc(nativeRunFinalizations.runId));
+      for (const row of matched) {
+        candidates.push({
+          runId: row.runId,
+          companyId: row.companyId,
+          sessionId: row.sessionId,
+          retirement: retirementByRunId.get(row.runId) ?? null,
+        });
+        if (candidates.length >= targetCount) break;
+      }
+      if (headers.length < headerBatchSize) break;
+    }
     const assessments = await assessSessionRetention(db, candidates.slice(0, options.maxEntries)
       .filter(candidate => candidate.sessionId && !candidate.retirement)
       .map(candidate => ({ key: candidate.runId, scopeDigest: null,
@@ -834,7 +865,7 @@ export function nativeHarnessBackupExpirationService(
       if (result.truncated) return result;
       checkpointsEnumerated = true;
     }
-    await expireDurableBackups(pass, result);
+    await reportDurableBackups(pass, result);
     if (!result.truncated) checkpointsEnumerated = false;
     return result;
   }
@@ -865,7 +896,7 @@ export function nativeHarnessBackupExpirationService(
             if (retryFailedPage) failedPass();
             retryFailedPage = false;
           }
-          if (result.checkpointCandidates || result.failed) logger.info(result, "startup native checkpoint expiration");
+          if (result.checked || result.checkpointCandidates || result.failed) logger.info(result, "startup native checkpoint expiration");
         } catch (err) {
           // Candidate-query failures need the same finite startup budget as
           // per-row failures; the shared coordinator otherwise retries forever.

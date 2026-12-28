@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { normalizeAgentApiKeyScope, type AgentApiKeyScope } from "@paperclipai/shared";
 import { resolvePaperclipInstanceId } from "./home-paths.js";
+import { runTokenSecret, runTokenVerificationSecrets } from "./run-token-secret.fork.js"; // Fork: secret replacement
 
 interface JwtHeader {
   alg: string;
@@ -38,7 +39,7 @@ function parseBooleanEnv(value: string | undefined): boolean {
 }
 
 function jwtConfig() {
-  const secret = process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() || process.env.BETTER_AUTH_SECRET?.trim();
+  const secret = runTokenSecret();
   if (!secret) return null;
 
   return {
@@ -199,9 +200,10 @@ export function verifyLocalAgentJwt(token: string, options: { strictRunAuthority
   // secret could be used to forge tokens with arbitrary future `exp` values for
   // any tenant, and completing cryptographic isolation between control-plane
   // instances (the raw-secret fallback is instance-agnostic).
-  const perCompanyKey = deriveCompanySigningKey(config.secret, claimedCompanyId, config.instanceId);
-  const perCompanySig = signPayload(perCompanyKey, signingInput);
-  let signatureOk = safeCompare(signature, perCompanySig);
+  // Fork: a run that began before the secret was replaced keeps its token, for
+  // the set time. The raw-secret fallback below never takes the earlier secret.
+  let signatureOk = runTokenVerificationSecrets().some((secret) => safeCompare(signature,
+    signPayload(deriveCompanySigningKey(secret, claimedCompanyId, config.instanceId), signingInput)));
   if (!signatureOk && !config.disableLegacyFallback && !options.strictRunAuthority) {
     const legacySig = signPayload(config.secret, signingInput);
     signatureOk = safeCompare(signature, legacySig);

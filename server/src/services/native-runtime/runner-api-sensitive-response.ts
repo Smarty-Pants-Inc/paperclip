@@ -1,3 +1,9 @@
+/**
+ * Fork: set on an answer to an agent that holds a person's private link thread. A saved answer is a file that goes by the readers of
+ * the run that asked, not by the thread's, so the runner's client never saves an answer with this header.
+ */
+export const PRIVATE_THREAD_RESPONSE_HEADER = "X-Paperclip-Private-Thread";
+
 export function runnerApiSensitiveResponse(method: string, path: string): boolean {
   if (method === "POST" && /^\/api\/chat-endpoints\/\{[^}]+\}\/setup$/.test(path)) return true;
   if (/(\/apps\/connect$|\/email\/connections$|setup-secret|\/github\/(setup|identity\/start)|\/slack\/resume|start-authorization|finalize-oauth-access|\/machine-sign-in|\/oauth\/|\/registration|\/managed\/authorize|\/install$|\/login|\/setup-token-login-sessions|\/local\/(attempts|check)(\/|$)|\/test-calls(\/|$))/.test(path)) return true;

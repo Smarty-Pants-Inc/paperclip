@@ -79,13 +79,14 @@ export function notifyNativeCommand(tx: object, topic: DeliveryQueue, runId?: st
 }
 
 export function waitForNativeCommandAck<T>(db: Db, topic: DeliveryQueue, runId: string, timeoutMs: number,
-  pendingError: () => Error, read: () => Promise<T | undefined>): Promise<T> {
+  pendingError: () => Error, read: () => Promise<T | undefined>, finalCheckLeadMs?: number): Promise<T> {
   return new Promise((resolve, reject) => {
     let settled = false, reading = false, dirty = false;
     const finish = (error?: unknown, result?: T) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(finalCheck);
       unsubscribe();
       if (error) reject(error); else resolve(result!);
     };
@@ -105,6 +106,10 @@ export function waitForNativeCommandAck<T>(db: Db, topic: DeliveryQueue, runId: 
     const unsubscribe = subscribeDatabaseWork(db, topic, (event, hints) => {
       if (event === "settled" && (!hints || hints.has(runId))) void check();
     });
+    // An optional last read shortly before the deadline, for state that does not notify this queue.
+    // The deadline never waits on that read: a stalled database still answers on time.
+    const finalCheck = finalCheckLeadMs === undefined ? undefined
+      : setTimeout(() => void check(), timeoutMs - Math.min(finalCheckLeadMs, timeoutMs / 2));
     const timer = setTimeout(() => finish(pendingError()), timeoutMs);
     void check();
   });

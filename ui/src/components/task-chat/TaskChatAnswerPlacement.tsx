@@ -515,5 +515,5 @@ function TaskChatPlacedAnswerContent({ itemId, atMs, identity, children }: Place
   // prose twice. Missing/unmounted questions still keep their source fallback.
   if (!target && context && answer && needsAnswerPlacement(context, answer, questionId) &&
       (!context.ready || context.positionByAnswer.has(answer.answerId))) return null;
-  return target ? createPortal(<>{firstIdentity(context, answer) ? identity ?? inheritedIdentity : null}<div className="flex w-full flex-col gap-1">{children}</div></>, target, itemId) : children;
+  return target ? createPortal(<>{firstIdentity(context, answer) ? identity ?? inheritedIdentity : null}<div tabIndex={-1} data-seen-focus-target className="flex w-full flex-col gap-1 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring">{children}</div></>, target, itemId) : children;
 }
