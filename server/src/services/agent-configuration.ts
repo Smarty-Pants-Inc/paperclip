@@ -105,8 +105,11 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   }
   const normalizedPatch = { ...data } as AgentConfigurationPatch;
   if (options?.recordRevision?.createdByAgentId) delete normalizedPatch.budgetMonthlyCents;
-  if (data.role !== undefined || data.appearance) {
-    const chosen = resolveAgentAppearance(data.appearance ?? existing.appearance, id);
+  // A missing set reads as cap-v1, but a role change must not save that fallback.
+  const appearance = data.appearance ?? existing.appearance;
+  if (existing.status !== "pending_approval" && (data.role !== undefined || data.appearance)
+    && (appearance == null || appearance.characterVersion === "cap-v1")) {
+    const chosen = resolveAgentAppearance(appearance, id);
     const worn = appearanceForRole(chosen, data.role ?? existing.role);
     if (worn !== chosen) normalizedPatch.appearance = worn;
   }
