@@ -45,6 +45,8 @@ class Person {
       const at = pair.indexOf("=");
       return { name: pair.slice(0, at), value: pair.slice(at + 1), domain: "127.0.0.1", path: "/", secure: pair.startsWith("__Secure-"), httpOnly: true, sameSite: "Lax" as const };
     }));
+    // After five finished tasks Paperclip asks for a star, in a window over the page. It would take a click meant for the page.
+    await context.addInitScript(() => window.localStorage.setItem("paperclip.github-star-prompt.seen", "test"));
     const page = await context.newPage();
     // The browser stands behind the same proxy as everybody else, and the server sees only the proxy's request.
     await page.route("**/api/**", async route => {
