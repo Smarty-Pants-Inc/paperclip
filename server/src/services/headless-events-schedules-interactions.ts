@@ -344,6 +344,7 @@ export async function askOnIssue(
     const payload: AskUserQuestionsPayload = {
       version: 1,
       title: null,
+      supersedeOnUserComment: false, // Fork: the default, as on every other way to ask
       questions: [
         {
           id: "q1",
