@@ -7,9 +7,9 @@ import { attentionRoutes } from "../routes/attention.js";
 import { issueRoutes } from "../routes/issues.js";
 import { routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
-// A question that names a person waits in that person's Inbox until they answer it. What anybody else writes on the task,
-// and what the person writes about other things in their own chat, must not take it away.
-describe("a question that names a person, in that person's Inbox", () => {
+// An open question waits in a person's Inbox until it is answered, withdrawn, dismissed or expired, or its task closes.
+// No comment takes it away: not the person's own, not anybody else's, on a task or in a chat, also when it names nobody.
+describe("an open question in a person's Inbox", () => {
   const pg = useEmbeddedPostgres("attention-named-question-");
   const at = (minutes: number) => new Date(Date.now() - 3_600_000 + minutes * 60_000);
 
@@ -37,7 +37,7 @@ describe("a question that names a person, in that person's Inbox", () => {
     };
     const question = async (issueId: string, addresseeUserId: string | null) => (await db.insert(issueThreadInteractions).values({ companyId, issueId,
       createdByAgentId: agent!.id, addresseeUserId, kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee", title: "Which day?",
-      payload: { version: 1, questions: [{ id: "day", prompt: "Which day?", selectionMode: "single", options: [{ id: "a", label: "Friday" }] }] },
+      payload: { version: 1, supersedeOnUserComment: false, questions: [{ id: "day", prompt: "Which day?", selectionMode: "single", options: [{ id: "a", label: "Friday" }] }] },
       createdAt: at(0), updatedAt: at(0) }).returning())[0]!.id;
     const says = (issueId: string, authorUserId: string, body: string, minutes = 5) =>
       db.insert(issueComments).values({ companyId, issueId, authorUserId, authorType: "user", body, createdAt: at(minutes), updatedAt: at(minutes) });
@@ -87,13 +87,17 @@ describe("a question that names a person, in that person's Inbox", () => {
     expect(await f.inbox(f.named)).toEqual({ cards: [], badge: 0 });
   });
 
-  it("still leaves once the named person comments on the task, or anybody does when it names nobody", async () => {
+  it("stays after the named person's own comment on the task, or anybody's when it names nobody, until the task is done", async () => {
     const f = await fixture();
     const namedTask = await f.task(), openTask = await f.task();
     const ids = [await f.question(namedTask, f.named), await f.question(openTask, null)];
-    expect((await f.inbox(f.named)).cards.sort()).toEqual(ids.sort());
-    await f.says(namedTask, f.named, "Take Friday.");
+    expect((await f.inbox(f.named)).cards.sort()).toEqual([...ids].sort());
+    await f.says(namedTask, f.named, "The notes are in the shared folder.");
     await f.says(openTask, f.colleague, "Any day is fine.");
-    expect(await f.inbox(f.named)).toEqual({ cards: [], badge: 0 });
+    const after = await f.inbox(f.named);
+    expect(after.cards.sort()).toEqual([...ids].sort());
+    expect(after.badge).toBe(2);
+    await f.api(f.named).patch(`/api/issues/${namedTask}`).send({ status: "done" }).expect(200);
+    expect(await f.inbox(f.named)).toEqual({ cards: [ids[1]], badge: 1 });
   });
 });
