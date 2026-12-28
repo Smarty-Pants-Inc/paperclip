@@ -1,4 +1,4 @@
-import type { DispatchResolvedInteractionInput, RunDispatchWriter, ScheduledRetryReader } from "./ports.js";
+import type { CancelStaleQueuedRunInput, DispatchResolvedInteractionInput, RunDispatchWriter, ScheduledRetryReader } from "./ports.js";
 import type { PostCommitEffect, PromoteScheduledRetryOutcome } from "./types.js";
 
 export function createEvaluateScheduledRetryGate(deps: { reader: ScheduledRetryReader }) {
@@ -54,6 +54,7 @@ export function createCancelStaleQueuedRun(deps: { writer: RunDispatchWriter }) 
     companyId: string;
     expectedStatus: "queued" | "running";
     issueId?: string;
+    loaded?: CancelStaleQueuedRunInput["loaded"];
     now?: Date;
   }) => deps.writer.cancelStaleQueuedRun({ ...input, now: input.now ?? new Date() });
 }
