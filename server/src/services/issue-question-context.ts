@@ -58,7 +58,7 @@ function deferredInteractionExpr(alias: string): string {
   return `(${a}.dismissed_at is not null and ${deferrableInteractionExpr(a)})`;
 }
 
-function historicalQuestionExpr(alias: string): string {
+function historicalQuestionExpr(alias: string, byAddresseeOnly = false): string {
   const a = assertSqlAlias(alias);
   return `(${ordinaryQuestionExpr(a)} and (${deferredInteractionExpr(a)} or exists (
     select 1 from issue_comments historical_comment
@@ -75,6 +75,7 @@ function historicalQuestionExpr(alias: string): string {
       and historical_comment.source_trust is null
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
+      ${byAddresseeOnly ? `and historical_comment.author_user_id = ${a}.addressee_user_id` : ""}
   )))`;
 }
 
@@ -160,20 +161,29 @@ export function activeIssueInteractionCondition(input: {
 }
 
 /**
- * Fork: what stays in a person's own list. A question whose
- * `supersedeOnUserComment` is false (what the server saves unless the asker says
- * otherwise) stays open after a comment, so no comment takes it off the list
- * either. It leaves when it is answered, withdrawn, dismissed or expired, or when
- * its task closes. Waiting, completion and closing rules keep
- * `activeIssueInteractionCondition`.
+ * Fork: an explicit false keeps even unaddressed questions in the Inbox after
+ * a comment. Otherwise a named question stays until the addressee comments on
+ * the task; chat messages do not count. Waiting and completion still use
+ * activeIssueInteractionCondition.
  */
 export function listedForPersonCondition() {
+  const historicalForAddressee = sql.raw(historicalQuestionExpr("issue_thread_interactions", true));
   return sql<boolean>`(coalesce(${activeIssueInteractionCondition()}, false) or (
     ${ordinaryQuestionCondition()}
-    and ${issueThreadInteractions.payload} ->> 'supersedeOnUserComment' = 'false'
     and ${issueThreadInteractions.dismissedAt} is null
-    and exists (select 1 from issues task where task.id = issue_thread_interactions.issue_id
-      and task.status not in ('done', 'cancelled'))
+    and exists (
+      select 1 from issues task
+      where task.id = issue_thread_interactions.issue_id
+        and task.company_id = issue_thread_interactions.company_id
+        and task.status not in ('done', 'cancelled')
+        and (
+          ${issueThreadInteractions.payload} @> '{"supersedeOnUserComment": false}'::jsonb
+          or (
+            nullif(trim(${issueThreadInteractions.addresseeUserId}), '') is not null
+            and (task.conversation_agent_id is not null or (${historicalForAddressee}) is not true)
+          )
+        )
+    )
   ))`;
 }
 

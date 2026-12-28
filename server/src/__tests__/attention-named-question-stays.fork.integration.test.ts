@@ -7,8 +7,6 @@ import { attentionRoutes } from "../routes/attention.js";
 import { issueRoutes } from "../routes/issues.js";
 import { routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
-// An open question waits in a person's Inbox until it is answered, withdrawn, dismissed or expired, or its task closes.
-// No comment takes it away: not the person's own, not anybody else's, on a task or in a chat, also when it names nobody.
 describe("an open question in a person's Inbox", () => {
   const pg = useEmbeddedPostgres("attention-named-question-");
   const at = (minutes: number) => new Date(Date.now() - 3_600_000 + minutes * 60_000);
@@ -35,15 +33,19 @@ describe("an open question in a person's Inbox", () => {
       expect(made.status, JSON.stringify(made.body)).toBeLessThan(300);
       return made.body.id as string;
     };
-    const question = async (issueId: string, addresseeUserId: string | null) => (await db.insert(issueThreadInteractions).values({ companyId, issueId,
-      createdByAgentId: agent!.id, addresseeUserId, kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee", title: "Which day?",
-      payload: { version: 1, supersedeOnUserComment: false, questions: [{ id: "day", prompt: "Which day?", selectionMode: "single", options: [{ id: "a", label: "Friday" }] }] },
+    const question = async (
+      issueId: string, addresseeUserId: string | null,
+      { createdByUserId, ...flags }: { createdByUserId?: string; supersedeOnUserComment?: boolean } = {},
+    ) => (await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByUserId,
+      createdByAgentId: createdByUserId ? null : agent!.id, addresseeUserId, kind: "ask_user_questions",
+      status: "pending", continuationPolicy: "wake_assignee", title: "Which day?",
+      payload: { version: 1, ...flags, questions: [{ id: "day", prompt: "Which day?", selectionMode: "single", options: [{ id: "a", label: "Friday" }] }] },
       createdAt: at(0), updatedAt: at(0) }).returning())[0]!.id;
     const says = (issueId: string, authorUserId: string, body: string, minutes = 5) =>
       db.insert(issueComments).values({ companyId, issueId, authorUserId, authorType: "user", body, createdAt: at(minutes), updatedAt: at(minutes) });
     const pending = async (id: string) => (await db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions)
       .where(eq(issueThreadInteractions.id, id)))[0]!.status;
-    return { named, colleague, api, inbox, task, chat, question, says, pending };
+    return { companyId, named, colleague, api, inbox, task, chat, question, says, pending };
   }
 
   it("stays after another person comments on the task, in the Inbox, its count and the chat's list of open questions", async () => {
@@ -87,17 +89,69 @@ describe("an open question in a person's Inbox", () => {
     expect(await f.inbox(f.named)).toEqual({ cards: [], badge: 0 });
   });
 
-  it("stays after the named person's own comment on the task, or anybody's when it names nobody, until the task is done", async () => {
+  it("still leaves once the named person comments on the task, or anybody does when it names nobody", async () => {
     const f = await fixture();
     const namedTask = await f.task(), openTask = await f.task();
     const ids = [await f.question(namedTask, f.named), await f.question(openTask, null)];
-    expect((await f.inbox(f.named)).cards.sort()).toEqual([...ids].sort());
-    await f.says(namedTask, f.named, "The notes are in the shared folder.");
+    expect((await f.inbox(f.named)).cards.sort()).toEqual(ids.sort());
+    await f.says(namedTask, f.named, "Take Friday.");
     await f.says(openTask, f.colleague, "Any day is fine.");
-    const after = await f.inbox(f.named);
-    expect(after.cards.sort()).toEqual([...ids].sort());
-    expect(after.badge).toBe(2);
-    await f.api(f.named).patch(`/api/issues/${namedTask}`).send({ status: "done" }).expect(200);
-    expect(await f.inbox(f.named)).toEqual({ cards: [ids[1]], badge: 1 });
+    expect(await f.inbox(f.named)).toEqual({ cards: [], badge: 0 });
+  });
+
+  it("keeps a question after the named person's own task comment when supersedeOnUserComment is false", async () => {
+    const f = await fixture();
+    const task = await f.task(), id = await f.question(task, f.named, { supersedeOnUserComment: false });
+    await f.says(task, f.named, "The notes are in the shared folder.");
+    expect(await f.inbox(f.named)).toEqual({ cards: [id], badge: 1 });
+  });
+
+  it("keeps an unaddressed question after a comment when supersedeOnUserComment is false", async () => {
+    const f = await fixture();
+    const task = await f.task(), id = await f.question(task, null, { supersedeOnUserComment: false });
+    await f.says(task, f.colleague, "I moved the notes.");
+    expect(await f.inbox(f.named)).toEqual({ cards: [id], badge: 1 });
+  });
+
+  it("keeps a transferred legacy /ask question in the recipient's Inbox after the asker comments", async () => {
+    const f = await fixture();
+    // Seed the old /ask payload without supersedeOnUserComment, independent of what new requests save.
+    const task = await f.task(), id = await f.question(task, null, { createdByUserId: f.named });
+    await f.api(f.named).post(`/api/companies/${f.companyId}/attention/issue_thread_interaction/${id}/transfer`)
+      .send({ userId: f.colleague }).expect(200);
+    expect(await f.inbox(f.colleague)).toEqual({ cards: [id], badge: 1 });
+    await f.says(task, f.named, "The notes are in the shared folder.");
+    expect(await f.pending(id)).toBe("pending");
+    expect(await f.inbox(f.colleague)).toEqual({ cards: [id], badge: 1 });
+    await f.says(task, f.colleague, "Take Friday.", 6);
+    expect(await f.inbox(f.colleague)).toEqual({ cards: [], badge: 0 });
+  });
+
+  it("keeps a named question in the person's own chat even when supersedeOnUserComment is true", async () => {
+    const f = await fixture();
+    const chat = await f.chat(), id = await f.question(chat, f.named, { supersedeOnUserComment: true });
+    await f.says(chat, f.named, "Did the notes arrive?");
+    expect(await f.pending(id)).toBe("pending");
+    expect(await f.inbox(f.named)).toEqual({ cards: [id], badge: 1 });
+  });
+
+  it.each(["done", "cancelled"])("does not list historical questions on a %s task, regardless of the flag", async (status) => {
+    const f = await fixture();
+    const task = await f.task();
+    const ids = [
+      await f.question(task, f.named),
+      await f.question(task, f.named, { supersedeOnUserComment: false }),
+      await f.question(task, f.named, { supersedeOnUserComment: true }),
+    ];
+    await f.says(task, f.colleague, "I moved the notes.");
+    expect((await f.inbox(f.named)).cards.sort()).toEqual(ids.sort());
+    if (status === "done") {
+      await f.api(f.named).patch(`/api/issues/${task}`).send({ status }).expect(200);
+    } else {
+      // Keep the rows pending to test the list filter, not cancellation's automatic expiry.
+      await pg.db.update(issues).set({ status }).where(eq(issues.id, task));
+    }
+    for (const id of ids) expect(await f.pending(id)).toBe("pending");
+    expect(await f.inbox(f.named)).toEqual({ cards: [], badge: 0 });
   });
 });
