@@ -290,8 +290,8 @@ test("another computer is allowed while a turn of the agent runs and reports", a
 test("the page asks about paid extra usage in a box of its own, and it is not ticked", async ({ browser }) => {
   const company = await newCompany("Library"), anna = await joins(await Person.signUp("Anna"), company, "admin"), page = await anna.page(browser);
   for (const [command, words] of [
-    ["claude", "Let your Smarty use your usage credits. If they're turned on at Claude, work goes on after your plan's limit, and you pay Anthropic for it. We set no limit on that. You can set one at Claude."],
-    ["codex", "Let your Smarty use your ChatGPT credits. If you have any, work goes on after your plan's limit and uses them up. We set no limit on that. Any limit is set at ChatGPT."],
+    ["claude", "Let your Smarty use your usage credits. If they're turned on at Claude, work goes on after your plan's limit, and you pay Anthropic for it. We set no limit on that. You can set a monthly limit at Claude."],
+    ["codex", "Let your Smarty use your ChatGPT credits. After your plan's limit, Codex can use paid credits of your own ChatGPT account. If you've turned on automatic reload there, it buys new ones. We can't see beforehand whether that will happen, and we set no limit on it. You can set a monthly limit for automatic reload at ChatGPT."],
   ] as const) {
     await page.goto(pageOf(await request("Anna's MacBook", company.id, command)));
     const box = page.getByRole("checkbox");

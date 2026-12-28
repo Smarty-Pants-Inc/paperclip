@@ -7,9 +7,9 @@ import { Checkbox } from "@/components/ui/checkbox";
 /** The program that will do the work, as the helper names it in its request. */
 const PROGRAMS = {
   claude: { name: "Claude Code", account: "Claude", paidUsage: ["Let your Smarty use your usage credits.",
-    "If they're turned on at Claude, work goes on after your plan's limit, and you pay Anthropic for it. We set no limit on that. You can set one at Claude."] },
+    "If they're turned on at Claude, work goes on after your plan's limit, and you pay Anthropic for it. We set no limit on that. You can set a monthly limit at Claude."] },
   codex: { name: "Codex", account: "ChatGPT", paidUsage: ["Let your Smarty use your ChatGPT credits.",
-    "If you have any, work goes on after your plan's limit and uses them up. We set no limit on that. Any limit is set at ChatGPT."] },
+    "After your plan's limit, Codex can use paid credits of your own ChatGPT account. If you've turned on automatic reload there, it buys new ones. We can't see beforehand whether that will happen, and we set no limit on it. You can set a monthly limit for automatic reload at ChatGPT."] },
 } as const;
 
 export function ownComputerProgram(command: string) {
