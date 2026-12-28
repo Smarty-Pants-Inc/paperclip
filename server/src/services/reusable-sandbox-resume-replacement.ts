@@ -9,6 +9,7 @@ import { nativeTurnEnded, nativeTurnState } from "./execution-blocker.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import { goesOnWithoutConversation } from "./saved-conversation-refused.fork.js";
+import { abandonedWorkspaceFilesHeldOnLease } from "./remote-workspace-abandoned-files-hold.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { nativeHarnessBackupKeyOpens, nativeHarnessBackupProvenUnusable, verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
@@ -305,6 +306,9 @@ export async function reusableSandboxReplacementPlan(input: {
   if (backup === "unavailable") {
     if (input.providerCannotStart === true) return !input.failedRetryResume || !input.unretiredOwnerRunId
       || await nativeTurnEnded(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
+    // Fork: this start leaves a sandbox where files were given up (kept-workspace-folder.fork.ts), which may give and take none any more. No
+    // other one can open the conversation before, so a new one begins and needs the saved files only. The only copy can be here: it is kept.
+    if (!input.unretiredOwnerRunId && readReplaceBeforeReuseMarker(lease.metadata) && await abandonedWorkspaceFilesHeldOnLease(db, lease)) return "keep";
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
     // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
     // result is committed and no Pi checkpoint needs this box, the sandbox is KEPT (never destroyed, so its Runner state stays for

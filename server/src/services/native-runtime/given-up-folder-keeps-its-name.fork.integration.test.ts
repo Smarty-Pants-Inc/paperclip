@@ -166,11 +166,10 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
     return person;
   }
 
-  // The record of given-up folders keeps its newest released entries only. The name must stay refused all the same: this restore
-  // would replace the folder, because an earlier turn saved it once.
-  boxIt("never uses the name again in the box of the unchecked files, however many folders were given up since", () => onTask(async () => {
-    const { saved, old, before } = await folderGivenUp(), { id } = await workspace();
-    for (let n = 0; n < 22; n++) await t.db.transaction(async tx => {
+  /** So many more folders of this task were given up and then released, each in a box of its own that is gone. */
+  async function givenUpSince(saved: Run, times: number) {
+    const { id } = await workspace();
+    for (let n = 0; n < times; n++) await t.db.transaction(async tx => {
       const [row] = await tx.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id)), current = readRemoteWorkspaceAuthority(row!.metadata)!;
       const location = { environmentId: t.environmentId, leaseId: randomUUID(), providerLeaseId: `gone-${n}`, remoteCwd: `/box/.paperclip-workspaces/${id}-${current.epoch}-${randomUUID()}` };
       const released = { reason: "discarded", releasedAt: new Date().toISOString(), actorType: "user", actorId: t.owner };
@@ -178,6 +177,15 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
         remoteWorkspaceAbandonedEpochs: (row!.metadata!.remoteWorkspaceAbandonedEpochs as object[]).map(receipt => ({ released, ...receipt })) } }).where(eq(executionWorkspaces.id, id));
       await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: t.companyId, workspaceId: id, runId: saved.id, epoch: current.epoch, snapshotId: current.snapshotId, location });
     });
+  }
+
+  // The record of given-up folders keeps its newest released entries only. The name must stay refused all the same: this restore
+  // would replace the folder, because an earlier turn saved it once.
+  boxIt.each([22, 26])("never uses the name again in the box of the unchecked files, however many folders were given up since: %s", times => onTask(async () => {
+    const { saved, old, before } = await folderGivenUp();
+    await givenUpSince(saved, times);
+    // Twenty released ones and the last, which is still held.
+    expect.soft(await givenUp(), "the record has a fixed length").toHaveLength(21);
     t.provider.handsOut = old.providerLeaseId;
     await t.say(WORDS);
     await expect.poll(async () => {
@@ -190,6 +198,19 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
     expect(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
   }), 240_000);
 
+  // A box that nobody has worked in before holds nothing under that name, whatever the record has forgotten.
+  boxIt("still goes on in the saved conversation in a new box when the record is full", () => onTask(async () => {
+    const { saved, old, before } = await folderGivenUp();
+    await givenUpSince(saved, 26);
+    await t.say(WORDS);
+    const last = await answered(WORDS), runs = await seen();
+    expect.soft(last.nativeSessionId, runs).toBe(saved.nativeSessionId);
+    expect.soft(basename(folder(last).remoteCwd), runs).toBe(basename(old.remoteCwd));
+    expect.soft(folder(last).providerLeaseId, "another box").not.toBe(old.providerLeaseId);
+    expect.soft((await t.turns()).map(turn => turn.before), "each turn knew every turn before it").toEqual([0, 1, 2]);
+    expect(bytes(outside(old)), "the old box keeps the unchecked files byte for byte").toEqual(before);
+  }), 240_000);
+
   // The person chooses another model while the server's next try waits. A save opens in another box only with the model it had, so a
   // healthy task that loses its box begins a new conversation there too. What matters: it answers, by itself.
   boxIt("answers with the newly chosen model when the saved conversation does not fit it", () => onTask(async () => {
@@ -200,6 +221,9 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
     expect.soft(last.status, runs).toBe("succeeded");
     expect.soft(last.nativeSessionId, runs).not.toBe(saved.nativeSessionId);
     expect.soft(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
+    // The same box woke up in the folder that was given up. The new one stands beside it, not in it, so another box can have it too.
+    expect.soft(folder(last).providerLeaseId, runs).toBe(old.providerLeaseId);
+    expect.soft(dirname(folder(last).remoteCwd), runs).toBe(dirname(old.remoteCwd));
     expect.soft(await t.heard(WORDS)).toBe(1);
     expect(bytes(outside(old)), "the old box keeps the unchecked files byte for byte").toEqual(before);
   }), 240_000);
@@ -213,8 +237,8 @@ describeEmbeddedPostgres("a folder given up after a start that was cut off in it
     expect.soft(last.nativeSessionId, runs).not.toBe(saved.nativeSessionId);
     expect.soft((await t.turns()).at(-1)!.before, "the turns it knows").toBe(0);
     expect.soft(basename(folder(last).remoteCwd), runs).not.toBe(basename(old.remoteCwd));
-    // The box woke up in the folder that was given up. The new one stands beside it, not in it, so another box can have it too.
-    expect.soft(dirname(folder(last).remoteCwd), runs).toBe(dirname(old.remoteCwd));
+    // A new conversation needs no folder of a certain name, only the saved files. It leaves the box of the unchecked ones.
+    expect.soft(folder(last).providerLeaseId, runs).not.toBe(old.providerLeaseId);
     expect.soft(bytes(outside(old)), "the old box keeps the unchecked files byte for byte").toEqual(before);
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     t.provider.resume = () => "expired";

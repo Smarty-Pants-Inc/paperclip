@@ -501,6 +501,55 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
   }, 300_000);
 
+  // The box of a start whose Runner never signed in is held. A Retry that goes on in the saved conversation there may end that hold, with the
+  // proof that nothing changed in it. This Retry cannot go on: an earlier start of the task crashed while it opened the conversation. Then the
+  // hold stays, and the Retry begins a new conversation from the last saved files in another box.
+  boxIt("keeps the hold on an unused start's box when Retry cannot go on in the saved conversation", async () => {
+    await t.worksInFolder();
+    const first = await firstTurn(), [box] = t.boxes.keys();
+    await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId,
+      issueId: t.issueId, nativeIssueId: t.issueId, nativeSessionId: first.nativeSessionId, driverKind: "pi_rpc",
+      responsibleUserId: t.owner, runtimeMode: "native", status: "failed", nativePhase: "terminal_failure",
+      errorCode: "native_provider_process_crashed", error: "Pi exited during thread/resume", finishedAt: new Date() });
+    t.provider.answers = () => false;
+    await t.say(WORDS, { refreshTools: true });
+    const failed = (await t.drain()).at(-1)!;
+    expect(failed).toMatchObject({ status: "failed", errorCode: "runner_ingress_startup_failed" });
+    t.provider.answers = () => true;
+    const held = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, failed.id)))
+      .map(({ providerLeaseId, leasePolicy, metadata }) => ({ providerLeaseId, leasePolicy, hold: (metadata as { workspaceRestoreRecovery?: { runId?: string } }).workspaceRestoreRecovery?.runId }));
+    const request = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorSource: "session", actorId: t.owner,
+      observedRunId: failed.id, idempotencyKey: randomUUID() });
+    expect(request.accepted).toBe(true);
+    await t.heartbeat.resumeTaskRetry(t.companyId, request.requestId!);
+    const { environmentRuntimeService } = await import("../environment-runtime.js");
+    const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    for (const minute of [2, 5, 12, 18, 32]) {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(sql`${nativeRunFinalizations.runId} = ${failed.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      const now = new Date(Date.now() + minute * 60_000);
+      await settleUnrecoverableExecutions(t.db, now);
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 120_000) })
+        .where(sql`${agentWakeupRequests.agentId} = ${t.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+      await t.heartbeat.promoteDueScheduledRetries(now);
+      if ((await t.drain()).at(-1)?.status === "succeeded") break;
+    }
+    const last = (await t.runs()).at(-1)!, place = last.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
+    expect(last.status, last.error ?? "Retry").toBe("succeeded");
+    expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await held(), "the hold stays").toEqual([{ providerLeaseId: box, leasePolicy: "retain_on_failure", hold: failed.id }]);
+    expect(place.providerLeaseId).not.toBe(box);
+    expect(await readFile(join(t.boxes.get(place.providerLeaseId)!.outside(place.remoteCwd), "ledger.txt"), "utf8"), "from the last saved files").toBe("turn 1\nturn 1\n");
+  }, 300_000);
+
   function wordPath(run: Awaited<ReturnType<typeof firstTurn>>) {
     const path = run.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
     if (!path.remoteCwd.startsWith("/box/")) throw new Error("not in the disposable workspace");

@@ -5588,7 +5588,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       // Fork: a Retry, or a message that waited, may go on from the task's last save. The store is asked now, not while the task is locked.
       const savedFolder = opts.taskRetryRequestId || opts.queuedCommentRequestId
-        ? await lookAtOwnSave(db, { companyId: agent.companyId, issueId, retry: Boolean(opts.taskRetryRequestId) }) : undefined;
+        ? await lookAtOwnSave(db, { companyId: agent.companyId, issueId, retry: personRetryQuestionSource?.automatic === false }) : undefined;
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         {
           companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
@@ -6304,6 +6304,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: savedResultAnswerId ? undefined : opts.queuedCommentRequestId,
             resumingSavedResultAnswer: Boolean(savedResultAnswerId),
             taskRetryRequestId: opts.taskRetryRequestId, savedFolder,
+            // Fork: the conditions on which this start gets the saved conversation below, as far as they stand already.
+            opensSavedSession: !afterSessionHandback && !taskRetryKeepsSession && !keptCrash && !failedChatRetry && !durableRequest
+              && agent.adapterType === "paperclip_runner" && opts.contextSnapshot?.forceFreshSession !== true,
             ...(durableRequest?.resumeDeferred && !failedChatRetry ? { durableChatRequest: durableRequest } : {}),
             interactionPayload: payload,
             reconciliation: reconciledSourceRunId && reconciledRecoveryActionId ? {

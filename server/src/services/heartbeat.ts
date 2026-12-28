@@ -51,6 +51,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
+import { carriesPersonsRetry } from "./saved-conversation-refused.fork.js";
 import { ownSaveNeverOpens, readFreshWorkspaceReadiness, conversationLeftByRetry, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
@@ -3364,7 +3365,8 @@ export function heartbeatService(
         } else {
           if (retained.mode === "fresh_isolated_workspace") freshWorkspace = retained;
           if (context.preTurnRetrySession && !context.requireSameSession && !run.nativeSessionId
-            && await ownSaveNeverOpens(db, { companyId: run.companyId, issueId, retry: typeof context.taskRetryRequestId === "string" })) {
+            && await ownSaveNeverOpens(db, { companyId: run.companyId, issueId, retry: await carriesPersonsRetry(db, { companyId: run.companyId, agentId: run.agentId, issueId,
+              requestId: context.taskRetryRequestId }) })) {
             // Fork: a new folder, because the old one cannot be had again, has no way back to its conversation.
             delete context.preTurnRetrySession;
             context.forceFreshSession = true;

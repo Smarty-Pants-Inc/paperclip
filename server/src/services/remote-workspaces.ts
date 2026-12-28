@@ -69,7 +69,7 @@ export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
 export { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 export { releaseUnchangedRemoteWorkspaceWriter, releaseUnchangedRemoteWorkspaceWriterById } from "./remote-workspace-unchanged-release.js";
 import type { SeenSave } from "./fresh-workspace-continuation.js";
-import { folderHoldsAbandonedFiles, type ConversationFolder } from "./kept-workspace-folder.fork.js";
+import { folderNameTaken, type ConversationFolder } from "./kept-workspace-folder.fork.js";
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId" | "metadata" | "sourceIssueId" | "projectId" | "projectWorkspaceId">;
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -673,7 +673,7 @@ export async function prepareRemoteWorkspace(input: {
   // Fork: the folder's name belongs to the conversation (kept-workspace-folder.fork.ts). In a sandbox that holds given-up
   // files under that name it is never used again: this restore could replace them (`isRetiredOwnAllocation`).
   const keptName = sameAllocation || migration ? null : input.conversationFolder?.directory ?? publishedWorkspaceDirectory(input.workspace, initial);
-  const nameRefused = keptName !== null && folderHoldsAbandonedFiles(input.workspace.metadata, input.lease.providerLeaseId, keptName);
+  const nameRefused = keptName !== null && await folderNameTaken(input.db, input.workspace.metadata, input.lease, keptName);
   // Fork: a woken sandbox can name the folder it last worked in as its own directory. A folder inside that one would sit among
   // another conversation's files, under a path that no other sandbox has.
   const home = target.remoteCwd.split("/.paperclip-workspaces/")[0]!;
