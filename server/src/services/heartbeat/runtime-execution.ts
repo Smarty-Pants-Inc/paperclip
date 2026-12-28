@@ -1284,7 +1284,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           }
           await recordWorkspaceFinalize("succeeded", { owningService: "native_workspace_finalizer", storage: "remote" },
             async () => { await saveRemoteWorkspace({ db, workspace: current, runId: run.id, lease,
-              target: executionTarget, assertOwned: ownership.assertHeld }); });
+              target: executionTarget, assertOwned: ownership.assertHeld, ordinaryRunEnd: true }); });
         }
         if (nativeWorkspaceSync) {
           const exported = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(

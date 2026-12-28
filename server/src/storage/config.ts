@@ -37,7 +37,7 @@ export function loadRemoteWorkspaceSnapshotRetention(env: NodeJS.ProcessEnv = pr
   return { mode, excludedCompanyIds, supersededGraceMs: loadSupersededSnapshotGraceMs(env) };
 }
 
-/** Server-only opt-in for final sandbox saves. See doc/workspace-storage.md before enabling it. */
+/** Server-only opt-in for the save at the ordinary end of a run. See doc/workspace-storage.md before enabling it. */
 export function loadRemoteWorkspaceSnapshotCompression(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION;
   if (value === undefined || value === "off") return false;

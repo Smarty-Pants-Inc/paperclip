@@ -16,7 +16,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 import {
-  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
+  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
@@ -56,6 +56,7 @@ import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachment
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-runtime/native-workspace-finalization-state.js";
+import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./native-runtime/provider-event-types.fork.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-proof.js";
 import {
@@ -1121,6 +1122,14 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
     savedAt: row.snapshot.updatedAt.toISOString() };
 }
 
+/** Whether the server recorded that a turn of this run began. A run can also end without one, such as one that only pauses a goal. */
+async function runBeganTurn(db: Db, companyId: string, runId: string) {
+  const [turn] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+    inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_ACCEPTED_EVENT_TYPES]))).limit(1);
+  return turn !== undefined;
+}
+
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
@@ -1131,6 +1140,11 @@ export async function saveRemoteWorkspace(input: {
   stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
+  /**
+   * Passed only where a run ends in the ordinary way: that save may be compressed. Without it a save has the first
+   * format, as a recovery's and a stopped writer's always do.
+   */
+  ordinaryRunEnd?: boolean;
 }) {
   const saveStarted = performance.now();
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
@@ -1325,8 +1339,8 @@ export async function saveRemoteWorkspace(input: {
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
       operationId: operation.id, timing,
-      // Initial and repository captures can be on the path to a first turn.
-      compressFiles: boundary === "final" && loadRemoteWorkspaceSnapshotCompression(),
+      compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
+        && await runBeganTurn(input.db, input.workspace.companyId, input.runId),
       ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();

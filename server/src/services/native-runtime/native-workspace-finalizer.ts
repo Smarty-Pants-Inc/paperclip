@@ -268,7 +268,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
         try {
           const saved = await saveRemoteWorkspace({
             db: input.db, workspace, runId: input.runId, lease, target,
-            assertOwned: ownership.assertHeld,
+            assertOwned: ownership.assertHeld, ordinaryRunEnd: true,
           });
           await ownership.assertHeld();
           return { status: "succeeded", exitCode: 0,

@@ -1,6 +1,7 @@
 // test-budget:allow-standalone-db: saves, restores and saved-file reads need the real snapshot ledger and object store.
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,9 +11,11 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, aroundEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, authUsers, closeRegisteredClients, companies, companyMemberships, createDb, environmentLeases, environments,
-  executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations } from "@paperclipai/db";
+import { agents, authUsers, closeRegisteredClients, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments,
+  executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
+  workspaceOperations } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
+import { completingBackend } from "../__tests__/helpers/completing-native-backend.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createMaintenanceS3Boundary } from "../__tests__/helpers/maintenance/s3-boundary.js";
 import { withMaintenanceProvider } from "../__tests__/helpers/maintenance/server-harness.js";
@@ -20,6 +23,15 @@ import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
 import { readCustomerSuccessResource } from "./customer-success-inspection.js";
+import { classifyEnvironmentCapabilities, environmentRuntimeService, type EnvironmentRuntimeDriver } from "./environment-runtime.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { heartbeatService } from "./heartbeat.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { legacyControllerClaim, renewLegacyControllerLease } from "./legacy-controller-lease.js";
+import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
+import { preserveOrphanedNativeWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
+import { attemptNativeWorkspaceFinalization } from "./native-runtime/native-workspace-finalizer.js";
+import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { createRemoteWorkspaceFiles } from "./remote-workspace-files.js";
 import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
 import { remoteWorkspaceArchiveScript, restoreRemoteWorkspaceArchive, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
@@ -31,6 +43,7 @@ import { inspectWorkspaceArchiveFile } from "./remote-workspace-archive-io.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
 import { workspaceFileResourceService } from "./workspace-file-resources.js";
+import { recoverRetainedWorkspace } from "./workspace-recovery.js";
 
 const exec = promisify(execFile);
 const PLAIN = "paperclip.remote-workspace-archive.v1", COMPRESSED = "paperclip.remote-workspace-archive.v2";
@@ -120,6 +133,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     beforeGet = undefined;
     s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => beforeGet?.(key) });
     await withMaintenanceProvider(s3.server, async endpoint => {
+      // The server's own store, for the callers that open it themselves.
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
       storage = createStorageService(createS3StorageProvider({ bucket: "maintenance-test", region: "us-east-1", endpoint, forcePathStyle: true }));
       await run();
       expect(s3.snapshot().errors).toEqual([]);
@@ -129,6 +144,10 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     vi.stubEnv("AWS_ACCESS_KEY_ID", "owned-fixture");
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", "owned-fixture");
     vi.stubEnv("AWS_SESSION_TOKEN", undefined);
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "maintenance-test");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
     directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "compressed-save-")));
     database = await startEmbeddedPostgresTestDatabase("compressed-save-");
     db = createDb(database.connectionString);
@@ -140,6 +159,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     if (database) await closeRegisteredClients(database.connectionString);
     await database?.cleanup();
     vi.unstubAllEnvs();
+    // A run's own copy of its instructions is read-only.
+    if (directory) await exec("chmod", ["-R", "u+w", directory]);
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
   beforeEach(async () => {
@@ -148,7 +169,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     compression(undefined); captures = []; compressUpTo = null; compressFrom = 0; diskFull = false; damaging = null;
     await db.insert(companies).values({ id: ids.company, name: "TEST compressed saves", issuePrefix: `C${ids.company.slice(0, 7)}` });
     await db.insert(agents).values({ id: ids.agent, companyId: ids.company, name: "TEST worker", adapterType: "paperclip_runner" });
-    await db.insert(environments).values({ id: ids.environment, name: `sandbox-${ids.environment}`, driver: "sandbox", config: {} });
+    await db.insert(environments).values({ id: ids.environment, name: `sandbox-${ids.environment}`, driver: "sandbox", config: { provider: "daytona" } });
     await db.insert(issues).values({ id: ids.issue, companyId: ids.company, title: "Saved work", status: "in_progress", assigneeAgentId: ids.agent });
   });
 
@@ -156,7 +177,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
    * A sandbox stand-in: the shipped scripts run as real processes in a folder of their own, and write every archive
    * themselves. Only for a damaged archive does it replace the one that the shipped capture left.
    */
-  function sandbox(lease: EnvironmentLease, remoteCwd: string): AdapterExecutionTarget {
+  function commands(remoteCwd: string): CommandManagedRuntimeRunner {
     const transfer: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({ operations: await Promise.all(operations.map(async operation => {
       let bytesTransferred = 0;
       for (const file of operation.files) {
@@ -170,7 +191,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       }
       return { operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred };
     })) });
-    const runner: CommandManagedRuntimeRunner = { syncIn: transfer, syncOut: transfer, execute: async input => {
+    return { syncIn: transfer, syncOut: transfer, execute: async input => {
       const receipt = { pid: process.pid, startedAt: new Date().toISOString(), signal: null, timedOut: false };
       let args = input.args ?? [];
       if (diskFull && args.some(arg => arg.endsWith("/archive.cjs"))) return { ...receipt, exitCode: 1, stdout: "", stderr: DISK_FULL };
@@ -179,8 +200,10 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
         if (args[6]) args = [...args.slice(0, 6), String(compressUpTo ?? args[6]), String(compressFrom ?? args[7])];
       }
       try {
-        const { stdout, stderr } = await exec(input.command, args, { cwd: input.cwd ?? remoteCwd, timeout: input.timeoutMs,
+        const running = exec(input.command, args, { cwd: input.cwd ?? remoteCwd, timeout: input.timeoutMs,
           env: { PATH: process.env.PATH, HOME: remoteCwd, TMPDIR: os.tmpdir(), ...input.env }, maxBuffer: 4 * 1024 * 1024 });
+        running.child.stdin?.on("error", () => undefined).end(input.stdin ?? "");
+        const { stdout, stderr } = await running;
         const [, , helper, , staging] = args, captured = stdout.includes('"layout":"captured"');
         if (!damaging || !captured || !helper?.endsWith("archive.cjs")) return { ...receipt, stdout, stderr, exitCode: 0 };
         const archivePath = path.join(staging!, "captured", "workspace.pcws");
@@ -195,8 +218,33 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
         return { ...receipt, exitCode: typeof code === "number" ? code : 1, stdout: stdout ?? "", stderr: stderr ?? "" };
       }
     } };
-    return { kind: "remote", transport: "sandbox", remoteCwd, runner, provider: lease.provider, leaseId: lease.id,
-      sandboxId: lease.providerLeaseId!, timeoutMs: 120_000 } as Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
+  }
+  const sandbox = (lease: EnvironmentLease, remoteCwd: string) => ({ kind: "remote", transport: "sandbox", remoteCwd, runner: commands(remoteCwd),
+    provider: lease.provider, leaseId: lease.id, sandboxId: lease.providerLeaseId!, timeoutMs: 120_000 }) as Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
+
+  /** The same stand-in behind the server's own environment runtime, for the callers that find their sandbox themselves. */
+  function environmentRuntime() {
+    const folder = (lease: EnvironmentLease) => String(lease.metadata!.remoteCwd);
+    const driver: EnvironmentRuntimeDriver = { driver: "sandbox",
+      acquireRunLease: async input => {
+        const [row] = await db.insert(environmentLeases).values({ companyId: input.companyId, environmentId: input.environment.id, heartbeatRunId: input.heartbeatRunId,
+          issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId, provider: "daytona", providerLeaseId: `test-${randomUUID()}`, status: "active",
+          metadata: { driver: "sandbox", remoteCwd: await fs.mkdtemp(path.join(directory, "sandbox-")) } }).returning();
+        return row as EnvironmentLease;
+      },
+      releaseRunLease: async ({ lease, status }) => {
+        const [row] = await db.update(environmentLeases).set({ status, releasedAt: new Date(), cleanupStatus: "success" }).where(eq(environmentLeases.id, lease.id)).returning();
+        return row as EnvironmentLease;
+      },
+      resumeRunLease: async ({ lease }) => ({ providerLeaseId: lease!.providerLeaseId!, metadata: { remoteCwd: folder(lease!) } }),
+      retryPendingSandboxTeardown: async ({ lease }) => ({ providerLeaseId: lease.providerLeaseId!, state: "stopped" }),
+      realizeWorkspace: async ({ lease }) => ({ cwd: folder(lease) }),
+      execute: async ({ lease, command, args, cwd, env, stdin, timeoutMs }) => commands(folder(lease)).execute({ command, args, cwd, env, stdin, timeoutMs }),
+      supportsSync: () => true,
+      syncIn: async input => commands(folder(input.lease)).syncIn!(input.operations),
+      syncOut: async input => commands(folder(input.lease)).syncOut!(input.operations),
+      resolveCapabilities: async () => classifyEnvironmentCapabilities({ verifiedMethods: ["environmentExecute", "environmentSyncIn", "environmentSyncOut"] }) };
+    return environmentRuntimeService(db, { drivers: [driver] });
   }
 
   /** The next run on the workspace, in a new sandbox. */
@@ -207,13 +255,16 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       issueId: ids.issue, provider: "boat", providerLeaseId: `test-${runId}`, status: "active" }).returning();
     const remoteCwd = await fs.mkdtemp(path.join(directory, "sandbox-"));
     const lease = row as EnvironmentLease, target = sandbox(lease, remoteCwd);
+    const turnBegan = () => appendHeartbeatRunEvent(db, { companyId: ids.company, agentId: ids.agent, runId, eventType: "turn.started", message: "Turn started." });
     const workspace = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId, agentId: ids.agent,
       environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId, source: { kind: "empty" } });
-    return { runId, remoteCwd, workspaceId: workspace.id, prepare: async () => {
+    return { runId, remoteCwd, workspaceId: workspace.id, workspace, lease, target, turnBegan, prepare: async () => {
       const prepared = await prepareRemoteWorkspace({ db, storage, workspace, runId, lease, target });
+      // Without a boundary, the save at the ordinary end of a run that had a turn.
       const save = async (options: { assertOwned?: () => Promise<void>; boundary?: string } = {}) => {
+        if (!options.boundary) await turnBegan();
         const saved = await saveRemoteWorkspace({ db, storage, workspace: prepared.workspace, runId, lease: prepared.lease,
-          target, assertOwned: options.assertOwned ?? (async () => undefined), ...(options.boundary ? { boundary: options.boundary } : {}) });
+          target, assertOwned: options.assertOwned ?? (async () => undefined), ...(options.boundary ? { boundary: options.boundary } : { ordinaryRunEnd: true }) });
         if (options.boundary) return snapshot(saved.snapshotId);
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
         // The sandbox is gone: from here on every reader has only the save.
@@ -230,6 +281,12 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await db.update(executionWorkspaces).set({ metadata: { ...current!.metadata, remoteWorkspace: {
       ...readRemoteWorkspaceAuthority(current!.metadata)!, ...change } } }).where(eq(executionWorkspaces.id, workspaceId));
   }
+  const workspaceRow = async (id: string) => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id)))[0]!;
+  /** What each save of a workspace was for, its format and its state, oldest first. */
+  const savesOf = async (workspaceId: string) => (await db.select({ format: executionWorkspaceSnapshots.format, status: executionWorkspaceSnapshots.status, operation: workspaceOperations.metadata })
+    .from(executionWorkspaceSnapshots).innerJoin(workspaceOperations, eq(workspaceOperations.id, executionWorkspaceSnapshots.sourceOperationId))
+    .where(eq(executionWorkspaceSnapshots.executionWorkspaceId, workspaceId)).orderBy(executionWorkspaceSnapshots.generation))
+    .map(row => [row.operation?.boundary, row.format, row.status]);
   const snapshot = async (id: string) => (await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, id)))[0]!;
 
   /** Unpushed, stashed, staged, unstaged and untracked work, beside large, small, empty, linked and read-only files. */
@@ -360,11 +417,96 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     const first = await nextRun(), { root, save } = await first.prepare();
     await fs.writeFile(path.join(root, "notes.txt"), "written in the first turn\n".repeat(2000));
     await save();
-    const saves = await db.select({ format: executionWorkspaceSnapshots.format, operation: workspaceOperations.metadata })
-      .from(executionWorkspaceSnapshots)
-      .innerJoin(workspaceOperations, eq(workspaceOperations.id, executionWorkspaceSnapshots.sourceOperationId))
-      .where(eq(executionWorkspaceSnapshots.executionWorkspaceId, first.workspaceId)).orderBy(executionWorkspaceSnapshots.generation);
-    expect(saves.map(row => [row.operation?.boundary, row.format])).toEqual([["initial", PLAIN], ["final", COMPRESSED]]);
+    expect(await savesOf(first.workspaceId)).toEqual([["initial", PLAIN, "superseded"], ["final", COMPRESSED, "committed"]]);
+  }, 120_000);
+
+  it("compresses the save when a run ends, and not the first one, through the server's own run", async () => {
+    compression("on");
+    await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
+    const userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: ids.company, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, ids.company));
+    await db.update(agents).set({ status: "idle", defaultEnvironmentId: ids.environment, adapterConfig: { provider: "codex" } }).where(eq(agents.id, ids.agent));
+    await db.update(issues).set({ status: "todo", responsibleUserId: userId }).where(eq(issues.id, ids.issue));
+    // Only the provider's session is a stand-in. It writes one file and ends its turn with a result.
+    const provider = completingBackend(db, { finishesTask: true });
+    const heartbeat = heartbeatService(db, { environmentRuntime: environmentRuntime(), nativeSessionBackendFactory: (execution, context) => {
+      writeFileSync(path.join(execution.workspace.cwd!, "notes.txt"), "written by the run\n".repeat(2000));
+      return provider(execution, context);
+    } });
+    const run = await heartbeat.wakeup(ids.agent, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      requestedByActorType: "user", requestedByActorId: userId, payload: { issueId: ids.issue }, contextSnapshot: { issueId: ids.issue } });
+    await heartbeat.drainActiveRunExecutions();
+    const finished = await heartbeat.getRun(run!.id);
+    expect(finished?.status, JSON.stringify([finished?.errorCode, finished?.error])).toBe("succeeded");
+    const [issue] = await db.select().from(issues).where(eq(issues.id, ids.issue));
+    expect(await savesOf(issue!.executionWorkspaceId!)).toEqual([["initial", PLAIN, "superseded"], ["final", COMPRESSED, "committed"]]);
+    expect((await download("notes.txt")).toString()).toBe("written by the run\n".repeat(2000));
+  }, 120_000);
+
+  it.each([["compressed after a turn", true, COMPRESSED], ["in the first format when no turn began", false, PLAIN]] as const)(
+    "saves a finished run's folder %s, when the server takes up its end again", async (_, turn, format) => {
+      compression("on");
+      const first = await nextRun(), { root } = await first.prepare();
+      await fs.writeFile(path.join(root, "notes.txt"), "written by the run\n".repeat(2000));
+      if (turn) await first.turnBegan();
+      const contractId = randomUUID(), resultId = randomUUID();
+      await db.insert(completionContracts).values({ id: contractId, companyId: ids.company, issueId: ids.issue, revision: 1, schemaVersion: "v1", policyVersion: "v1",
+        risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {}, canonicalSha256: "12".repeat(32), createdByActorType: "system", createdByActorId: "test" });
+      await db.update(heartbeatRuns).set({ completionContractId: contractId }).where(eq(heartbeatRuns.id, first.runId));
+      await db.insert(nativeRunResults).values({ id: resultId, companyId: ids.company, issueId: ids.issue, runId: first.runId, completionContractId: contractId,
+        serverFingerprint: resultId, schemaStatus: "accepted", resultJson: {}, canonicalSha256: "34".repeat(32) });
+      await db.insert(nativeRunFinalizations).values({ runId: first.runId, companyId: ids.company, issueId: ids.issue, phase: "workspace_finalizing", resultId });
+      const location = readRemoteWorkspaceAuthority((await workspaceRow(first.workspaceId)).metadata)!.location!;
+      await db.update(environmentLeases).set({ executionWorkspaceId: first.workspaceId, metadata: { driver: "sandbox", remoteCwd: location.remoteCwd } })
+        .where(eq(environmentLeases.id, first.lease.id));
+      expect(await attemptNativeWorkspaceFinalization({ db, runId: first.runId, environmentRuntime: environmentRuntime() }))
+        .toMatchObject({ kind: "completed", operation: { status: "succeeded" } });
+      expect(await savesOf(first.workspaceId)).toEqual([["initial", PLAIN, "superseded"], ["final", format, "committed"]]);
+      expect((await download("notes.txt")).toString()).toBe("written by the run\n".repeat(2000));
+    }, 120_000);
+
+  /** The server's own recovery of a run that broke off. Its sandbox was stopped with the folder in it, and nobody owns the run any more. */
+  async function recover(run: Awaited<ReturnType<typeof nextRun>>) {
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, ids.company));
+    const { remoteCwd } = readRemoteWorkspaceAuthority((await workspaceRow(run.workspaceId)).metadata)!.location!;
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date(), metadata: { driver: "sandbox", remoteCwd,
+      sandboxProviderPlugin: true, pluginId: randomUUID(), remoteExecutionTermination: remoteTerminationReceipt(run.lease, { providerLeaseId: run.lease.providerLeaseId!, state: "stopped" }) } })
+      .where(eq(environmentLeases.id, run.lease.id));
+    await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 1000) }).where(eq(heartbeatRuns.id, run.runId));
+    await recoverRetainedWorkspace({ db, companyId: ids.company, issueId: ids.issue, runId: run.runId, actionId: hold!.id, environmentRuntime: environmentRuntime() });
+  }
+
+  it("keeps a recovery's save in the first format when the first save failed and the run broke off before its first turn", async () => {
+    compression("on");
+    const first = await nextRun();
+    await db.update(heartbeatRuns).set({ ...legacyControllerClaim("legacy"), runtimeMode: "legacy", nativeIssueId: null, issueId: ids.issue,
+      contextSnapshot: { issueId: ids.issue } }).where(eq(heartbeatRuns.id, first.runId));
+    const run = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, first.runId)))[0]!;
+    const claimed = await run();
+    await expect(prepareRemoteWorkspace({ db, workspace: first.workspace, runId: first.runId, lease: first.lease, target: first.target,
+      assertOwned: () => db.transaction(async tx => { if (!await renewLegacyControllerLease(tx as unknown as typeof db, claimed)) throw new Error("controller lease lost"); }),
+      provisionCommand: "yes 'made by the setup' | head -n 2000 > notes.txt",
+      storage: { ...storage, putFile: async () => { throw new Error("the store is out of reach"); } } })).rejects.toThrow("the store is out of reach");
+    await terminalizeLegacyExecution({ db, run: await run(), status: "failed", patch: { errorCode: "setup_failed",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } } });
+    await recover(first);
+    expect(await savesOf(first.workspaceId)).toEqual([["initial", PLAIN, "pending"], ["final", PLAIN, "committed"]]);
+    expect((await download("notes.txt")).toString()).toBe("made by the setup\n".repeat(2000));
+  }, 120_000);
+
+  it("keeps a recovery's save in the first format after a turn too", async () => {
+    compression("on");
+    const first = await nextRun(), { root } = await first.prepare();
+    await fs.writeFile(path.join(root, "notes.txt"), "written in the turn\n".repeat(2000));
+    await first.turnBegan();
+    await db.insert(nativeRunFinalizations).values({ runId: first.runId, companyId: ids.company, issueId: ids.issue, phase: "terminal_failure" });
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.runId));
+    expect(await preserveOrphanedNativeWorkspace(db, first.lease)).toBe(true);
+    await recover(first);
+    expect(await savesOf(first.workspaceId)).toEqual([["initial", PLAIN, "superseded"], ["final", PLAIN, "committed"]]);
+    expect((await download("notes.txt")).toString()).toBe("written in the turn\n".repeat(2000));
   }, 120_000);
 
   it.each([["compressed", "on", "off", COMPRESSED], ["first-format", "off", "on", PLAIN]] as const)(

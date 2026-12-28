@@ -511,7 +511,7 @@ take about 0.03% more than its own size. `server/src/services/remote-workspace-a
 the layout. Both formats hold the same list with the same `manifest_digest`: it
 covers each path, type, mode, link, and the size and hash of the expanded file.
 
-`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION` controls new sandbox saves.
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION` controls the saves made at the end of a run.
 Set it in the server environment on every controller (or combined server) and
 restart. Unset or `off` keeps the first format. Only `on` enables compression;
 any other value stops startup.
@@ -526,17 +526,29 @@ any other value stops startup.
   serving a store where compressed saves are written. The servers' cleanup of
   replaced saves can read a damaged compressed replacement again at every startup.
 
-With `on`, only the save at the end of a run (including recovery of that save)
-can use the second format. The sandbox counts **the header, manifest and
+With `on`, only the save at the ordinary end of a run can use the second format,
+and only if the server recorded that a turn of that run began (a `turn.accepted`
+or `turn.started` event). This holds in a sandbox and in an SSH environment, and
+also when the server takes up the end of a finished run again after a restart.
+Local adapters that run over SSH record no such event, so their saves stay in
+the first format.
+
+The machine that holds the workspace counts **the header, manifest and
 uncompressed file contents**, just as the upload does. It compresses from 64 MiB
 through 32 GiB inclusive. Smaller folders save too little transfer time, and
 larger ones would exceed the compressed upload limit. Both use the first format.
 
-Saves before a first turn, including initial, repository and checkout saves,
-remain in the first format, as do seeds, imports and the server's fallback
-copy when the sandbox disk is full. A retry reuses an already captured archive
-in its original format. An unchanged workspace may be saved once more when
-the format changes.
+Every other save uses the first format:
+
+- saves before a first turn: initial, repository and checkout saves;
+- the save of a run that ended without a turn;
+- a recovery's save of a run that broke off, also after a turn, and the save
+  after a stopped SSH writer;
+- seeds, imports and the server's fallback copy when the sandbox disk is full.
+
+A retry, a recovery's too, reuses an archive that an earlier try of the same save
+already captured, in its original format. An unchanged workspace may be saved
+once more when the format changes.
 
 Before writing anything, a restore expands each compressed file up to its
 listed size and checks its size and its hash. It expands the files again as it writes them.
@@ -553,8 +565,8 @@ Two limits bound what a compressed archive can put on the server's disk:
   refuses the save before anything is encrypted or sent
   (`remote_workspace_snapshot_expanded_too_large`), and the workspace's last save
   stays. The upload reads the total that the archive records; a restore checks
-  that total against the list. The first format has no such limit, and a
-  sandbox counts the same size before it chooses the format.
+  that total against the list. The first format has no such limit, and the
+  machine that holds the workspace counts the same size before it chooses the format.
 - **At a restore.** On the server's own disk, restore checks free space once
   before expanding a compressed archive. If the listed file sizes would leave
   less than 5% of the disk's whole size free, or less than 256 MiB if that is
