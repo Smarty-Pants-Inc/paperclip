@@ -157,6 +157,7 @@ import {
 } from "../queued-comment-delivery.js";
 import { recordChildTaskRead } from "./native-child-completion-delivery.js";
 import { assertSchemaExists } from "../headless-schemas.js";
+import { refuseShellErrorText } from "../shell-error-text.fork.js";
 import {
   authorizeRunnerTaskChannel,
   buildRunnerChannelActor,
@@ -789,6 +790,8 @@ export class PaperclipRunnerToolAuthority {
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
+      if (call.tool === "report_progress" || call.tool === "write_document") refuseShellErrorText(record(call.arguments).body);
+      if (call.tool === "create_task") refuseShellErrorText(record(call.arguments).description);
       const variantError = toolInputVariantError(call.tool, call.arguments);
       if (variantError) throw unprocessable(variantError);
     }
