@@ -2717,14 +2717,15 @@ describe("native warm session supervision", () => {
   });
 
   function fakeRetainedRunnerSandbox(input: { runId: string; normalizedSessionId: string; remoteCwd: string;
-    lifecycle?: string; stopsOn?: "TERM" | "never"; runnerIdCarriers?: number[]; unreadableProcesses?: number }) {
+    lifecycle?: string; stopsOn?: "TERM" | "never"; runnerIdCarriers?: number[]; unreadableProcesses?: number;
+    settled?: boolean; stateRunId?: string; answers?: boolean }) {
     const runnerInstanceId = "runner-instance-retained";
     const sessionDirectory = createHash("sha256").update(input.normalizedSessionId).digest("hex");
     const stateDirectory = `${input.remoteCwd}/.paperclip-runtime/paperclip-runner/sessions/${sessionDirectory}/runner`;
     const identity = `retainednonce\n522\n2026-11-16T00:47:54.000Z\n${runnerInstanceId}\nlinux:abcd-1234:100\n`;
     const runnerState = { runnerInstanceId, runId: input.runId, normalizedSessionId: input.normalizedSessionId,
       lifecycle: input.lifecycle ?? "ready", outbox: [], pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null };
-    const sandbox = { alive: true, signals: [] as string[], labels: [] as string[] };
+    const sandbox = { alive: true, answers: input.answers ?? true, signals: [] as string[], labels: [] as string[] };
     const encode = (value: string) => Buffer.from(value).toString("base64");
     const runner = { execute: vi.fn(async (request: { args?: string[] }) => {
       const args = request.args ?? [];
@@ -2747,9 +2748,10 @@ describe("native warm session supervision", () => {
       }
       if (label === "paperclip-runner-session-inspect") {
         expect(args[4]).toBe(stateDirectory);
+        if (!sandbox.answers) return { exitCode: null, timedOut: true, stdout: "", stderr: "" };
         return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
-          state: { lifecycle: runnerState.lifecycle, runId: input.runId, normalizedSessionId: input.normalizedSessionId,
-            runnerInstanceId, settled: true },
+          state: { lifecycle: runnerState.lifecycle, runId: input.stateRunId ?? input.runId, normalizedSessionId: input.normalizedSessionId,
+            runnerInstanceId, settled: input.settled ?? true },
           markerPid: 522, markerRunnerIdMatchesState: true, procfs: true, unreadableProcesses: input.unreadableProcesses ?? 0,
           processes: (input.runnerIdCarriers ?? (sandbox.alive && runnerState.lifecycle !== "suspended" ? [522] : []))
             .map(pid => ({ pid, state: "S", carriesRunnerId: true })),
@@ -2813,6 +2815,79 @@ describe("native warm session supervision", () => {
     expect(readNativeSessionIdleWork()).toBe("present");
     close.mockResolvedValue(undefined);
     expect(await closeWarmNativeSessionsForEnvironment({ environmentId: name, reason: "test cleanup" })).toMatchObject({ closed: 1 });
+  });
+
+  // Fork: the Runner's last events were confirmed too late, so the close failed; the Runner had suspended all the same.
+  const suspendedInFailedClose = () => new NativeSessionCloseUnrecoverableError({ runnerSuspended: true, runnerRetained: false,
+    providerDrained: false, suspensionState: null, proofWindowEnd: "proven" });
+
+  // Fork: the Runner suspended, but its answer to that never came.
+  const unansweredSuspend = (commandStatus = "pending") => new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, runnerRetained: false,
+    providerDrained: true, suspensionState: { commandStatus, runnerLifecycle: "suspended", runnerIdentityMatches: true }, proofWindowEnd: "suspend_not_completed" });
+
+  it.each([["its last events were confirmed too late", suspendedInFailedClose], ["its answer never came", unansweredSuspend]] as const)(
+    "releases at its first failed close a warm owner whose Runner suspended and is gone from the sandbox: %s", async (label, failure) => {
+    const close = vi.fn<() => Promise<void>>(async () => { throw failure(); });
+    const { sandbox } = await startRetainedWarmOwner(`warm-suspended-in-failed-close-${label.replaceAll(" ", "-")}`, close, { lifecycle: "suspended" });
+    sandbox.alive = false;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
+    expect(close).toHaveBeenCalledOnce();
+    expect(sandbox.signals).toEqual([]);
+    expect(readNativeSessionIdleWork()).toBe("none");
+  });
+
+  it("keeps a warm owner whose suspended Runner the next close can still save", async () => {
+    const close = vi.fn<() => Promise<void>>(async () => { throw unansweredSuspend("completed"); });
+    const { sandbox } = await startRetainedWarmOwner("warm-suspended-saved-by-the-next-close", close, { lifecycle: "suspended" });
+    sandbox.alive = false;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    close.mockResolvedValue(undefined);
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1 });
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks the sandbox again at a later close when it did not answer at the first", async () => {
+    const failure = suspendedInFailedClose();
+    const close = vi.fn<() => Promise<void>>(async () => { throw failure; });
+    const { sandbox } = await startRetainedWarmOwner("warm-suspended-asked-again", close, { lifecycle: "suspended", answers: false });
+    sandbox.alive = false;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    expect(readNativeSessionIdleWork()).toBe("present");
+    sandbox.answers = true;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
+    expect(readNativeSessionIdleWork()).toBe("none");
+  });
+
+  it("asks a sandbox that does not answer only at the first closes, however often the session is closed", async () => {
+    const failure = suspendedInFailedClose();
+    const close = vi.fn<() => Promise<void>>(async () => { throw failure; });
+    const { sandbox } = await startRetainedWarmOwner("warm-suspended-asked-a-few-times", close, { lifecycle: "suspended", answers: false });
+    sandbox.alive = false;
+    for (let sweep = 0; sweep < 7; sweep++) expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    expect(close).toHaveBeenCalledTimes(7);
+    expect(sandbox.labels.filter(label => label === "paperclip-runner-session-inspect")).toHaveLength(WARM_IDLE_CLOSE_MAX_RETRIES + 1);
+    close.mockResolvedValue(undefined);
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1 });
+  });
+
+  it.each([
+    ["its state still holds unsent work", { settled: false }],
+    ["its state is another run's", { stateRunId: "another-run" }],
+    ["it is not suspended", { lifecycle: "ready", runnerIdCarriers: [] }],
+    ["a process of it is left", { runnerIdCarriers: [522] }],
+    ["a process could not be read", { unreadableProcesses: 1 }],
+    ["the sandbox does not answer", { answers: false }],
+  ] as const)("keeps a warm owner whose Runner suspended in a failed close while %s", async (label, sandboxInput) => {
+    const close = vi.fn<() => Promise<void>>(async () => { throw suspendedInFailedClose(); });
+    const { sandbox } = await startRetainedWarmOwner(`warm-suspended-not-over-${label.replaceAll(/[^a-z]+/g, "-")}`, close,
+      { lifecycle: "suspended", ...sandboxInput } as never);
+    sandbox.alive = false;
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+    expect(await closeIdleWarmNativeSessionsForRestart(), "nor at the next try").toMatchObject({ closed: 0, failed: 1 });
+    expect(sandbox.signals).toEqual([]);
+    expect(readNativeSessionIdleWork()).toBe("present");
+    close.mockResolvedValue(undefined);
+    expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1 });
   });
 
   const refusedSuspend = () => new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, runnerRetained: true,

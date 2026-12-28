@@ -118,10 +118,12 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName }: {
+export function TaskChatStatusLine({ state, clockKey, clockScope = "run", clockAfterMs = 0, startedAtMs, finishedAtMs, agent, agentName }: {
   state: TaskChatLineState;
   clockKey: string;
-  clockScope?: "run" | "turn";
+  clockScope?: "run" | "turn" | "wait";
+  /** Fork: a short wait shows no clock. It appears once the wait has lasted this long, and counts from its start. */
+  clockAfterMs?: number;
   startedAtMs: number | null;
   finishedAtMs?: number | null;
   /** Same running-agent identity supplied to the reply header, not draft recipient. */
@@ -130,13 +132,15 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
 }) {
   const runId = useTaskChatStatusLine();
   useSecondTick(startedAtMs != null && finishedAtMs == null);
-  const duration = formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null }));
+  const elapsedMs = taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null });
+  const duration = elapsedMs != null && elapsedMs < clockAfterMs ? null : formatAnswerDuration(elapsedMs);
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
-      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
+    <span role="status" aria-live="polite" aria-atomic="true" className="@container min-w-0 flex-1 truncate" title={state.label}>
+      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}{state.working
+        ? <span aria-hidden="true" className="task-chat-status-band"><span data-label={state.label} /></span> : null}</span>
     </span>
     {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 tabular-nums"
       aria-label={`Elapsed ${clockScope} time`}>
