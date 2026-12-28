@@ -84,7 +84,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
     const finish = async (lease: EnvironmentLease) => {
       const runId = lease.heartbeatRunId!;
       await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "turn.started", message: "Work started." });
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), nativeSessionId: normalizedSessionId })
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
       await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1",
         epoch: 1, source: { kind: "empty" }, snapshotId, dirty: false, writerRunId: null,
@@ -137,7 +137,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       const backupRoot = join(nativeHarnessStateBase(), createHash("sha256").update(sessionScopeId).digest("hex"), "failover-backups", "current");
       await mkdir(join(backupRoot, "runner"), { recursive: true });
       await mkdir(join(backupRoot, "codex-home"), { recursive: true });
-      await writeFile(join(backupRoot, "runner", "runner-state.json"), "{}");
+      await writeFile(join(backupRoot, "runner", "runner-state.json"), JSON.stringify({ runId: old.heartbeatRunId }));
       // A replaced box is destroyed only when its session was saved after the last turn. Then nothing is lost with it.
       const saved = ["destroy", "held files", "owner ends", "keep during cleanup", "failed", "lease taken, saved", "run back, saved", "two servers", "in use at the last moment, saved", "taken over, never started, saved", "taken over, row still legacy, saved, not replaced"].includes(mode);
       if (mode === "turn after save" || mode.includes("saved midway")) {

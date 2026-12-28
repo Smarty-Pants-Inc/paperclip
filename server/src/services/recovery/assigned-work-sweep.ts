@@ -25,6 +25,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, PRIMARY_AGENT_LINK_ORIGIN_KIND, isUu
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
+import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -56,6 +57,7 @@ import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitText } from "
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { runStopPresentationJson } from "../run-cancellation.js";
+import { runOwingWarmClose, WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
 import type { WakeupOptions } from "../heartbeat/run-preparation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
@@ -72,6 +74,7 @@ import {
   CONTINUATION_REFUSED_MESSAGE,
   CONTINUATION_REFUSED_AGAIN_MESSAGE,
   CONTINUATION_BASE_BACKOFF_MS,
+  CONTINUATION_MAX_BACKOFF_MS,
   CONTINUATION_REVIEW_MESSAGE,
   CONTINUATION_CAP_WINDOW_MS,
   evaluateAssignedWork,
@@ -119,7 +122,7 @@ const PROVIDER_LIMIT_CAUSES = ["provider_quota", "native_provider_usage_limit"];
 
 type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "hiddenAt"
   | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "conversationSessionGeneration" | "originKind"
-  | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
+  | "projectId" | "workMode" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
 
 /** TS twin of `latestRunFailedBeforeProviderWork` for the loaded facts. */
 function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRow, "assigneeAgentId">, at: Date): boolean {
@@ -703,7 +706,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         latestRun: latest ? {
           id: latest.id, agentId: latest.agentId, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
           ...(workspace || (latest.workspaceWaiterId && latest.agentId === issue.assigneeAgentId) ? { workspaceWait: true } : {}),
-          boardResponseWaiting: waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
+          boardResponseWaiting: waitsForPersonsPlanChoice(issue, action, latest.id) || waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
             && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
               companyId, issueId: issue.id, runId: waitRunId, agentId: latest.agentId,
             }) || await hasCommittedNativeResponseWakeWait(database, {
@@ -753,7 +756,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     assigneeUserId: issues.assigneeUserId, hiddenAt: issues.hiddenAt, blockedTransitionAt: issues.blockedTransitionAt,
     updatedAt: issues.updatedAt, unblockDescriptor: issues.unblockDescriptor, monitorNextCheckAt: issues.monitorNextCheckAt,
     conversationAgentId: issues.conversationAgentId, conversationSessionGeneration: issues.conversationSessionGeneration,
-    originKind: issues.originKind, projectId: issues.projectId,
+    originKind: issues.originKind, projectId: issues.projectId, workMode: issues.workMode,
     statusVersion: issues.statusVersion, executionState: issues.executionState, identifier: issues.identifier,
     createdAt: issues.createdAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
   };
@@ -1007,6 +1010,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         return { verdict, outcome: stall?.personWork ? "left_person_work" : "left_stalled_replacement",
           retryAt: new Date(at.getTime() + CONTINUATION_CAP_WINDOW_MS) };
       }
+    }
+    // Fork: while an ended run of the task still owes the close of its sandbox, every new start is turned away (heartbeat/queue.ts). One of
+    // the server's own would only take Retry off the page and swallow the person's next message. It comes once nothing is owed any more.
+    if (await runOwingWarmClose(db, { companyId: issue.companyId, agentId: issue.assigneeAgentId!, issueId: issue.id, namesNoServer: true })) {
+      const holdEnds = (facts.latestRun?.finishedAt?.getTime() ?? 0) + WARM_CLOSE_HOLD_MS + 30_000;
+      return { verdict, outcome: "waiting_on_recovery", retryAt: new Date(holdEnds > at.getTime() ? holdEnds : at.getTime() + CONTINUATION_MAX_BACKOFF_MS) };
     }
     const key = stateKey(facts, verdict);
     const refusals = await refusalsInState(issue, key, at);

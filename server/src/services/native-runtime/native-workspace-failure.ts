@@ -1,6 +1,6 @@
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE } from "../remote-workspace-transport.js";
-import { REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
+import { REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE, REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
 
 export type NativeWorkspaceFailureCode =
   | "workspace_sync_out_failed"
@@ -10,6 +10,7 @@ export type NativeWorkspaceFailureCode =
 export type WorkspaceSaveRestCause =
   | "sandbox_disk_full"
   | "git_operation_in_progress"
+  | "git_object_missing"
   | "unsupported_git_setting";
 
 export const REMOTE_WORKSPACE_GIT_OPERATION_IN_PROGRESS_CODE =
@@ -45,6 +46,13 @@ export function workspaceGitSettingRefusal(value: unknown): string | null {
   return remoteWorkspaceGitSettingRefusal(value);
 }
 
+/** A Git repository in the workspace has a reachable object missing; the same files give the same refusal. */
+export function isWorkspaceGitObjectMissing(value: unknown): boolean {
+  const text = readFailureText(value);
+  return text === REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE
+    || text.startsWith(`${REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE}:`);
+}
+
 /**
  * Deterministic workspace-save refusals that repeat identically across
  * automatic attempts because the sandbox state does not change between tries.
@@ -53,6 +61,7 @@ export function workspaceSaveRestCause(value: unknown): WorkspaceSaveRestCause |
   const text = readFailureText(value);
   if (text.startsWith(`${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}:`)) return "sandbox_disk_full";
   if (isWorkspaceGitOperationInProgress(text)) return "git_operation_in_progress";
+  if (isWorkspaceGitObjectMissing(text)) return "git_object_missing";
   if (workspaceGitSettingRefusal(text)) return "unsupported_git_setting";
   return null;
 }
