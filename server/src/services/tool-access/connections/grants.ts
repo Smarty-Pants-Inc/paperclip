@@ -8,6 +8,7 @@ import type { ConnectionManagementContext } from "../../connection-management.js
 import { connectionActorUserId } from "../actor.js";
 import { toConnectionGrant } from "./projection.js";
 import { assertSignInTokensOnlyAtTheirPaths } from "./organization-grant.js";
+import { assertKeyKeepsSavedAddress } from "../../connection-saved-address.js";
 import { retireConnectionIntentGrants } from "../connection-intent-policies.js"; // Fork: retire access with the grant.
 import { actorBinding } from "../actor.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
@@ -499,6 +500,7 @@ replaceConnectionGrantMembers: async (
         await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, credentialSecretRefs);
         // The connection's own sign-in token is named only at its own path: an installation grant names none.
         await assertSignInTokensOnlyAtTheirPaths(tx, connection.companyId, null, { credentialSecretRefs });
+        await assertKeyKeepsSavedAddress(tx, connection.companyId, locked.config, credentialSecretRefs);
         if (input.isDefault) {
           await tx
             .update(connectionGrants)

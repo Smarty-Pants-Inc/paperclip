@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import express from "express";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -3857,6 +3857,93 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           .toEqual({ status: 409, error: "Archived app connections cannot be reconnected", keys: [], bindings: 0 });
       } finally {
         await remote.close();
+      }
+    });
+  });
+
+  // Cognee's address is a saved value beside its key. A key goes on to the
+  // tenant it was entered for: whoever names another address enters a key with it.
+  describe("54: a saved address and the key that belongs to it", () => {
+    const ADDRESS_PATH = "env.COGNEE_BASE_URL", KEY_PATH = "env.COGNEE_API_KEY";
+    const refused = ["a reconnect", "setting it up again", "an edit", "an edit after another key", "an edit after the address was taken off", "an edit after the key was taken off",
+      "an edit after both were taken off", "an installation grant", "another connection"] as const;
+    const accepted = ["a reconnect with both", "a reconnect with the same address", "an edit with both", "an edit that sends the lists back", "an edit that puts both back"] as const;
+
+    it.each([...refused.map((way) => [way, "refused"] as const), ...accepted.map((way) => [way, "accepted"] as const)])("(%s) is %s, and each tenant receives only the key entered for it", async (way, outcome) => {
+      const company = await companyWithManager();
+      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true });
+      const tenants: Array<{ host: string; key: string; server: Awaited<ReturnType<typeof startAnsweringServer>> }> = [];
+      const sent: string[] = [];
+      const nextTenant = async () => {
+        const position = tenants.length;
+        const server = await startAnsweringServer(200, "[]", (headers) => {
+          sent.push(`tenant ${position} with key ${tenants.findIndex((tenant) => tenant.key === headers["x-api-key"])}`);
+        });
+        tenants.push({ host: `t${randomUUID().slice(0, 8)}.aws.cognee.ai`, key: synthetic(), server });
+        return { [ADDRESS_PATH]: `https://${tenants[position]!.host}`, [KEY_PATH]: tenants[position]!.key };
+      };
+      const options = {
+        remoteHttpEndpointLookup: async () => [{ address: "203.0.113.7", family: 4 as const }],
+        remoteHttpRequest: async (url: string, init: RequestInit) => {
+          const { hostname, pathname, search } = new URL(url);
+          return fetch(new URL(`${pathname}${search}`, tenants.find((tenant) => tenant.host === hostname)!.server.url), init);
+        },
+      };
+      const app = boardApp(toolAccessRoutes(db, options));
+      try {
+        const name = `Cognee ${randomUUID()}`;
+        const saved = await nextTenant();
+        const connected = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`).send({ galleryKey: "cognee", name, grantKind: "organization", credentialValues: saved });
+        expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+        const connectionId = connected.body.connectionId as string;
+        const catalog = await request(app).get(`/api/tool-connections/${connectionId}/catalog`);
+        const finished = await request(app).post(`/api/companies/${company.id}/tools/apps/${connectionId}/finish`).send({
+          enabledCatalogEntryIds: ((catalog.body.catalog ?? catalog.body) as Array<{ id: string }>).map((entry) => entry.id), askFirstCatalogEntryIds: [], access: "all_agents",
+        });
+        expect(finished.status, JSON.stringify(finished.body?.error ?? null)).toBe(200);
+        const other = await nextTenant();
+        const refsNow = async () => (await connectionRow(db, connectionId)).credentialSecretRefs.map(({ secretId, configPath }) => secretRef(secretId, configPath));
+        const savedRefs = await refsNow();
+        const address = savedRefs.find((ref) => ref.configPath === ADDRESS_PATH)!, key = savedRefs.find((ref) => ref.configPath === KEY_PATH)!;
+        const otherAddress = secretRef((await createSecretThroughRoute(db, company.id, other[ADDRESS_PATH]!)).id, ADDRESS_PATH);
+        const otherKey = secretRef((await createSecretThroughRoute(db, company.id, other[KEY_PATH]!)).id, KEY_PATH);
+        const secretsBefore = (await db.select({ id: companySecrets.id }).from(companySecrets).where(eq(companySecrets.companyId, company.id))).length;
+        const edit = (credentialSecretRefs: ReturnType<typeof secretRef>[]) => patchConnection(db, connectionId, { credentialSecretRefs });
+        const first = async (refs: ReturnType<typeof secretRef>[]) => { expect((await edit(refs)).status).toBe(200); };
+        const enter = (credentialValues: Record<string, string>) => request(app).post(`/api/tool-connections/${connectionId}/reconnect`).send({ credentialValues });
+        const ways: Record<(typeof refused)[number] | (typeof accepted)[number], () => PromiseLike<request.Response>> = {
+          "a reconnect": () => enter({ [ADDRESS_PATH]: other[ADDRESS_PATH]! }),
+          "setting it up again": () => request(app).post(`/api/companies/${company.id}/tools/apps/connect`)
+            .send({ galleryKey: "cognee", reconnectConnectionId: connectionId, name, grantKind: "organization", credentialValues: { [ADDRESS_PATH]: other[ADDRESS_PATH] } }),
+          "an edit": () => edit([otherAddress, key]),
+          "an edit after another key": async () => { await first([otherAddress, otherKey]); return edit([otherAddress, key]); },
+          "an edit after the address was taken off": async () => { await first([key]); return edit([otherAddress, key]); },
+          "an edit after the key was taken off": async () => { await first([address]); return edit([otherAddress, key]); },
+          "an edit after both were taken off": async () => { await first([]); return edit([otherAddress, key]); },
+          "an installation grant": () => request(app).post(`/api/tool-connections/${connectionId}/grants/installations`).send({ isDefault: true, credentialSecretRefs: [otherAddress, key] }),
+          "another connection": async () => request(app).post(`/api/companies/${company.id}/tools/connections`).send({
+            name: `Other ${randomUUID()}`, transport: "local_stdio", authKind: "api_key", status: "active", enabled: true,
+            config: (await connectionRow(db, connectionId)).config, credentialSecretRefs: [otherAddress, key],
+          }),
+          "a reconnect with both": () => enter(other),
+          "a reconnect with the same address": () => enter({ [ADDRESS_PATH]: saved[ADDRESS_PATH]! }),
+          "an edit with both": () => edit([otherAddress, otherKey]),
+          "an edit that sends the lists back": async () => { await first([otherAddress, otherKey]); return edit(await refsNow()); },
+          "an edit that puts both back": async () => { await first([]); return edit([address, key]); },
+        };
+        const answer = await ways[way]();
+        expect({ status: answer.status, code: answer.body.details?.code ?? answer.body.code ?? null })
+          .toEqual(outcome === "refused" ? { status: 409, code: "credential_destination_changed" } : { status: 200, code: null });
+        if (outcome === "refused") expect((await db.select({ id: companySecrets.id }).from(companySecrets).where(and(eq(companySecrets.companyId, company.id), ne(companySecrets.status, "deleted")))).length).toBe(secretsBefore);
+        if (!way.includes("taken off") || outcome === "accepted") {
+          const call = await prepareAgentCall(db, company.id, connectionId, db, { tool: "recall", gatewayOptions: options });
+          expect((await call({ query: "synthetic" })).status).toBe(200);
+        }
+        expect(sent.length).toBeGreaterThan(0);
+        expect(sent.filter((entry) => { const [, tenant, , , keyOf] = entry.split(" "); return tenant !== keyOf; })).toEqual([]);
+      } finally {
+        await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
+        for (const { server } of tenants) await server.close();
       }
     });
   });

@@ -159,6 +159,7 @@ import { secretService } from "./secrets.js";
 import { connectionCredentialConfigPath as credentialRefConfigPath, isConnectionOAuthTokenPath, validateConnectionGrantSecretOwnership, writeConnectionCredential } from "./connection-credentials.js";
 import { restrictConnectionTokensLeftWithoutRef } from "./connection-secret-consumers.js";
 import { keepsTakenOffRefs, TAKEN_OFF_REFS_GRANT } from "./connection-taken-off-refs-grant.js";
+import { assertKeyKeepsSavedAddress, assertNewAddressComesWithKey } from "./connection-saved-address.js";
 
 import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
@@ -3166,6 +3167,7 @@ export function toolAccessService(
         [connectionRow] = await writeToolConnectionHealthChange(db, previous, async tx => {
           const [locked] = await tx.select().from(toolConnections).where(eq(toolConnections.id, previous.id)).for("update");
           const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
+          await assertKeyKeepsSavedAddress(tx, companyId, config, credentialSecretRefs);
           return tx
           .update(toolConnections)
           .set({
@@ -4469,6 +4471,9 @@ export function toolAccessService(
       // only. Refuse before writing anything when a ref it keeps is not a
       // company secret of this company.
       if (!grantIdentity) await assertDefaultOrganizationGrantKeeps(tx, current, lockedFields.map((field) => field.configPath));
+      await assertNewAddressComesWithKey(tx, current.config,
+        personalIdentity?.grant?.credentialSecretRefs ?? agentGrant?.credentialSecretRefs ?? current.credentialSecretRefs,
+        new Map(lockedFields.map((field) => [field.configPath, input.credentialValues[field.configPath]!.trim()])));
       const replaced = new Map<string, ToolCredentialSecretRef>();
       const credentialSecretRefs = [
         ...(personalIdentity?.grant?.credentialSecretRefs ??
@@ -5858,6 +5863,7 @@ export function toolAccessService(
         // The checks above fail early. These hold until the references are saved.
         await assertSecretsIssuedForAddress(tx, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
         await assertSignInTokensOnlyAtTheirPaths(tx, companyId, null, input);
+        await assertKeyKeepsSavedAddress(tx, companyId, config, input.credentialSecretRefs ?? []);
         const [row] = await tx
           .insert(toolConnections)
           .values({
@@ -6038,6 +6044,7 @@ export function toolAccessService(
           : requestedCredentials;
         // Another secret at a path where the connection's own sign-in token is named is refused.
         assertSignInTokenRefsKept(current.credentialSecretRefs, credentials.credentialSecretRefs);
+        await assertKeyKeepsSavedAddress(database, existing.companyId, config, credentials.credentialSecretRefs);
         return credentials;
       };
       const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
