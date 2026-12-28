@@ -47,7 +47,10 @@ class Person {
     }));
     const page = await context.newPage();
     // The browser stands behind the same proxy as everybody else, and the server sees only the proxy's request.
-    await page.route("**/api/**", async route => route.fulfill({ response: await route.fetch({ headers: { ...route.request().headers(), ...PROXY, origin: ORIGIN } }) }).catch(() => undefined));
+    await page.route("**/api/**", async route => {
+      try { await route.fulfill({ response: await route.fetch({ headers: { ...route.request().headers(), ...PROXY, origin: ORIGIN } }) }); }
+      catch { /* The page closed with this request open. Uncaught, it would fail the next test. */ }
+    });
     return page;
   }
 }
