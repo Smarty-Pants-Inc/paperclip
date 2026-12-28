@@ -126,7 +126,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
           ...("sourceFile" in input && input.sourceFile ? { sourceFile: input.sourceFile } : {}),
         });
       } catch (error) {
-        await cleanupStorageFailure(signal => provider.deleteObject({ objectKey, signal }));
+        if (!input.keepKeyOnFailure) await cleanupStorageFailure(signal => provider.deleteObject({ objectKey, signal }));
         throw error;
       } finally {
         if (input.body instanceof Readable) input.body.destroy();

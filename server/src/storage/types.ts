@@ -109,6 +109,11 @@ export type PutFileInput = {
   signal?: AbortSignal;
   /** Server-allocated, company-prefixed key for durable idempotent uploads. Never accept from client input. */
   objectKey?: string;
+  /**
+   * Leave the key alone when the upload fails. By default a failed upload deletes its key, which also removes an
+   * object a lost response hid. Set it for stores that this caller never deletes from, such as an archive.
+   */
+  keepKeyOnFailure?: boolean;
   companyId: string;
   namespace: string;
   originalFilename: string | null;

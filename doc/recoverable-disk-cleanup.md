@@ -132,6 +132,59 @@ is removed. Archives, quarantine entries, and leftovers count toward the batch
 limits of 200 entries and 50 removals shared with backup copies, and
 `PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED` and `_DRY_RUN` apply to both.
 
+## Native runner checkpoints of older runs
+
+Every native run keeps its controller checkpoint in `native_runner_checkpoints`.
+A resume reads only the run it resumes from, so older runs' rows are dead weight.
+The keep sweep removes them per session (company, agent, native issue and native
+session). It keeps the newest two runs with a complete checkpoint header (a
+retirement header does not count) and any run that:
+
+- has an unsettled finalization, is not settled itself, or belongs to an issue with a live run;
+- shares its session with a live run;
+- is the run the resume selector would resume from, or the newest complete run before it;
+- is the newest committed run of its session, or a task session's last run;
+- has a later run that inherits its process identity while that run is live, not yet settled, or one of the
+  session's newest two, or holds a live or reusable environment lease;
+- belongs to a session with a filesystem-independence receipt.
+
+A retired run is left to checkpoint expiration.
+
+Before deleting a run, the sweep writes all of its rows, as stored and still
+encrypted, to the durable object store as one object:
+`<companyId>/native-runner-checkpoint-archive/v1/<nativeSessionId>/<runId>/<attemptId>.json`. Each
+export attempt has its own key. The sweep never deletes from this archive, and it asks the storage service to
+leave the key alone when an upload fails (`keepKeyOnFailure`), so an object a lost response hid also stays.
+The object holds a manifest with the part names and the byte size and SHA-256 of
+each part. The sweep then locks the run's finalization row and checkpoint rows with
+`FOR UPDATE SKIP LOCKED` and re-checks every keep condition. It reads the object
+back and compares the part count, the total bytes and every part's SHA-256 with
+the locked rows. It deletes the rows only after that check, in the same
+transaction. A run that is locked, kept, or not verified is not deleted, and the
+reason is counted. When a run is not deleted after a good upload, its object stays and a
+warning (`export_attempt_kept_unused`) names its key. If the delete transaction fails only
+at its commit, the delete may have applied: the run is counted as `delete_commit_unknown`. With `on`, the settled-checkpoint compaction then runs over what
+remains, and its before and after bytes are logged separately.
+
+The sweep runs once after each server start, in pages of 100 runs with a
+one-minute budget per page, until it has walked the backlog. Each page logs the runs
+it inspected, exported and deleted, and its byte counts and reasons. When the walk
+ends, one line, `native checkpoint keep sweep finished`, logs the totals of every page.
+If three pages in a row run out of time before they look at a run, the walk stops
+and that line says `complete: false`.
+
+`restoreNativeRunnerCheckpointArchive` puts one exported run's rows back exactly as
+they were stored. It checks the archive's manifest first, refuses a run that has rows
+now, and compares the restored rows with the manifest before it commits. Set the sweep
+to `off` before a restore, or the next start may export and delete the run again.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `PAPERCLIP_CHECKPOINT_KEEP2_SWEEP` | `off` | `dry` logs the runs, rows and bytes it would export and delete, and changes nothing. `on` exports, verifies and deletes, and needs S3 storage. With any other storage, no run is deleted. |
+
+Take a database backup point before the first `on` sweep, and keep it until the
+sweep has finished.
+
 ## Native workspace sync folders
 
 Each native run that syncs a workspace with a remote sandbox writes a folder at

@@ -33,6 +33,7 @@ import {
   resolveDefaultSecretsKeyFilePath,
   resolveHomeAwarePath,
 } from "./home-paths.js";
+import { readNativeCheckpointKeepSweepMode, type NativeCheckpointKeepSweepMode } from "./services/native-runtime/native-checkpoint-keep-sweep-setting.js";
 import { loadRemoteWorkspaceSnapshotRetention, loadStorageConfig, type RemoteWorkspaceSnapshotRetentionConfig, type StorageConfig } from "./storage/config.js";
 
 if (!isCloudManagedInstance()) {
@@ -97,6 +98,7 @@ export interface Config extends StorageConfig {
   workspaceCompactionDelayHours: number | null;
   nativeHarnessBackupExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
+  nativeCheckpointKeepSweep: NativeCheckpointKeepSweepMode;
   nativeHarnessBackupExpirationDays: number;
   nativeRunnerEvidenceRetentionDays: number;
   remoteWorkspaceSnapshotRetention: RemoteWorkspaceSnapshotRetentionConfig;
@@ -421,6 +423,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     workspaceCompactionDelayHours,
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED === "true",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
+    nativeCheckpointKeepSweep: readNativeCheckpointKeepSweepMode(process.env.PAPERCLIP_CHECKPOINT_KEEP2_SWEEP),
     nativeHarnessBackupExpirationDays,
     nativeRunnerEvidenceRetentionDays,
     remoteWorkspaceSnapshotRetention: loadRemoteWorkspaceSnapshotRetention(),

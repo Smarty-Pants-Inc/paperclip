@@ -30,6 +30,8 @@ import { registerRoutineExecutionStatusWork } from "./services/routine-execution
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
 import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation-work.js";
 import { registerNativeHarnessBackupExpirationWork } from "./services/native-runtime/native-harness-backup-expiration-work.js";
+import { registerNativeCheckpointKeepSweepWork } from "./services/native-runtime/native-runner-checkpoint-keep-sweep.js";
+import { durableNativeHarnessStorage } from "./services/native-runtime/native-harness-backup-storage.js";
 import { registerGitHubConnectionEventWork, registerGitHubConnectionContinuityWork } from "./services/github-connection-work.js";
 import { registerProviderTraceRetentionWork } from "./services/provider-trace-retention-work.js";
 import { registerToolConnectionContentDeletionWork } from "./services/tool-connection-content-deletion-work.js";
@@ -1614,6 +1616,16 @@ async function startServerWithDatabaseTeardown(
     }, () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
     trackHeartbeatSchedulerWork(backupExpirationWork.ready);
     server.on("close", backupExpirationWork.stop);
+  }
+  // Off unless PAPERCLIP_CHECKPOINT_KEEP2_SWEEP is dry or on. Like the startup checkpoint expiration, it walks the
+  // backlog once per server start in bounded pages; deletes go only to runs whose export to the durable store verified.
+  if (config.nativeCheckpointKeepSweep === "dry" || config.nativeCheckpointKeepSweep === "on") {
+    const keepSweepWork = registerNativeCheckpointKeepSweepWork(deliveryWork, db as any, {
+      mode: config.nativeCheckpointKeepSweep,
+      storage: durableNativeHarnessStorage,
+    });
+    trackHeartbeatSchedulerWork(keepSweepWork.ready);
+    server.on("close", () => { void keepSweepWork.stop(); });
   }
   const taskDrainExpiryWork = registerTaskDrainExpiryWork(deliveryWork, () => {
     if (heartbeatSchedulerStopped || isWarmStandby()) return;
