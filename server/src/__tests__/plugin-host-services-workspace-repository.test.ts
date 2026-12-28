@@ -32,7 +32,9 @@ vi.mock("../services/issues.js", async (importOriginal) => ({
 const { buildHostServices } = await import("../services/plugin-host-services.js");
 
 describe("plugin workspace repository identity", () => {
-  const services = buildHostServices({} as never, "plugin-record-id", "test.plugin", {
+  // The host asks the database first whether the plugin may read the project. Here it may.
+  const readable = { select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ id: projectId }] }) }) }) };
+  const services = buildHostServices(readable as never, "plugin-record-id", "test.plugin", {
     forPlugin: () => ({ emit: vi.fn(), subscribe: vi.fn() }),
   } as never);
 
