@@ -40,9 +40,9 @@ const GATED_PATHS = [
   [/(^|\/)migrations\//, "a database step"], [/(^|\/)(Dockerfile|docker-compose[^/]*|[^/]*\.service)$/, "how the server is started"],
   [/(^|\/)(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|Cargo\.(toml|lock)|\.npmrc)$|(^|\/)patches\/|provider-pack|runner-image|build-inputs/, "what we build from"],
   [/secret|credential|password|token|oauth|authz|auth[-./]|authoriz|authentic|login|sign-?in|session-key|encrypt|redact|mask|api[-_]?key/i, "keys or login"],
-  [/permission|privacy|private|access|member|grant|trust|visib|scope|principal|gates?\b|[-_/]role|polic(y|ies)|impersonat|tool-gateway/i, "who may see or do what"],
+  [/permission|privacy|private|access|member|grant|trust|visib|scope|principal|gates?\b|[-_/]role|polic(y|ies)|impersonat|tool-gateway|identity|authority|direction/i, "who may see or do what"],
   [/sandbox-?guard|safeguard|allow-?list|deny-?list|egress|firewall|network-policy/i, "a safeguard"],
-  [/delete|deletion|purge|cleanup|retention|prune|erase|destroy/i, "something that deletes"], [/snapshot|backup|lease-settle|settle.*lease/i, "the only copy of somebody's work"],
+  [/delete|deletion|purge|cleanup|retention|prune|erase|destroy/i, "something that deletes"], [/snapshot|backup|lease-settle|settle.*lease|workspace-(recovery|restore)|remote-workspace|session-resume|conversation-keep|history-store|object-(run-log-)?store/i, "the only copy of somebody's work"],
   [/budget|spend|pric(e|ing)|billing/i, "money"], [/e-?mail|outbound|slack|telegram|discord|webhook/i, "words that leave the house"],
 ];
 const GATED_TITLE = /secret|credential|mask|password|token|permission|access|login|private|delete|purge|security|budget|e-?mail/i;

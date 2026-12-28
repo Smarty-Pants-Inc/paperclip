@@ -94,6 +94,9 @@ test("changes that a person reads are refused by their files, title or lines", a
     "server/src/services/agent-person-authz.ts", "server/src/services/memberships.ts", "server/src/services/access-grants.ts", "server/src/services/source-trust.ts", "server/src/lib/visibility.ts",
     "server/src/services/read-scope.ts", "packages/db/src/schema/board_api_keys.ts", "server/src/services/primary-agent-gates.ts", "server/src/services/tool-gateway.ts", "server/src/services/principal.ts",
     "server/src/services/budgets.ts", "server/src/services/outbound-email.ts", "server/src/services/slack.ts", "server/src/services/environment-lease-settlement.ts", "server/src/services/native-harness-backup.ts",
+    "server/src/services/run-identity.ts", "server/src/services/paperclip-runner-tool-authority.ts", "server/src/services/agent-direction.fork.ts", "server/src/services/workspace-recovery-source.ts",
+    "server/src/services/workspace-restore.ts", "server/src/services/remote-workspace.ts", "server/src/services/native-session-resume.ts", "server/src/services/conversation-keep-rule.ts",
+    "server/src/services/native-history-store.ts", "server/src/services/object-run-log-store.ts", "server/src/storage/object-store.ts",
     "package.json", "ui/package.json", "pnpm-lock.yaml", "packages/paperclip-runner/runner/Cargo.lock"]) {
     refused(await run({ files: [{ filename, changes: 1, patch: "+a" }] }), /isn't an ordinary change/);
   }
