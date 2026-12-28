@@ -71,7 +71,11 @@ export function completedActivitySummary(items: readonly Activity[] | readonly R
   }> = [];
   for (const [order, item] of items.entries()) {
     if (item.kind === "check") add(providerLabels.verification, Layers3, order);
-    else if (item.kind === "progress" && item.name !== null) {
+    else if (item.kind === "progress" && (item.name === "hook" || item.name === "safety")) {
+      // A mark carries no result: keep it as quiet as a loaded pass.
+      const label = item.name === "hook" ? "Ran hooks" : "Auto-reviewed actions";
+      quietGovernance.push({ label, single: label, icon: Layers3, order });
+    } else if (item.kind === "progress" && item.name !== null) {
       // Named progress is provider work; unnamed progress is the agent's prose.
       const family = item.name === "model" ? "model_identity" : item.name;
       add(Object.hasOwn(providerLabels, family) ? providerLabels[family] : "Activity", Layers3, order);

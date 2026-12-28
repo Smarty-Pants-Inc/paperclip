@@ -108,8 +108,8 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
       span.push(entry.mark);
     }
     flush();
-    // Only a pending read suppresses the ordinary disclosure with an empty list.
-    return rows.length ? rows : undefined;
+    // A failed reply names every group with work, so no rows means it only spoke: there is nothing to open.
+    return rows.length || compact.failed ? rows : undefined;
   }, [compact, reasoning, pending, inline, notes.join()]);
 }
 
