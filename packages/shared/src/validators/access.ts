@@ -89,7 +89,8 @@ export type CreateCliAuthChallenge = z.infer<typeof createCliAuthChallengeSchema
 export const resolveCliAuthChallengeSchema = z.object({
   token: z.string().min(16).max(256),
   ownComputer: z.object({
-    companyId: z.string().guid(),
+    // The approval service returns the same organization-required error for an absent or empty choice.
+    companyId: z.string().guid().nullish(),
     agentId: z.string().guid().nullable(),
     replacesBindingId: z.string().guid().nullable(),
     replacesRevision: z.number().int().positive().optional(),

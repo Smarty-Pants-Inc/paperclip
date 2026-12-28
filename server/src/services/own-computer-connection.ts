@@ -16,7 +16,6 @@ import { agentInstructionsService } from "./agent-instructions.js";
 import { loadDefaultAgentInstructionsBundle } from "./default-agent-instructions.js";
 import { accessService } from "./access.js";
 import { museIdentity } from "./muse-identity.js";
-import { museRunnerBroker } from "./muse-runner-broker.js";
 import type { ActivityPublication } from "./activity-log.js";
 
 const RUNNER_CONFIG = { provider: OWN_COMPUTER_PROVIDER, lifecycleMode: "per_turn", allowUnmeteredProvider: true,
@@ -80,8 +79,8 @@ export async function personsOwnAgentId(db: Pick<Db, "select">, companyId: strin
  * a person without one gets one. Either both the agent and its key exist
  * afterwards, or neither does.
  */
-export async function connectOwnComputerInTransaction(tx: ExternalAdmissionTransaction, publications: ActivityPublication[], input: {
-  companyId: string; userId: string; name: string; role: string; keyName: string; keyHash: string;
+export async function prepareOwnComputerAgentInTransaction(tx: ExternalAdmissionTransaction, publications: ActivityPublication[], input: {
+  companyId: string; userId: string; name: string; role: string;
   actor: AuthorizationActor; choice: NonNullable<ResolveCliAuthChallenge["ownComputer"]>;
 }) {
   const txDb = tx as unknown as Db;
@@ -147,10 +146,8 @@ export async function connectOwnComputerInTransaction(tx: ExternalAdmissionTrans
   if (await personsOwnAgentId(txDb, input.companyId, input.userId) !== agentId) {
     throw changed();
   }
-  const [key] = await tx.insert(agentApiKeys).values({ agentId, companyId: input.companyId, name: input.keyName,
-    keyHash: input.keyHash, responsibleUserId: input.userId }).returning();
-  const binding = await museRunnerBroker(txDb).bindOwnComputerInTransaction(tx, { companyId: input.companyId, agentId,
-    ownerId: input.userId, apiKeyId: key!.id, replacesBindingId: input.choice.replacesBindingId, replacesRevision: input.choice.replacesRevision });
-  const [agent] = await tx.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, input.companyId)));
-  return { agent: agent!, key: key!, created: expected === null, ...binding };
+  const [agent] = await tx.select({ id: agents.id, name: agents.name }).from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, input.companyId)));
+  if (!agent) throw changed();
+  return agent;
 }

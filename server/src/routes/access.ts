@@ -2819,7 +2819,8 @@ export function accessRoutes(
       (req.actor.source === "session" || req.actor.source === "cloud_tenant" || isLocalImplicit(req)) &&
       Boolean(req.actor.userId);
     const challenge = await boardAuth.describeCliAuthChallenge(id, token, {
-      viewerUserId: isSignedInBoardUser ? req.actor.userId : undefined,
+      viewerUserId: req.actor.type === "board" ? req.actor.userId : undefined,
+      interactive: isSignedInBoardUser,
     });
     if (!challenge) throw notFound("CLI auth challenge not found");
     const canApprove =
@@ -2900,9 +2901,9 @@ export function accessRoutes(
       if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
 
       const userId = req.actor.userId ?? "local-board";
-      const approved = req.body.ownComputer
-        ? await boardAuth.approveCliAuthChallenge(id, req.body.token, userId, req.body.ownComputer)
-        : await boardAuth.approveCliAuthChallenge(id, req.body.token, userId);
+      const approved = await boardAuth.approveCliAuthChallenge(
+        id, req.body.token, userId, ...(req.body.ownComputer ? [req.body.ownComputer] as const : []),
+      );
 
       res.json({
         approved: approved.status === "approved",
