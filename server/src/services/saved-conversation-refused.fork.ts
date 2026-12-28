@@ -1,6 +1,7 @@
 // Fork: the saved conversation of a task can be damaged or gone for good. A start that needs a new sandbox then ends before it
-// has one, and so would every Retry after it. The first Retry tries it once more; the next one goes on without the conversation,
-// in the task's own folder with its saved files. A message always tries it again.
+// has one, and so would every Retry after it. A person's Retry goes on without the conversation, in the task's own folder with its
+// saved files: at the first press where the sandbox's own check proves that nothing opens it (`oldConversationForRetry`), and at the
+// latest once a Retry has met this refusal, which is what is asked here. A message always tries it again.
 import { and, desc, eq, or, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";

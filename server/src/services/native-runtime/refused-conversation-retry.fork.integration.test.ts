@@ -25,7 +25,7 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor
 const WORDS = "Check April too.", MORE = "And May, please.";
 const NEW = "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";
 /** Where a start waits for such a sandbox and then gives it up by itself, it answers by itself, and says why it is a new conversation. Nowhere
- * else is there an answer before the second Retry. */
+ * else is there an answer before the person presses Retry. A message never gives the conversation up. */
 const { onlyCopyWait } = replacement as { onlyCopyWait?: { ms: number; everyMs: number } };
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 type Run = Awaited<ReturnType<Task["runs"]>>[number];
@@ -115,19 +115,15 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
 
   boxIt.each([
     ["damaged", "expired", "the task"], ["gone", "expired", "the task"], ["damaged", "refused", "the task"], ["damaged", "expired", "the failed run"],
-  ] as const)("answers in a new conversation with the saved files at the second Retry, not at the first (the save is %s, the sandbox answers its wake with %s, Retry on %s)", async (how, wakes, where) => {
+  ] as const)("answers in a new conversation with the saved files at the first Retry, not at the message (the save is %s, the sandbox answers its wake with %s, Retry on %s)", async (how, wakes, where) => {
     const { first } = await unopened(how, wakes), retry = where === "the task" ? press : pressOnRun, [box] = [...t.boxes.keys()];
     await t.say(WORDS);
     await meanwhile();
     if (!await answeredByItself()) {
       await expectNoAnswer("the message tries the saved conversation");
+      // The save is proven unusable, so one press is enough: another refusal would be the same again.
       await retry();
       await meanwhile();
-      if (!await answeredByItself()) {
-        await expectNoAnswer("the first Retry tries it once more");
-        await retry();
-        await meanwhile();
-      }
     }
     const last = (await t.runs()).at(-1)!;
     expect(await t.heard(WORDS), await seen()).toBe(1);
@@ -145,8 +141,8 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
     expect(await notices()).toEqual([NEW]);
   }, 300_000);
 
-  // Only a Retry after a Retry gives the conversation up. When its save opens again before that, it goes on.
-  boxIt.each([["the first Retry", false], ["a message after the first Retry", true]] as const)("goes on in the saved conversation with %s once its save opens again", async (_who, retried) => {
+  // Only a person's Retry gives the conversation up. When its save opens again before that, it goes on. After that the new one goes on.
+  boxIt.each([["goes on in the saved conversation with the first Retry", false], ["stays in the new conversation with a message after the first Retry", true]] as const)("%s once its save opens again", async (_what, retried) => {
     const { first, putBack } = await unopened("damaged", "expired");
     await t.say(WORDS);
     await meanwhile();
@@ -155,10 +151,19 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
       if (retried) { await press(); await meanwhile(); }
     }
     if (await answeredByItself()) return expect(await notices()).toEqual([NEW]);
-    await expectNoAnswer("the first Retry, too, tries it and gives nothing up");
     await putBack();
-    if (retried) await t.say(MORE); else await press();
-    await meanwhile(retried ? MORE : WORDS);
+    if (retried) {
+      const answered = (await t.runs()).at(-1)!;
+      expect(answered, await seen()).toMatchObject({ status: "succeeded" });
+      expect(answered.nativeSessionId).not.toBe(first.nativeSessionId);
+      await t.say(MORE);
+      await meanwhile(MORE);
+      expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "succeeded", nativeSessionId: answered.nativeSessionId });
+      expect((await t.turns()).map(turn => turn.before), "the new conversation knows its own turn").toEqual([0, 0, 1]);
+      return expect(await notices()).toEqual([NEW]);
+    }
+    await press();
+    await meanwhile();
     expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect((await t.turns()).map(turn => turn.before), "it knows the turn before").toEqual([0, 1]);
     expect(await notices()).toEqual([]);
