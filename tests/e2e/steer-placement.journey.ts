@@ -195,6 +195,35 @@ for (const order of orders) {
   });
 }
 
+// The person answers a card while the reply runs, then writes. The answer waits for the agent's next turn; the message does not
+// wait behind it: it joins the reply, and stands in the chat from the first frame.
+test("a text sent after a card was answered joins the running reply", async ({ page }) => {
+  const chat = await openChat(page, { text });
+  try {
+    await chat.send("Please review the plan.");
+    await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+    const { id } = await chat.conversation();
+    await json(await page.request.post(`/api/issues/${id}/interactions`, { data: {
+      kind: "ask_user_questions", title: "Lunch", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
+        id: "lunch", prompt: "Which lunch?", required: true, answerMode: "single_select", options: [{ id: "a", label: "Soup" }, { id: "b", label: "Salad" }],
+      }] } },
+    } }));
+    const card = page.getByTestId("task-chat-composer-takeover");
+    await card.getByText("Soup").click({ timeout: 20_000 });
+    await card.getByRole("button", { name: /submit|send|answer/i }).last().click();
+    const waiting = async () => (await json(await page.request.get(`/api/issues/${id}/queued-comments`))).entries;
+    await expect.poll(async () => (await waiting())[0]?.source?.kind, { timeout: 15_000 }).toBe("interaction");
+    await chat.send(text);
+    await chat.expectSteered();
+    expect(await placements(page)).toEqual({ text: ["feed"] });
+    // One reply took both the question and the text.
+    await expect(page.getByTestId("task-chat-history-content").getByText("Checking the plan now.")).toHaveCount(1);
+  } finally {
+    await chat.stop();
+  }
+});
+
 test("a waiting message the person deletes is gone for the agent, and nothing else is", async ({ page }) => {
   const next = "Then list the open points.";
   const chat = await openChat(page, { queued, next });
