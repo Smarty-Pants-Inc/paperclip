@@ -195,6 +195,7 @@ interface IssueDraft {
   status: string;
   priority: string;
   assigneeValue: string;
+  defaultAssigneePending?: boolean;
   reviewerValue: string;
   approverValue: string;
   watchdogAgentId?: string;
@@ -917,6 +918,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         status,
         priority,
         assigneeValue,
+        defaultAssigneePending: defaultAssigneePendingRef.current,
         reviewerValue,
         approverValue,
         watchdogAgentId,
@@ -996,7 +998,6 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   ]);
 
   function restoreSubmittedDraft(draft: IssueDraft, defaults: typeof newIssueDefaults = {}) {
-    defaultAssigneePendingRef.current = false;
     defaultProjectPendingRef.current = false;
     const nextWorkMode = isIssueWorkMode(draft.workMode) ? draft.workMode : "standard";
     const restoredProjectId = defaults.projectId ?? draft.projectId;
@@ -1012,6 +1013,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     const draftAssignee = draft.assigneeValue ?? draft.assigneeId ?? "";
     const restoredAssignee = defaults.assigneeAgentId || defaults.assigneeUserId
       ? assigneeValueFromSelection(defaults) : draftAssignee;
+    defaultAssigneePendingRef.current = !restoredAssignee && draft.defaultAssigneePending === true;
     setAssigneeValue(restoredAssignee);
     setSandboxSize(restoredAssignee === draftAssignee && typeof draft.sandboxSize === "string" ? draft.sandboxSize : undefined);
     setReviewerValue(draft.reviewerValue ?? "");
@@ -1421,17 +1423,19 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   // the queries were in flight or replacing an explicit/restored assignee.
   useEffect(() => {
     if (!newIssueOpen || !effectiveCompanyId || !defaultAssigneePendingRef.current
-      || !agents || !sessionFetched || !membersFetched || primaryAgent?.loading
-      || (currentUserId && otherPrimaryAgents.isPending)) return;
-    defaultAssigneePendingRef.current = false;
+      || !agents || !sessionFetched || !membersFetched || primaryAgent?.loading) return;
     const available = new Set(assigneeOptions.map((option) => option.id));
     const recent = getCompanyRecentAssigneeSelectionIds(effectiveCompanyId).find((value) => available.has(value));
     const targets = agents.filter(isAgentTaskTarget);
-    // The server refuses work given to another person's main agent, so none is chosen for them.
-    const taken = new Set(otherPrimaryAgents.data?.map((entry) => entry.agentId));
-    const free = targets.filter((agent) => !taken.has(agent.id));
-    const fallback = targets.find((agent) => agent.id === primaryAgent?.primaryAgentId)
-      ?? free.find((agent) => agent.role === "ceo") ?? free[0];
+    let fallback = targets.find((agent) => agent.id === primaryAgent?.primaryAgentId);
+    if (!recent && !fallback) {
+      // Only the CEO and first-agent defaults need to exclude other people's main agents.
+      if (currentUserId && otherPrimaryAgents.isPending) return;
+      const taken = new Set(otherPrimaryAgents.data?.map((entry) => entry.agentId));
+      const free = targets.filter((agent) => !taken.has(agent.id));
+      fallback = free.find((agent) => agent.role === "ceo") ?? free[0];
+    }
+    defaultAssigneePendingRef.current = false;
     setAssigneeValue(recent ?? (fallback ? assigneeValueFromSelection({ assigneeAgentId: fallback.id }) : ""));
   }, [newIssueOpen, effectiveCompanyId, agents, assigneeOptions, sessionFetched, membersFetched, primaryAgent?.loading, primaryAgent?.primaryAgentId,
     currentUserId, otherPrimaryAgents.isPending, otherPrimaryAgents.data]);
@@ -1612,6 +1616,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               onPendingAssigneeChange={(value) => {
                 if (value === null) return;
                 defaultAssigneePendingRef.current = false;
+                // Picking “No assignee” while waiting changes only the pending flag.
+                if (value === "" && assigneeValue === "") queueDraftSave();
                 if (value !== assigneeValue) setSandboxSize(undefined);
                 setAssigneeValue(value);
                 setComposerSettings(null);
