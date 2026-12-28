@@ -867,6 +867,7 @@ export function boardAuthService(db: Db) {
           const connected = await museRunnerBroker(tx as unknown as Db).bindOwnComputerInTransaction(tx, {
             companyId: targetCompanyId, agentId: agent.id, ownerId: userId, apiKeyId: createdAgentKey.id,
             replacesBindingId: choice.replacesBindingId, replacesRevision: choice.replacesRevision,
+            paidUsageAllowed: choice.paidUsageAllowed === true,
           });
           replacedRuns = connected.replacedRuns;
           connectedAgentId = agent.id;

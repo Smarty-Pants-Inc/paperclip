@@ -61,6 +61,16 @@ export async function isOwnComputerBinding(db: Reader, scope: { companyId: strin
   return !!live;
 }
 
+/**
+ * The owner's own yes to paid extra usage on their account, as this connection holds it. No agent setting speaks for it:
+ * `allowUnmeteredProvider`, which other providers need, is neither set nor read for an own computer. The server only
+ * saves the answer and passes it on. The program on the computer acts on it.
+ */
+export function paidUsageAllowed(connection: Pick<typeof museAgentBindings.$inferSelect,
+  "operatorId" | "paidUsageAllowedByUserId" | "paidUsageAllowedAt">): boolean {
+  return connection.paidUsageAllowedAt !== null && connection.paidUsageAllowedByUserId === connection.operatorId;
+}
+
 /** The person whose computer does this agent's work, or null while none is connected. */
 export async function ownComputerOwner(db: Reader, agent: Pick<AgentRef, "id" | "companyId">): Promise<string | null> {
   const [binding] = await db.select({ ownerId: museAgentBindings.operatorId }).from(museAgentBindings).where(and(

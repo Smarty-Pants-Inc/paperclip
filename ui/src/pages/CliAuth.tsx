@@ -61,12 +61,12 @@ export function CliAuthPage() {
   const challengeView = useQueryView(challengeQuery);
 
   const approveMutation = useMutation({
-    mutationFn: (target?: OwnComputerTarget) => accessApi.approveCliAuthChallenge(challengeId, token, target && {
-      companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected?.bindingId ?? null,
-      replacesRevision: target.connected?.revision,
+    mutationFn: (answer?: { target: OwnComputerTarget; paidUsageAllowed: boolean }) => accessApi.approveCliAuthChallenge(challengeId, token, answer && {
+      companyId: answer.target.companyId, agentId: answer.target.agentId, replacesBindingId: answer.target.connected?.bindingId ?? null,
+      replacesRevision: answer.target.connected?.revision, paidUsageAllowed: answer.paidUsageAllowed,
     }),
-    onError: async (error, target) => {
-      if (target && error instanceof ApiError && error.status === 409) await challengeQuery.refetch();
+    onError: async (error, answer) => {
+      if (answer && error instanceof ApiError && error.status === 409) await challengeQuery.refetch();
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
@@ -174,7 +174,7 @@ export function CliAuthPage() {
       busy={approveMutation.isPending ? "allow" : cancelMutation.isPending ? "refuse" : null}
       error={failure instanceof ApiError && failure.status === 409 ? "Something changed since this page was opened. Review the details again."
         : failure ? describeError(failure as unknown).body : undefined}
-      onAllow={target => approveMutation.mutate(target)} onRefuse={() => cancelMutation.mutate()} />;
+      onAllow={(target, paidUsageAllowed) => approveMutation.mutate({ target, paidUsageAllowed })} onRefuse={() => cancelMutation.mutate()} />;
   }
 
   return (

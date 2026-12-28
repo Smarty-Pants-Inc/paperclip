@@ -18,8 +18,7 @@ import { accessService } from "./access.js";
 import { museIdentity } from "./muse-identity.js";
 import type { ActivityPublication } from "./activity-log.js";
 
-const RUNNER_CONFIG = { provider: OWN_COMPUTER_PROVIDER, lifecycleMode: "per_turn", allowUnmeteredProvider: true,
-  dotWorkspaceAccess: false, dotAttachmentAccess: false } as const;
+const RUNNER_CONFIG = { provider: OWN_COMPUTER_PROVIDER, lifecycleMode: "per_turn", dotWorkspaceAccess: false, dotAttachmentAccess: false } as const;
 
 /** What the agent is told stays; the model, sign-in and workspace of its former runtime do not apply to a person's computer. */
 function keptInstructions(config: unknown): Record<string, unknown> {

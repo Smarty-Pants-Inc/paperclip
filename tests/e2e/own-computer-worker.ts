@@ -9,6 +9,8 @@ export class OwnComputerWorker {
   readonly offered = new Set<string>();
   /** What the server says about each offer beside the text: which task, who started the turn, and whether messages are missing. */
   readonly facts: Array<{ taskId: unknown; startedByUserId: unknown; messagesLeftOut: unknown }> = [];
+  /** Whether the person allowed paid extra usage, as each offer said it. */
+  readonly paidUsage: unknown[] = [];
   readonly errors: string[] = [];
   #cursor = 0;
   #stopped = false;
@@ -46,6 +48,7 @@ export class OwnComputerWorker {
     const offer = await this.query({ query: "assignment.read", assignmentId });
     this.offered.add(offer.binding.runId);
     this.facts.push({ taskId: offer.taskId, startedByUserId: offer.startedByUserId, messagesLeftOut: offer.messagesLeftOut });
+    this.paidUsage.push(offer.paidUsageAllowed);
     if ((await this.#settle(assignmentId, { command: "accept" }))?.status !== "accepted") return;
     const contract = offer.completionContract ?? {};
     const criteria: string[] = contract.criterionIds ?? ["objective"];

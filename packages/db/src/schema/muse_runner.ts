@@ -15,6 +15,8 @@ export const museAgentBindings = pgTable("muse_agent_bindings", {
   /** Both kinds speak the same worker protocol. A person's own computer signs in with one fixed agent key. */
   kind: text("kind").$type<"muse" | "own_computer">().notNull().default("muse"),
   apiKeyId: uuid("api_key_id").references(() => agentApiKeys.id, { onDelete: "set null" }),
+  /** Own computer only: who said yes to paid extra usage on their own account, and when. Both are empty without that yes. */
+  paidUsageAllowedByUserId: text("paid_usage_allowed_by_user_id"), paidUsageAllowedAt: time("paid_usage_allowed_at"),
   generation: integer("generation").notNull().default(1), revision: integer("revision").notNull().default(1),
   status: text("status").$type<"pairing" | "connected" | "ready" | "revoked">().notNull().default("pairing"),
   ticketHash: text("ticket_hash"), ticketExpiresAt: time("ticket_expires_at"), pairedAt: time("paired_at"),

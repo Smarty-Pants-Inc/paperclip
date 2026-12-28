@@ -1,5 +1,5 @@
 {
-  "id": "d811d5b5-efc2-49ab-89c5-aa55f7720821",
+  "id": "6a52782f-4ed1-4a15-b991-47cddadf5254",
   "prevId": "f7203b97-0874-4866-a0e4-2d55ea63d0cc",
   "version": "7",
   "dialect": "postgresql",
@@ -83762,6 +83762,18 @@
         "api_key_id": {
           "name": "api_key_id",
           "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "paid_usage_allowed_by_user_id": {
+          "name": "paid_usage_allowed_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "paid_usage_allowed_at": {
+          "name": "paid_usage_allowed_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },

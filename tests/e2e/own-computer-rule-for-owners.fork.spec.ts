@@ -53,7 +53,7 @@ class Person {
 }
 
 /** A program on a computer asks. Without a company it is up to the person which one they mean. */
-const request = async (clientName: string, companyId?: string): Promise<Json> => (await call("/cli-auth/challenges", { method: "POST", body: { command: "claude", clientName,
+const request = async (clientName: string, companyId?: string, command = "claude"): Promise<Json> => (await call("/cli-auth/challenges", { method: "POST", body: { command, clientName,
   requestedAccess: "board", ...(companyId ? { requestedCompanyId: companyId } : {}), challengeKind: "own_computer", agentName: "Anna's helper" } })).json;
 const at = (challenge: Json) => `/cli-auth/challenges/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
 const pageOf = (challenge: Json) => `/cli-auth/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
@@ -280,4 +280,77 @@ test("another computer is allowed while a turn of the agent runs and reports", a
     await sql.end();
   }
   expect(seen).toEqual({ heartbeat_runs: [200, "Anna's Mac mini"], issues: [200, "Anna's Mac mini"] });
+});
+
+test("the page asks about paid extra usage in a box of its own, and it is not ticked", async ({ browser }) => {
+  const company = await newCompany("Library"), anna = await joins(await Person.signUp("Anna"), company, "admin"), page = await anna.page(browser);
+  for (const [command, words] of [
+    ["claude", "Let your Smarty use your usage credits. If they're turned on at Claude, work goes on after your plan's limit, and you pay Anthropic for it. We set no limit on that. You can set one at Claude."],
+    ["codex", "Let your Smarty use your ChatGPT credits. If you have any, work goes on after your plan's limit and uses them up. We set no limit on that. Any limit is set at ChatGPT."],
+  ] as const) {
+    await page.goto(pageOf(await request("Anna's MacBook", company.id, command)));
+    const box = page.getByRole("checkbox");
+    await expect(box).toHaveCount(1);
+    await expect(box).toHaveAccessibleName(words);
+    await expect(box).not.toBeChecked();
+    await expect(page.getByText("Paid extra usage may apply")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Allow", exact: true }), "it can be connected without it").toBeEnabled();
+  }
+});
+
+test("the computer hears the person's own yes to paid extra usage, and only on the connection it was given for", async ({ browser }) => {
+  const company = await newCompany("Garden"), anna = await joins(await Person.signUp("Anna"), company, "admin"), page = await anna.page(browser);
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")({ host: "127.0.0.1", user: "paperclip", password: "paperclip", database: "paperclip", max: 1,
+    port: Number(fs.readFileSync(path.join(process.env.PAPERCLIP_E2E_OWN_COMPUTER_HOME!, "instances/default/db/postmaster.pid"), "utf8").split("\n")[3]) });
+  /** Anna answers on the page, her computer does one task, and this is what it heard and what is saved. */
+  const connects = async (command: string, tick: boolean) => {
+    const challenge = await request("Anna's MacBook", company.id, command), before = Date.now();
+    await page.goto(pageOf(challenge));
+    await expect(page.getByRole("checkbox"), "the last answer is not carried over").not.toBeChecked();
+    if (tick) await page.getByRole("checkbox").check();
+    await page.getByRole("button", { name: "Allow", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Anna's MacBook is allowed" })).toBeVisible();
+    const { agentId, bindingId } = (await call(at(challenge))).json;
+    const worker = new OwnComputerWorker(BASE, PROXY, challenge.boardApiToken, bindingId).start();
+    try {
+      await expect.poll(async () => (await sql`select status from muse_agent_bindings where id = ${bindingId}`)[0].status, { timeout: 60_000 }).toBe("ready");
+      const task = await anna.ok("POST", `/companies/${company.id}/issues`, { title: "Water", description: "Please.", assigneeAgentId: agentId, status: "todo" });
+      await expect.poll(async () => (await anna.ok("GET", `/issues/${task.id}`)).status, { timeout: 90_000 }).toBe("done");
+      await expect.poll(async () => (await anna.ok("GET", `/agents/${agentId}`)).status, { timeout: 60_000 }).toBe("idle");
+      const { authorizingUserId: person, paidUsageAllowed } = await worker.query({ query: "identify" });
+      const [row] = await sql`select paid_usage_allowed_by_user_id as who, paid_usage_allowed_at as at from muse_agent_bindings where id = ${bindingId}`;
+      const entry = (await anna.ok("GET", `/companies/${company.id}/activity?entityType=agent&entityId=${agentId}`) as unknown as Json[])
+        .find(item => item.action === "own_computer.connected" && item.details.bindingId === bindingId)!;
+      return { agentId, worker, identify: paidUsageAllowed, offers: worker.paidUsage, savedBy: row.who === null ? null : row.who === person ? "Anna" : row.who,
+        savedNow: row.at === null ? null : row.at.getTime() >= before - 1000 && row.at.getTime() <= Date.now() + 1000,
+        entry: [entry.actorId === person, entry.details.paidUsageAllowed] };
+    } finally {
+      await worker.stop();
+    }
+  };
+  const no = { identify: false, offers: [false], savedBy: null, savedNow: null, entry: [true, false] };
+  try {
+    const first = await connects("claude", false);
+    expect(first).toMatchObject(no);
+
+    // The setting that other providers need is not this yes. The approval does not set it, and setting it changes nothing.
+    const { adapterConfig } = await admin.ok("GET", `/agents/${first.agentId}`);
+    expect(adapterConfig).not.toHaveProperty("allowUnmeteredProvider");
+    await admin.ok("PATCH", `/agents/${first.agentId}`, { adapterConfig: { ...adapterConfig, allowUnmeteredProvider: true } });
+    expect((await first.worker.query({ query: "identify" })).paidUsageAllowed).toBe(false);
+
+    expect(await connects("codex", true)).toMatchObject({ identify: true, offers: [true], savedBy: "Anna", savedNow: true, entry: [true, true] });
+    // The same computer again, without the tick.
+    expect(await connects("codex", false)).toMatchObject(no);
+
+    // Only `true` is a yes, and a request that does not say it is a no.
+    const loose = await request("Anna's MacBook", company.id), target = (await targets(anna, loose))[0]!;
+    const answer = { companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected.bindingId };
+    expect((await anna.send("POST", `/cli-auth/challenges/${loose.id}/approve`, { token: loose.token, ownComputer: { ...answer, paidUsageAllowed: "true" } })).status).toBe(400);
+    expect((await approve(anna, loose, target)).status).toBe(200);
+    const last = new OwnComputerWorker(BASE, PROXY, loose.boardApiToken, (await call(at(loose))).json.bindingId);
+    expect((await last.query({ query: "identify" })).paidUsageAllowed).toBe(false);
+  } finally {
+    await sql.end();
+  }
 });

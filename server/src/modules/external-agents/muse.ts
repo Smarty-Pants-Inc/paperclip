@@ -1,4 +1,4 @@
-import { messagesLeftOut, refuseOwnComputerRun } from "./own-computer.js";
+import { messagesLeftOut, paidUsageAllowed, refuseOwnComputerRun } from "./own-computer.js";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { pendingMuseTerminalAssignmentCondition } from "./muse-terminal-settlement.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -261,7 +261,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     },
     /** Connects a person's own computer to their agent. An older computer of this agent is disconnected in the same step. */
     async bindOwnComputerInTransaction(tx:ExternalAdmissionTransaction,input:{
-      companyId:string;agentId:string;ownerId:string;apiKeyId:string;replacesBindingId:string|null;replacesRevision?:number;
+      companyId:string;agentId:string;ownerId:string;apiKeyId:string;replacesBindingId:string|null;replacesRevision?:number;paidUsageAllowed:boolean;
     }) {
       return withExternalAdmissionGuard(tx,input.companyId,input.agentId,async()=>{
         const [agent]=await tx.select().from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId))).for("no key update");
@@ -279,9 +279,11 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const now=new Date();
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, "*");
         const [created]=await tx.insert(bindings).values({companyId:input.companyId,agentId:input.agentId,operatorId:input.ownerId,kind:"own_computer",apiKeyId:input.apiKeyId,
-          generation:(latest?.generation??0)+1,status:"connected",pairedAt:now,workerActivityAt:now}).returning();
+          generation:(latest?.generation??0)+1,status:"connected",pairedAt:now,workerActivityAt:now,
+          // Only this approval's own answer. The yes of an earlier connection is never carried over.
+          ...(input.paidUsageAllowed?{paidUsageAllowedByUserId:input.ownerId,paidUsageAllowedAt:now}:{})}).returning();
         await updateAgentConfigurationInTransaction(tx as unknown as Db,agent.id,{adapterConfig:{...agent.adapterConfig,museBindingId:created!.id,museBindingGeneration:created!.generation}},{recordRevision:{createdByUserId:input.ownerId,source:"own-computer"}});
-        await logActivity(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.ownerId,action:"own_computer.connected",entityType:"agent",entityId:input.agentId,details:{bindingId:created!.id,generation:created!.generation,agentApiKeyId:input.apiKeyId}});
+        await logActivity(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.ownerId,action:"own_computer.connected",entityType:"agent",entityId:input.agentId,details:{bindingId:created!.id,generation:created!.generation,agentApiKeyId:input.apiKeyId,paidUsageAllowed:paidUsageAllowed(created!)}});
         return {bindingId:created!.id,replacedRuns};
       });
     },
@@ -518,7 +520,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           await assertMuseSubjectCredential(tx,s,connectionResource());await assertMuseCurrentAuthority(tx,current,true);
           await tx.update(bindings).set({clientVersion:q.clientVersion}).where(and(eq(bindings.id,current.id),eq(bindings.generation,s.generation),isNull(bindings.revokedAt)));
         }));
-        return {companyId:b.companyId,agentId:b.agentId,bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,idleOperations:["identify","task.list","task.search","task.read","task.history","task.document.read","task.create","task.comment"],usage:null,cost:null};
+        return {...(b.kind==="own_computer"?{paidUsageAllowed:paidUsageAllowed(b)}:{}),companyId:b.companyId,agentId:b.agentId,bindingId:b.id,generation:b.generation,authorizingUserId:b.operatorId,idleOperations:["identify","task.list","task.search","task.read","task.history","task.document.read","task.create","task.comment"],usage:null,cost:null};
       }
       if(q.query==="mailbox")return db.transaction(async tx=>{
         const [current]=await tx.select().from(bindings).where(and(eq(bindings.id,b.id),eq(bindings.generation,b.generation),isNull(bindings.revokedAt))).for("update");if(!current)throw forbidden("Binding changed.");
@@ -539,7 +541,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           const refusal=await refuseOwnComputerRun(db,{run:run!,ownerId:b.operatorId});
           if(refusal)throw forbidden("Only work that the owner of this computer started can reach it.",{code:"own_computer_"+refusal});
         }
-        return {...(b.kind==="own_computer"?{taskId:run!.nativeIssueId??run!.issueId,startedByUserId:run!.responsibleUserId,messagesLeftOut:messagesLeftOut(run!)}:{}),assignmentId:a.id,revision:a.revision,status:a.status,...a.projection,accounting:{usage:null,cost:null}};}
+        return {...(b.kind==="own_computer"?{taskId:run!.nativeIssueId??run!.issueId,startedByUserId:run!.responsibleUserId,messagesLeftOut:messagesLeftOut(run!),paidUsageAllowed:paidUsageAllowed(b)}:{}),assignmentId:a.id,revision:a.revision,status:a.status,...a.projection,accounting:{usage:null,cost:null}};}
       if(q.query==="operation.receipt") return nativeBroker.operationStatus(s,q.assignmentId,q.requestId);
       if(q.query==="input.pending") {const {a}=await authorizeAssignment(s,q.assignmentId);const [delivery]=await db.select().from(inputs).where(and(eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:delivery.turnId,inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};}
       if(q.query==="task.list"||q.query==="task.search")return listReadableIssues(s,q);

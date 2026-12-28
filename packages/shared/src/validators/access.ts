@@ -94,6 +94,8 @@ export const resolveCliAuthChallengeSchema = z.object({
     agentId: z.string().guid().nullable(),
     replacesBindingId: z.string().guid().nullable(),
     replacesRevision: z.number().int().positive().optional(),
+    /** The person's own yes to paid extra usage on their account. Only `true` is a yes; without the field it is a no. */
+    paidUsageAllowed: z.boolean().optional(),
   }).optional(),
 });
 

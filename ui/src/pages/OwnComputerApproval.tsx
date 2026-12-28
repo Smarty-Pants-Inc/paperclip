@@ -2,11 +2,14 @@ import { useState, type ReactNode } from "react";
 import type { OwnComputerTarget } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 
 /** The program that will do the work, as the helper names it in its request. */
 const PROGRAMS = {
-  claude: { name: "Claude Code", account: "Claude" },
-  codex: { name: "Codex", account: "ChatGPT" },
+  claude: { name: "Claude Code", account: "Claude", paidUsage: ["Let your Smarty use your usage credits.",
+    "If they're turned on at Claude, work goes on after your plan's limit, and you pay Anthropic for it. We set no limit on that. You can set one at Claude."] },
+  codex: { name: "Codex", account: "ChatGPT", paidUsage: ["Let your Smarty use your ChatGPT credits.",
+    "If you have any, work goes on after your plan's limit and uses them up. We set no limit on that. Any limit is set at ChatGPT."] },
 } as const;
 
 export function ownComputerProgram(command: string) {
@@ -30,10 +33,12 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 export function OwnComputerApproval({ computerName, targets, requestedCompanyId, command, canApprove, busy, error, onAllow, onRefuse }: {
   computerName: string; targets: OwnComputerTarget[]; requestedCompanyId: string | null; command: string;
   canApprove: boolean; busy: "allow" | "refuse" | null;
-  error?: string; onAllow: (target: OwnComputerTarget) => void; onRefuse: () => void;
+  error?: string; onAllow: (target: OwnComputerTarget, paidUsageAllowed: boolean) => void; onRefuse: () => void;
 }) {
   const program = ownComputerProgram(command);
   const [chosenId, setChosenId] = useState<string | null>(null);
+  // A question of its own, asked again with every request. The computer connects either way.
+  const [paidUsageAllowed, setPaidUsageAllowed] = useState(false);
   const target = targets.find(row => row.companyId === (requestedCompanyId ?? chosenId));
   const organization = target?.companyName ?? "an organization";
   return (
@@ -70,11 +75,16 @@ export function OwnComputerApproval({ computerName, targets, requestedCompanyId,
         <Section title="What it will do">
           <ul className="list-disc space-y-1 pl-5">
             <li>Only work you start goes to this computer. It can continue in the background after you close this page.</li>
-            <li>Work uses your {program.name} sign-in and counts toward your {program.account} plan. Paid extra usage may apply if enabled on that account.</li>
+            <li>Work uses your {program.name} sign-in and counts toward your {program.account} plan.</li>
             <li>{program.name} can access files and tools its permissions allow, including files outside the work folder.</li>
             <li>Chats, results and a record of the work are saved in the organization.</li>
           </ul>
         </Section>
+
+        <label className="mt-5 flex cursor-pointer items-start gap-3 text-sm">
+          <Checkbox className="mt-0.5" checked={paidUsageAllowed} disabled={busy !== null} onCheckedChange={value => setPaidUsageAllowed(value === true)} />
+          <span className="text-muted-foreground"><span className="font-medium text-foreground">{program.paidUsage[0]}</span> {program.paidUsage[1]}</span>
+        </label>
 
         <Section title="How to stop it">
           <p>Choose Pause in the menu on your Smarty&apos;s page to stop new work. Work already running may continue for a while.</p>
@@ -88,7 +98,7 @@ export function OwnComputerApproval({ computerName, targets, requestedCompanyId,
 
         <div className="mt-5 flex items-center justify-between gap-3">
           <Button type="button" variant="outline" onClick={onRefuse} disabled={busy !== null}>Don&apos;t allow</Button>
-          <Button onClick={() => target && onAllow(target)} disabled={!canApprove || !target || !!target.unavailable || busy !== null}>
+          <Button onClick={() => target && onAllow(target, paidUsageAllowed)} disabled={!canApprove || !target || !!target.unavailable || busy !== null}>
             {busy === "allow" ? "Allowing..." : "Allow"}
           </Button>
         </div>
