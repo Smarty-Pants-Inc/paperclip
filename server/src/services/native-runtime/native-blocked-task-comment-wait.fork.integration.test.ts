@@ -474,6 +474,41 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(await tellings(words)).toEqual(kept ? [1] : []);
   }, 260_000);
 
+  boxIt("does not prepare a later run's opening again because an earlier run was marked for it", async () => {
+    await setup(false);
+    const { db, companyId, issueId, owner } = t, peer = await t.otherServer();
+    await t.say("Check March.", {}, peer.wakeup);
+    const [first] = await t.drain();
+    const waits = async (runId: string) => expect((await finalization(runId)).failureDetail).toMatchObject({ waitingForOwner: { runId: first!.id } });
+    expect(peer.child.kill("SIGSTOP")).toBe(true); // Its conversation stays warm across both waits.
+    let retry!: string;
+    try {
+      const other = await issueService(db).addComment(issueId, WITHDRAWN, { userId: owner });
+      await t.say(WORDS);
+      const second = (await t.drain())[1]!;
+      await waits(second.id);
+      await holdTimer(second.id);
+      await issueService(db).tombstoneComment(other.id, { actorType: "user", userId: owner });
+      // The run is let in and marked. Its attempt fails before it prepares anything, and the product tries again with a run of its own.
+      expect(await take(db, second.id)).toMatchObject([{ runId: second.id }]);
+      expect((await row(second.id)).contextSnapshot?.prepareOpeningAgain).toBeTruthy();
+      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, second.id));
+      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "adapter_failed", error: "fixture", finishedAt: new Date() }).where(eq(heartbeatRuns.id, second.id));
+      await startWorkers(); // They settle the ended run's folder.
+      expect(await t.heartbeat.scheduleBoundedRetry(second.id, { now: new Date(), delayMs: 0 })).toMatchObject({ outcome: "scheduled" });
+      await expect.poll(async () => { await t.heartbeat.promoteDueScheduledRetries(); await t.drain(); return (await t.runs())[2]?.status; }, { timeout: 60_000 }).toBe("running");
+      retry = (await t.runs())[2]!.id;
+      await waits(retry);
+      await holdTimer(retry);
+    } finally { peer.child.kill("SIGCONT"); }
+    await expect.poll(async () => (await finalization(first!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    await turnEnds(retry);
+    expect(await row(retry), companyId).toMatchObject({ status: "succeeded", retryOfRunId: (await t.runs())[1]!.id });
+    expect(await preparedAgain(retry), "its opening was new").toBe(0);
+    expect(await tellings(WORDS)).toHaveLength(1);
+    expect(await tellings(WITHDRAWN)).toEqual([]);
+  }, 260_000);
+
   // Setup reached the configuration comparison (heartbeat/workspaces.ts), not a project command.
   const compared = (runId: string) => t.db.insert(workspaceOperations).values({ companyId: t.companyId, heartbeatRunId: runId,
     phase: "workspace_config_freshness", status: "succeeded", finishedAt: new Date() });

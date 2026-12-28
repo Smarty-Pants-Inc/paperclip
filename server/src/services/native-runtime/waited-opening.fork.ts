@@ -14,6 +14,8 @@ type Run = typeof heartbeatRuns.$inferSelect;
 
 /** The mark on a waiting run's context: its opening no longer fits, and is prepared again before anything is sent. */
 export const PREPARE_OPENING_AGAIN = "prepareOpeningAgain";
+/** The mark names its run. A later run can start with a copy of this context, and prepares nothing again because of it. */
+export const preparesOpeningAgain = (runId: string, context: Record<string, unknown>) => context[PREPARE_OPENING_AGAIN] === runId;
 /** The changed messages that the opening was last prepared again for, so a wait of many looks does that once for each change. */
 const OPENING_KNOWS = "openingKnowsChanges";
 /** Servers' clocks differ. An opening prepared once more than needed does no harm. */
@@ -39,7 +41,7 @@ export async function openingToPrepareAgain(tx: Db, run: Run, issueId: string): 
   const answersOnly = !blockers.isDependencyReady && !alreadyTold && allowsDependencyBlockedWake(context, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
     false, await isVerifiedDependencyInteractionResponse(tx, { companyId, issueId, agentId, context }));
   if (!changed && !answersOnly || run.processStartedAt || run.sessionIdAfter || !await waiterDidNoWork(tx, run)) return null;
-  return { [PREPARE_OPENING_AGAIN]: true, [OPENING_KNOWS]: changes, ...(answersOnly ? { dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: ids,
+  return { [PREPARE_OPENING_AGAIN]: run.id, [OPENING_KNOWS]: changes, ...(answersOnly ? { dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: ids,
     unresolvedBlockerCount: blockers.unresolvedBlockerCount,
     unresolvedBlockerSummaries: await listUnresolvedBlockerSummaries(tx, companyId, issueId, ids) } : {}) };
 }

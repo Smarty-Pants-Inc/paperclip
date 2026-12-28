@@ -38,7 +38,7 @@ import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecut
 import { nativeSha256 } from "../native-runtime/canonical.js";
 import { OPENING_HISTORY_KEY, type OpeningHistoryReceipt } from "../native-runtime/opening-history-receipt.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
-import { PREPARE_OPENING_AGAIN, withoutOpening } from "../native-runtime/waited-opening.fork.js";
+import { PREPARE_OPENING_AGAIN, preparesOpeningAgain, withoutOpening } from "../native-runtime/waited-opening.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -524,7 +524,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     onNativeLifecycleSelected, onProviderResourceDisposition, onNativeOwnershipHeld, stopControllerLease } = input;
   const { issueContext, context, acceptedPlanContinuationWake } = input.task;
   // Fork: a waiting run's opening that no longer fits is chosen as if for the first time (waited-opening.fork.ts).
-  const again = context[PREPARE_OPENING_AGAIN] === true && input.session.persistedNativeExecutionInput !== null;
+  const again = preparesOpeningAgain(input.run.id, context) && input.session.persistedNativeExecutionInput !== null;
   const run = again ? withoutOpening(input.run) : input.run;
   // Ours: what the model receives is masked with every value registered for the task's runs and this run, in both
   // registries (provider-input-redaction.ts), read strictly: the task brief (title, description), the continuation,
