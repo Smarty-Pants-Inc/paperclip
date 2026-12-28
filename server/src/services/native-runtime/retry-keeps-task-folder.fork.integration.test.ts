@@ -3,11 +3,11 @@
 // queue, worker, HTTP route, PostgreSQL, executor and Runner. Only the provider (at its plug-in's RPC edge) and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { remoteWorkspaceRunReferenceSchema, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -20,7 +20,7 @@ import { createStorageService } from "../../storage/service.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { updateSystemRecovery } from "../system-recovery.js";
-import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
+import { createSystemRecovery, failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -253,8 +253,12 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
   }, 300_000);
 
   // The server can retry by itself as well, for example once a usage limit has ended. That is no second press: it tries the save again.
-  boxIt("leaves the saved files at the person's second press only, not at a Retry of the server's own in between", async () => {
+  boxIt.each([["settled", false], ["open", true]] as const)("leaves the saved files at the person's second press only, not at a Retry of the server's own in between (the failed start's recovery is %s)", async (_what, open) => {
     const { first } = await retryFailedToo(), before = (await t.runs()).length;
+    const fallen = (await t.runs()).at(-1)!;
+    if (open) await t.db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+      || ${JSON.stringify({ runId: fallen.id, systemRecovery: createSystemRecovery(fallen.id) })}::jsonb` })
+      .where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId), eq(issueRecoveryActions.status, "active")));
     const request = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorSource: "session", actorId: t.owner,
       observedRunId: (await t.runs()).at(-1)!.id, idempotencyKey: randomUUID(), initiatedBy: "provider_limit_reset" });
     expect(request.accepted).toBe(true);

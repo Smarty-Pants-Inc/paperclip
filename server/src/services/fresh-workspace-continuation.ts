@@ -9,6 +9,7 @@ import { persistActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { carriesPersonsRetry } from "./saved-conversation-refused.fork.js";
 import { z } from "zod";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
@@ -998,7 +999,9 @@ export async function verifyRetryWorkspace(...args: VerifyRetryWorkspaceArgument
   const resumed = await retainedOpening(db, run, issueId, responsibleUserId, readiness);
   if (resumed) return resumed;
   if (run.contextSnapshot?.taskRetryRequestId !== readiness.retryIntentId) return readiness;
-  const seen = await lookAtOwnSave(db, { companyId: run.companyId, issueId, retry: true });
+  // Fork: only the person's own next press goes on without a save that could not be opened. A Retry of the server's own tries it again.
+  const seen = await lookAtOwnSave(db, { companyId: run.companyId, issueId, retry: await carriesPersonsRetry(db, { companyId: run.companyId,
+    agentId: run.agentId, issueId, requestId: readiness.retryIntentId }) });
   const saved = await savedRemoteWorkspaceForRetry(db, { companyId: run.companyId, issueId, agentId: run.agentId,
     runId: run.id, sourceRunId: readiness.sourceRunId, seen });
   if (saved?.answer === "wait") throw conflict("Paperclip is recovering saved work before continuing. Press Retry again in a moment.",

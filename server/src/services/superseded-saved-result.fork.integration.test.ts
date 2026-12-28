@@ -4,7 +4,7 @@ import { matchesUnrecoveredFilesNotice, UNRECOVERED_FILES_NOTICE_KIND } from "@p
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
-  environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
+  environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, issueQuestionResponseDeliveries, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { getStorageService } from "../storage/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -19,7 +19,7 @@ import { environmentRuntimeService } from "./environment-runtime.js";
 import { sayWhatFilesTheTurnHas } from "./last-save-notice.fork.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
-import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { reconcileRetainedWorkspaces } from "./workspace-recovery.js";
@@ -575,6 +575,28 @@ describe("continuing a chat after its saved result was overtaken", () => {
     const folder = await readFreshWorkspaceReadiness(db as never, next);
     if (source === "person") expect(folder).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
     else expect(folder, "it goes on in the task's own folder and tries the save again").toBeNull();
+  }, 120_000);
+
+  // The same while that failed start still has a recovery that is not settled. Nothing above chooses the task's own folder then. The start
+  // looks at the save once more when it prepares its folder, and there too only the person's own press leaves it.
+  it.each(["person", "provider_limit_reset", "restart_recovery", "person_comment"] as const)("leaves it only then also while the failed start's recovery is open: %s", async source => {
+    const f = await seed({ task: true });
+    const [sandbox] = await db.insert(environments).values({ name: `Sandbox of ${f.issueId}`, driver: "sandbox" }).returning();
+    await db.update(environmentLeases).set({ environmentId: sandbox!.id }).where(eq(environmentLeases.companyId, f.companyId));
+    const first = await couldNotRestore(f, f.c);
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "stranded_assigned_issue", ownerType: "board",
+      cause: "stranded_assigned_issue", fingerprint: `stranded:${first.id}`, nextAction: "Press Retry.",
+      evidence: { latestRunId: first.id, runId: first.id, systemRecovery: createSystemRecovery(first.id) } });
+    const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorSource: "session", actorId: f.userId,
+      idempotencyKey: randomUUID(), observedRunId: first.id, ...(source === "person" ? {} : { initiatedBy: source }) });
+    await f.heartbeat.resumeTaskRetry(f.companyId, request.requestId!);
+    const [next] = await f.successors();
+    expect(next?.contextSnapshot?.taskRetryRequestId, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toBe(request.requestId);
+    const before = await readFreshWorkspaceReadiness(db as never, next!);
+    expect(before, "nothing chose the task's own folder yet").toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
+    const chosen = await verifyRetryWorkspace(db as never, undefined, next!, f.issueId, f.userId, before!);
+    if (source === "person") expect(chosen).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
+    else expect(chosen, "it goes on in the task's own folder and tries the save again").toMatchObject({ mode: "reuse_issue_workspace", workspaceId: f.workspaceId });
   }, 120_000);
 
   it.each(["exhausted", "lost files", "Git rest", "owner stop"])(
