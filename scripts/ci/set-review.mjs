@@ -8,6 +8,7 @@
  *   commit: <full 40 characters>
  *   reader: <the reader's id, first 8 characters>
  *   model: m<number of the reader's model in the private list>
+ *   ordinary: yes                         (in a pass: read, not guessed; the names below can miss a kind)
  *
  * Then somebody asks for the mark, and the workflow set-review.yml runs this:
  *
@@ -32,19 +33,30 @@ import { pathToFileURL } from "node:url";
 export const CONTEXT = "review";
 export const OUR_APP = "smarty-fleet-write[bot]";
 const SECURITY_LABEL = "lane-b";
-/** Changes that need more than two passes and this program: gates, rights, secrets, data. Rather one too many than one too few. */
+/** Changes that need more than two passes and this program. Rather one too many than one too few: a mark by hand costs minutes. */
 const GATED_PATHS = [
   [/^\.github\//, "GitHub's own rules and workflows"], [/^\.mergify\.yml$/, "the merge queue's rules"], [/^scripts\/ci\//, "the tests' own rules"],
   [/(^|\/)(vitest|playwright)\.[^/]*config\.|known-reds|unit-gate|run-vitest-stable/, "the tests' own rules"],
   [/(^|\/)migrations\//, "a database step"], [/(^|\/)(Dockerfile|docker-compose[^/]*|[^/]*\.service)$/, "how the server is started"],
-  [/secret|credential|password|token|oauth|auth[-./]|authoriz|authentic|permission|privacy|private|access|login|sign-?in|session-key|encrypt|redact|mask/i, "keys, login, or who may see or do what"],
+  [/(^|\/)(package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|Cargo\.(toml|lock)|\.npmrc)$|(^|\/)patches\/|provider-pack|runner-image|build-inputs/, "what we build from"],
+  [/secret|credential|password|token|oauth|authz|auth[-./]|authoriz|authentic|login|sign-?in|session-key|encrypt|redact|mask|api[-_]?key/i, "keys or login"],
+  [/permission|privacy|private|access|member|grant|trust|visib|scope|principal|gates?\b|[-_/]role|polic(y|ies)|impersonat|tool-gateway/i, "who may see or do what"],
   [/sandbox-?guard|safeguard|allow-?list|deny-?list|egress|firewall|network-policy/i, "a safeguard"],
-  [/delete|deletion|purge|cleanup|retention|prune|erase/i, "something that deletes"],
+  [/delete|deletion|purge|cleanup|retention|prune|erase|destroy/i, "something that deletes"], [/snapshot|backup|lease-settle|settle.*lease/i, "the only copy of somebody's work"],
+  [/budget|spend|pric(e|ing)|billing/i, "money"], [/e-?mail|outbound|slack|telegram|discord|webhook/i, "words that leave the house"],
 ];
-const GATED_TITLE = /secret|credential|mask|password|token|permission|access|login|private|delete|purge|security/i;
-/** Lines that open or delete something, whatever the file is called. */
-const GATED_LINES = [[/\b(DROP|TRUNCATE)\s+(TABLE|COLUMN|SCHEMA)\b|\bDELETE\s+FROM\b|\.delete\(\s*[a-z]\w*\s*\)/i, "deletes rows"], [/\brm(Sync)?\(|\bunlink(Sync)?\(|\brm\s+-rf\b/, "deletes files"],
-  [/\.listen\(|0\.0\.0\.0/, "opens a port"]];
+const GATED_TITLE = /secret|credential|mask|password|token|permission|access|login|private|delete|purge|security|budget|e-?mail/i;
+/** Changed lines that say more than a file's name. */
+const GATED_LINES = [
+  [/\b(DROP|TRUNCATE)\s+(TABLE|COLUMN|SCHEMA)\b|\bDELETE\s+FROM\b|\.delete\(\s*[a-z]\w*\s*\)/i, "deletes rows"], [/\brm(Sync)?\(|\bunlink(Sync)?\(|\brm\s+-rf\b/, "deletes files"],
+  [/\.listen\(|0\.0\.0\.0/, "opens a port"], [/\breq\.actor\b|\bassert\w*(Access|Board|Admin|Owner|Company|Permission|Role)\w*\(|\bforbidden\(|\b403\b/, "asks who may do it"],
+];
+const TEST_FILE = /(\.test\.|\.spec\.|\.journey\.|__tests__\/)/;
+const TEST_SWITCHED_OFF = /(^|[^\w.])(it|test|describe|suite|x?it|xdescribe)\.(skip|only|todo|fails)\b|(^|[^\w.])x(it|describe)\(/;
+/** `support.supported ? describe : describe.skip` switches nothing off: the machine decides whether the test can run. */
+const BY_MACHINE = /\b(\w*[sS]upport\w*(\.supported)?|existsSync\([^?]*\))\s*\?\s*\w+\s*:\s*\w+\.skip\b/g;
+/** Whether the change looks at the company in fewer places than before. A line that only moved, or came back in another form, doesn't count. */
+const looks = (patch, sign) => (patch ?? "").split("\n").filter((line) => line[0] === sign && !/^\s*(\/\/|\*|\/\*)/.test(line.slice(1))).join("\n").match(/\bcompanyId\b/g)?.length ?? 0;
 
 /** Lists of tests: a line more is a test more, and ordinary. A line less isn't. */
 const TEST_LISTS = /^scripts\/run-vitest-stable-fork-native-suites\.json$/;
@@ -61,7 +73,7 @@ export function readComment(body) {
   const lines = String(body ?? "").replace(/\r/g, "").split("\n").map((line) => line.trim()).filter(Boolean);
   const command = /^\/(pass|no|review|review dry)$/.exec(lines[0] ?? "")?.[1];
   if (!command) return null;
-  const allowed = command.startsWith("review") ? ["commit", "written-by"] : ["commit", "reader", "model"], fields = {}, problems = [];
+  const allowed = command.startsWith("review") ? ["commit", "written-by"] : ["commit", "reader", "model", "ordinary"], fields = {}, problems = [];
   for (const [index, line] of lines.slice(1).entries()) {
     const match = /^([a-z-]+):\s*(.+)$/.exec(line);
     if (!match || !allowed.includes(match[1])) problems.push(`I can't read line ${index + 2}. Allowed are only: ${allowed.join(", ")}.`);
@@ -76,6 +88,7 @@ export function readComment(body) {
   } else {
     if (!ID.test(fields.reader ?? "")) problems.push("`reader` must be an id, 8 characters.");
     if (!/^m\d{1,3}$/.test(fields.model ?? "")) problems.push("`model` must be a number from the list, like m3.");
+    if (command === "pass" && fields.ordinary !== "yes") problems.push("A pass here needs the line `ordinary: yes`: the reader has read that it touches none of the kinds that a person marks.");
   }
   return { command, fields, problems };
 }
@@ -96,8 +109,12 @@ export function checkReview({ request, pull, comments, timeline, files, statuses
   if (files.length !== pull.changed_files) problems.push(`I see ${files.length} of ${pull.changed_files} files, so I can't judge the change.`);
   for (const file of files) {
     if (TEST_LISTS.test(file.filename) && file.status === "modified" && onlyAdds(file.patch)) continue;
+    const isTest = TEST_FILE.test(file.filename);
+    if (isTest && file.status === "removed") gated.add(`a test that is taken away (${file.filename})`);
+    if (isTest && (file.patch ?? "").split("\n").some((line) => line.startsWith("+") && TEST_SWITCHED_OFF.test(line.replace(BY_MACHINE, "")))) gated.add(`a test that is switched off (${file.filename})`);
     for (const name of [file.filename, file.previous_filename].filter(Boolean)) for (const [pattern, what] of GATED_PATHS) if (pattern.test(name)) gated.add(`${what} (${file.filename})`);
-    if (/(\.test\.|\.spec\.|__tests__\/)/.test(file.filename)) continue;
+    if (isTest) continue;
+    if (looks(file.patch, "-") > looks(file.patch, "+")) gated.add(`fewer looks at the company than before (${file.filename})`);
     // GitHub leaves the text out of very large files. Unseen is never ordinary.
     if (file.patch === undefined && file.changes > 0) gated.add(`a file whose text I can't see (${file.filename})`);
     for (const line of (file.patch ?? "").split("\n")) if (/^[+-]/.test(line)) for (const [pattern, what] of GATED_LINES) if (pattern.test(line)) gated.add(`a line that ${what} (${file.filename})`);
@@ -120,7 +137,7 @@ export function checkReview({ request, pull, comments, timeline, files, statuses
   if (timeline.some((event) => event.event === "comment_deleted")) problems.push("A comment was deleted here. It could have been a no, so this pull request gets its mark by hand.");
   const readers = [...passes.values()].filter((word) => !request.writers.includes(word.fields.reader));
   if (readers.length < passes.size) problems.push("One who wrote it has passed it. That doesn't count.");
-  if (readers.length < 2) problems.push(`Two readers have to pass exactly this commit. I find ${readers.length}${unread > 0 ? `, and ${unread} with a line that I can't read. A pass has three lines after \`/pass\` and no condition` : ""}.`);
+  if (readers.length < 2) problems.push(`Two readers have to pass exactly this commit. I find ${readers.length}${unread > 0 ? `, and ${unread} with a line that I can't read. A pass has four lines after \`/pass\` and no condition` : ""}.`);
   else if (new Set(readers.map((word) => word.fields.model)).size < 2) problems.push("The readers have the same model. It takes two.");
 
   // Tests on this line have known reds; `ci-count` answers for those. Without it, no red and no running check passes.

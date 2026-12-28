@@ -6,7 +6,7 @@ import { CONTEXT, handle, readComment, reply } from "./set-review.mjs";
 const COMMIT = "a".repeat(40), OTHER = "b".repeat(40), APP = { login: "smarty-fleet-write[bot]", type: "Bot" };
 const at = "2026-12-28T00:00:00Z";
 const ask = (first = "/review", change = {}) => [first, ...Object.entries({ commit: COMMIT, "written-by": "00000001", ...change }).map(([name, value]) => `${name}: ${value}`)].join("\n");
-const word = (reader, model, { kind = "/pass", commit = COMMIT, user = APP, updated_at = at } = {}) => ({ user, created_at: at, updated_at, body: `${kind}\ncommit: ${commit}\nreader: ${reader}\nmodel: ${model}` });
+const word = (reader, model, { kind = "/pass", commit = COMMIT, user = APP, updated_at = at } = {}) => ({ user, created_at: at, updated_at, body: `${kind}\ncommit: ${commit}\nreader: ${reader}\nmodel: ${model}${kind === "/pass" ? "\nordinary: yes" : ""}` });
 const two = [word("00000002", "m1"), word("00000003", "m2")];
 const ordinary = [{ filename: "ui/src/components/Row.tsx", changes: 2, patch: "@@\n-old\n+new" }];
 
@@ -90,11 +90,15 @@ test("never where the security label stands or ever stood", async () => {
 
 test("changes that a person reads are refused by their files, title or lines", async () => {
   for (const filename of [".github/workflows/x.yml", ".mergify.yml", "scripts/ci/set-review.mjs", "server/src/services/secrets.ts", "server/src/routes/auth.ts", "server/src/services/agent-permissions.ts",
-    "packages/db/src/migrations/0700_x.sql", "server/src/services/workspace-cleanup.ts", "Dockerfile", "server/vitest.config.ts"]) {
+    "packages/db/src/migrations/0700_x.sql", "server/src/services/workspace-cleanup.ts", "Dockerfile", "server/vitest.config.ts",
+    "server/src/services/agent-person-authz.ts", "server/src/services/memberships.ts", "server/src/services/access-grants.ts", "server/src/services/source-trust.ts", "server/src/lib/visibility.ts",
+    "server/src/services/read-scope.ts", "packages/db/src/schema/board_api_keys.ts", "server/src/services/primary-agent-gates.ts", "server/src/services/tool-gateway.ts", "server/src/services/principal.ts",
+    "server/src/services/budgets.ts", "server/src/services/outbound-email.ts", "server/src/services/slack.ts", "server/src/services/environment-lease-settlement.ts", "server/src/services/native-harness-backup.ts",
+    "package.json", "ui/package.json", "pnpm-lock.yaml", "packages/paperclip-runner/runner/Cargo.lock"]) {
     refused(await run({ files: [{ filename, changes: 1, patch: "+a" }] }), /isn't an ordinary change/);
   }
   refused(await run({ files: [{ filename: "ui/src/Row.tsx", previous_filename: "ui/src/Login.tsx", changes: 0 }] }), /isn't an ordinary change/);
-  for (const patch of ["+  await db.delete(issues)", "+await sql`DELETE FROM issues`", "+rmSync(folder)", "-  server.listen(3000)"]) refused(await run({ files: [{ filename: "server/src/x.ts", changes: 1, patch }] }), /a line that/);
+  for (const patch of ["+  await db.delete(issues)", "+await sql`DELETE FROM issues`", "+rmSync(folder)", "-  server.listen(3000)", "+if (req.actor.type === 'board')", "-assertCompanyAccess(req, id)", "+  throw forbidden('no')", "+res.status(403)"]) refused(await run({ files: [{ filename: "server/src/x.ts", changes: 1, patch }] }), /a line that/);
   refused(await run({ files: [{ filename: "server/src/x.ts", changes: 9000 }] }), /can't see/);
   refused(await run({ pull: { title: "Rotate a credential" } }), /its title/);
   refused(await run({ pull: { changed_files: 3001 } }), /I see 1 of 3001 files/);
@@ -106,6 +110,27 @@ test("a test more in the list of suites is ordinary, a test less isn't", async (
   refused(await run(list('@@\n-  "a.test.ts",\n+  "b.test.ts",')), /the tests' own rules/);
   refused(await run(list('@@\n-  "a.test.ts",', "modified")), /the tests' own rules/);
   refused(await run(list(undefined, "removed")), /the tests' own rules/);
+});
+
+test("a test that is taken away or switched off is refused, a new one is ordinary", async () => {
+  const file = (status, patch) => ({ files: [...ordinary, { filename: "server/src/services/row.test.ts", status, changes: 1, patch }] });
+  refused(await run(file("removed", "@@\n-it('works')")), /taken away/);
+  for (const patch of ["+it.skip('works')", "+describe.only('x')", "+  it.todo('later')", "+(false ? describe : describe.skip)('x')", "+(support.supported ? it : it.skip)('x'); it.skip('y')"]) refused(await run(file("modified", patch)), /switched off/);
+  assert.equal((await run(file("added", "@@\n+it('works', () => { req.actor; })"))).set, true);
+  for (const patch of ["+const boxIt = boxSupported ? realIt : realIt.skip;", "+(support.supported ? describe : describe.skip)('x')", "+const suite = existsSync(binary()) ? describeEmbedded : describe.skip;"]) {
+    assert.equal((await run(file("modified", patch))).set, true, patch);
+  }
+});
+
+test("fewer looks at the company than before are refused; a moved line isn't one", async () => {
+  const file = (patch) => ({ files: [{ filename: "server/src/x.ts", status: "modified", changes: 2, patch }] });
+  refused(await run(file("-  .where(and(eq(issues.companyId, companyId), eq(issues.id, id)))\n+  .where(eq(issues.id, id))")), /fewer looks at the company/);
+  refused(await run(file("-  .where(eq(issues.companyId, companyId))\n+  // companyId, companyId")), /fewer looks at the company/);
+  assert.equal((await run(file("-  .where(eq(issues.companyId, companyId))\n+    .where(eq(issues.companyId, companyId))"))).set, true);
+});
+
+test("a pass has to say that it read an ordinary change", async () => {
+  refused(await run({ comments: [two[0], { ...two[1], body: two[1].body.replace("\nordinary: yes", "") }] }), /I find 1, and 1 with a line/);
 });
 
 test("a new head, a closed pull request, or a change while it looks", async () => {
