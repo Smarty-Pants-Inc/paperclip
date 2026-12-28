@@ -96,7 +96,7 @@ function SavedWork({ item, completed }: { item: TaskChatTurnItem; completed: boo
     history={history} renderChild={() => null} /> : null;
   return rows.length ? <div className="flex min-w-0 flex-col gap-2">
     {rows.map(row => <TaskChatCompactWorkRow key={row.id} row={row} turnId={item.id} history={history}
-      expanded={item.summary.failed ? expanded : undefined} onExpandedChange={onExpandedChange} />)}
+      expanded={item.summary.failed || row.kind === "work" && row.notes ? expanded : undefined} onExpandedChange={onExpandedChange} />)}
   </div> : null;
 }
 

@@ -2225,12 +2225,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         placedWorkRunIds.has(run.id) || (!read && !inspectedRunIds.has(run.id)) ||
         terminalFullRunIds?.has(run.id) || !marks?.length ||
         transcriptByRun.get(run.id)?.some(entry => entry.kind === "thinking" && entry.text.trim())) return [];
-    const failed = run.status !== "succeeded";
-    const wordsRead = failed && transcriptByRun.get(run.id)?.some(entry => entry.kind === "assistant" && entry.text.trim());
-    return [[run.id, { marks, failed, wordsRead, source: marks.some(mark => mark.kind === "reasoning")
+    const wordsRead = !cutLogRunIds.has(run.id) &&
+      transcriptByRun.get(run.id)?.some(entry => entry.kind === "assistant" && entry.text.trim());
+    return [[run.id, { marks, failed: run.status !== "succeeded", wordsRead, source: marks.some(mark => mark.kind === "reasoning")
       ? { companyId, viewerId: reasoningViewerId, runId: run.id, read } : undefined }] as const];
   })), [runs, companyId, reasoningViewerId, linkedRunMetaById, compactNativeRunIds, deferredTranscriptRunIds,
-    fullToolDisplay, placedWorkRunIds, inspectedRunIds, terminalFullRunIds, transcriptByRun]);
+    fullToolDisplay, placedWorkRunIds, inspectedRunIds, terminalFullRunIds, transcriptByRun, cutLogRunIds]);
 
   useCompanyLiveEvent((event) => {
     const { runId, status } = event.payload;
@@ -3853,6 +3853,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         message: historyReadFailed ? "Couldn’t load activity." : historyLoaded ? undefined : "Loading activity…",
       } : undefined;
       const deferredAnswer = sourceHasPresentationComment && Boolean(workHistory) && entries.length === 0;
+      // A failed run without a saved reply keeps its turn while its words are put off, so its work and notes stay openable.
+      const deferredFailure = source.status !== "succeeded" && Boolean(workHistory) &&
+        (deferredTranscriptRunIds.has(source.id) || inspectedRunIds.has(source.id));
       // A cold Stop can retain setup logs until reload without ever producing a display item.
       const stoppedBeforeOutput = source.runtimeMode === "legacy" && source.status === "cancelled" &&
         emptyStoppedRunIds.has(source.id) && parsedSource.length === 0;
@@ -3862,7 +3865,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           settledRunIds.add(source.id);
           continue;
         }
-        if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback && !sourcePresentationIsStopMarker) continue;
+        if (sourceIsPaperclipRunner && !sourceAllowSummaryFallback && !sourcePresentationIsStopMarker && !deferredFailure) continue;
         // A message stopped before its run started leaves no trace once its text went back to a composer.
         // Input still shown (another person's message on a shared task) keeps one "Stopped · not sent" row.
         const stoppedBeforeStart = source.status === "cancelled" && isUserStop(source.id) && !meta?.startedAt && !sourceHasPresentationComment;
@@ -3880,7 +3883,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         // A run the person stopped keeps its one 'Stopped' row, native or not (an early Stop is legacy).
         if (
           (sourceIsPaperclipRunner || (source.status === "cancelled" && isUserStop(source.id))) &&
-          (sourceAllowSummaryFallback || sourcePresentationIsStopMarker)
+          (sourceAllowSummaryFallback || sourcePresentationIsStopMarker || deferredFailure)
         ) {
           const personStopped = isUserStop(source.id) || sourcePresentationIsStopMarker;
           const savedReplyCanSeal = sourceIsPaperclipRunner && source.status === "succeeded" && !sourcePresentationIsStopMarker;
@@ -4662,6 +4665,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     compactReasoningByRun,
     visibleAgentCommentIdsByRun,
     providerRefusalByRun,
+    deferredTranscriptRunIds,
     inspectedRunIds,
     inspectRun,
     nativeTranscriptErrorsByRun,

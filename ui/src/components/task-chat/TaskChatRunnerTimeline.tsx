@@ -55,7 +55,8 @@ function spanAnchor(eventSeq: number | undefined, fallback: string) {
   return eventSeq === undefined ? fallback : `seq:${eventSeq}`;
 }
 
-type CompactWorkRow = { kind: "work"; id: string; atMs: number; eventSeq?: number; anchor: string; label: string }
+/** `notes`: only prose is behind this button. A read note opens with the whole reply, so its button does too. */
+type CompactWorkRow = { kind: "work"; id: string; atMs: number; eventSeq?: number; anchor: string; label: string; notes: boolean }
   | (TaskChatThinkingItem & { atMs: number; eventSeq: number });
 
 /** A mounted reply hydrates only its marked run; folded views never subscribe. `notes` are the shown notes' times. */
@@ -85,17 +86,20 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
       // Older previews have no cursor; keep their timestamp order and reasoning-first ties.
       .sort((a, b) => a.atMs - b.atMs || (a.eventSeq ?? Infinity) - (b.eventSeq ?? Infinity));
     const rows: CompactWorkRow[] = [];
+    // Until the words are read, a reply that did no work needs a button for its notes. Work brings its own.
+    const unread = !compact.wordsRead && ordered.every(row => !("mark" in row) || isWorkNote(row.mark));
     let span: typeof marks = [];
     const flush = (beforeThought = false) => {
-      // A note with no work of its own is read as words before a thought, and in a failed reply.
-      const wordsOnly = span.every(isWorkNote) && (beforeThought || compact.failed);
-      const label = wordsOnly ? undefined : compact.failed ? completedActivitySummary(span).label : workLabel(span);
+      // A note with no work of its own is read as words before a thought, and in a failed reply. One button opens them all.
+      const wordsOnly = span.every(isWorkNote) && (beforeThought || compact.failed) &&
+        !(unread && rows.every(row => row.kind === "thinking"));
+      const label = wordsOnly ? undefined : compact.failed && !unread ? completedActivitySummary(span).label : workLabel(span);
       const first = span[0];
       if (!label || !first) { span = []; return; }
       // As in the full fold, the first tool anchors inspection even if other work leads the span.
       const inspect = span.find(mark => mark.kind === "tool") ?? first;
       const anchor = spanAnchor(markSeq(inspect), `time:${Date.parse(inspect.at)}`);
-      rows.push({ id: `work:${anchor}`, kind: "work", atMs: Date.parse(first.at), eventSeq: markSeq(first), anchor, label });
+      rows.push({ id: `work:${anchor}`, kind: "work", atMs: Date.parse(first.at), eventSeq: markSeq(first), anchor, label, notes: span.every(isWorkNote) });
       span = [];
     };
     for (const entry of ordered) {
@@ -108,8 +112,8 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
       span.push(entry.mark);
     }
     flush();
-    // Keep Activity openable until the transcript can show a failed reply's notes instead.
-    return rows.length || (compact.failed && compact.wordsRead) ? rows : undefined;
+    // A failed reply names its work and its unread notes, so no rows means there is nothing to open.
+    return rows.length || compact.failed ? rows : undefined;
   }, [compact, reasoning, pending, inline, notes.join()]);
 }
 

@@ -520,9 +520,8 @@ function RunnerTurnContent({
   const workDisclosure = foldWanted && !keepWorkDrawn;
   const noteTimes = timelineRows.flatMap(row => row.kind === "activity_phase" && row.interstitial ? [taskChatAuthoredAt(row.interstitial) ?? 0] : []);
   const compactRows = useTaskChatCompactWork(workHistory, terminal && !workRead && (completedDisclosure || failed && workDisclosure), noteTimes);
-  // A failed reply's compact folds, and folds with no thought between them, open together.
-  const sharedExpansion = !failed && compactRows?.some(row => row.kind === "thinking") ? undefined
-    : { expanded: workHistoryExpanded, onExpandedChange: setWorkHistoryExpanded };
+  // A failed reply's compact folds, folds with no thought between them, and notes open together.
+  const separateFolds = !failed && compactRows?.some(row => row.kind === "thinking");
   const wordsOnly = (row: (typeof timelineRows)[number]) => Boolean(compactRows) && row.kind === "activity_phase" && !row.items.length;
   const inlineOwnsReasoning = inlineReasoning && timelineRows.some(row =>
     row.kind === "activity_phase" && row.items.some(item => item.kind === "thinking" && item.lines.some(line => line.trim())));
@@ -645,7 +644,8 @@ function RunnerTurnContent({
     parts.splice(index < 0 ? parts.length : index, 0, {
       key: row.id, authoredAtMs: row.atMs, timeline: true,
       placement: placeWorkAt(row.atMs, row.eventSeq),
-      content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory} {...sharedExpansion} />,
+      content: <TaskChatCompactWorkRow row={row} turnId={turnId} history={workHistory}
+        expanded={separateFolds && !(row.kind === "work" && row.notes) ? undefined : workHistoryExpanded} onExpandedChange={setWorkHistoryExpanded} />,
     });
   }
   // Earlier saved answers remain in this segment when a newer final arrives.
