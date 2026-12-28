@@ -1,7 +1,7 @@
 // test-budget:allow-standalone-db: exercise the real server over HTTP with a real assistant connection, session and agent run.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { authUsers, companyMemberships, issues, issueThreadInteractions, mcpOauthClients, mcpOauthGrants, mcpOauthTokens } from "@paperclipai/db";
+import { authUsers, companyMemberships, instanceUserRoles, issues, issueThreadInteractions, mcpOauthClients, mcpOauthGrants, mcpOauthTokens } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -14,19 +14,24 @@ describe.skipIf(!recoveryPostgresSupport.supported)("question cards over an assi
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
   let f: Awaited<ReturnType<typeof server.fixture>>;
   let ada: Record<string, string>, agent: Record<string, string>, token: string;
-  const adaId = randomUUID(), benId = randomUUID();
+  const adaId = randomUUID(), benId = randomUUID(), ivyId = randomUUID();
   const oldSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
 
   beforeAll(async () => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
     server = await startRunnerApiTestServer({ humanSessions: true, authPublicBaseUrl: ORIGIN });
     f = await server.fixture({ disableWakeOnDemand: true });
-    for (const [id, name] of [[adaId, "Ada"], [benId, "Ben"]] as const) {
+    for (const [id, name] of [[adaId, "Ada"], [benId, "Ben"], [ivyId, "Ivy"]] as const) {
       await server.db.insert(authUsers).values({ id, name, email: `${id}@example.invalid`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
       await server.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: id, membershipRole: "operator", status: "active" });
     }
     ada = { cookie: await server.humanSession(adaId), origin: server.apiUrl };
     agent = { authorization: `Bearer ${createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", f.runId)!}`, "x-paperclip-run-id": f.runId };
+    // The call is off until an administrator of the server turns it on.
+    await server.db.insert(instanceUserRoles).values({ userId: ivyId, role: "instance_admin" });
+    const turnedOn = await fetch(`${server.apiUrl}/api/instance/settings/experimental`, { method: "PATCH", body: JSON.stringify({ enableAssistantQuestionCards: true }),
+      headers: { cookie: await server.humanSession(ivyId), origin: server.apiUrl, "content-type": "application/json" } });
+    expect(turnedOn.status, await turnedOn.text()).toBe(200);
     // Ada's assistant connection with reading alone, as its consent page leaves it.
     token = await connect(["paperclip:read"]);
   }, 90_000);
@@ -59,7 +64,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("question cards over an assi
     expect(made.status, made.text).toBe(201);
     return made.json.id as string;
   }
-  const question = (title: string, prompt: string) => ask({ kind: "ask_user_questions", title, continuationPolicy: "none", payload: { version: 1, questions: [
+  const question = (title: string, prompt: string) => ask({ kind: "ask_user_questions", title, continuationPolicy: "none", addresseeUserId: adaId, payload: { version: 1, questions: [
     { id: "post", prompt, selectionMode: "single", required: true, options: [{ id: "yes", label: "Post it" }, { id: "no", label: "Don't post it", description: "Nothing goes out." }] }] } });
 
   it("shows an open card as waiting and an answered card with the person's answer, and answers nothing itself", async () => {
@@ -88,13 +93,13 @@ describe.skipIf(!recoveryPostgresSupport.supported)("question cards over an assi
   }, 60_000);
 
   it("shows a declined confirmation with its reason, and never the details of a card that holds a tool call", async () => {
-    const plain = await ask({ kind: "request_confirmation", title: "Publish", continuationPolicy: "none",
+    const plain = await ask({ kind: "request_confirmation", title: "Publish", continuationPolicy: "none", addresseeUserId: adaId,
       payload: { version: 1, prompt: "Publish the notes?", detailsMarkdown: "Version 3 of the notes.", acceptLabel: "Publish", rejectLabel: "Not yet", allowDeclineReason: true } });
     const declined = await call(ada, `/api/issues/${f.issueId}/interactions/${plain}/reject`, { reason: "Fix the second table first." });
     expect(declined.status, declined.text).toBe(200);
     const hidden = `argument ${randomUUID()}`, held = randomUUID();
     await server.db.insert(issueThreadInteractions).values({ id: held, companyId: f.companyId, issueId: f.issueId, kind: "request_confirmation", status: "pending", continuationPolicy: "none",
-      title: "Approve a tool call", createdByAgentId: f.agentId, payload: { version: 1, prompt: "Let the agent send this?", detailsMarkdown: hidden,
+      title: "Approve a tool call", addresseeUserId: adaId, createdByAgentId: f.agentId, payload: { version: 1, prompt: "Let the agent send this?", detailsMarkdown: hidden,
         toolAction: { version: 1, actionRequestId: randomUUID(), invocationId: randomUUID(), toolName: "send", toolDisplayName: "Send", connectionId: null, applicationId: null, appDisplayName: null,
           risk: "write", previewMarkdown: hidden, argumentsSummaryJson: JSON.stringify({ hidden }), argumentsHash: "0", expiresAt: null } } });
     const response = await read();
