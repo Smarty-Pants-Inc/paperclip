@@ -5466,7 +5466,7 @@ export class PaperclipRunnerToolAuthority {
           },
         });
         publication = activity.publication;
-        const instruction = ownCardInstruction(interaction, context.issue);
+        const instruction = await ownCardInstruction(tx, interaction, this.binding.runId, context.issue);
         return { interaction, disposition: "applied", ...(instruction ? { instruction } : {}) };
       };
     // Fork: an agent reads a refused call as its message alone, so the addressee refusals carry their code there.

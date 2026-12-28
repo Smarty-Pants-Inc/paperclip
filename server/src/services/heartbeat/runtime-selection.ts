@@ -99,7 +99,7 @@ import {
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
-import { answersNotBrought, answersOnTheWay } from "../answers-not-brought.fork.js";
+import { answersMaybeUsed, answersNotBrought, answersOnTheWay } from "../answers-not-brought.fork.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "../native-runtime/external-chat-question-response.js";
 import {
   materializeExternalChatQuestionResponseInput,
@@ -1324,7 +1324,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         });
       }
       // Ours: as it stands now, not when this run was made: it can have waited long for its machine.
-      const onTheWay = await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id });
+      const onTheWay = [
+        await answersMaybeUsed(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, cardIds: interactionResponses.map(response => response.interactionId) }),
+        await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id }),
+      ].filter(Boolean).join("\n") || null;
       if (onTheWay || parseObject(context.paperclipWake).answersOnTheWay) context.paperclipWake = { ...parseObject(context.paperclipWake), answersOnTheWay: onTheWay };
       // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
       // connected app's output, the project repositories prepared as this run's person) marks the run before the prompt

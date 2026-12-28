@@ -15,6 +15,9 @@ export function resultRevisionSql(result: SQL) {
 // A silent/tool-only success is not acknowledgment: require a durable reply
 // by that run on this task after the exact response read.
 // A person's comment cannot stand in for the run's own reply.
+// Ours: the run that asked never counts. It goes on after its question, and a look at its cards says nothing about whether it has taken the answer up:
+// its next words may be about something else. The answer has a turn of its own, which is told that this one may have used it already.
+// A connection request stays as it is: what comes back there isn't an answer in words, and its turn has always gone on.
 export function consumedInteractionResponseExists(companyId: string, issueId: string, runId?: string, agentId?: string) {
   // Keep the assignee join outside the issue lookup. Otherwise PostgreSQL
   // can unpack every context in a busy agent's history to find this task.
@@ -37,6 +40,7 @@ export function consumedInteractionResponseExists(companyId: string, issueId: st
       AND (response_read.payload->>'resultSha256' = ${resultRevisionSql(sql`issue_thread_interactions.result`)}
         OR response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb))
       AND consuming_run.agent_id = consumed_task.assignee_agent_id
+      AND (issue_thread_interactions.kind = 'connection_intent' OR consuming_run.id IS DISTINCT FROM issue_thread_interactions.source_run_id)
       AND response_read.created_at >= issue_thread_interactions.resolved_at
       AND response_read.created_at >= consuming_run.started_at
       AND consuming_run.finished_at >= date_trunc('milliseconds', response_read.created_at)

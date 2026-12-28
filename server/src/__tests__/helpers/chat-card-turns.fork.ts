@@ -2,6 +2,7 @@
 // steering worker, card route, answer routes, Stop route and run end. Only the provider session is a stand-in: it records what Pi's driver
 // records, and stops when it is cancelled. Cross-process work is ON, and the agent may write beside its card, as on a server that people use.
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import { tmpdir } from "node:os";
@@ -10,6 +11,7 @@ import { afterEach, beforeEach, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, nativeRunFinalizations, provisionProcessWorkClaims, type Db } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
+import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.js";
@@ -18,6 +20,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { reconsiderQueuedCommentSteering, registerBoardQueuedCommentSteering } from "../../modules/wake-queue/index.js";
 import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests } from "../../services/controller-instance-lease.js";
+import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { startCrossProcessWork } from "../../services/cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../../services/heartbeat.js";
@@ -25,6 +28,7 @@ import { instanceSettingsService } from "../../services/instance-settings.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../../services/question-response-delivery.js";
 import { registerNativeCommandTopics } from "../../services/native-runtime/native-command-delivery.js";
+import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import { closeIdleWarmNativeSessionsForRestart, getNativeSessionSteeringState } from "../../services/native-runtime/native-session-executor.js";
 import { PaperclipRunnerToolAuthority } from "../../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resetProcessRunAdmissionForTests } from "../../services/heartbeat/run-admission.js";
@@ -40,15 +44,21 @@ export type Turn = {
   read(): Promise<string>;
   card(kind: string, title: string, extra?: Record<string, unknown>, made?: (card: { id: string; instruction?: string }) => void): Promise<{ id: string; instruction?: string }>;
   tool(name: string): Promise<void>;
+  /** A question of the model's own program runs out of its live time: the server takes it over as a card, and the program's turn is interrupted. */
+  liveQuestionTakenOver(title: string): Promise<void>;
+  /** Hands in a report that waits for the answer to this card of its own. */
+  waitFor(cardId: string, summary: string): Promise<void>;
   /** Lists the task's cards through the API, as an agent looks whether the person has answered. */
   look(): Promise<void>;
+  /** Hands in the turn's report itself, as the agent does with its finish tool on a task. */
+  finish(summary: string): Promise<void>;
 };
 class Stopped extends Error {}
 const KINDS: Record<string, string> = { questions: "ask_user_questions", confirmation: "request_confirmation", checkbox: "request_checkbox_confirmation", item_verdicts: "request_item_verdicts",
   suggest_tasks: "suggest_tasks" };
 
-/** Call it inside a describe. `play` is what the agent does in each turn. */
-export function chatCardTurns() {
+/** Call it inside a describe. `play` is what the agent does in each turn. `alone`: a server that shares its work with no other, as a small install runs it. */
+export function chatCardTurns({ alone = false } = {}) {
   const environment = nativeRestartFixture();
   let db: Db & { $client: { end(): Promise<void> } };
   let heartbeat: ReturnType<typeof heartbeatService>;
@@ -132,10 +142,30 @@ export function chatCardTurns() {
             return next.text;
           },
           tool: name => tool(`${turnId}:${name}`, async () => undefined),
+          liveQuestionTakenOver: async title => {
+            const requestId = `live-${randomUUID().slice(0, 8)}`, itemId = `${turnId}:${requestId}`;
+            emit("runtime_request.expired", { reason: "durable_handoff", replayAllowed: false, requestKind: "runtime", requestType: "input", requestId, adapter: "stand-in",
+              request: { schema: "paperclip.runtime_request.v2", requestKind: "runtime", requestId, type: "input", status: "pending", turnId, itemId,
+                input: { schema: "paperclip.question_set.v1", title, questions: [{ id: "q1", prompt: title, required: true, answerMode: "single_select", options: [{ id: "red", label: "Red" }, { id: "blue", label: "Blue" }] }] } } });
+            await handled();
+          },
+          waitFor: async (cardId, summary) => {
+            const contract = (JSON.parse(text) as { completionContract: { revision: string; criteria: Array<{ id: string }> } }).completionContract, ref = `interaction:${cardId}`;
+            emit("run.result.proposed", { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary, completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false,
+              criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [ref] })), remainingWork: [{ description: "What depends on the answer.", blocksCompletion: true }] },
+              evidence: [{ ref }], verification: [], attentionRequests: [], artifacts: [], continuation: { kind: "response_wake", summary: "Go on with the answer.", idempotencyKey: `wait:${cardId}` } });
+            await handled();
+          },
           look: () => tool(`${turnId}:look`, async () => {
             const response = await api().get(`/api/issues/${identity.issueId}/interactions`);
             if (response.status !== 200) throw new Error(`HTTP ${response.status}: ${JSON.stringify(response.body)}`);
           }),
+          finish: async summary => {
+            const contract = (JSON.parse(text) as { completionContract: { revision: string; criteria: Array<{ id: string }> } }).completionContract;
+            emit("run.result.proposed", { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary, completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
+              criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] }, evidence: [], verification: [], attentionRequests: [], artifacts: [] });
+            await handled();
+          },
           // A script of the agent raises the card through the API, or the agent calls the card tool.
           card: (kind, title, extra = {}, made) => tool(`${turnId}:card-${randomUUID().slice(0, 8)}`, async () => {
             const callId = `${turnId}:${record.steps.at(-1)!}`;
@@ -158,6 +188,8 @@ export function chatCardTurns() {
           }),
         };
         const playing = (async () => {
+          // As the Runner records what it hands to the model. It is read before a person's answer is put into the turn.
+          emit("turn.submitted", { text });
           emit("turn.started", {});
           await item({ kind: "userMessage", content: [] }, `${turnId}:input:opening`);
           await script(turn);
@@ -192,25 +224,29 @@ export function chatCardTurns() {
   };
 
   beforeEach(async () => {
-    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", alone ? "false" : "true");
     vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", "true");
     turns = []; how = "a script"; refused = 0;
+    // A server has its folder before its first run; without it, the first case that runs would fail at its start.
+    mkdirSync(resolvePaperclipInstanceRoot(), { recursive: true });
     const url = environment.current.temporary.connectionString;
     db = createDb(url, { maxConnections: 12 }) as typeof db;
     await provisionProcessWorkClaims(db);
     await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableNativeRunner: true });
-    const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => console.error(error) });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: !alone, canRun: () => true, onError: error => console.error(error) });
     const forget = registerNativeCommandTopics(db);
-    const stopWork = await startCrossProcessWork(db, url);
+    const stopWork = alone ? async () => undefined : await startCrossProcessWork(db, url);
     const steering = registerBoardQueuedCommentSteering(db, coordinator);
     await steering.ready;
     // As index.ts starts a server that shares its work with others: its lease, its readiness to start runs, and the queue of runs.
     registerControllerInstanceDb(db);
     registerControllerInstanceLeaseWork(db, coordinator, { onLost: () => undefined });
-    const starts = createRunStartHandover({ db, coordinator, crossProcessWork: true, canDispatch: () => true });
+    const starts = createRunStartHandover({ db, coordinator, crossProcessWork: !alone, canDispatch: () => true });
     registerRunStartHandover(starts);
     await starts.ready; await starts.begin();
     heartbeat = heartbeatService(db, { nativeSessionBackendFactory: backend as never });
+    // As app.ts does it: a start that asks for the connected apps fails without it.
+    registerAssignedMcpGateway(db, createToolGatewayService(db));
     // As index.ts does it: saved requests first, then the queued runs.
     const receipts = heartbeat.registerDeferredReceiptWork(coordinator, () => true);
     await receipts.ready;
@@ -257,10 +293,14 @@ export function chatCardTurns() {
     /** Sent while the turn works: the steering worker puts it in. */
     const sendInto = async (body: string) => {
       const id = await send(body);
+      await putIn();
+      return id;
+    };
+    /** Puts what waits for this task into its running turn, as the steering worker does once the turn takes messages. */
+    const putIn = async () => {
       const [issueRow] = await db.select({ runId: issues.executionRunId }).from(issues).where(eq(issues.id, f.issueId));
       await waitForCondition("the turn to take messages", async () => (await getNativeSessionSteeringState(issueRow!.runId!)).disposition === "available", 30_000);
       await reconsiderQueuedCommentSteering(db, f);
-      return id;
     };
     const answer = async (cardId: string) => {
       const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
@@ -291,8 +331,8 @@ export function chatCardTurns() {
       eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")))).length;
     const status = async () => (await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId)))[0]!.status;
     /** What stands in the chat, for a case that waits in vain. */
-    const dump = async () => JSON.stringify({ status: await status(), turns: turns.map(({ read, steps, cancelled }) => ({ read, steps, cancelled })),
-      runs: await db.select({ status: heartbeatRuns.status, code: heartbeatRuns.errorCode, card: sql`${heartbeatRuns.contextSnapshot}->>'interactionStatus'` }).from(heartbeatRuns)
+    const dump = async () => JSON.stringify({ status: await status(), replies: await replies(), turns: turns.map(({ read, steps, cancelled }) => ({ read, steps, cancelled })),
+      runs: await db.select({ status: heartbeatRuns.status, code: heartbeatRuns.errorCode, error: heartbeatRuns.error, card: sql`${heartbeatRuns.contextSnapshot}->>'interactionStatus'` }).from(heartbeatRuns)
         .where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt)),
       wakes: await db.select({ status: agentWakeupRequests.status, key: agentWakeupRequests.idempotencyKey, wait: sql`${agentWakeupRequests.payload}->'executionWait'` }).from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.agentId, agentId)) }, null, 1);
@@ -303,9 +343,9 @@ export function chatCardTurns() {
     }, 40_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await dump()}`); });
     const reply = async (words: string) => waitForCondition("the reply", async () => (await replies()).includes(words), 40_000)
       .catch(async error => { throw new Error(`${(error as Error).message}: ${await dump()}`); });
-    return { ...f, send, sendInto, answer, settled, settledFrom, replies, cards, waiting, status, ended, reply, dump };
+    return { ...f, userId, send, sendInto, putIn, answer, settled, settledFrom, replies, cards, waiting, status, ended, reply, dump };
   }
 
-  return { chat, person, play: (agent: typeof script) => { script = agent; }, /** The next starts are refused before the provider begins. */ refuseStarts: (times: number) => { refused = times; },
+  return { chat, person, play: (agent: typeof script) => { script = agent; }, /** How the agent raises its cards in this test; by a script otherwise. */ askBy: (way: typeof how) => { how = way; }, /** The next starts are refused before the provider begins. */ refuseStarts: (times: number) => { refused = times; },
     turns: () => turns, db: () => db, heartbeat: () => heartbeat };
 }

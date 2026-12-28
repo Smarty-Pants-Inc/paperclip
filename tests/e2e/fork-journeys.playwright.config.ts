@@ -7,6 +7,8 @@ import base from "./playwright.config";
 // The Fork journeys workflow runs them on pull requests and in the merge queue; Fix-line CI runs them
 // inside every e2e shard. The fork-parallel project runs with --shard=i/n; the fork-serial project
 // runs alone on one worker, because its specs change instance-wide state.
+// It needs a scripted provider behind the real Runner: tests/e2e/playwright-chat-question-keeps-turn.config.ts runs it (native-configs.json).
+const OWN_CONFIG = ["chat-question-keeps-turn.fork.journey.ts"];
 const SERIAL = ["for-you-blocked-zero-count.fork.journey.ts", "admin-sets-primary.fork.journey.ts", "seen-card.fork.journey.ts"];
 const workers = Number.parseInt(process.env.PAPERCLIP_E2E_WORKERS ?? "", 10)
   || Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
@@ -25,7 +27,7 @@ export default defineConfig({
   outputDir: `./test-results-fork-${RUN}`,
   reporter,
   projects: [
-    { ...chromium, name: "fork-parallel", testIgnore: SERIAL },
+    { ...chromium, name: "fork-parallel", testIgnore: [...SERIAL, ...OWN_CONFIG] },
     { ...chromium, name: "fork-serial", testMatch: SERIAL, fullyParallel: false },
   ],
 });

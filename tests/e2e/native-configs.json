@@ -64,6 +64,11 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-chat-question-keeps-turn.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,

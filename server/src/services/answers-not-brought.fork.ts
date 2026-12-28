@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
@@ -60,4 +60,37 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
   const names = cards.map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
   return `Paperclip note, not from the person: they have already answered ${cards.length > 1 ? "these cards" : "this card"} of yours: ${names}. `
     + "The answer comes to you by itself in the next turn. Don't write that it is still open, don't ask it again, and leave what depends on it to that turn.";
+}
+
+/**
+ * Ours: said to the turn that brings an answer which the person gave while the turn that asked was still at work. That turn can have seen the answer and
+ * acted on it; nothing in the records says so for certain, so the answer comes in a turn of its own all the same (queued-interaction-response.ts).
+ */
+export async function answersMaybeUsed(db: Pick<Db, "select">, input: { companyId: string; issueId: string; runId: string; cardIds: string[] }): Promise<string | null> {
+  if (!input.cardIds.length) return null;
+  const cards = await db.select({ title: issueThreadInteractions.title }).from(issueThreadInteractions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issueThreadInteractions.sourceRunId), eq(heartbeatRuns.companyId, issueThreadInteractions.companyId)))
+    .where(and(eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), inArray(issueThreadInteractions.id, input.cardIds),
+      eq(issueThreadInteractions.kind, "ask_user_questions"), ne(heartbeatRuns.id, input.runId), sql`${heartbeatRuns.finishedAt} > ${issueThreadInteractions.resolvedAt}`))
+    .orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id).limit(5);
+  if (!cards.length) return null;
+  const names = cards.map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
+  return `Paperclip note, not from the person: they answered ${names} while your turn that asked was still at work, so that turn may have used the answer already. `
+    + "Look at what it did and said. What it has done with the answer, don't do again; if it has also told the person, one short line is enough now. Whatever it left open, do now.";
+}
+
+/**
+ * Ours: the question that this run asked and that a person has answered since, while the answer still waits for a turn of its own. The run may end on it as
+ * on an open question: nothing else has to start for the task, and nobody has to ask the agent once more how its turn ended.
+ */
+export async function ownAnswerOnTheWay(db: Pick<Db, "select">, input: { companyId: string; issueId: string; runId: string }): Promise<{ id: string; title: string | null; summary: string | null } | null> {
+  const [card] = await db.select({ id: issueThreadInteractions.id, title: issueThreadInteractions.title, summary: issueThreadInteractions.summary }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.sourceRunId, input.runId),
+    eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"), isNotNull(issueThreadInteractions.resolvedByUserId),
+    // Its delivery is still to be made, or its wake waits for this run's end.
+    sql`exists (select 1 from issue_question_response_deliveries delivery where delivery.company_id = ${input.companyId} and delivery.interaction_id = ${issueThreadInteractions.id}
+      and (delivery.status in ('pending', 'delivering') or exists (select 1 from ${agentWakeupRequests} waiting where waiting.company_id = ${input.companyId}
+        and waiting.idempotency_key = 'question-response:' || ${issueThreadInteractions.id}::text and waiting.status in ('deferred_issue_execution', 'queued'))))`,
+  )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(1);
+  return card ?? null;
 }

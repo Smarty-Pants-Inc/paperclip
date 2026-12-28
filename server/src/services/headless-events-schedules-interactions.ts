@@ -80,6 +80,7 @@ import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, decisionGoesWithHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { withholdHeldAnswers } from "./held-answer-reads.js";
+import { payloadOfNewCard, personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -393,7 +394,7 @@ export async function askOnIssue(
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
         addresseeAgentId,
-        payload: payload as IssueThreadInteractionPayload,
+        payload: payloadOfNewCard({ kind: "ask_user_questions", continuationPolicy, payload: payload as IssueThreadInteractionPayload }, actor),
       })
       .returning();
 
@@ -1097,9 +1098,10 @@ async function resolveInteractionOnIssue(
     const heldInputRestored = restoredHere && (cardMayReturnHeldInput(updatedInteraction) || decisionGoesWithHeldInput(updatedInteraction));
     // A question its own chat turn held input on, answered here: the answer goes through the same durable delivery as the respond
     // route, whose wake is the one successor and carries what the card held (settleHeldOnAnswer). The later wake below is not made.
-    const answerDelivered = isAsk && nextStatus === "answered" && Boolean(updatedInteraction.sourceRunId)
-      && await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
-        runId: updatedInteraction.sourceRunId! });
+    // So does the answer to a question that the agent left open when it finished the task: the delivery opens the task again.
+    const answerDelivered = isAsk && nextStatus === "answered" && ((issue.status === "done" && personsAnswerStartsTurn(updatedInteraction, issue.assigneeAgentId))
+      || (Boolean(updatedInteraction.sourceRunId) && await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
+        runId: updatedInteraction.sourceRunId! })));
     if (answerDelivered) {
       await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.question);
       await tx.insert(issueQuestionResponseDeliveries)

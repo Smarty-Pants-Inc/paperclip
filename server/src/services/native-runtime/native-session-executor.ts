@@ -207,6 +207,7 @@ import { nativeProviderLifecycle } from "./provider-lifecycle.js";
 import { NativePermissionDeclinedError, readCompletedNativePermissionDecline } from "./native-permission-decline.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { answerFirstCardCondition } from "../answer-first-cards.fork.js";
+import { ownAnswerOnTheWay } from "../answers-not-brought.fork.js";
 import { resolveAcpxQualification, resolveAntigravityCandidateAdmission, resolveKimiCandidateAdmission } from "./acpx-qualification.js";
 import { nativeRunnerHireProvider } from "./native-agent-runtime-inheritance.js";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
@@ -20339,6 +20340,9 @@ async function executePaperclipNativeSessionAttempt(
                 completionContract: input.execution.completionContract.contract,
               });
               if (conversationReply || isConversation) return conversationReply;
+              // Ours: this turn's own question was answered while it worked. It ended waiting for that answer, which has a turn of its own.
+              const answered = await ownAnswerOnTheWay(input.db, input.execution.binding);
+              if (answered) return nativeGovernedWaitResult({ interaction: answered, completionContract: input.execution.completionContract.contract });
               // A task turn that replied but had every completion report refused ends without an accepted
               // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
               const refusedFinish = await nativeFinishRefusedReplyResult(input.db, input.execution.binding, terminalEvent,

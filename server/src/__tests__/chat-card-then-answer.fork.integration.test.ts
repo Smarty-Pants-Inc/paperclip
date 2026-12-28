@@ -263,11 +263,11 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     const [issue] = await db.insert(issues).values({ companyId, title: "Garden", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId,
       ...(conversation ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) }).returning();
     const f = { companyId, agentId, issueId: issue!.id };
-    const send = async (body: string, chatDeliveryIntent: typeof issueComments.$inferInsert.chatDeliveryIntent = null) => {
+    const send = async (body: string, chatDeliveryIntent: typeof issueComments.$inferInsert.chatDeliveryIntent = null, source = "issue.comment") => {
       const [message] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user", authorUserId: userId, body, chatDeliveryIntent }).returning();
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
         idempotencyKey: `conversation-comment:${message!.id}`, payload: { issueId: f.issueId, commentId: message!.id },
-        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, taskKey: f.issueId, source: "issue.comment", wakeReason: "issue_commented", commentId: message!.id, wakeCommentId: message!.id } });
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, taskKey: f.issueId, source, wakeReason: "issue_commented", commentId: message!.id, wakeCommentId: message!.id } });
       return message!.id;
     };
     /** Sent while the turn works: the steering worker puts it in. */
@@ -893,13 +893,13 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     } finally { watching = false; await watch; }
   }, 150_000);
 
-  it("on a task a question still stops the turn at once", async () => {
+  // There the card is the turn's reply, and the person's answer to it ends the turn that asked.
+  it("on a task whose turn an outside chat started, a question still stops the turn at once", async () => {
     const f = await chat(false);
     let after = false, instruction: string | undefined;
     script = async turn => { instruction = (await turn.card("questions", "Which colour?")).instruction; after = true; await turn.final("Done."); };
-    await f.send("Plant the beans.");
+    await f.send("Where do the beans go?", null, "chat:slack");
     await f.settled();
-    expect({ after, instruction, turns: turns.map(turn => turn.cancelled), cards: (await f.cards()).map(card => card.status) }).toEqual({
-      after: false, instruction: undefined, turns: [true], cards: ["pending"] });
+    expect({ after, instruction, turns: turns.map(turn => turn.cancelled), cards: (await f.cards()).map(card => card.status) }).toEqual({ after: false, instruction: undefined, turns: [true], cards: ["pending"] });
   }, 120_000);
 });

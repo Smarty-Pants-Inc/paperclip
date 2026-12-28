@@ -10,7 +10,6 @@ import {
   agentWakeupRequests,
   agents,
   activityLog,
-  chatPublications,
   heartbeatRuns,
   heartbeatRunEvents,
   issueComments,
@@ -37,6 +36,8 @@ import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { answerMeetsOutsideChat } from "./outside-chat-answers.fork.js";
+import { reopenForAnswer } from "./question-answer-reopens.fork.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
@@ -433,16 +434,6 @@ function sourceCommentIdFromRun(
     batched.at(-1) ??
     compactLine(context.wakeCommentId) ??
     compactLine(context.commentId)
-  );
-}
-
-function hasExternalChatOrigin(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot"> | null,
-) {
-  const source = compactLine(record(run?.contextSnapshot).source);
-  return (
-    source?.startsWith("chat:") === true ||
-    source === "external_chat.interaction.resolve"
   );
 }
 
@@ -1608,7 +1599,7 @@ export function questionResponseDeliveryService(
       });
     }
 
-    const [issue, agent, sourceRun, externalInteractionPublication] =
+    const [savedIssue, agent, sourceRun] =
       await Promise.all([
         db
           .select()
@@ -1647,23 +1638,10 @@ export function questionResponseDeliveryService(
               .limit(1)
               .then((rows) => rows[0] ?? null)
           : Promise.resolve(null),
-        db
-          .select({ id: chatPublications.id })
-          .from(chatPublications)
-          .where(
-            and(
-              eq(chatPublications.companyId, interaction.companyId),
-              eq(chatPublications.issueId, interaction.issueId),
-              eq(
-                sql<string>`${chatPublications.payload}->>'interactionId'`,
-                interaction.id,
-              ),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows[0] ?? null),
       ]);
     const adapter = agent?.adapterType ?? "unknown";
+    // Ours: the agent has finished its task while its question was open, or while this answer was on its way.
+    const issue = savedIssue?.status === "done" ? await reopenForAnswer(db, { companyId: interaction.companyId, issueId: interaction.issueId, interactionId: interaction.id }) ?? savedIssue : savedIssue;
     if (
       !issue ||
       !issue.assigneeAgentId ||
@@ -1734,92 +1712,12 @@ export function questionResponseDeliveryService(
       (run) => issueIdFromRun(run) === interaction.issueId,
     );
     const issueRunIds = issueRuns.map((run) => run.id);
-    const interactionIdsFromRunContext = issueRuns
-      .map((run) => compactLine(record(run.contextSnapshot).interactionId))
-      .filter((value): value is string => Boolean(value));
-    const deliveryDerivedRuns =
-      issueRunIds.length > 0
-        ? await db
-            .select({
-              interactionId: issueQuestionResponseDeliveries.interactionId,
-              targetRunId: issueQuestionResponseDeliveries.targetRunId,
-            })
-            .from(issueQuestionResponseDeliveries)
-            .where(
-              and(
-                eq(
-                  issueQuestionResponseDeliveries.companyId,
-                  interaction.companyId,
-                ),
-                inArray(
-                  issueQuestionResponseDeliveries.targetRunId,
-                  issueRunIds,
-                ),
-                inArray(issueQuestionResponseDeliveries.status, [
-                  "delivering",
-                  "delivered",
-                  "fallback_queued",
-                ]),
-              ),
-            )
-        : [];
-    const derivedInteractionIds = [
-      ...new Set([
-        ...interactionIdsFromRunContext,
-        ...deliveryDerivedRuns.map((row) => row.interactionId),
-      ]),
-    ];
-    const externallyPublishedInteractions =
-      derivedInteractionIds.length > 0
-        ? await db
-            .select({
-              interactionId: sql<string>`${chatPublications.payload}->>'interactionId'`,
-            })
-            .from(chatPublications)
-            .where(
-              and(
-                eq(chatPublications.companyId, interaction.companyId),
-                eq(chatPublications.issueId, interaction.issueId),
-                inArray(chatPublications.state, [
-                  "published",
-                  "streaming",
-                  "delivery_unknown",
-                ]),
-                inArray(
-                  sql<string>`${chatPublications.payload}->>'interactionId'`,
-                  derivedInteractionIds,
-                ),
-              ),
-            )
-        : [];
-    const externalInteractionIds = new Set(
-      externallyPublishedInteractions.map((row) => row.interactionId),
-    );
-    const externallyDerivedRunIds = new Set([
-      ...issueRuns
-        .filter((run) => {
-          const interactionId = compactLine(
-            record(run.contextSnapshot).interactionId,
-          );
-          return Boolean(
-            interactionId && externalInteractionIds.has(interactionId),
-          );
-        })
-        .map((run) => run.id),
-      ...deliveryDerivedRuns
-        .filter((row) => externalInteractionIds.has(row.interactionId))
-        .map((row) => row.targetRunId)
-        .filter((runId): runId is string => Boolean(runId)),
-    ]);
     // A run already carrying any external-chat turn is not a safe target for
     // another interaction's answer. Without per-output causality, steering or
     // coalescing would mix both turns and could disclose one provider's work
     // through another provider bot. Use a dedicated continuation instead.
-    const externalChatBoundary =
-      Boolean(externalInteractionPublication) ||
-      hasExternalChatOrigin(sourceRun) ||
-      issueRuns.some(hasExternalChatOrigin) ||
-      externallyDerivedRunIds.size > 0;
+    // Ours: the turn that asks looks at the same reasons, so both are in one place.
+    const externalChatBoundary = await answerMeetsOutsideChat(db, interaction, issueRunIds);
     // `executionRunId` is the issue's authoritative active-run pointer. Fall
     // back to the newest matching running row only for legacy/racy rows where
     // the pointer has not been populated yet; choosing the oldest stale row
