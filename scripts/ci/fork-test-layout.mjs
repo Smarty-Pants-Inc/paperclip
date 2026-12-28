@@ -24,7 +24,7 @@ if (!base || !head) {
 const upstreamRef = opt("--upstream-ref");
 const reportOnly = args.includes("--report-only");
 
-const git = (...a) => execFileSync("git", a, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+const git = (...a) => execFileSync("git", a, { encoding: "utf8", maxBuffer: 1024 * 1024 * 1024 });
 const gitOk = (...a) => {
   try {
     execFileSync("git", a, { stdio: "ignore" });
@@ -63,37 +63,55 @@ export function classify(path, ref = head) {
   return "unit-shaped";
 }
 
+// Git's raw list of changes. `state` is what the path became: the kind of file (100 is a regular one) and its blob.
+// `git log` names each commit before its changes, behind the mark \x01. The part after a change is always its path.
+const COMMIT = "--format=%x01%H";
+function* rawChanges(...a) {
+  const parts = git(...a, "--raw", "--no-abbrev", "-z").split("\0");
+  let commit;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i].trim();
+    if (part.startsWith("\x01")) commit = part.slice(1);
+    if (!part.startsWith(":")) continue;
+    const [, mode, before, after] = part.split(" ");
+    i += 1;
+    yield { commit, path: parts[i], state: `${mode.slice(0, 3)} ${after}`, before, after };
+  }
+}
+
 const mergeBase = git("merge-base", base, head).trim();
 // -M: a moved test file is a rename, not a new file.
-const added = git("diff", "--diff-filter=A", "-M", "--name-only", "-z", mergeBase, head)
-  .split("\0")
-  .filter((path) => path && isTestFile(path));
+const added = [...rawChanges("diff", "--diff-filter=A", "-M", mergeBase, head)].filter(({ path }) => isTestFile(path));
 
+// Upstream's file can arrive as a copy, in a commit of the fork's own. It counts as upstream's when it is exactly what
+// upstream has had under the same path: today or at any earlier time, because the copy can be older.
+// Asked once for all files: a merge of upstream adds more than a thousand, and one question for each takes minutes.
+// The whole history is read, side branches too; -m adds what only a merge wrote.
+function upstreamStates(paths) {
+  const states = new Map(paths.map((path) => [path, new Set()]));
+  for (const { path, state } of rawChanges("log", "-m", "--no-renames", COMMIT, upstreamRef)) states.get(path)?.add(state);
+  return states;
+}
+
+// A file that upstream's own commit brought and that was changed since, for example while a conflict was resolved.
 function addedFromUpstream(path) {
-  if (!upstreamRef) return false;
   // The earliest commit in the range that adds this path; upstream's commits are reachable from its branch.
-  const commits = git("log", "--diff-filter=A", "--format=%H", `${mergeBase}..${head}`, "--", path).trim().split("\n").filter(Boolean);
+  const commits = git("--literal-pathspecs", "log", "--diff-filter=A", "--format=%H", `${mergeBase}..${head}`, "--", path).trim().split("\n").filter(Boolean);
   const first = commits.at(-1);
   return Boolean(first) && gitOk("merge-base", "--is-ancestor", first, upstreamRef);
 }
 
-// Upstream's file also arrives as a copy, in a commit of the fork's own. It counts as upstream's when its content is
-// exactly one that upstream has had under the same path: today's or any earlier one, because the copy can be older.
-// --find-object searches the whole history, side branches too; -m adds what only a merge wrote.
-function sameAsUpstream(path) {
-  if (!upstreamRef) return false;
-  const blob = git("rev-parse", `${head}:${path}`).trim();
-  return git("--literal-pathspecs", "log", "-1", "--format=%H", "-m", `--find-object=${blob}`, upstreamRef, "--", path).trim() !== "";
-}
+const unitShaped = added.filter(({ path }) => classify(path) === "unit-shaped").map(({ path }) => path);
+const fromUpstream = upstreamRef && unitShaped.length > 0 ? upstreamStates(unitShaped) : new Map();
 
 let refused = 0;
 const lines = [];
-for (const path of added) {
+for (const { path, state } of added) {
   const kind = classify(path);
   let verdict;
   if (kind !== "unit-shaped") verdict = `PASS ${kind}`;
-  else if (addedFromUpstream(path)) verdict = "PASS upstream";
-  else if (sameAsUpstream(path)) verdict = "PASS upstream-content";
+  else if (fromUpstream.get(path)?.has(state)) verdict = "PASS upstream";
+  else if (upstreamRef && addedFromUpstream(path)) verdict = "PASS upstream-changed";
   else {
     verdict = "REFUSE unit-shaped";
     refused += 1;
@@ -111,30 +129,41 @@ const CASE_LINE = {
   py: /^\s*(?:async\s+)?def\s+test_/,
 };
 const caseLine = (path) => (path.endsWith(".rs") ? CASE_LINE.rs : path.endsWith(".py") ? CASE_LINE.py : CASE_LINE.js);
-function countCases(ref, path) {
-  let text;
-  try {
-    text = execFileSync("git", ["show", `${ref}:${path}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
-  } catch {
-    return 0;
+// The number of cases in each version of a file, all read by one `git cat-file`.
+function countCases(versions) {
+  const blobs = [...versions.keys()];
+  const counts = new Map();
+  if (blobs.length === 0) return counts;
+  const out = execFileSync("git", ["cat-file", "--batch"], { input: blobs.join("\n"), maxBuffer: 1024 * 1024 * 1024 });
+  let at = 0;
+  for (const blob of blobs) {
+    const start = out.indexOf("\n", at) + 1;
+    const end = start + Number(out.toString("utf8", at, start).trim().split(" ")[2]);
+    const pattern = caseLine(versions.get(blob));
+    counts.set(blob, out.toString("utf8", start, end).split("\n").filter((line) => pattern.test(line)).length);
+    at = end + 1;
   }
-  const pattern = caseLine(path);
-  return text.split("\n").filter((line) => pattern.test(line)).length;
+  return counts;
 }
-const modified = git("diff", "--diff-filter=M", "--name-only", "-z", mergeBase, head)
-  .split("\0")
-  .filter((path) => path && isTestFile(path) && classify(path) === "unit-shaped");
+const modified = new Set([...rawChanges("diff", "--diff-filter=M", mergeBase, head)].map(({ path }) => path)
+  .filter((path) => isTestFile(path) && classify(path) === "unit-shaped"));
 // Counted per commit across all these files, so a case moved from one existing file to another nets zero.
+const range = ["--no-merges", `${mergeBase}..${head}`];
+const touched = modified.size === 0 ? [] : [...rawChanges("log", "--no-renames", COMMIT, ...range, ...(upstreamRef ? ["--not", upstreamRef] : []))]
+  .filter(({ path }) => modified.has(path));
+// One file's own history leaves out the commits whose change a merge has dropped. Only files with a commit of the
+// pull request's own are asked.
+const kept = new Map([...new Set(touched.map(({ path }) => path))]
+  .map((path) => [path, new Set(git("--literal-pathspecs", "log", "--format=%H", ...range, "--", path).split("\n"))]));
+const own = touched.filter(({ commit, path }) => kept.get(path).has(commit));
+const NONE = /^0+$/;
+const cases = countCases(new Map(own.flatMap(({ path, before, after }) => [[before, path], [after, path]]).filter(([blob]) => !NONE.test(blob))));
 const perFile = new Map();
 const perCommit = new Map();
-for (const path of modified) {
-  const commits = git("log", "--no-merges", "--format=%H", `${mergeBase}..${head}`, "--", path).trim().split("\n").filter(Boolean)
-    .filter((commit) => !(upstreamRef && gitOk("merge-base", "--is-ancestor", commit, upstreamRef)));
-  for (const commit of commits) {
-    const delta = countCases(commit, path) - countCases(`${commit}^`, path);
-    perFile.set(path, (perFile.get(path) ?? 0) + delta);
-    perCommit.set(commit, (perCommit.get(commit) ?? 0) + delta);
-  }
+for (const { commit, path, before, after } of own) {
+  const delta = (cases.get(after) ?? 0) - (cases.get(before) ?? 0);
+  perFile.set(path, (perFile.get(path) ?? 0) + delta);
+  perCommit.set(commit, (perCommit.get(commit) ?? 0) + delta);
 }
 let newCases = 0;
 for (const delta of perCommit.values()) newCases += Math.max(0, delta);
