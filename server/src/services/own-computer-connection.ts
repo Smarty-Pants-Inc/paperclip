@@ -5,7 +5,7 @@ import {
 } from "@paperclipai/db";
 import { OWN_COMPUTER_PROVIDER, type OwnComputerTarget, type ResolveCliAuthChallenge } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "../modules/external-agents/admission.js";
+import { withRunningTurnsHeld, type ExternalAdmissionTransaction } from "../modules/external-agents/admission.js";
 import { requestIsPerson } from "../lib/request-attribution.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { initializePrimaryAgent, LOCAL_BOARD_USER_ID } from "./primary-agent.js";
@@ -92,7 +92,8 @@ export async function prepareOwnComputerAgentInTransaction(tx: ExternalAdmission
   }
   // Two approvals by the same person must not make two agents.
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`paperclip:own-computer:${input.companyId}:${input.userId}`}, 0))`);
-  const [company] = await tx.select().from(companies).where(eq(companies.id, input.companyId)).for("share");
+  // First of all the shared locks, as in every start of a turn, every cost entry and every new task of this organization.
+  const [company] = await tx.select().from(companies).where(eq(companies.id, input.companyId)).for("no key update");
   if (!company) throw notFound("Company not found");
   if (company.status !== "active") throw conflict("This organization is closed.", { code: "organization_closed" });
 
@@ -101,9 +102,9 @@ export async function prepareOwnComputerAgentInTransaction(tx: ExternalAdmission
   let agentId: string;
   if (expected) {
     agentId = expected;
-    await withExternalAdmissionGuard(tx, input.companyId, expected, async () => {
+    await withRunningTurnsHeld(tx, input.companyId, expected, async () => {
       // Match the order used by pairing and primary selection: admission, agent, preference.
-      const [agent] = await tx.select().from(agents).where(and(eq(agents.id, expected), eq(agents.companyId, input.companyId))).for("update");
+      const [agent] = await tx.select().from(agents).where(and(eq(agents.id, expected), eq(agents.companyId, input.companyId))).for("no key update");
       const [owner] = await tx.select({ id: userCompanyPreferences.primaryAgentId }).from(userCompanyPreferences)
         .where(and(eq(userCompanyPreferences.companyId, input.companyId), eq(userCompanyPreferences.userId, input.userId))).for("update");
       if (!agent || owner?.id !== expected || ["terminated", "pending_approval"].includes(agent.status)) throw changed();

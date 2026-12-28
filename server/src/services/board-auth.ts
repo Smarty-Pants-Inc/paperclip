@@ -38,6 +38,8 @@ import {
   readCachedInstanceAdmin,
 } from "./membership-read-cache.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { AgentTurnStarted } from "../modules/external-agents/admission.js";
+import { DEADLOCK_DETECTED_CODE, postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 
 export const BOARD_API_KEY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const CLI_AUTH_CHALLENGE_TTL_MS = 10 * 60 * 1000;
@@ -672,10 +674,12 @@ export function boardAuthService(db: Db) {
   }
 
   async function approveCliAuthChallenge(id: string, token: string, userId: string, ownComputer?: ResolveCliAuthChallenge["ownComputer"]) {
-    const publications: ActivityPublication[] = [];
+    let publications: ActivityPublication[] = [];
     let replacedRuns: string[] = [];
     let connectedAgentId: string | null = null;
-    const result = await db.transaction(async (tx) => {
+    // Nothing of a refused attempt stays, so the person's answer is carried out from the start instead of being lost.
+    const result = await retryTransientLockContention(() => db.transaction(async (tx) => {
+      publications = [], replacedRuns = [], connectedAgentId = null;
       await tx.execute(
         sql`select ${cliAuthChallenges.id} from ${cliAuthChallenges} where ${cliAuthChallenges.id} = ${id} for update`,
       );
@@ -943,7 +947,7 @@ export function boardAuthService(db: Db) {
         }, publications);
       }
       return { status: "approved" as const, challenge: updated, created: true };
-    });
+    }), 3, { shouldRetry: error => error instanceof AgentTurnStarted || postgresErrorCode(error) === DEADLOCK_DETECTED_CODE });
     for (const publication of publications) {
       try { publishActivity(publication); }
       catch (err) { logger.warn({ err }, "Failed to publish committed CLI approval activity"); }

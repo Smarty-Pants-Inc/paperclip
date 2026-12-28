@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
 import { test, expect, type Browser } from "@playwright/test";
 import { OwnComputerWorker } from "./own-computer-worker";
 
@@ -23,8 +26,10 @@ async function call(path: string, init: { method?: string; body?: unknown; heade
 class Person {
   constructor(readonly cookie: string) {}
   static async signUp(name: string) {
-    const answer = await call("/auth/sign-up/email", { method: "POST", headers: { origin: ORIGIN },
-      body: { name, email: `${name.toLowerCase()}-${randomUUID().slice(0, 8)}@example.test`, password: randomUUID() } });
+    let answer!: Awaited<ReturnType<typeof call>>;
+    // Everybody here has the same address, and the server takes only a few new accounts from one address in ten seconds.
+    await expect.poll(async () => (answer = await call("/auth/sign-up/email", { method: "POST", headers: { origin: ORIGIN },
+      body: { name, email: `${name.toLowerCase()}-${randomUUID().slice(0, 8)}@example.test`, password: randomUUID() } })).status, { timeout: 30_000 }).not.toBe(429);
     expect(answer.status, JSON.stringify(answer.json)).toBe(200);
     return new Person(answer.cookies.map(cookie => cookie.split(";")[0]).join("; "));
   }
@@ -229,4 +234,50 @@ test("an approval changes only what the page showed, where the person may change
   const late = await request("Anna's MacBook", bakery.id), before = (await targets(anna, late))[0]!;
   await admin.ok("POST", `/companies/${bakery.id}/archive`, {});
   expect(await approve(anna, late, before)).toMatchObject({ status: 409, json: { code: "organization_closed" } });
+});
+
+test("another computer is allowed while a turn of the agent runs and reports", async () => {
+  // What a running turn reports is saved like this: its run or its task is locked first, and then the agent is needed.
+  // An approval has the agent first and then needs the run and the task. When the two meet, PostgreSQL ends one of them.
+  // Here they meet each time: this test locks the same rows in the same way, on the server's own database.
+  const pidFile = path.join(process.env.PAPERCLIP_E2E_OWN_COMPUTER_HOME!, "instances/default/db/postmaster.pid");
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")({ host: "127.0.0.1", port: Number(fs.readFileSync(pidFile, "utf8").split("\n")[3]),
+    user: "paperclip", password: "paperclip", database: "paperclip", max: 2 });
+  const seen: Json = {};
+  try {
+    // PostgreSQL looks for a deadlock once, this long after a wait begins. The approval looks first, so it is the one that ends.
+    await sql`alter system set deadlock_timeout = '5s'`;
+    await sql`select pg_reload_conf()`;
+    for (const table of ["heartbeat_runs", "issues"]) {
+      const company = await newCompany(`Shop ${table}`), anna = await joins(await Person.signUp("Anna"), company, "admin");
+      const old = await request("Anna's MacBook", company.id), other = await request("Anna's Mac mini", company.id);
+      expect((await approve(anna, old, (await targets(anna, old))[0]!)).status).toBe(200);
+      const { agentId, bindingId } = (await call(at(old))).json;
+      const worker = new OwnComputerWorker(BASE, PROXY, old.boardApiToken, bindingId).start();
+      await expect.poll(async () => (await anna.ok("GET", `/agents/${agentId}`)).status, { timeout: 60_000 }).toBe("idle");
+      // The computer takes no more work, so the next turn stays open.
+      await worker.stop();
+      const task = await anna.ok("POST", `/companies/${company.id}/issues`, { title: "Bread", description: "Please.", assigneeAgentId: agentId, status: "todo" });
+      const offer = async () => ((await worker.query({ query: "mailbox", after: 0 })).items as Json[]).find(item => item.kind === "assignment");
+      await expect.poll(async () => Boolean(await offer()), { timeout: 90_000 }).toBe(true);
+      const row = table === "issues" ? task.id : (await offer())!.references.runId, shown = (await targets(anna, other))[0]!;
+
+      let approval: Promise<Answer> | undefined, answered = false;
+      await sql.begin(async (tx: any) => {
+        await tx`set local deadlock_timeout = '60s'`;
+        const [{ me }] = await tx`select pg_backend_pid() as me`;
+        await tx`select id from ${tx(table)} where id = ${row} for no key update`;
+        approval = approve(anna, other, shown).finally(() => { answered = true; });
+        const approvalWaits = async () => (await sql`select 1 from pg_stat_activity a where ${me} = any(pg_blocking_pids(a.pid))
+          and exists (select 1 from pg_locks l where l.pid = a.pid and l.relation = 'cli_auth_challenges'::regclass)`).length > 0;
+        await expect.poll(async () => answered || await approvalWaits(), { timeout: 60_000, intervals: [50] }).toBe(true);
+        await tx`select id from agents where id = ${agentId} for key share`;
+      });
+      seen[table] = [(await approval!).status, (await targets(anna, await request("A Mac", company.id)))[0]!.connected?.name];
+    }
+  } finally {
+    await sql`alter system reset deadlock_timeout`;
+    await sql.end();
+  }
+  expect(seen).toEqual({ heartbeat_runs: [200, "Anna's Mac mini"], issues: [200, "Anna's Mac mini"] });
 });

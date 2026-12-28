@@ -264,7 +264,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       companyId:string;agentId:string;ownerId:string;apiKeyId:string;replacesBindingId:string|null;replacesRevision?:number;
     }) {
       return withExternalAdmissionGuard(tx,input.companyId,input.agentId,async()=>{
-        const [agent]=await tx.select().from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId))).for("update");
+        const [agent]=await tx.select().from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId))).for("no key update");
         if(!agent||agent.adapterType!=="paperclip_runner"||agent.adapterConfig.provider!=="own_computer")throw conflict("This agent does not work on a person's own computer.");
         const [old]=await tx.select().from(bindings).where(and(eq(bindings.companyId,input.companyId),eq(bindings.agentId,input.agentId),isNull(bindings.revokedAt))).for("update");
         // A computer gets a new binding id on every pairing. Never consume a Muse pairing
@@ -625,7 +625,11 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     return db.transaction(async tx=>{
       // Task lock precedes admission and binding. Parent creation locks its
       // existing parent first; new issue rows cannot be owned by another tx.
-      if(c.command==="task.create")await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${s.companyId}`},0))`);
+      if(c.command==="task.create") {
+        // A new task also changes the organization, and that lock comes before all of these.
+        await tx.select({id:companies.id}).from(companies).where(eq(companies.id,s.companyId)).for("no key update");
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${s.companyId}`},0))`);
+      }
       const issueId=c.command==="task.comment"?c.issueId:c.parentId;
       if(issueId)await tx.select({id:issues.id}).from(issues).where(and(eq(issues.id,issueId),eq(issues.companyId,s.companyId))).for("update");
       return withExternalAdmissionGuard(tx,s.companyId,s.agentId,async()=>{
