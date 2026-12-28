@@ -19,10 +19,15 @@ const OPEN_RUN_STATUSES = ["queued", "scheduled_retry", "running"];
 
 type LeaseRow = typeof environmentLeases.$inferSelect;
 
+/** Where the conditions below read the lease's metadata: the column, or the
+ * copy the listing statements open once for each row. */
+const LEASE_METADATA = sql`${environmentLeases.metadata}`;
+
 /** A retained orphan: the ownership settle stopped and kept its sandbox, and
  * the stop is confirmed. Or an abandoned warm sandbox (see below). */
-export function retainedOrphanSandboxCondition() {
-  return or(orphanedRunSandboxCondition(), abandonedWarmSandboxCondition(), supersededRunningWarmSandboxCondition());
+export function retainedOrphanSandboxCondition(metadata: SQL = LEASE_METADATA) {
+  return or(orphanedRunSandboxCondition(metadata), abandonedWarmSandboxCondition(metadata),
+    supersededRunningWarmSandboxCondition());
 }
 
 /** The newest lease row for its sandbox: an older row was handed on. */
@@ -78,16 +83,16 @@ export function supersededRunningWarmSandboxCondition() {
  * Releases before this change wrote exactly these rows, so the condition reads
  * existing columns only. A row without a confirmed stop is never listed.
  */
-export function abandonedWarmSandboxCondition() {
+export function abandonedWarmSandboxCondition(metadata: SQL = LEASE_METADATA) {
   return and(
     sql`${environmentLeases.leasePolicy} = 'reuse_by_environment'`,
     sql`${environmentLeases.cleanupStatus} = 'success'`,
     sql`${environmentLeases.heartbeatRunId} is not null`,
     sql`${environmentLeases.provider} is not null`,
     sql`${environmentLeases.providerLeaseId} is not null`,
-    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped'`,
-    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,leaseId}' = ${environmentLeases.id}::text`,
-    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,runId}' = ${environmentLeases.heartbeatRunId}::text`,
+    sql`${metadata}#>>'{remoteExecutionTermination,state}' = 'stopped'`,
+    sql`${metadata}#>>'{remoteExecutionTermination,leaseId}' = ${environmentLeases.id}::text`,
+    sql`${metadata}#>>'{remoteExecutionTermination,runId}' = ${environmentLeases.heartbeatRunId}::text`,
     or(
       sql`${environmentLeases.status} = 'failed'`,
       and(sql`${environmentLeases.status} = 'released'`, taskMovedToAnotherWorkspace()),
@@ -96,7 +101,7 @@ export function abandonedWarmSandboxCondition() {
   );
 }
 
-function orphanedRunSandboxCondition() {
+function orphanedRunSandboxCondition(metadata: SQL) {
   return and(
     sql`${environmentLeases.status} = 'released'`,
     sql`${environmentLeases.cleanupStatus} = 'success'`,
@@ -106,8 +111,8 @@ function orphanedRunSandboxCondition() {
     sql`${environmentLeases.heartbeatRunId} is not null`,
     sql`${environmentLeases.provider} is not null`,
     sql`${environmentLeases.providerLeaseId} is not null`,
-    sql`${environmentLeases.metadata} ? ${ORPHANED_SANDBOX_RECOVERY_KEY}`,
-    sql`${environmentLeases.metadata} ? 'sandboxStopAndRetainReceipt'`,
+    sql`${metadata} ? ${ORPHANED_SANDBOX_RECOVERY_KEY}`,
+    sql`${metadata} ? 'sandboxStopAndRetainReceipt'`,
   );
 }
 
@@ -129,17 +134,17 @@ export function softlyHeldSql(now?: Date) {
 }
 
 /** Pure row-local metadata holds that require zero table/workspace lookups. */
-function localAlwaysHeldSql() {
-  return sql`(${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',
+function localAlwaysHeldSql(metadata: SQL) {
+  return sql`(${metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',
       'workspaceRestoreRecovery', 'workspaceRecoveryCleanup']
     -- Fork: the marker holds a sandbox to be kept, not one that was replaced and is to be removed.
-    or (${environmentLeases.metadata} ? ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY} and not ${reusableSandboxRetiredSql()})
-    or coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'true'
-    or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false))`;
+    or (${metadata} ? ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY} and not ${reusableSandboxRetiredSql(metadata)})
+    or coalesce(${metadata}->>'pendingCleanupInFlight', 'false') = 'true'
+    or coalesce(${metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false))`;
 }
 
-function alwaysHeldSql() {
-  return sql`(${localAlwaysHeldSql()}
+function alwaysHeldSql(metadata: SQL) {
+  return sql`(${localAlwaysHeldSql(metadata)}
     or ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}
     or coalesce((select run.status not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
     -- A prepared native workspace bound to this exact sandbox, for a run with
@@ -168,9 +173,9 @@ function alwaysHeldSql() {
       where run.id = ${environmentLeases.heartbeatRunId}), false)
     -- Fork: a replaced sandbox without a save from after its run's end stays stopped (replacedSandboxUnsaved). Listed
     -- here, each destroy would only become the next stop.
-    or (${reusableSandboxRetiredSql()} and coalesce((select run.finished_at is null
-        or not coalesce(case when ${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
-          then (${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}')::timestamptz >= date_trunc('milliseconds', run.finished_at) end, false)
+    or (${reusableSandboxRetiredSql(metadata)} and coalesce((select run.finished_at is null
+        or not coalesce(case when ${metadata}#>>'{nativeHarnessBackup,completedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
+          then (${metadata}#>>'{nativeHarnessBackup,completedAt}')::timestamptz >= date_trunc('milliseconds', run.finished_at) end, false)
       from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}), false))
     or exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
@@ -180,7 +185,7 @@ function alwaysHeldSql() {
 /** Retained orphans that nothing appears to reference now. */
 // The listing is built once, so it reads the database clock.
 export function releasableRetainedOrphanCondition(now?: Date) {
-  return onlyForRetainedOrphans(sql`not ${alwaysHeldSql()} and not (${softlyHeldSql(now)})`);
+  return onlyForRetainedOrphans(metadata => sql`not ${alwaysHeldSql(metadata)} and not (${softlyHeldSql(now)})`);
 }
 
 function retainedOrphanCandidateCondition() {
@@ -197,16 +202,17 @@ function retainedOrphanCandidateCondition() {
       and ${environmentLeases.executionWorkspaceId} is not null))`;
 }
 
-function onlyForRetainedOrphans(
-  condition: SQL,
-  candidate: SQL | undefined = retainedOrphanSandboxCondition(),
-  preFilter?: SQL,
-) {
+// The metadata is stored outside the row, and every condition that names it
+// fetches it again, so these statements fetch it once for each candidate. The
+// candidate condition stays on the column: the partial index matches it.
+function onlyForRetainedOrphans(condition: (metadata: SQL) => SQL, preFilter?: SQL) {
+  const metadata = sql`opened_lease.metadata`;
   return and(
     retainedOrphanCandidateCondition(),
     preFilter,
-    sql`not ${localAlwaysHeldSql()}`,
-    sql`(case when ${candidate} then ${condition} else false end)`,
+    sql`exists (select 1 from (select ${environmentLeases.metadata} #> '{}' as metadata offset 0) opened_lease
+      where not ${localAlwaysHeldSql(metadata)}
+        and (case when ${retainedOrphanSandboxCondition(metadata)} then ${condition(metadata)} else false end))`,
   );
 }
 
@@ -215,9 +221,11 @@ function onlyForRetainedOrphans(
 export async function nextRetainedOrphanDueAt(db: Db, now: Date): Promise<Date | null> {
   const [row] = await db.select({ due: sql<string | null>`min(${environmentLeases.expiresAt})` }).from(environmentLeases)
     .where(onlyForRetainedOrphans(
-      sql`not ${alwaysHeldSql()} and ${softlyHeldSql(now)}`,
-      retainedOrphanSandboxCondition(),
-      sql`${environmentLeases.expiresAt} is not null`,
+      metadata => sql`not ${alwaysHeldSql(metadata)} and ${softlyHeldSql(now)}`,
+      // A soft hold ends with the retention window, so only a window still ahead
+      // of the same `now` can be due. Tested first: it needs no metadata.
+      and(sql`${environmentLeases.expiresAt} is not null`,
+        sql`${environmentLeases.expiresAt} > ${now.toISOString()}::timestamptz`),
     ));
   return row?.due ? new Date(row.due) : null;
 }
