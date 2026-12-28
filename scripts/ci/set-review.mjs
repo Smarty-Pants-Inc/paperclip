@@ -31,6 +31,7 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 
 export const CONTEXT = "review";
+const TRIAL = "review-trial";
 export const OUR_APP = "smarty-fleet-write[bot]";
 const SECURITY_LABEL = "lane-b";
 /** Changes that need more than two passes and this program. Rather one too many than one too few: a mark by hand costs minutes. */
@@ -147,7 +148,9 @@ export function checkReview({ request, pull, comments, timeline, files, statuses
     if (check.status !== "completed") problems.push(`Check "${check.name}" hasn't ended.`);
     else if (!["success", "neutral", "skipped"].includes(check.conclusion) && !counted) problems.push(`Check "${check.name}" is ${check.conclusion}, and \`ci-count\` isn't set.`);
   }
+  // `review-trial` only tries out a signer. Nothing waits for it.
   for (const name of new Set(statuses.map((status) => status.context))) {
+    if (name === TRIAL) continue;
     const last = statuses.find((status) => status.context === name);
     if (name !== CONTEXT && last.state !== "success") problems.push(`The mark \`${name}\` is ${last.state}.`);
   }

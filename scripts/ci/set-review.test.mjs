@@ -150,6 +150,12 @@ test("a hand-set no stays, and other marks and checks have to be good", async ()
   assert.equal((await run({ checks: [{ name: "Tests", status: "completed", conclusion: "failure" }], statuses: [{ context: "ci-count", state: "success" }, { context: "ci-count", state: "pending" }] })).set, true);
 });
 
+test("a trial signer's mark holds nothing up, whatever it says; a name like it still does", async () => {
+  for (const state of ["pending", "failure", "error"]) assert.equal((await run({ statuses: [{ context: "review-trial", state }] })).set, true, state);
+  refused(await run({ statuses: [{ context: "review-trial-2", state: "failure" }] }), /`review-trial-2` is failure/);
+  refused(await run({ statuses: [{ context: "review-trial", state: "failure" }, { context: "ci-count", state: "failure" }] }), /`ci-count` is failure/);
+});
+
 test("names are refused and never repeated on the public page", async () => {
   const result = await run({}, ask("/review", { "written-by": "Some Name" }));
   refused(result, /ids of all who wrote/); assert.doesNotMatch(reply(result), /Some Name/);
