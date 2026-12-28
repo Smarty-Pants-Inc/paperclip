@@ -44,7 +44,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertCredentialListsAgree, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, changedCredentialPaths, connectionOwnRefs, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, keepRefsTakenOff, lockGrantsAddedMeanwhile, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertCredentialListsAgree, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, assertSignInWritesOwnSecrets, changedCredentialPaths, connectionOwnRefs, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, keepRefsTakenOff, lockGrantsAddedMeanwhile, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -6046,6 +6046,8 @@ export function toolAccessService(
           : requestedCredentials;
         // Another secret at a path where the connection's own sign-in token is named is refused.
         assertSignInTokenRefsKept(current.credentialSecretRefs, credentials.credentialSecretRefs);
+        // Nor does the sign-in get a secret to write into that something else uses.
+        await assertSignInWritesOwnSecrets(database, current, credentials);
         await assertKeyKeepsSavedAddress(database, existing.companyId, config, credentials.credentialSecretRefs);
         return credentials;
       };
@@ -6143,7 +6145,10 @@ export function toolAccessService(
         let next: RailwaySshSetup | null = null;
         let refs = grant.credentialSecretRefs;
         if (input.action === "remove") {
-          if (currentRef) await secretService(tx).remove(currentRef.secretId);
+          // A key that something else uses stays with it. An edit may have named the key on the connection as well.
+          if (currentRef && !(await companySecretHeldBeyondPath(tx, connection, { secretId: currentRef.secretId, configPath: RAILWAY_SSH_SECRET_PATH, rewrittenGrantId: grant.id }))) {
+            await secretService(tx).remove(currentRef.secretId);
+          }
           refs = refs.filter((ref) => ref.configPath !== RAILWAY_SSH_SECRET_PATH);
         } else if (input.action === "prepare") {
           if (currentRef && typeof existing.publicKey === "string") return existing as unknown as RailwaySshSetup;
@@ -6157,7 +6162,10 @@ export function toolAccessService(
         }
         await tx.update(connectionGrants).set({ credentialSecretRefs: refs, updatedAt: now() }).where(and(eq(connectionGrants.id, grant.id), eq(connectionGrants.companyId, companyId)));
         const config = { ...connection.config, railwaySsh: next };
-        const [updated] = await tx.update(toolConnections).set({ config, transportConfig: config, updatedAt: now() }).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId))).returning();
+        const credentialSecretRefs = input.action === "remove"
+          ? connection.credentialSecretRefs.filter((ref) => ref.configPath !== RAILWAY_SSH_SECRET_PATH || ref.secretId !== currentRef?.secretId)
+          : connection.credentialSecretRefs;
+        const [updated] = await tx.update(toolConnections).set({ config, transportConfig: config, credentialSecretRefs, updatedAt: now() }).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId))).returning();
         await syncCredentialBindings(updated, [], tx);
         return next;
       });

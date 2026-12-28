@@ -91,12 +91,14 @@ export async function companySecretHeldBeyondConnection(
  * Rotating such a secret in place would change what that other holder sends.
  * `rewrittenGrantId` names the grant whose ref at `configPath` the reconnect
  * replaces; with none, it is the active default organization grant, which a
- * connection-level reconnect brings into line at that path.
+ * connection-level reconnect brings into line at that path. "every" is for
+ * what a connection signs in with: it is one credential at its path, whichever
+ * of the connection's grants copies it.
  */
 export async function companySecretHeldBeyondPath(
   db: Parameters<typeof findSecretConsumers>[0],
   connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId" | "credentialRefs" | "credentialSecretRefs">,
-  input: { secretId: string; configPath: string; rewrittenGrantId: string | null },
+  input: { secretId: string; configPath: string; rewrittenGrantId: string | "every" | null },
 ): Promise<boolean> {
   const path = connectionCredentialConfigPath({ name: input.configPath });
   const atOtherPath = (ref: { secretId: string }, refPath: string) =>
@@ -111,9 +113,9 @@ export async function companySecretHeldBeyondPath(
     eq(connectionGrants.companyId, connection.companyId),
     eq(connectionGrants.connectionId, connection.id),
   ));
-  const rewritten = (grant: (typeof grants)[number]) => input.rewrittenGrantId
+  const rewritten = (grant: (typeof grants)[number]) => input.rewrittenGrantId === "every" || (input.rewrittenGrantId
     ? grant.id === input.rewrittenGrantId
-    : grant.kind === "organization" && grant.isDefault && grant.status === "active";
+    : grant.kind === "organization" && grant.isDefault && grant.status === "active");
   if (grants.some((grant) => (grant.credentialSecretRefs ?? []).some((ref) =>
     ref.secretId === input.secretId
       && (!rewritten(grant) || connectionCredentialConfigPath({ name: ref.configPath }) !== path))))

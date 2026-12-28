@@ -1267,7 +1267,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
 
   // What the health check sent: the route answers, and every request it made
   // reached the server with the expected credential.
-  async function expectHealthSendsWith(connectionId: string, remote: Remote, expected: Expected) {
+  async function expectHealthSendsWith(connectionId: string, remote: Pick<Remote, "requestCount" | "requestsSince">, expected: Expected) {
     const before = remote.requestCount();
     const response = await request(toolAccessApp(db)).post(`/api/tool-connections/${connectionId}/health-check`).send({});
     expect(response.status, JSON.stringify(response.body?.details ?? response.body?.error ?? null)).toBe(200);
@@ -2082,7 +2082,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
 
-    it("(s) guard: a hand-made secret an environment already holds, which an edit then placed at oauth.access_token, still reaches that environment after Remove", async () => {
+    it("(s) guard: a hand-made secret an environment already holds, which a new connection names at oauth.access_token, still reaches that environment after Remove", async () => {
       const company = await createCompany(db);
       await db.insert(companyMemberships).values({
         companyId: company.id, principalType: "user", principalId: BOARD_USER, status: "active", membershipRole: "admin",
@@ -2103,11 +2103,8 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         const connection = await createConnectionThroughRoute(db, company.id, {
           config: { url: remote.url },
           credentialRefs: [headerRef(first.id)],
-        });
-        const patch = await patchConnection(db, connection.id, {
           credentialSecretRefs: [secretRef(first.id), { ...secretRef(held.id, "oauth.access_token"), required: false, label: "OAuth access token" }],
         });
-        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
         await giveConnectionStyleKey(db, held.id, "oauth_access_token");
         expect((await bindToEnvironment(company.id, port, held.id)).status).toBe(403);
 
@@ -4054,6 +4051,384 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           expect((await patchConnection(db, connection.id, lists([ids[0]!, next.id, ids[2]!]))).status).toBe(200);
         } else await reconnect(db, connection.id, { [replaced.path]: named[3]! });
         await expectAll("0 3 2");
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+  // Where a connection's own sign-in keeps what it signs in with. It writes
+  // there by itself: a refresh or a new sign-in writes its tokens, the machine
+  // sign-in its client secret and keys, Railway its container key.
+  const SIGN_IN_PATHS = [
+    "oauth.access_token", "oauth.refresh_token", "oauth.client_secret", "oauth.client_private_key", "oauth.client_private_key_next", "railway.ssh_private_key",
+  ] as const;
+  const users = ["an environment", "another connection"] as const;
+
+  type Recorder = Pick<Remote, "url" | "requestCount" | "requestsSince">;
+  // Lets an environment or another connection use a secret, and returns a check that it still can.
+  async function useElsewhere(user: (typeof users)[number], companyId: string, secretId: string, value: string, remote: Recorder) {
+    if (user === "an environment") {
+      const port = await closedPort();
+      const bound = await bindToEnvironment(companyId, port, secretId);
+      expect(bound.status, JSON.stringify(bound.body?.error ?? null)).toBe(201);
+      return async () => {
+        await expectSecretKept(companyId, secretId, value);
+        expect((await readInDraftProbe(companyId, port, secretId)).status).toBe(200);
+      };
+    }
+    const other = await createConnectionThroughRoute(db, companyId, { config: { url: remote.url }, ...namingInBothLists(secretId) });
+    return async () => {
+      await expectSecretKept(companyId, secretId, value);
+      await expectHealthSendsWith(other.id, remote, { authorization: value });
+    };
+  }
+
+  // The edit that names `secretId` at `configPath`, beside what the connection's list holds elsewhere.
+  async function nameAt(connectionId: string, configPath: string, secretId: string) {
+    const read = await request(toolAccessApp(db)).get(`/api/tool-connections/${connectionId}`);
+    expect(read.status).toBe(200);
+    const kept = (read.body.credentialSecretRefs as Array<ReturnType<typeof secretRef>>).filter((ref) => ref.configPath !== configPath);
+    return patchConnection(db, connectionId, { credentialSecretRefs: [...kept, { ...secretRef(secretId, configPath), required: false }] });
+  }
+  const answerOf = (response: request.Response) => ({ status: response.status, code: response.body?.details?.code ?? response.body?.code ?? null });
+  const IN_USE = { status: 422, code: "sign_in_secret_in_use" };
+  const STORED = { status: 200, code: null };
+
+  // An app that a machine signs in to: a sign-in service that gives a token to
+  // any client, and notes what each token request was made with. The app takes
+  // those tokens, and any key it is told to.
+  async function startMachineSignInServer(secrets: Record<string, string>) {
+    const signedInWith: string[] = [];
+    const accepted = new Set<string>();
+    const requests: RecordedRequest[] = [];
+    let origin = "";
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        const pathname = new URL(req.url ?? "/", origin).pathname;
+        const json = (value: unknown, status = 200) => {
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify(value));
+        };
+        if (pathname.startsWith("/.well-known/oauth-protected-resource")) return json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
+        if (pathname === "/.well-known/oauth-authorization-server") {
+          return json({
+            issuer: origin, token_endpoint: `${origin}/token`, grant_types_supported: ["client_credentials"],
+            token_endpoint_auth_methods_supported: ["private_key_jwt", "client_secret_basic"], token_endpoint_auth_signing_alg_values_supported: ["ES256"],
+          });
+        }
+        if (pathname === "/token") {
+          const basic = decodeURIComponent(Buffer.from(String(req.headers.authorization ?? "").replace(/^Basic /, ""), "base64").toString());
+          signedInWith.push(new URLSearchParams(body).has("client_assertion") ? "a signed request"
+            : Object.entries(secrets).find(([, value]) => basic.endsWith(`:${value}`))?.[0] ?? "an unknown secret");
+          const token = synthetic();
+          accepted.add(`Bearer ${token}`);
+          return json({ access_token: token, expires_in: 3600, token_type: "Bearer" });
+        }
+        requests.push({ url: req.url ?? "", headers: req.headers, body: null });
+        if (!accepted.has(String(req.headers.authorization))) return json({}, 401);
+        const rpc = JSON.parse(body || "{}") as { id?: unknown; method?: string };
+        if (rpc.id === undefined) return void res.writeHead(202).end();
+        return json({ jsonrpc: "2.0", id: rpc.id, result: rpc.method === "initialize"
+          ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "synthetic-machine", version: "0.0.0" } }
+          : { tools: [{ name: "list_things", description: "List things", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] } });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected a TCP address for the machine sign-in server");
+    origin = `http://127.0.0.1:${address.port}`;
+    return {
+      origin,
+      url: `${origin}/mcp`,
+      requestCount: () => requests.length,
+      requestsSince: (count: number) => requests.slice(count),
+      accept: (key: string) => { accepted.add(`Bearer ${key}`); },
+      lastSignedInWith: () => signedInWith.at(-1),
+      close: () => new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((error) => (error ? reject(error) : resolve()));
+      }),
+    };
+  }
+
+  describe("58: the machine sign-in and a secret that something else uses", () => {
+    const post = async (route: string, body: Record<string, unknown>, status = 200) => {
+      const response = await request(toolAccessApp(db)).post(`/api/${route}`).send(body);
+      expect(response.status, JSON.stringify(response.body?.error ?? null)).toBe(status);
+      return response.body;
+    };
+    // A working connection that a machine signs in with its first client secret.
+    async function machineConnection(companyId: string, origin: string, clientSecret: string) {
+      const created = await post(`companies/${companyId}/tools/machine-sign-in`, {
+        link: `${origin}/mcp`, name: `Machine ${randomUUID()}`, authorizationServer: origin, method: "client_secret", clientId: "synthetic-client", clientSecret,
+      }, 201);
+      const id = created.connectionId as string;
+      await post(`tool-connections/${id}/machine-sign-in/test`, {});
+      return {
+        id,
+        secretAt: async (configPath: string) => (await connectionRow(db, id)).credentialSecretRefs.find((ref) => ref.configPath === configPath)?.secretId,
+        newClientSecret: (value: string) => post(`tool-connections/${id}/machine-sign-in/rotate`, { method: "client_secret", clientSecret: value }),
+        switchToKey: async () => {
+          await post(`tool-connections/${id}/machine-sign-in/rotate`, { method: "paperclip_key" });
+          await post(`tool-connections/${id}/machine-sign-in/rotate/complete`, {});
+        },
+        signIn: () => post(`tool-connections/${id}/machine-sign-in/test`, {}),
+      };
+    }
+    const steps = [
+      ["a new client secret", "oauth.client_secret", "second"],
+      ["the switch to Paperclip's key", "oauth.client_secret", "a signed request"],
+      ["a new client secret in place of the keys", "oauth.client_private_key_next", "second"],
+      ["a new client secret in place of the keys", "oauth.client_private_key", "second"],
+      ["the switch to Paperclip's key", "oauth.client_private_key", "a signed request"],
+    ] as const;
+
+    it.each(users.flatMap((user) => steps.map((step) => [user, ...step] as const)))("(%s starts to use it after an edit, %s, %s) the other's secret keeps its value, and the sign-in goes on with its own", async (user, step, configPath, signsInWith) => {
+      const company = await companyWithManager();
+      const secrets = { first: synthetic(), second: synthetic() };
+      const provider = await startMachineSignInServer(secrets);
+      try {
+        const connection = await machineConnection(company.id, provider.origin, secrets.first);
+        const value = synthetic();
+        provider.accept(value);
+        const { id: secretId } = await createSecretThroughRoute(db, company.id, value);
+        expect(answerOf(await nameAt(connection.id, configPath, secretId))).toEqual(STORED);
+        const expectUsable = await useElsewhere(user, company.id, secretId, value, provider);
+        await giveConnectionStyleKey(db, secretId, "client_secret");
+
+        if (step.startsWith("the switch")) await connection.switchToKey();
+        else await connection.newClientSecret(secrets.second);
+
+        await expectUsable();
+        expect((await connectionRow(db, connection.id)).credentialSecretRefs.map((ref) => ref.secretId)).not.toContain(secretId);
+        await connection.signIn();
+        expect(provider.lastSignedInWith()).toBe(signsInWith);
+        await removeThroughRoute(connection.id);
+        await expectUsable();
+      } finally {
+        await provider.close();
+      }
+    });
+
+    it.each(["active", "revoked"] as const)("(shared grant %s) a client secret that only this connection uses is replaced in place, and goes with the switch to Paperclip's key", async (grant) => {
+      const company = await companyWithManager();
+      const secrets = { first: synthetic(), second: synthetic() };
+      const provider = await startMachineSignInServer(secrets);
+      try {
+        const connection = await machineConnection(company.id, provider.origin, secrets.first);
+        const own = (await connection.secretAt("oauth.client_secret"))!;
+        if (grant === "revoked") {
+          const shared = await defaultOrganizationGrant(db, connection.id);
+          expect((await request(toolAccessApp(db)).delete(`/api/tool-connections/${connection.id}/grants/${shared.id}`)).status).toBe(200);
+        }
+        await connection.newClientSecret(secrets.second);
+        expect(await connection.secretAt("oauth.client_secret")).toBe(own);
+        await expectSecretKept(company.id, own, secrets.second, 2);
+        await connection.switchToKey();
+        expect(await db.select().from(companySecrets).where(eq(companySecrets.id, own))).toEqual([]);
+        const key = (await connection.secretAt("oauth.client_private_key"))!;
+        await connection.switchToKey();
+        expect(await connection.secretAt("oauth.client_private_key")).toBe(key);
+        await connection.newClientSecret(secrets.first);
+        expect(await db.select().from(companySecrets).where(eq(companySecrets.id, key))).toEqual([]);
+        await removeThroughRoute(connection.id);
+        expect(await ownKeysLeft(company.id)).toEqual([]);
+      } finally {
+        await provider.close();
+      }
+    });
+
+    it("a connection that is not active signs in with its own new secret as well", async () => {
+      const company = await companyWithManager();
+      const secrets = { first: synthetic(), second: synthetic() };
+      const provider = await startMachineSignInServer(secrets);
+      try {
+        const connection = await machineConnection(company.id, provider.origin, secrets.first);
+        const { id: secretId } = await createSecretThroughRoute(db, company.id, synthetic());
+        expect((await patchConnection(db, connection.id, { status: "disabled", enabled: false })).status).toBe(200);
+        expect(answerOf(await nameAt(connection.id, "oauth.client_secret", secretId))).toEqual(STORED);
+        await connection.newClientSecret(secrets.second);
+        await connection.signIn();
+        expect(provider.lastSignedInWith()).toBe("second");
+      } finally {
+        await provider.close();
+      }
+    });
+
+    it.each(["a new client secret", "the switch to Paperclip's key"] as const)("(%s) a secret made by hand, and one that a header of the connection carries, keep their value", async (step) => {
+      const company = await companyWithManager();
+      const secrets = { first: synthetic(), second: synthetic() };
+      const provider = await startMachineSignInServer(secrets);
+      try {
+        for (const carried of [false, true]) {
+          const connection = await machineConnection(company.id, provider.origin, secrets.first);
+          const value = synthetic();
+          const { id: secretId } = await createSecretThroughRoute(db, company.id, value);
+          if (carried) {
+            const { credentialRefs } = (await request(toolAccessApp(db)).get(`/api/tool-connections/${connection.id}`)).body;
+            expect((await patchConnection(db, connection.id, { credentialRefs: [...credentialRefs, headerRef(secretId, EXTRA_HEADER_PATH, "x-extra-key", null)] })).status).toBe(200);
+          }
+          expect(answerOf(await nameAt(connection.id, "oauth.client_secret", secretId))).toEqual(STORED);
+          if (carried) await giveConnectionStyleKey(db, secretId, "client_secret");
+          if (step.startsWith("the switch")) await connection.switchToKey();
+          else await connection.newClientSecret(secrets.second);
+          await expectSecretKept(company.id, secretId, value);
+          expect(await connection.secretAt("oauth.client_secret")).not.toBe(secretId);
+          if (carried) expect(await connection.secretAt(EXTRA_HEADER_PATH)).toBe(secretId);
+        }
+      } finally {
+        await provider.close();
+      }
+    });
+  });
+
+  describe("59: an edit that names a secret where the connection's own sign-in writes", () => {
+    it.each(SIGN_IN_PATHS.flatMap((path) => users.map((user) => [path, user] as const)))("(%s, %s) is refused while something else uses the secret, and stores one that nothing else uses", async (path, user) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url } });
+        const value = synthetic();
+        const { id: secretId } = await createSecretThroughRoute(db, company.id, value);
+        const expectUsable = await useElsewhere(user, company.id, secretId, value, remote);
+        const before = await connectionRow(db, connection.id);
+        expect(answerOf(await nameAt(connection.id, path, secretId))).toEqual(IN_USE);
+        if (path === "oauth.access_token") expect(answerOf(await patchConnection(db, connection.id, { credentialRefs: [headerRef(secretId, path)] }))).toEqual(IN_USE);
+        expect((await connectionRow(db, connection.id)).credentialSecretRefs).toEqual(before.credentialSecretRefs);
+        await expectUsable();
+        const unused = await createSecretThroughRoute(db, company.id, synthetic());
+        expect(answerOf(await nameAt(connection.id, path, unused.id))).toEqual(STORED);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("stores a secret that another connection has had until an edit took it off", async () => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const { id: secretId } = await createSecretThroughRoute(db, company.id, synthetic());
+        const [earlier, connection] = [
+          await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...namingInBothLists(secretId) }),
+          await createConnectionThroughRoute(db, company.id, { config: { url: remote.url } }),
+        ];
+        expect(answerOf(await nameAt(connection.id, "oauth.client_secret", secretId))).toEqual(IN_USE);
+        expect((await patchConnection(db, earlier.id, KEY_OFF)).status).toBe(200);
+        expect(answerOf(await nameAt(connection.id, "oauth.client_secret", secretId))).toEqual(STORED);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("goes by what the edit adds: a list that names such a secret there already can be sent back", async () => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const value = synthetic();
+        const { id: secretId } = await createSecretThroughRoute(db, company.id, value);
+        const expectUsable = await useElsewhere("an environment", company.id, secretId, value, remote);
+        const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, credentialSecretRefs: [oauthClientSecretRef(secretId)] });
+        const { credentialSecretRefs } = (await request(toolAccessApp(db)).get(`/api/tool-connections/${connection.id}`)).body;
+        expect(answerOf(await patchConnection(db, connection.id, { credentialSecretRefs }))).toEqual(STORED);
+        expect(answerOf(await nameAt(connection.id, "oauth.client_private_key", secretId))).toEqual(IN_USE);
+        await expectUsable();
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each((["oauth.access_token", "oauth.refresh_token"] as const).flatMap((path) => (["a refresh", "a new sign-in"] as const).map((step) => [path, step] as const)))("(%s, then %s) an older sign-in's connection goes on with its own tokens, and an environment with its key", async (path, step) => {
+      const company = await companyWithManager();
+      const provider = await startOAuthMcpServer();
+      const remote = await startRecordingMcpServer();
+      const app = toolAccessApp(db);
+      try {
+        const connected = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`)
+          .send({ link: `${provider.origin}/mcp`, name: `Signed in ${randomUUID()}`, grantKind: "organization" });
+        expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+        const connectionId = connected.body.connectionId as string;
+        const answer = async (startUrl: string) => {
+          const completed = await request(app).get("/api/tools/oauth/callback")
+            .query({ state: new URL(startUrl).searchParams.get("state"), code: "synthetic-code", iss: provider.origin });
+          expect(completed.status, JSON.stringify(completed.body?.error ?? null)).toBe(200);
+          return completed;
+        };
+        const completed = await answer(connected.body.auth.startUrl);
+        expect((await request(app).post(`/api/companies/${company.id}/tools/apps/${connectionId}/finish`)
+          .send({ enabledCatalogEntryIds: completed.body.catalog.map((entry: { id: string }) => entry.id), askFirstCatalogEntryIds: [], access: "all_agents" })).status).toBe(200);
+        await asAnOlderSignInLeftIt(connectionId);
+        const value = synthetic();
+        const { id: secretId } = await createSecretThroughRoute(db, company.id, value);
+        const expectUsable = await useElsewhere("an environment", company.id, secretId, value, remote);
+
+        const edit = answerOf(await nameAt(connectionId, path, secretId));
+        if (step === "a refresh") {
+          provider.refuseIssuedTokens();
+          expect((await request(app).post(`/api/tool-connections/${connectionId}/health-check`).send({})).status).toBe(200);
+          expect(provider.receivedRefreshTokens()).toEqual([provider.refreshToken]);
+        } else {
+          const started = await request(app).post(`/api/tools/oauth/${connectionId}/start`).send({});
+          expect(started.status, JSON.stringify(started.body?.error ?? null)).toBe(200);
+          await answer(started.body.authorizationUrl ?? started.body.startUrl);
+        }
+        await expectUsable();
+        expect(edit).toEqual(IN_USE);
+      } finally {
+        await provider.close();
+        await remote.close();
+      }
+    });
+  });
+
+  describe("60: taking Railway's container key off", () => {
+    it.each(["an environment uses it too", "another connection uses it too", "nothing else uses it", "Railway's setup made it"] as const)("(%s) a key that something else uses stays with it, and one of Railway's own is deleted", async (use) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      const app = boardApp(toolAccessRoutes(db, {
+        remoteHttpEndpointLookup: async () => [{ address: "203.0.113.7", family: 4 }],
+        remoteHttpRequest: (url, init) => fetch(new URL(url).hostname.endsWith(".railway.com") ? remote.url : url, init),
+      }));
+      try {
+        const first = await createSecretThroughRoute(db, company.id, synthetic());
+        const created = await request(app).post(`/api/companies/${company.id}/tools/connections`).send({
+          name: `Railway ${randomUUID()}`, transport: "mcp_remote", authKind: "oauth", status: "active", enabled: true, credentialPolicy: "shared",
+          config: { url: "https://mcp.railway.com", sourceTemplateKey: "railway", connectionMethodKey: "mcp-oauth" }, ...namingInBothLists(first.id),
+        });
+        expect(created.status, JSON.stringify(created.body)).toBe(201);
+        const connectionId = created.body.id as string;
+        const ssh = async (action: "prepare" | "remove") => {
+          const response = await request(app).post(`/api/tool-connections/${connectionId}/railway/ssh`).send({ action, grantId: (await defaultOrganizationGrant(db, connectionId)).id });
+          expect(response.status, JSON.stringify(response.body?.error ?? null)).toBe(200);
+        };
+        const atKeyPath = async () => (await defaultOrganizationGrant(db, connectionId)).credentialSecretRefs.find((ref) => ref.configPath === "railway.ssh_private_key")?.secretId;
+        const value = synthetic();
+        let expectUsable: (() => Promise<void>) | null = null;
+        if (use === "Railway's setup made it") await ssh("prepare");
+        else {
+          const { id: secretId } = await createSecretThroughRoute(db, company.id, value);
+          expect(answerOf(await nameAt(connectionId, "railway.ssh_private_key", secretId))).toEqual(STORED);
+          if (use === "an environment uses it too") expectUsable = await useElsewhere("an environment", company.id, secretId, value, remote);
+          else if (use === "another connection uses it too") {
+            const other = await createConnectionThroughRoute(db, company.id, { config: { url: "https://mcp.railway.com" }, ...namingInBothLists(secretId) });
+            expectUsable = async () => {
+              await expectSecretKept(company.id, secretId, value);
+              const before = remote.requestCount();
+              expect((await request(app).post(`/api/tool-connections/${other.id}/health-check`).send({})).status).toBe(200);
+              expect(remote.requestsSince(before).every((entry) => carries(entry, { authorization: value }))).toBe(true);
+            };
+          }
+          await giveConnectionStyleKey(db, secretId, "railway_ssh_private_key");
+        }
+        const key = (await atKeyPath())!;
+        expect(key).toBeTruthy();
+        await ssh("remove");
+        if (expectUsable) await expectUsable();
+        else expect(await db.select().from(companySecrets).where(eq(companySecrets.id, key))).toEqual([]);
+        const connection = await connectionRow(db, connectionId);
+        expect([await atKeyPath(), ...connection.credentialSecretRefs.map((ref) => ref.secretId)]).toEqual([undefined, first.id]);
       } finally {
         await remote.close();
       }

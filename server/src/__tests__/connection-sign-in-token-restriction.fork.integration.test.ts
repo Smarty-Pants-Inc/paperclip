@@ -556,7 +556,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
       }
     });
 
-    it("(guard) a hand-made secret an environment holds, which an edit placed at oauth.access_token and then took off it, still reaches that environment", async () => {
+    it("(guard) a hand-made secret an environment holds, which a new connection named at oauth.access_token and an edit then took off it, still reaches that environment", async () => {
       const company = await createCompany();
       const port = await closedPort();
       const held = await createSecretThroughRoute(company.id, synthetic());
@@ -568,17 +568,14 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
       expect(before.status, JSON.stringify(before.body?.error ?? null)).toBe(200);
 
       const header = await createSecretThroughRoute(company.id, synthetic());
+      const headerRef = { secretId: header.id, versionSelector: "latest", configPath: "credentials.authorization", required: true };
       const created = await request(toolAccessApp()).post(`/api/companies/${company.id}/tools/connections`).send({
         name: `Header connection ${randomUUID()}`, transport: "mcp_remote", authKind: "api_key", status: "active", enabled: true,
         config: { url: "http://127.0.0.1:9/mcp" },
         credentialRefs: [{ name: "credentials.authorization", secretId: header.id, version: "latest", placement: "header", key: "Authorization", prefix: "Bearer " }],
-      });
-      expect(created.status, JSON.stringify(created.body?.error ?? null)).toBe(201);
-      const headerRef = { secretId: header.id, versionSelector: "latest", configPath: "credentials.authorization", required: true };
-      const placed = await patchConnection(created.body.id, {
         credentialSecretRefs: [headerRef, { secretId: held.id, versionSelector: "latest", configPath: "oauth.access_token", required: false, label: "OAuth access token" }],
       });
-      expect(placed.status, JSON.stringify(placed.body?.error ?? null)).toBe(200);
+      expect(created.status, JSON.stringify(created.body?.error ?? null)).toBe(201);
       const takenOff = await patchConnection(created.body.id, { credentialSecretRefs: [headerRef] });
       expect(takenOff.status, JSON.stringify(takenOff.body?.error ?? null)).toBe(200);
 

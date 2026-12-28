@@ -58,6 +58,7 @@ import {
 import { normalizeOAuthProviderError } from "./provider-errors.js";
 import type { OAuthTransport } from "./types.js";
 import { connectionRemovedOrSignInCancelled } from "../connections/first-sign-in.js";
+import { companySecretHeldBeyondPath } from "../connections/removal.js";
 
 type Dependencies = OAuthTransport & {
   now: () => Date;
@@ -408,6 +409,45 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       ...(madeByConnectionWrite(created, existingRef, secret.id) ? { madeByConnection: true as const } : {}) };
   }
 
+  /**
+   * The ref at `configPath` whose secret this sign-in may write in place.
+   * There is none where something else uses that secret, or a person made it by
+   * hand: then the secret keeps its value, and the write makes a new one.
+   */
+  async function ownRefAt(
+    tx: Parameters<typeof companySecretHeldBeyondPath>[0],
+    connection: typeof toolConnections.$inferSelect,
+    configPath: string,
+  ): Promise<ToolCredentialSecretRef | undefined> {
+    const ref = connection.credentialSecretRefs.find((candidate) => candidate.configPath === configPath);
+    if (!ref || await companySecretHeldBeyondPath(tx, connection, { secretId: ref.secretId, configPath, rewrittenGrantId: "every" })) return undefined;
+    return ref;
+  }
+
+  /**
+   * Gives an active connection's organization grant, or one that is active
+   * already, the connection's refs, and binds them. Both go together: where the
+   * grant names a path too, the binding there follows the grant.
+   */
+  async function syncGrantAndBindings(connection: typeof toolConnections.$inferSelect) {
+    await db.transaction(async (tx) => {
+      const [active] = connection.status === "active" ? [connection] : await tx.select({ id: connectionGrants.id }).from(connectionGrants).where(and(
+        eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
+        eq(connectionGrants.kind, "organization"), eq(connectionGrants.isDefault, true), eq(connectionGrants.status, "active"),
+      ));
+      if (active) await deps.ensureDefaultOrganizationGrant(connection, tx);
+      await store.syncCredentialBindings(connection, [], tx);
+    });
+  }
+
+  /** Deletes the secrets `connection` no longer signs in with, apart from those `ownRefAt` would leave alone. */
+  async function removeRetired(connection: typeof toolConnections.$inferSelect, retired: ToolCredentialSecretRef[]) {
+    for (const { secretId, configPath } of retired) {
+      const held = await companySecretHeldBeyondPath(db, connection, { secretId, configPath, rewrittenGrantId: "every" }).catch(() => true);
+      if (!held) await secrets.remove(secretId).catch(() => undefined);
+    }
+  }
+
   type ConnectionPatch = Partial<typeof toolConnections.$inferInsert>;
 
   /**
@@ -440,7 +480,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       }
       const written: Record<string, ToolCredentialSecretRef> = {};
       for (const credential of credentials) {
-        const existing = locked.credentialSecretRefs.find((ref) => ref.configPath === credential.configPath);
+        const existing = await ownRefAt(tx, locked, credential.configPath);
         const { secret, created } = await writeConnectionCredential(tx, {
           companyId: locked.companyId, connectionName: locked.name, configPath: credential.configPath,
           label: credential.label, value: credential.value, existingRef: existing, actor: actorForSecret(actor),
@@ -461,8 +501,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
         .returning();
       return row!;
     }));
-    await store.syncCredentialBindings(updated);
-    if (updated.status === "active") await deps.ensureDefaultOrganizationGrant(updated);
+    await syncGrantAndBindings(updated);
     emitConnectionUpdated(updated, previous, "gallery");
     return updated;
   }
@@ -713,7 +752,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
           written[CLIENT_SECRET_PATH]!,
         ],
       }), [{ configPath: CLIENT_SECRET_PATH, label: "Machine sign-in client secret", value: input.clientSecret }], actor);
-      for (const old of retired) await secrets.remove(old.secretId).catch(() => undefined);
+      await removeRetired(updated, retired);
       return { connectionId, connection: toConnection(updated), machineSignIn: machineSignInStatus(updated), completed: true };
     }
     // Keep the current key's algorithm; switching from a secret uses what the sign-in service accepts.
@@ -754,7 +793,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const locked = await lockConnectionAddress(tx, connection);
       const lockedSettings = locked ? clientCredentialsSettings(locked) : null;
       if (!locked || lockedSettings?.pendingKey?.keyId !== promoted.keyId) throw rotationChangedError();
-      const current = locked.credentialSecretRefs.find((ref) => ref.configPath === CLIENT_PRIVATE_KEY_PATH);
+      const current = await ownRefAt(tx, locked, CLIENT_PRIVATE_KEY_PATH);
       const { secret, created } = await writeConnectionCredential(tx, {
         companyId, connectionName: locked.name, configPath: CLIENT_PRIVATE_KEY_PATH, label: "Machine sign-in key",
         value: pendingValue, existingRef: current, actor: actorForSecret(actor),
@@ -784,12 +823,11 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       }).where(eq(toolConnections.id, locked.id)).returning();
       return row!;
     }));
-    await store.syncCredentialBindings(updated);
-    if (updated.status === "active") await deps.ensureDefaultOrganizationGrant(updated);
+    await syncGrantAndBindings(updated);
     emitConnectionUpdated(updated, connection, "gallery");
     const retired = connection.credentialSecretRefs.filter((ref) =>
       (ref === pendingRef) || (ref.configPath === CLIENT_SECRET_PATH));
-    for (const old of retired) await secrets.remove(old.secretId).catch(() => undefined);
+    await removeRetired(updated, retired);
     return { connectionId, connection: toConnection(updated), machineSignIn: machineSignInStatus(updated) };
   }
 

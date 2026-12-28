@@ -8,6 +8,8 @@ import { conflict, unprocessable } from "../../../errors.js";
 import { keepsTakenOffRefs, TAKEN_OFF_REFS_GRANT } from "../../connection-taken-off-refs-grant.js";
 import { findSignInTokens, isConnectionOAuthTokenPath } from "../../connection-credentials.js";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
+import { findSecretConsumers } from "../../connection-secret-consumers.js";
+import { CLIENT_PRIVATE_KEY_NEXT_PATH, CLIENT_PRIVATE_KEY_PATH, CLIENT_SECRET_PATH } from "../oauth/client-credentials.js";
 import { isRailwayConnection } from "../../railway.js";
 
 async function companyScopedSecretIds(dbClient: Pick<Db, "select">, companyId: string, secretIds: string[]) {
@@ -373,6 +375,41 @@ export async function assertSignInTokensOnlyAtTheirPaths(
     holder.connectionId !== connection?.id || samePath(holder.configPath) !== entry.path))) {
     throw unprocessable("A connection's sign-in made this credential. It can be named only at its own token path on that connection.", {
       code: "sign_in_token_named_elsewhere",
+    });
+  }
+}
+
+/** The config paths at which a connection's own sign-in or setup writes a secret by itself, without anybody naming it. */
+function isWrittenBySignIn(configPath: string) {
+  return isConnectionOAuthTokenPath(configPath)
+    || [CLIENT_SECRET_PATH, CLIENT_PRIVATE_KEY_PATH, CLIENT_PRIVATE_KEY_NEXT_PATH, RAILWAY_SSH_SECRET_PATH].includes(configPath);
+}
+
+/**
+ * Refuses an edit that would name, at a path where the connection's own
+ * sign-in writes, a company secret that something outside the connection
+ * uses: the sign-in would write its next token, client secret or key into it,
+ * for that other holder as well. A revoked grant or an archived connection
+ * uses nothing. `current` is the row as read under the edit's lock and `next`
+ * the two lists the edit would write. A naming the row already holds at that
+ * path is not refused, so its lists can be sent back.
+ */
+export async function assertSignInWritesOwnSecrets(
+  dbClient: Pick<Db, "select">,
+  current: typeof toolConnections.$inferSelect,
+  next: Pick<typeof toolConnections.$inferSelect, "credentialRefs" | "credentialSecretRefs">,
+) {
+  const held = connectionOwnRefs(current);
+  const added = connectionOwnRefs(next).filter((ref) => isWrittenBySignIn(ref.configPath)
+    && !held.some((candidate) => candidate.secretId === ref.secretId && samePath(candidate.configPath) === samePath(ref.configPath)));
+  if (added.length === 0) return;
+  const secretIds = [...await companyScopedSecretIds(dbClient, current.companyId, added.map((ref) => ref.secretId))];
+  const used = await findSecretConsumers(dbClient, {
+    companyId: current.companyId, connectionId: current.id, secretIds, removingConnection: true, liveOnly: true,
+  });
+  if (used.size > 0) {
+    throw unprocessable("Something else uses this secret, and this connection's sign-in would write a new value into it. Choose a secret that nothing else uses.", {
+      code: "sign_in_secret_in_use",
     });
   }
 }
