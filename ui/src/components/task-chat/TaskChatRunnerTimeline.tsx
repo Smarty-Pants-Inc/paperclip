@@ -108,8 +108,8 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
       span.push(entry.mark);
     }
     flush();
-    // A failed reply names every group with work, so no rows means it only spoke: there is nothing to open.
-    return rows.length || compact.failed ? rows : undefined;
+    // Keep Activity openable until the transcript can show a failed reply's notes instead.
+    return rows.length || (compact.failed && compact.wordsRead) ? rows : undefined;
   }, [compact, reasoning, pending, inline, notes.join()]);
 }
 

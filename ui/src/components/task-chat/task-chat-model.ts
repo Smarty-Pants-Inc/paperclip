@@ -231,6 +231,8 @@ export interface TaskChatWorkHistory {
     endMs: number;
     /** A run that did not succeed: its open page leaves its work unfolded, and labels and words follow that. */
     failed?: boolean;
+    /** For a failed run, its own prose is present in the transcript, not just a saved reply. */
+    wordsRead?: boolean;
   };
 }
 
