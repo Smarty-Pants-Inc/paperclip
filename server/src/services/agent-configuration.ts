@@ -16,7 +16,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
-import { normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
+import { appearanceForRole, extractAgentMentionIds, normalizeAgentUrlKey, resolveAgentAppearance } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPatch, type AgentConfigurationRecord, isPlainRecord, buildConfigSnapshot,
@@ -105,6 +105,11 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   }
   const normalizedPatch = { ...data } as AgentConfigurationPatch;
   if (options?.recordRevision?.createdByAgentId) delete normalizedPatch.budgetMonthlyCents;
+  if (data.role !== undefined || data.appearance) {
+    const chosen = resolveAgentAppearance(data.appearance ?? existing.appearance, id);
+    const worn = appearanceForRole(chosen, data.role ?? existing.role);
+    if (worn !== chosen) normalizedPatch.appearance = worn;
+  }
   if (data.permissions !== undefined) {
     // Only the permissions control records a CEO hiring restriction. Keep an
     // existing one unless this write turns hiring on, and never take one from input.

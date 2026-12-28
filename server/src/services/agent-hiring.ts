@@ -5,7 +5,7 @@ import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifySkillVersionRetention, notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
-import { agentAppearanceSchema, randomAgentAppearance } from "@paperclipai/shared";
+import { agentAppearanceSchema, appearanceForRole, randomAgentAppearance } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { agents, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
@@ -84,7 +84,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   });
   if (options?.setupAgentId) await notifySkillVersionRetention(db, companyId);
   return { ...data, name: uniqueName,
-    appearance: data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance),
+    appearance: appearanceForRole(data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance), role),
     role, adapterType, adapterConfig, permissions: normalizedPermissions, runtimeConfig };
 }
 
