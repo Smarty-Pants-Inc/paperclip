@@ -160,6 +160,7 @@ const say = frame => {
   if (limited && frame.method === "turn/completed") limited = false;
   if (frame.method === "item/tool/call") {
     frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+    if (frame.params.arguments.reportedWorkDisposition === "blocked") frame.params.tool = "paperclip_block";
     report = frame;
   }
   if (cut && cutShort(frame)) return;
@@ -547,6 +548,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     around?: (args: string[], run: () => ReturnType<typeof execute>) => ReturnType<typeof execute>;
     /** The sandbox's answer to a command, in place of the command's own. */
     answersCommand?: (args: string[]) => { exitCode: number; stdout?: string; stderr?: string; timedOut?: boolean } | undefined;
+    /** Awaited before a box is stopped. Throws: the box can't be stopped. */
+    beforeStop?: () => Promise<void>;
+    /** What the model reports instead of plain done. */
+    result?: Record<string, unknown>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
     /** True: the provider gives no answer to this command, and it never ran. */
@@ -684,12 +689,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (!contract) return;
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
     // In one step: the model reads this file while the server goes on calling the box, and must never find it half written.
-    const next = join(shared, `result-${randomUUID()}.json`);
+    const next = join(shared, `result-${randomUUID()}.json`), blocked = provider.result?.reportedWorkDisposition === "blocked";
     await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: options.awaitReview ? "needs_review" : "done",
-      summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
-        criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+      summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: !blocked,
+        criteria: criteria.map(c => ({ criterionId: c.id, status: blocked ? "not_satisfied" : "satisfied", evidenceRefs: [] })),
+        remainingWork: blocked ? [{ description: "What comes after the wait.", blocksCompletion: true }] : [] },
       evidence: [], verification: [], artifacts: [], attentionRequests: options.awaitReview
-        ? [{ kind: "review", ownerClass: "human", summary: "Please review the monthly totals." }] : [] }));
+        ? [{ kind: "review", ownerClass: "human", summary: "Please review the monthly totals." }] : [], ...provider.result }));
     await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
@@ -764,6 +770,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (!boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
       if (provider.cannotStop) throw new Error("This provider has no stop");
       if (provider.refuseStop) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "stop refused" });
+      await provider.beforeStop?.();
       await provider.stop?.();
       await boxOf(id).halt();
       running.delete(id);
@@ -886,6 +893,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       /** A board message returns when accepted, before the answer. Drain once the run has finished. */
       comment: (body: string) => asks({ comment: { owner, companyId, issueId, body } }),
       drain: () => asks({ drain: true }),
+      /** This server recovers the files of ended runs. */
+      recover: () => asks({ recover: true }),
+      /** From now on this server does all its background work by itself. */
+      works: () => asks({ works: true }),
     };
   }
 

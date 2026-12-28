@@ -639,7 +639,7 @@ async function promoteDeferredWake(
     requestedByActorId: workingCandidate.requestedByActorId,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
-    existingRunResponsibleUserId: run.responsibleUserId,
+    existingRunResponsibleUserId: workingCandidate.waitedForRecovery ? null : run.responsibleUserId,
   });
   if (!responsibleUserId) {
     throw new WakeQueueApplicationError(

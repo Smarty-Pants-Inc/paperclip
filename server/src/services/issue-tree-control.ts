@@ -1,3 +1,4 @@
+import { savedActSql } from "./acts-during-save.fork.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
@@ -1406,6 +1407,8 @@ export function issueTreeControlService(db: Db) {
         eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
         isNull(agentWakeupRequests.runId), inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
         notStopHeldAnswer,
+        // Fork: not what a person did during a save (acts-during-save.fork.ts). It goes on after a pause, and a cancelled task says that it waits.
+        sql`not ${savedActSql}`,
       );
       // With routed Stops: one set, locked in a routed Stop's order (by id), written by id; a wake that
       // starts to match during the cancel is treated as one that arrived just after it.
