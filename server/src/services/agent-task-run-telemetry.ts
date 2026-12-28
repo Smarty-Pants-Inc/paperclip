@@ -249,6 +249,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   interaction_addressee_cannot_run: "waiting_for_person",
   issue_terminal_status: "task_changed",
   issue_not_in_progress: "task_changed",
+  issue_in_backlog: "task_changed",
   issue_execution_lock_changed: "task_changed",
   issue_dependencies_blocked: "task_changed",
   issue_blocked: "task_changed",

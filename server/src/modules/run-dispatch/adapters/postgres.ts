@@ -556,6 +556,8 @@ export function createPostgresRunDispatchAdapter(
       retryReasonKind,
       enforceIssueExecutionLock: retryReasonKind === "max_turn_continuation" || retryReasonKind === "ai_connection_wait",
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, input.contextSnapshot),
+      isWorkspaceBusyRetry: retryReason === WORKSPACE_BUSY_RETRY_REASON,
+      isDependencyBlockedInteractionAdmitted: false,
       budgetBlock: null,
       agentInvokable: true,
       agentInvokabilityDetails: {},
@@ -642,6 +644,15 @@ export function createPostgresRunDispatchAdapter(
       isInReview: issue.status === "in_review",
       executionState: parseIssueExecutionState(issue.executionState),
     });
+    if (facts.isWorkspaceBusyRetry && issue.status === "blocked" && input.contextSnapshot.dependencyBlockedInteraction === true) {
+      facts.isDependencyBlockedInteractionAdmitted =
+        await isVerifiedDependencyInteractionResponse(dbOrTx, {
+          companyId: input.companyId,
+          issueId,
+          agentId: input.agentId,
+          context: input.contextSnapshot,
+        }) || allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS);
+    }
 
     // The gate checks a disposition repair's own supersession before it
     // checks ownership or status, so this read must land before the next
@@ -964,6 +975,8 @@ export function createPostgresRunDispatchAdapter(
       isInteractionWake,
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
+      isWorkspaceBusyRetry: retryReason === WORKSPACE_BUSY_RETRY_REASON,
+      isDependencyBlockedComment: context.dependencyBlockedInteraction === true && isInteractionWake && !isResolvedInteractionContinuation,
       pendingAddressedCardId,
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
