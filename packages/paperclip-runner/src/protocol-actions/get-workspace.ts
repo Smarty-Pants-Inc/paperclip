@@ -25,7 +25,7 @@ export const getWorkspaceAction = {
   },
   "documentation": {
     "title": "Inspect task workspace",
-    "description": "Inspect current task files, repositories, pending selection, binding revision, and preparation capabilities. AGENT_HOME is personal instructions and memory; task outputs belong in the workspace.",
+    "description": "Inspect current task files, repositories, pending selection, binding revision, and preparation capabilities. AGENT_HOME holds personal instructions; keep notes in your memory connection when you have one; task outputs belong in the workspace.",
     "note": null
   },
   "examples": {
@@ -46,7 +46,7 @@ export const getWorkspaceAction = {
       "operationId": "get_workspace",
       "version": 1,
       "title": "Inspect task workspace",
-      "description": "Inspect current task files, repositories, pending selection, binding revision, and preparation capabilities. AGENT_HOME is personal instructions and memory; task outputs belong in the workspace.",
+      "description": "Inspect current task files, repositories, pending selection, binding revision, and preparation capabilities. AGENT_HOME holds personal instructions; keep notes in your memory connection when you have one; task outputs belong in the workspace.",
       "effect": "read",
       "requiredClaims": [],
       "allowedModes": [

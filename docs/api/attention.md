@@ -45,8 +45,25 @@ or `needs_retry`. The provider's `resetAt` and Paperclip's scheduled
 `retryAt` can each be null.
 
 Routing uses explicit recipients, chat ownership, review participants, task
-assignees, human instigators, and configured decision owners. A card with no
-owner enters Unassigned. After seven days it moves to Company. A required
+assignees, then human instigators. If none applies, the task's responsible user
+comes before the project and company decision owners, provided that user is an
+active company member who can read the task. A company can name service accounts
+(`serviceAccountUserIds`, set by an owner or admin through the company update
+route). The rule goes by card kind, not by who raised the card. It covers
+decision cards, interaction cards (a `request_human_input` question or a
+confirmation, whether an agent or a person created it) and approval cards. For
+those, routing never treats a service account as a task's creator, its
+responsible user or a decision owner, so the card goes on to the next step.
+Every other card (blocker, failed run, recovery, review, budget alert, agent
+error alert, join request) treats a service account like any member. Cards that
+form one obligation have one reader, that of the lead card. So a card grouped
+under another goes where that one goes: a review returned as evidence for a
+pending approval follows the approval's reader. A card addressed to a service
+account still goes to it.
+For approvals, the responsible user must be able to read
+every linked task and task referenced in the payload.
+This affects placement, not permission to act.
+A card with no owner enters Unassigned. After seven days it moves to Company. A required
 request that waits 30 days escalates to the configured decision owner or Company.
 Task privacy still applies. Escalation keeps the request pending and its gate closed.
 

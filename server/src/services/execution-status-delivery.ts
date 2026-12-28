@@ -1,8 +1,20 @@
 import { and, eq, isNotNull, sql } from "drizzle-orm";
-import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { publishLiveEvent } from "./live-events.js";
 import { logger } from "../middleware/logger.js";
+
+/**
+ * Holds outbox delivery while in-process retry evaluation is settling on a
+ * terminal write, bounded to 60s so a crashed server still delivers the saved
+ * failure notification once the grace window elapses.
+ */
+export function pendingAutoRetryDecisionCondition() {
+  return sql<boolean>`(
+    coalesce(${heartbeatRuns.resultJson} ->> 'autoRetryDecisionPending', 'false') = 'true'
+    and ${heartbeatRuns.updatedAt} > clock_timestamp() - interval '60 seconds'
+  )`;
+}
 
 /** Status delivery is at-least-once; clients invalidate by run id. It grants no execution authority. */
 export async function deliverExecutionStatuses(
@@ -22,6 +34,23 @@ export async function deliverExecutionStatuses(
       startedAt: heartbeatRuns.startedAt,
       finishedAt: heartbeatRuns.finishedAt,
       executionStatusDeliveryId: heartbeatRuns.executionStatusDeliveryId,
+      // The gate only refuses due retries without a Stop claim. Keep Stop
+      // notices even if a person caught the retry just after promotion.
+      scheduledRetrySuppressed: sql<boolean>`(
+        ${heartbeatRuns.status} = 'cancelled'
+        and ${heartbeatRuns.startedAt} is null
+        and ${heartbeatRuns.scheduledRetryAt} <= ${heartbeatRuns.finishedAt}
+        and ${heartbeatRuns.resultJson} -> 'startupCancellation' is null
+        and ${heartbeatRuns.resultJson} ->> 'cancelledByActorType' is null
+      )`,
+      autoRetryScheduled: sql<boolean>`(
+        ${heartbeatRuns.status} in ('failed', 'timed_out') and (
+          ${heartbeatRuns.nativePhase} = 'retryable_failure'
+          or (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ->> 'autoRetryScheduled') = 'true'
+          or (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'freshContinuationSupersededAt')
+          or (coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) ? 'successorRunId')
+        )
+      )`,
     })
     .from(heartbeatRuns)
     .leftJoin(
@@ -34,7 +63,19 @@ export async function deliverExecutionStatuses(
         )`),
       ),
     )
-    .where(isNotNull(heartbeatRuns.executionStatusDeliveryId))
+    .leftJoin(
+      nativeRunFinalizations,
+      and(
+        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+        eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      ),
+    )
+    .where(
+      and(
+        isNotNull(heartbeatRuns.executionStatusDeliveryId),
+        sql`(${pendingAutoRetryDecisionCondition()}) is not true`,
+      ),
+    )
     .limit(100);
   let delivered = 0;
   for (const run of rows) {
@@ -52,6 +93,8 @@ export async function deliverExecutionStatuses(
           startedAt: run.startedAt?.toISOString() ?? null,
           finishedAt: run.finishedAt?.toISOString() ?? null,
           deliveryId: run.executionStatusDeliveryId,
+          ...(run.autoRetryScheduled ? { autoRetryScheduled: true } : {}),
+          ...(run.scheduledRetrySuppressed ? { scheduledRetrySuppressed: true } : {}),
         },
       });
       options.failpoint?.("published");

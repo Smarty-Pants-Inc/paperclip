@@ -4,6 +4,14 @@ import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAu
 /** The runner driver's provider code for a model Google refused for the connection. */
 const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
 
+export const PROVIDER_POLICY_REFUSAL = "provider_policy_refusal";
+
+/** Only the driver's typed turn refusal, not an ordinary invalid request or provider prose. */
+export function isPiPolicyRefusal(failure: ProviderFailure | null | undefined): boolean {
+  return failure?.provider === "pi_rpc" && failure.phase === "turn" && failure.providerCode === PROVIDER_POLICY_REFUSAL &&
+    failure.category === "invalid_request" && failure.retryability === "requires_action";
+}
+
 // Shared by every provider whose selected model is rejected, so it names no specific connection.
 export const NATIVE_MODEL_REJECTION_MESSAGE =
   "The selected model is not available through the current AI connection. Choose a supported model or a compatible AI connection.";
@@ -30,6 +38,81 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/**
+ * Deterministic Antigravity account refusals, keyed only by their closed error
+ * code. No provider text selects them. Each needs the person to repair the
+ * account, so a same-run retry would repeat the same refusal.
+ */
+const ANTIGRAVITY_ACCOUNT_REFUSALS = new Map<string, {
+  category: "authentication" | "permission";
+  message: string;
+}>([
+  ["AGY_CREDITS_NOT_OFF", {
+    category: "permission",
+    message: "Google Antigravity requires credits to be turned off in the signed-in account's settings (useG1Credits and userSettings.useAiCredits). Turn them off, then Retry.",
+  }],
+  ["AGY_SIGN_IN_REQUIRED", {
+    category: "authentication",
+    message: "Google Antigravity sign-in is required on this host. Sign in to the signed-in Google account again, then Retry.",
+  }],
+]);
+
+/**
+ * Codes an older Runner also gave without a definite answer: it named every failed sign-in check, a timeout too,
+ * AGY_SIGN_IN_REQUIRED and typed none of them. Such a code is conclusive only when the Runner typed it itself, which a
+ * Runner with the definite rule (`agy login --status` exited 1) does; otherwise the launch retries as before.
+ */
+const RUNNER_TYPED_EVIDENCE_REQUIRED = new Set(["AGY_SIGN_IN_REQUIRED"]);
+
+/** The account refusal the Runner typed itself (`requires_action` with the closed code), if any. */
+function runnerTypedAccountRefusal(value: Record<string, unknown>): string | null {
+  for (const candidate of [record(record(value.runnerCommandResult).result).providerFailure, value.providerFailure]) {
+    const failure = readProviderFailure(candidate);
+    if (failure?.provider === "antigravity" && failure.retryability === "requires_action" && failure.providerCode
+      && ANTIGRAVITY_ACCOUNT_REFUSALS.has(failure.providerCode)) return failure.providerCode;
+  }
+  return null;
+}
+
+export function antigravityAccountRefusalCode(error: unknown, depth = 0): string | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  const typed = runnerTypedAccountRefusal(value);
+  if (typed) return typed;
+  const result = record(record(value.runnerCommandResult).result);
+  const providerCode = record(result.providerFailure).providerCode ?? record(value.providerFailure).providerCode;
+  for (const code of [value.code, record(result.sidecarRejection).code, providerCode]) {
+    if (typeof code === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(code) && !RUNNER_TYPED_EVIDENCE_REQUIRED.has(code)) return code;
+  }
+  const causeCode = antigravityAccountRefusalCode(value.cause, depth + 1);
+  if (causeCode) return causeCode;
+  if (Array.isArray(value.errors)) {
+    for (const item of value.errors.slice(0, 3)) {
+      const code = antigravityAccountRefusalCode(item, depth + 1);
+      if (code) return code;
+    }
+  }
+  return null;
+}
+
+/** Whether a recorded failure is the typed form of a deterministic Antigravity account refusal. */
+export function isAntigravityAccountRefusalFailure(failure: ProviderFailure | null | undefined): boolean {
+  return failure?.provider === "antigravity" && failure.phase === "startup"
+    && failure.retryability === "requires_action" && failure.providerCode !== undefined
+    && ANTIGRAVITY_ACCOUNT_REFUSALS.has(failure.providerCode);
+}
+
+/** The typed refusal for a deterministic Antigravity account refusal, by error code. */
+export function withAntigravityAccountRefusal(error: unknown, failure: ProviderFailure | null): ProviderFailure | null {
+  const code = antigravityAccountRefusalCode(error);
+  const refusal = code ? ANTIGRAVITY_ACCOUNT_REFUSALS.get(code) : undefined;
+  if (!code || !refusal) return failure;
+  return readProviderFailure({
+    schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
+    category: refusal.category, message: refusal.message, providerCode: code, retryability: "requires_action",
+  }) ?? failure;
+}
+
 /** Classify only a committed provider terminal, never model prose or tool output. */
 export function nativeProviderUsageLimitFromEvent(
   event: Pick<PrpEvent, "sourceKind" | "eventType" | "payload">,
@@ -42,6 +125,31 @@ export function nativeProviderUsageLimitFromEvent(
   // Context, turn and configured budget limits stay ordinary terminals.
   const category = readProviderFailure(error.providerFailure)?.category;
   return category === "quota_exhausted" || category === "rate_limit";
+}
+
+/**
+ * The provider failure a failed attempt records, and the message it shows.
+ *
+ * A turn can fail with a typed usage limit and the attempt then end on a later
+ * error, such as a busy agent-directory checkpoint after the turn. That error
+ * carries no provider failure, so the limit the stream already reported stays
+ * the run's failure and explanation; the later error stays in the stderr tail.
+ */
+export function nativeAttemptProviderFailure(input: {
+  sourceFailureCode: string;
+  errorFailure: ProviderFailure | null;
+  observedUsageLimit: ProviderFailure | null;
+  errorMessage: string;
+}): { providerFailure: ProviderFailure | null; message: string } {
+  if (input.errorFailure) return { providerFailure: input.errorFailure, message: input.errorMessage };
+  if (input.sourceFailureCode !== "native_provider_usage_limit" || !input.observedUsageLimit) {
+    return { providerFailure: null, message: input.errorMessage };
+  }
+  const observedMessage = input.observedUsageLimit.message.trim();
+  return {
+    providerFailure: input.observedUsageLimit,
+    message: observedMessage || input.errorMessage,
+  };
 }
 
 /** An API-key Codex turn whose configured model the Responses API answers with 404. */
@@ -341,6 +449,8 @@ export function createNativeProviderFailureObservation(
   let overloadedTurnId: string | null = null;
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
+  /** The first typed usage limit a failed turn reported in this attempt. */
+  let usageLimitFailure: ProviderFailure | null = null;
   /** A driver-classified, action-required model rejection; `forTerminal` classifies it, so it is not "unclassified". */
   const modelUnavailableTurn = (turnId: string) => {
     const failure = providerFailures.get(turnId);
@@ -352,6 +462,9 @@ export function createNativeProviderFailureObservation(
         && event.payload.status === "failed") {
         const failure = readProviderFailure(record(event.payload.error).providerFailure);
         if (failure && !providerFailures.has(event.turnId)) providerFailures.set(event.turnId, failure);
+        if (failure && !usageLimitFailure && (failure.category === "quota_exhausted" || failure.category === "rate_limit")) {
+          usageLimitFailure = failure;
+        }
         // Antigravity's owned patch types Google's 503 as a transient overload:
         // it takes the same bounded capacity retry as Codex's serverOverloaded.
         if (antigravity && failure?.category === "overloaded" && failure.retryability === "transient") {
@@ -400,6 +513,10 @@ export function createNativeProviderFailureObservation(
       if (response.type !== "error" || response.status !== 400 || error.type !== "invalid_request_error" ||
           error.message !== `The '${provider.model}' model is not supported when using Codex with a ChatGPT account.`) return;
       rejectedTurnId = event.turnId;
+    },
+    /** The typed usage limit a failed turn reported, for an attempt that ends on a later error. */
+    usageLimitFailure(): ProviderFailure | null {
+      return usageLimitFailure;
     },
     providerFailureForTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;

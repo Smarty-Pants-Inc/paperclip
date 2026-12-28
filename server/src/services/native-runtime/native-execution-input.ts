@@ -3,14 +3,6 @@ import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import { nativeSha256 } from "./canonical.js";
-import {
-  caseExecutionMarkdown,
-  caseProjectionBootstrapPrefix,
-  caseWakeWithInstructionReference,
-  projectCaseContinuation,
-  readCaseProjectionMarker,
-  type CaseExecutionContext,
-} from "../case-context.js";
 import type {
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
@@ -42,6 +34,7 @@ import {
   parseObject,
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
+  normalizePaperclipWakePayload,
   selectPaperclipPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
@@ -83,6 +76,7 @@ export interface BuildNativeExecutionInput {
     conversationAgentId?: string | null;
   };
   taskPrompt: string;
+  resumeAcceptedTurn?: boolean;
   initialCommunicationGuidance?: string | null;
   /** Bounded, redacted background restored only after a fresh provider bootstrap. */
   freshSessionHandoff?: string | null;
@@ -101,6 +95,8 @@ export interface BuildNativeExecutionInput {
   previousTurn?: {
     runId: string;
     task: { title: string; description: string | null };
+    /** The previous run submitted no task brief (a session control run): the session holds an older brief. */
+    deliveredNoBrief?: boolean;
     githubReviewConfigurationKeys?: string[];
     nativeExecutionInput?: {
       binding: { companyId: string; runId: string; issueId: string; agentId: string };
@@ -109,8 +105,6 @@ export interface BuildNativeExecutionInput {
       continuationPrompt?: string | null;
     };
   } | null;
-  /** Fresh, authorized and redacted database context from task preparation. */
-  caseContext?: CaseExecutionContext | null;
   conversationMode?: boolean;
   agentId: string;
   agentKeyId?: string;
@@ -165,6 +159,8 @@ export interface BuildNativeExecutionInput {
   executionMode?: "default" | "plan";
   planningContext?: NativePlanningContext | null;
   interactionResponses?: NativeInteractionResponseEnvelope[];
+  /** Ours: the verified external-chat answer this run carries was withheld (its ids hold a registered value). */
+  withheldExternalChatAnswer?: boolean;
   completionContract: {
     id: string;
     sha256: string;
@@ -210,6 +206,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           response.response.status === "answered",
       )
     : null;
+  // A missing response is not proof of withholding. Only runtime selection can attest the filtered chain.
+  const withheldExternalChatAnswer = input.withheldExternalChatAnswer === true && !question;
   const answerResult = question?.response.result as
     Record<string, unknown> | undefined;
   // The server supplies only the revalidated answer chain, in source order.
@@ -241,37 +239,34 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           },
         }
       : input.wakePayload;
-  const bootstrapWakePayload = caseWakeWithInstructionReference(wakePayload, input.caseContext);
   // Build the full bootstrap through the same owner as legacy adapters.
   // Verified native resume selection stays at the existing session boundary.
-  const caseMarkdown = caseExecutionMarkdown(input.caseContext ?? null);
-  const assignmentPrompt = caseMarkdown && !input.taskPrompt.includes(caseMarkdown)
-    ? caseMarkdown + input.taskPrompt : input.taskPrompt;
+  const assignmentPrompt = input.taskPrompt;
   // The envelope copies these beside the task prompt; they get their own share.
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
   // The bounded continuation the bootstrap prompt actually renders.
   let renderedContinuation: ExecutionContinuationEnvelope | null = null;
-  const { taskContextNote, wakePrompt } = selectPaperclipPromptSections({
+  const promptContext = {
     paperclipTaskMarkdownAssignment: assignmentPrompt,
-    paperclipWake: bootstrapWakePayload,
+    paperclipWake: wakePayload,
     conversationMode: input.conversationMode,
-  }, {
-    resumedSession: false,
+  };
+  const promptOptions = {
     includeCommunicationGuidance: false,
     nativeWakeReaderAvailable: true,
+    withheldExternalChatAnswer,
     // The history gets what remains of the runner turn after the task text.
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
         RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
           - runnerCommandBytes(interactionResponses)
           // A GitHub review's first reads (bounded at run preparation) take their own share, not the history's reserve.
-          - runnerCommandBytes(parseObject(bootstrapWakePayload).githubReviewOpening ?? "")),
-      onBound: (continuation) => { renderedContinuation = continuation; },
+          - runnerCommandBytes(parseObject(wakePayload).githubReviewOpening ?? "")),
+      onBound: (continuation: ExecutionContinuationEnvelope) => { renderedContinuation = continuation; },
     },
-  });
-  const externalChatTurn =
-    isPaperclipExternalChatContractTurn(wakePayload) ||
-    isPaperclipExternalChatQuestionResponseTurn(wakePayload);
+  };
+  const externalChatContract = isPaperclipExternalChatContractTurn(wakePayload);
+  const externalChatTurn = externalChatContract || isPaperclipExternalChatQuestionResponseTurn(wakePayload, withheldExternalChatAnswer);
   const configuredGitHubSkillKeys = new Set(input.githubInstructionSkillKeys ?? []);
   const configuredGitHubSkills = externalChatTurn && wake?.externalChatProvider === "github"
     ? input.runtimeContext.skills.filter((skill) => configuredGitHubSkillKeys.has(skill.key))
@@ -281,8 +276,11 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const externalChatSkillDescription = configuredGitHubSkills.length > 0
     ? `Configured GitHub instruction skills:\n${configuredGitHubSkills.map((skill) => `/${skill.runtimeName}`).join("\n")}`
     : null;
-  const taskPrompt = caseProjectionBootstrapPrefix(input.caseContext) + [
+  const renderTaskPrompt = ({ taskContextNote, wakePrompt }: ReturnType<typeof selectPaperclipPromptSections>) => [
     wakePrompt,
+    // Fork: the restored copy can predate the interrupted opening even on
+    // the same thread. Preserve its input, but warn against acting twice.
+    input.resumeAcceptedTurn ? "The last turn was cut short and may already have taken action. Check what happened before continuing." : "",
     // Clarify workspace ownership in the assignment, not in the saved system
     // prompt: changing that prompt invalidates existing session checkpoints.
     input.provider === "pi_rpc" && input.issue.workMode === "standard" && !input.conversationMode && !externalChatTurn
@@ -290,7 +288,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       : "",
     // Durable task questions must survive the current provider turn.
     // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
-    "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with resolverPolicy:human_only and continuationPolicy:wake_assignee. Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
+    "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with continuationPolicy:wake_assignee (omit resolverPolicy for questions; use resolverPolicy:human_only only for confirmations or reviews). Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
     externalChatTurn && wake?.externalChatProvider === "github"
       ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE
       : "",
@@ -298,19 +296,32 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   ]
     .filter((section) => section.length > 0)
     .join("\n\n");
+  const taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions));
+  let resumedTaskPrompt: string | undefined;
+  let resumedContinuation: ExecutionContinuationEnvelope | null = null;
+  const githubReaderResume = input.resumedSession && input.previousTurn && !input.conversationMode &&
+    externalChatContract && wake?.externalChatProvider === "github" && wake.fallbackFetchNeeded === true;
+  const continuation = githubReaderResume ? normalizePaperclipWakePayload(wakePayload)?.executionContinuation : null;
+  // The closed reader still needs its authenticated wake and publication contract.
+  // Use the normal renderer with the verified delta instead of replaying the full history.
+  if (continuation?.resumeDelta && continuation.resumeDelta.baseRunId === input.previousTurn?.runId &&
+      continuation.companyId === input.companyId && continuation.issueId === input.issue.id &&
+      !continuation.interruptedRunId && !continuation.priorWorkspace) {
+    const compactPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, {
+      ...promptOptions,
+      resumedSession: true,
+      boundContinuationForRunnerTurn: {
+        ...promptOptions.boundContinuationForRunnerTurn,
+        onBound: (value) => { resumedContinuation = value; },
+      },
+    }));
+    if (runnerCommandBytes(compactPrompt) < runnerCommandBytes(taskPrompt)) {
+      resumedTaskPrompt = compactPrompt;
+    }
+  }
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
     : [];
-  const previousExecution = input.previousTurn?.nativeExecutionInput;
-  const previousCaseProjection = previousExecution && input.previousTurn && input.normalizedSessionId &&
-    previousExecution.binding.companyId === input.companyId &&
-    previousExecution.binding.agentId === input.agentId &&
-    previousExecution.binding.issueId === input.issue.id &&
-    previousExecution.binding.runId === input.previousTurn.runId &&
-    previousExecution.session.normalizedSessionId === input.normalizedSessionId
-      ? readCaseProjectionMarker(previousExecution) : null;
-  const workflowCase = input.caseContext && previousCaseProjection
-    ? projectCaseContinuation(input.caseContext, previousCaseProjection) : null;
   const piConversation = input.provider === "pi_rpc" && input.conversationMode === true && input.issue.conversationAgentId === input.agentId;
   const runtimeContext = piConversation ? structuredClone(input.runtimeContext) : input.runtimeContext;
   if (piConversation) {
@@ -326,13 +337,16 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     ...((input.initialCommunicationGuidance || input.freshSessionHandoff) ? {
       initialCommunicationGuidance: [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n"),
     } : {}),
-    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn ? {
+    // A planning task's input pins the Plan again after task-context built the brief its digest covers (an edit between
+    // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
+    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan" ? {
       continuationPrompt: buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
-        previousIssue: input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
-        allowExternalChat: true, issue: input.issue, caseContext: input.caseContext, workflowCase,
+        previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
+        allowExternalChat: true, issue: input.issue,
       }),
     } : {}),
+    ...(resumedTaskPrompt ? { resumedTaskPrompt } : {}),
     executionMode,
     planningContext: input.planningContext ?? null,
     binding: {
@@ -463,6 +477,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       } catch {
         delivered = {};
       }
+    } else if (resumedTaskPrompt && resumedContinuation) {
+      delivered = continuationMessageRevisions((resumedContinuation as ExecutionContinuationEnvelope).messages);
     } else {
       delivered = bootstrapDelivered;
     }

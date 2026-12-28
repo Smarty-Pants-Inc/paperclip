@@ -194,6 +194,12 @@ export function stopProofRearmsSpent(evidence: Record<string, unknown> | null | 
   return (readStopProofRecovery(evidence)?.rearms ?? 0) >= STOP_PROOF_MAX_REARMS;
 }
 
+// Fork: the owner and the notice follow the same bounded stop check as the worker.
+export function stopProofRearmPending(state: SystemRecoveryState, evidence: Record<string, unknown> | null | undefined) {
+  return evidence != null && isExhaustedStopProofWait(state) && !stopProofRearmsSpent(evidence)
+    && evidence.executionReconciliation === undefined && evidence.retainedSourceFallback === undefined;
+}
+
 /** User-facing text for a spent recovery budget. It names what happens next and
  * never asks a person to inspect a sandbox or environment. The code stays for support. */
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
@@ -205,7 +211,7 @@ export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, eviden
       + "Recovery resumes once Paperclip can confirm that it stopped. No provider turn is submitted.";
   // An unproven agent stop is re-proven automatically once the run is over
   // (workspace-recovery-stop-proof), while a bounded re-arm remains.
-  if (evidence !== undefined && isExhaustedStopProofWait(state) && !stopProofRearmsSpent(evidence))
+  if (stopProofRearmPending(state, evidence))
     return "Recovery of saved work is waiting to confirm that the previous run stopped. "
       + "Paperclip tries again automatically, and the agent will not repeat its work.";
   if (state.failure?.cause?.label === "sandbox_disk_full")

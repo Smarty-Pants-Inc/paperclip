@@ -55,7 +55,8 @@ import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
 import { markIssueReadComment } from "../lib/issue-queued-comment-queue";
 
-type ChatDelivery = Pick<NonNullable<IssueComment["chatDeliveryIntent"]>, "mode" | "runId">;
+/** Steer is posted only to override an agent's Queue or Interrupt default; the server saves no intent for it. */
+type ChatDelivery = { mode: "steer" | NonNullable<IssueComment["chatDeliveryIntent"]>["mode"]; runId: string | null };
 export type QueuedInterruptWitness = {
   queueId: string; revision: string;
   target: { commentId: string; revision: string; targetRunId: string | null };
@@ -202,6 +203,10 @@ async function resolveInteractionOnce(
   }
 }
 
+export type IssueCreateResponse = Issue & {
+  pluginAvailabilitySubscription?: "subscribed" | "unavailable";
+};
+
 export type IssueUpdateResponse = Issue & {
   comment?: IssueComment | null;
   changes: IssueChanges;
@@ -259,6 +264,7 @@ export type IssueListFilters = {
 
 function issueListSearchParams(filters?: IssueListFilters) {
   const params = new URLSearchParams();
+  if (filters?.projection) params.set("view", filters.projection);
   if (filters?.attention) params.set("attention", filters.attention);
   if (filters?.status) params.set("status", filters.status);
   if (filters?.displayStatus) params.set("displayStatus", filters.displayStatus);
@@ -346,16 +352,23 @@ export const issuesApi = {
     return api.get<IssueChatBootstrap<RunForIssue, LiveRunForIssue, ActiveRunForIssue>>(path, { ...options, cache: "no-store" });
   },
   /** Fetch every page for bounded task-detail relations, not just the default first page. */
-  listAll: async (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">, options?: RequestOptions): Promise<Issue[]> => {
+  listAll: (async (
+    companyId: string,
+    filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">,
+    options?: RequestOptions,
+  ): Promise<Issue[] | CompactIssue[]> => {
     const pageSize = 500;
-    const tasks = new Map<string, Issue>();
+    const tasks = new Map<string, Issue | CompactIssue>();
     let afterId: string | undefined;
     for (;;) {
       const page = await issuesApi.list(companyId, { ...filters, limit: pageSize, sortField: "id", sortDir: "asc", afterId }, options);
       for (const task of page) tasks.set(task.id, task);
-      if (page.length < pageSize) return [...tasks.values()];
+      if (page.length < pageSize) return [...tasks.values()] as Issue[] | CompactIssue[];
       afterId = page[page.length - 1]!.id;
     }
+  }) as {
+    (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection: "index" | "rows" }, options?: RequestOptions): Promise<CompactIssue[]>;
+    (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection?: undefined }, options?: RequestOptions): Promise<Issue[]>;
   },
   list: (
     companyId: string,
@@ -464,7 +477,7 @@ export const issuesApi = {
   setTitle: (id: string, data: SetIssueTitle) =>
     api.put<{ id: string; title: string; titleNeedsGeneration: boolean; changed: boolean }>(`/issues/${id}/title`, data),
   create: (companyId: string, data: Record<string, unknown>) =>
-    api.post<Issue>(`/companies/${companyId}/issues`, data),
+    api.post<IssueCreateResponse>(`/companies/${companyId}/issues`, data),
   update: (id: string, data: Record<string, unknown>) => {
     const response = api.patch<IssueUpdateResponse>(`/issues/${id}`, data);
     return typeof data.comment === "string"
@@ -746,6 +759,15 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/verdicts`,
       { verdicts },
     ),
+  submitInteractionDecision: (
+    id: string,
+    interactionId: string,
+    decision: { value: unknown; summary: string },
+  ) =>
+    api.post<IssueThreadInteraction>(
+      `/issues/${id}/interactions/${interactionId}/decision`,
+      decision,
+    ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
     api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options).then(markIssueReadComment),
   listFeedbackVotes: (id: string) =>
@@ -789,11 +811,13 @@ export const issuesApi = {
     chatDelivery?: ChatDelivery,
     literalBody?: boolean,
     resubmittedCommentIds?: readonly string[],
+    bodyFormat?: "plain",
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
         body,
         ...(literalBody ? { literalBody: true } : {}),
+        ...(bodyFormat ? { bodyFormat } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(chatDelivery ? { chatDelivery } : {}),
         ...(resubmittedCommentIds?.length ? { resubmittedCommentIds } : {}),

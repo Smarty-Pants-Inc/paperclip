@@ -10,8 +10,14 @@ import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
+import { NATIVE_PROBE_CLEANUP_PENDING, isNativeProbeCleanupPending } from "./ai-connection-runtime.js";
+import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-failure.js";
+import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
+import { manualOnly, manualPauseKeepsComment } from "./pause-turn-before-cancel.js";
+
+const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
 
 export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
   const { verify } = agentHarnessVerificationService(db, manager);
@@ -70,7 +76,22 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
       return result.status;
     },
     async runHost(agent) {
-      if (agent.lifecycleState === "verifying") return verify(agent);
+      if (agent.lifecycleState === "verifying") {
+        try { return await verify(agent); }
+        catch (error) {
+          // The test's Runner ended early, or was not seen to stop. Neither says
+          // anything about the configuration, so setup continues with growing pauses.
+          const pending = isNativeProbeCleanupPending(error) ? NATIVE_PROBE_CLEANUP_PENDING
+            : (error as { code?: unknown } | null)?.code === RUNNER_PROBE_INTERRUPTED_CODE ? RUNNER_PROBE_INTERRUPTED_CODE : null;
+          if (!pending) throw error;
+          logger.warn({ agentId: agent.id, companyId: agent.companyId, attempts: agent.lifecycleOperation?.attempts, reason: pending },
+            "agent verification continues because its last test did not finish");
+          const passes = (agent.lifecycleOperation as { pendingPasses?: unknown } | null)?.pendingPasses;
+          // One early end is a hiccup. A Runner that never gets through a test is something to show.
+          return pending === RUNNER_PROBE_INTERRUPTED_CODE && typeof passes === "number" && passes >= INTERRUPTED_TESTS_BEFORE_NOTICE - 1
+            ? { pending, problem: "harness_test_interrupted" } : { pending };
+        }
+      }
       if (["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)) {
         const ids = agent.lifecycleState === "pausing" ? [agent.id]
           : [agent.id, ...listInvalidOrgChainDescendantIds(agent.id,
@@ -87,11 +108,20 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
             'holds', ${JSON.stringify(cause?.holds ?? agent.lifecycleHolds ?? [])}::jsonb,
             'companyPauseReason', ${cause ? sql`${cause.companyPauseReason}::text`
               : sql`(select ${companies.pauseReason} from ${companies} where ${companies.id} = ${agent.companyId})`}))`;
+          // A retained run must stay eligible for a later Stop's actual cause. In particular,
+          // Raise budget needs to distinguish a budget cancellation from a manual pause.
+          const result = sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)`;
+          const kept = manualOnly(agent) ? manualPauseKeepsComment : sql`false`;
+          // An ordinary company pause can have left its stamp on this still-queued,
+          // never-started run. Retire only that exact non-stop, never a cancellation.
+          const retained = sql`case when ${result}->'pauseStop' = '{"holds":["company_paused"],"companyPauseReason":null}'::jsonb
+            and not (${result} ?| array['startupCancellation','nativeCancellation','cancellation','personStop','pauseTurnStop','budgetAdmissionStop'])
+            then ${result} - 'pauseStop' else ${result} end`;
           await db.update(heartbeatRuns).set({
-            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${pauseStop}`,
+            resultJson: sql`case when ${kept} then (${retained}) || '{"manualPauseKept":true}'::jsonb else ${result} || ${pauseStop} end`,
           }).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
             or(inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]), pendingFailedNativeRetryCancellationCondition()),
-            sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop')`));
+            or(sql`not (${result} ? 'pauseStop')`, kept)));
         }
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
           { preservePauseDeferred: agent.lifecycleState === "pausing",

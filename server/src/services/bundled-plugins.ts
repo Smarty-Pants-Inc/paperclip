@@ -237,6 +237,7 @@ export interface BundledPluginProvisionerDeps {
     ): Promise<unknown>;
     updateStatus(id: string, input: { status: "ready"; lastError: string | null }): Promise<unknown>;
     updateStatusIf?(id: string, expected: { status: string }, input: { status: "ready"; lastError: string | null }): Promise<unknown>;
+    wasOperatorDisabled?: (pluginId: string) => Promise<boolean>;
   };
   loader: {
     installPlugin(options: { localPath: string }): Promise<{
@@ -305,26 +306,29 @@ async function reconcileBundledPluginManifest(
   bundleManifestExists: (localPath: string) => boolean,
   verifiedManifest?: PaperclipPluginManifestV1,
   preservePackagePath = false,
-): Promise<"upgrade_pending" | "changed" | undefined> {
+  autoApproveDistributionCapabilities = false,
+): Promise<"ok" | "upgrade_pending" | "changed" | "failed"> {
   try {
     // Managed reinstalls take the install path instead; this branch means the
     // operator's uninstall must be retained, including its status.
-    if (install.distribution && existing.status === "uninstalled") return;
-    if (!verifiedManifest && !bundleManifestExists(install.localPath)) return;
+    if (install.distribution && existing.status === "uninstalled") return "ok";
+    if (!verifiedManifest && !bundleManifestExists(install.localPath)) return "ok";
     const bundleManifest = verifiedManifest ?? await deps.loader.loadManifest(install.localPath);
-    if (!bundleManifest) return;
+    if (!bundleManifest) return "ok";
     let requiresApproval = false;
     if (install.distribution) {
       assertDistributionManifestCapabilities(bundleManifest);
-      const approved = new Set(existing.manifestJson.capabilities ?? []);
-      requiresApproval = bundleManifest.capabilities.some((capability) => !approved.has(capability));
+      if (!autoApproveDistributionCapabilities) {
+        const approved = new Set(existing.manifestJson.capabilities ?? []);
+        requiresApproval = bundleManifest.capabilities.some((capability) => !approved.has(capability));
+      }
     }
     const rebindPackage = !preservePackagePath && install.distribution && existing.packagePath !== install.localPath && existing.status !== "uninstalled";
     const refreshDistribution = install.distribution && !isDeepStrictEqual(bundleManifest, existing.manifestJson);
     const refreshDescriptions = !install.distribution && !["uninstalled", "upgrade_pending"].includes(existing.status) &&
       !isDeepStrictEqual(pluginManifestJson(bundleManifest), pluginManifestJson(existing.manifestJson)) &&
       isDeepStrictEqual(withoutDisplayDescriptions(bundleManifest), withoutDisplayDescriptions(existing.manifestJson));
-    if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution && !refreshDescriptions) return;
+    if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution && !refreshDescriptions) return "ok";
     // With cross-process work every process starts this boot's revision
     // without preparing it, so a revision this boot activates (ready, or
     // error re-enabled below) is published with its migrations and jobs. The
@@ -357,12 +361,13 @@ async function reconcileBundledPluginManifest(
       },
       "reconciled bundled plugin manifest to the shipped bundle version",
     );
-    if (requiresApproval) return "upgrade_pending";
+    return requiresApproval ? "upgrade_pending" : "ok";
   } catch (err) {
     deps.logger.error(
       { err, pluginKey: install.pluginKey },
       "Failed to reconcile bundled plugin manifest; continuing boot with the stored manifest",
     );
+    return "failed";
   }
 }
 
@@ -426,6 +431,47 @@ async function reenableErroredBundledPlugin(
   }
 }
 
+async function approvePendingDistributionPlugin(
+  existing: RegistryPluginRow,
+  install: ResolvedBundledPlugin,
+  deps: BundledPluginProvisionerDeps,
+): Promise<void> {
+  try {
+    if (!deps.registry.wasOperatorDisabled) {
+      deps.logger.warn(
+        { pluginId: existing.id, pluginKey: install.pluginKey },
+        "operator disable history lookup is unavailable; leaving managed distribution plugin upgrade_pending",
+      );
+      return;
+    }
+    if (await deps.registry.wasOperatorDisabled(existing.id)) {
+      deps.logger.info(
+        { pluginId: existing.id, pluginKey: install.pluginKey },
+        "managed distribution plugin was previously disabled by an operator; leaving upgrade_pending",
+      );
+      return;
+    }
+    deps.logger.info(
+      {
+        pluginId: existing.id,
+        pluginKey: install.pluginKey,
+        version: install.distribution?.version ?? existing.version,
+      },
+      "managed distribution plugin is upgrade_pending; auto-approving to ready for this boot",
+    );
+    await deps.registry.updateStatus(existing.id, { status: "ready", lastError: null });
+    deps.logger.info(
+      { pluginId: existing.id, pluginKey: install.pluginKey },
+      "managed distribution plugin promoted to ready; the startup loader will activate it",
+    );
+  } catch (err) {
+    deps.logger.error(
+      { err, pluginId: existing.id, pluginKey: install.pluginKey },
+      "Failed to auto-approve managed distribution plugin; continuing boot (degraded: plugin unavailable)",
+    );
+  }
+}
+
 /**
  * Ensure each resolved bundled plugin is installed and loaded.
  *
@@ -451,7 +497,12 @@ async function reenableErroredBundledPlugin(
 export async function ensureBundledPlugins(
   installs: readonly ResolvedBundledPlugin[],
   deps: BundledPluginProvisionerDeps,
-  opts: { reinstallUninstalled: boolean; preservePackagePath?: boolean },
+  opts: {
+    reinstallUninstalled: boolean;
+    preservePackagePath?: boolean;
+    autoApproveDistributionCapabilities?: boolean;
+    recoverUpgradePendingDistributionPlugins?: boolean;
+  },
 ): Promise<void> {
   const bundleManifestExists = deps.bundleManifestExists ?? defaultBundleManifestExists;
   for (const install of installs) {
@@ -473,17 +524,42 @@ export async function ensureBundledPlugins(
         // existing install, because the auto-install below skips a present
         // plugin. Distribution entries also replace a legacy/npm package path
         // before loadAll resolves the worker. Configuration and status stay put.
-        let reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
+        let reconciledStatus = await reconcileBundledPluginManifest(
+          existing,
+          install,
+          deps,
+          bundleManifestExists,
+          verifiedManifest,
+          opts.preservePackagePath,
+          opts.autoApproveDistributionCapabilities,
+        );
         // Another process changed the row after it was read: read it again and decide again.
         for (let attempt = 1; reconciledStatus === "changed" && attempt < 3; attempt++) {
           const current = await deps.registry.getByKey(install.pluginKey);
           if (!current) break;
           existing = current;
-          reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
+          reconciledStatus = await reconcileBundledPluginManifest(
+            existing,
+            install,
+            deps,
+            bundleManifestExists,
+            verifiedManifest,
+            opts.preservePackagePath,
+            opts.autoApproveDistributionCapabilities,
+          );
         }
-        if (reconciledStatus === "upgrade_pending") continue;
+        if (reconciledStatus === "upgrade_pending" || reconciledStatus === "failed") continue;
         if (existing.status === "error") {
           await reenableErroredBundledPlugin(existing, install, deps);
+          continue;
+        }
+        if (
+          opts.autoApproveDistributionCapabilities &&
+          opts.recoverUpgradePendingDistributionPlugins &&
+          install.distribution &&
+          existing.status === "upgrade_pending"
+        ) {
+          await approvePendingDistributionPlugin(existing, install, deps);
           continue;
         }
         deps.logger.info(

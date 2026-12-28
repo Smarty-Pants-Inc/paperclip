@@ -63,6 +63,7 @@ export type ScheduledRetryGateErrorCode =
   | "issue_paused"
   | "issue_dependencies_blocked"
   | "issue_disposition_repair_superseded"
+  | "pi_tool_call_limit_start_refused"
   | "issue_waiting_for_response";
 
 export type GateDecision =
@@ -109,6 +110,7 @@ export type ScheduledRetryFacts = {
 };
 
 export type QueuedRunStalenessErrorCode =
+  | "pi_tool_call_limit_start_refused"
   | "issue_waiting_for_response"
   | "execution_reconciliation_required"
   | "issue_dependencies_blocked"
@@ -133,7 +135,10 @@ export type StalenessDecision =
     };
 
 export type QueuedRunFacts = {
+  /** A running removal may proceed only through its own todo checkout. */
+  requiresRemovalCheckout?: boolean;
   pendingResponse?: "interaction" | "approval" | null;
+  continuationDecisionChanged?: boolean;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
   dependenciesBlocked?: DependencyBlockFacts | null;
@@ -151,6 +156,7 @@ export type QueuedRunFacts = {
   isResolvedInteractionContinuation: boolean;
   /** Verified under the issue lock: an answer to a question no run asked, on a todo task that has never started. */
   isUnstartedTaskQuestionAnswer?: boolean;
+  liftedForAnswer?: boolean;
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
@@ -168,6 +174,8 @@ export type QueuedRunFacts = {
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
+  /** The task is cancelled, and the run's message was written before that. A message after the cancel still starts a run. */
+  wakeCommentBeforeCancel?: boolean;
   /** Verified from current company-scoped parent/child state immediately before dispatch. */
   isCompletedOnboardingHandoffWake?: boolean;
 
@@ -524,14 +532,21 @@ export function decideQueuedRunStaleness(
     };
   }
 
+  if (facts.continuationDecisionChanged) {
+    return { stale: true, errorCode: "issue_not_in_progress",
+      reason: "Cancelled because a newer task decision superseded the automatic continuation",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus } };
+  }
+
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
-    // A todo task that has never started has no parked execution to protect.
-    const startsUnstartedTask = facts.issueStatus === "todo" && facts.isUnstartedTaskQuestionAnswer === true;
+    // Fork: an answer can start an untouched task or take the exact todo
+    // transition its own files settlement made, never a person's later park.
+    const canStartFromTodo = facts.issueStatus === "todo" && (facts.isUnstartedTaskQuestionAnswer || facts.liftedForAnswer);
     const answersBlockedTask = facts.issueStatus === "blocked" &&
       (facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true);
     const earlyStatus = decideIssueStatus({
       status: facts.issueStatus,
-      requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask,
+      requiresInProgress: facts.issueStatus !== "in_review" && !canStartFromTodo && !answersBlockedTask,
       terminalBypass: true,
     });
     if (earlyStatus === "not_in_progress") {
@@ -629,6 +644,13 @@ export function decideQueuedRunStaleness(
     };
   }
 
+  if (facts.requiresRemovalCheckout && (facts.issueStatus !== "in_progress" ||
+      facts.issueExecutionRunId !== facts.runId || facts.issueCheckoutRunId !== facts.runId)) {
+    return { stale: true, errorCode: "issue_execution_lock_changed",
+      reason: "Cancelled because the dependency wake no longer owns the released task",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus } };
+  }
+
   if (facts.wakeReason === "issue_assigned" && facts.issueStatus === "backlog") {
     return {
       stale: true,
@@ -663,13 +685,10 @@ export function decideQueuedRunStaleness(
   const statusOutcome = decideIssueStatus({
     status: facts.issueStatus,
     requiresInProgress,
-    // A message may still start a run on a done task. A cancelled task starts
-    // none: a person who wants it to continue reopens it, and it is not cancelled then.
-    terminalBypass: facts.issueStatus === "done" && (
-      facts.resumeIntent || facts.wakeCommentIdPresent || (
-        facts.isCompletedOnboardingHandoffWake === true &&
-        facts.wakeReason === "issue_children_completed"
-      )
+    terminalBypass: (!(facts.wakeCommentBeforeCancel && facts.issueStatus === "cancelled") &&
+      (facts.resumeIntent || facts.wakeCommentIdPresent)) || (
+      facts.isCompletedOnboardingHandoffWake === true &&
+      facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
     ),
   });
   if (statusOutcome === "terminal") {

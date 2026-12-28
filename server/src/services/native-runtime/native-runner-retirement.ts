@@ -39,9 +39,9 @@ export function nativeRunnerIncarnation(target: AdapterExecutionTarget | null | 
 }
 
 /**
- * The owner commits that it stops this Runner incarnation. One statement on the
- * coordinator row and nothing else; its own WHERE names the owner's boot,
- * generation and lease owner, and the lease is judged by the database clock.
+ * The owner commits that it stops this Runner incarnation. Lock the coordinator
+ * before checking the clock: an event writer can hold FOR SHARE past expiry
+ * without changing the row, so a plain UPDATE need not recheck its predicate.
  * A run that already has its result, still at this owner's boot and
  * generation, needs no lease: no restart claim can take it over, and its warm
  * Runner is closed after the lease was released. False (zero rows) means this
@@ -60,19 +60,27 @@ export async function retireNativeRunnerIncarnation(db: Db, owner: NativeRunnerR
     controllerGeneration: owner.generation,
     leaseOwner: owner.leaseOwner,
   };
-  const retired = await checkpointDb(db).update(nativeRunFinalizations)
+  const writer = checkpointDb(db);
+  // A stop, unlike a renewal, must wait for intake's KEY SHARE before checking the lease.
+  const locked = writer.$with("locked_owner").as(writer.select({
+    runId: nativeRunFinalizations.runId,
+    leaseOwner: nativeRunFinalizations.leaseOwner,
+    leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+    resultId: nativeRunFinalizations.resultId,
+  }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, owner.companyId),
+    eq(nativeRunFinalizations.issueId, owner.issueId),
+    eq(nativeRunFinalizations.runId, owner.authorityRunId),
+    eq(nativeRunFinalizations.controllerBootId, owner.bootId),
+    eq(nativeRunFinalizations.controllerGeneration, owner.generation),
+  )).for("update"));
+  const retired = await writer.with(locked).update(nativeRunFinalizations)
     .set({ runnerRetirement: sql`jsonb_build_object('retiredAt', clock_timestamp()) || ${JSON.stringify(decision)}::jsonb` })
-    .where(and(
-      eq(nativeRunFinalizations.companyId, owner.companyId),
-      eq(nativeRunFinalizations.issueId, owner.issueId),
-      eq(nativeRunFinalizations.runId, owner.authorityRunId),
-      eq(nativeRunFinalizations.controllerBootId, owner.bootId),
-      eq(nativeRunFinalizations.controllerGeneration, owner.generation),
-      or(
-        and(eq(nativeRunFinalizations.leaseOwner, owner.leaseOwner), gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`)),
-        isNotNull(nativeRunFinalizations.resultId),
-      ),
-    ))
+    .from(locked)
+    .where(and(eq(nativeRunFinalizations.runId, locked.runId), or(
+      and(eq(locked.leaseOwner, owner.leaseOwner), gt(locked.leaseExpiresAt, sql`clock_timestamp()`)),
+      isNotNull(locked.resultId),
+    )))
     .returning({ runId: nativeRunFinalizations.runId });
   return retired.length === 1;
 }

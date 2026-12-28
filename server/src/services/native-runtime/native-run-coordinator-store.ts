@@ -8,6 +8,10 @@ import { notifyChatNativeProgress } from "../chat-native-progress-notifications.
 import { createHash } from "node:crypto";
 
 import { and, desc, eq, inArray, lt } from "drizzle-orm";
+import { runActivityTouch } from "../run-activity-clock.js";
+import { readNativeEventEvidenceOutcome } from "./evidence-classifier.js";
+
+const NATIVE_TURN_END_EVENT_TYPES = new Set(["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]);
 
 import type { Db } from "@paperclipai/db";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
@@ -26,6 +30,7 @@ import {
   validatePrpEvent,
   validatePrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
+import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
 
 export interface NativeRunStoreBinding {
   readonly companyId: string;
@@ -91,6 +96,7 @@ function validateBoundCompletion(
   result: unknown,
   terminal: unknown,
 ): { result: PrpStructuredRunResult; terminal: PrpTerminalState } {
+  assertNoRetiredCaseHandoffResult(result);
   const validated = validatePrpStructuredRunResult(result);
   if (!validated.ok) throw new Error("native_result_schema_invalid");
   assertTerminal(terminal);
@@ -336,7 +342,10 @@ export class NativeRunCoordinatorStore {
       if (!inserted) throw new Error("native_event_not_persisted");
       await tx
         .update(heartbeatRuns)
-        .set({ nextEventSeq: cursor + 1, updatedAt: new Date() })
+        // A turn end, response or evidence event is a boundary: it moves updated_at like a run change.
+        .set({ nextEventSeq: cursor + 1, updatedAt: NATIVE_TURN_END_EVENT_TYPES.has(event.eventType)
+          || isNativeResponseEvidence(event.eventType, canonicalPayload) || readNativeEventEvidenceOutcome(canonicalPayload) !== null
+          ? new Date() : runActivityTouch(new Date()) })
         .where(eq(heartbeatRuns.id, this.#binding.runId));
       return {
         disposition: "committed" as const,

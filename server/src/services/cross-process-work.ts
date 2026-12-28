@@ -2,6 +2,7 @@ import { createDb, type Db } from "@paperclipai/db";
 import {
   DATABASE_WORK_CHANNEL,
   batchDatabaseWorkOnCommit,
+  publishDatabaseWorkBatch,
   enableRegisteredDatabaseWorkNotifications,
   receiveDatabaseWorkNotification,
   reconcileDatabaseWorkNotifications,
@@ -33,6 +34,11 @@ export function shareCrossProcessWorkSignals(pool: Db, owner: Db): void {
 
 export function publishCrossProcessWorkBatch(tx: object, topic: string, items: readonly string[]): Promise<void> {
   return batchDatabaseWorkOnCommit(tx, topic, items);
+}
+
+// Fork: the same batch as publishCrossProcessWorkBatch, for a publisher with no transaction of its own: one autocommit statement.
+export function sendCrossProcessWorkBatch(db: Db, topic: string, items: readonly string[]): Promise<void> {
+  return publishDatabaseWorkBatch(db, topic, items);
 }
 
 export async function startCrossProcessWork(db: Db, directDatabaseUrl: string, processMayOwnRuns = () => true) {

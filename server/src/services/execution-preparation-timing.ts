@@ -18,7 +18,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "configuration_connector_skills" | "configuration_connector_delivery"
   | "configuration_mcp_skills" | "configuration_mcp_skill_bundles" | "configuration_mcp_app_context" | "configuration_github_review_opening"
   | "configuration_connection_instructions" | "configuration_connection_health" | "configuration_connection_instruction_read" | "configuration_agent_identity"
-  | "workspace_source_resolution" | "workspace_verification"
+  | "workspace_source_resolution" | "workspace_verification" | "workspace_plugin_prepare"
   | "workspace_provision_policy"
   | "workspace_base_validation"
   | "workspace_source_authorization"
@@ -40,13 +40,21 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
-  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration";
+  | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
+  | "retire_superseded_warm" | "wait_warm_settled" | "retire_ended_sandbox_warm"
+  | "retire_warm_entry" | "warm_session_close" | "warm_instruction_collection"
+  | "refresh_warm_projection" | "accounting_history" | "plugin_task_describe"
+  | "instruction_copy_check" | "retire_released_controller" | "startup_context_fallback"
+  | "usage_delivery" | "instruction_rehydrate" | "review_run" | "runner_env"
+  | "plugin_task_owner" | "plugin_task_credentials" | "plugin_task_credential_handoff"
+  | "plugin_task_resume_lookup" | "plugin_task_resumed_reset"
+  | "warm_app_catalog" | "startup_reuse_emit"
+  | "warm_predecessor_retire" | "warm_predecessor_close" | "warm_predecessor_instruction_collection";
 
 export type ExecutionPhase =
-  | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
-  | "skills.inventory.folders" | "skills.inventory.local_sources" | "skills.rows"
-  | "skills.cache.acquire" | "skills.version.read" | "skills.repository.read"
-  | "skills.version.verify" | "skills.version.materialize" | "skills.consume"
+  | "skills.rows"
+  | "skills.repository.read"
+  | "skills.version.materialize" | "skills.consume"
   | "workspace.transaction" | "workspace.transaction.entry" | "workspace.transaction.commit" | "workspace.transaction.rollback"
   | "workspace.identity_read" | "workspace.row_lock" | "workspace.provenance" | "workspace.notification" | "workspace.write"
   | "workspace.sources" | "workspace.sources.canonicalize" | "workspace.sources.inventory" | "workspace.sources.alias_scan"
@@ -79,7 +87,7 @@ export type ExecutionPhase =
   | "workspace.checkout.cache_lookup" | "workspace.checkout.cache_publish"
   | "runtime_selection.review" | "runtime_selection.contract_read" | "runtime_selection.contract_ensure"
   | "runtime_selection.resume" | "runtime_selection.recovery_profile" | "runtime_selection.profile" | "runtime_selection.interactions"
-  | "runtime_selection.provider_discovery" | "runtime_selection.codex_cli_version" | "runtime_selection.runtime_context" | "runtime_selection.bootstrap" | "runtime_selection.run_write" | "runtime_selection.finalization_write"
+  | "runtime_selection.provider_discovery" | "runtime_selection.codex_cli_version" | "runtime_selection.workspace_migration" | "runtime_selection.antigravity_swarm" | "runtime_selection.runtime_context" | "runtime_selection.bootstrap" | "runtime_selection.run_write" | "runtime_selection.finalization_write"
   | "runtime_selection.transaction" | "runtime_selection.transaction.entry" | "runtime_selection.transaction.commit" | "runtime_selection.transaction.rollback"
   | "runtime_selection.row_lock" | "runtime_selection.workspace_sync" | "runtime_selection.skill_assets"
   | "runtime_context.instructions" | "runtime_context.skills" | "runtime_context.mcp"
@@ -101,12 +109,14 @@ export type ExecutionPhase =
   | "workspace_sync.inbound_barrier" | "workspace_sync.transfer" | "workspace_sync.progress"
   | "connectors.browser_use.resolve" | "connectors.speko.resolve" | "connectors.slack.resolve" | "connectors.agentmail.resolve"
   | "connectors.browser_use.connection" | "connectors.browser_use.catalog" | "connectors.browser_use.grant"
-  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent"
+  | "connectors.discovery.auth" | "connectors.discovery.audit"
+  | "connectors.discovery.scheduled" | "connectors.discovery.queue" | "connectors.discovery.build" | "connectors.discovery.agent" | "connectors.discovery.candidates"
   | "connectors.discovery.connections" | "connectors.discovery.github" | "connectors.discovery.slack" | "connectors.discovery.speko"
   | "connectors.discovery.connections.transaction" | "connectors.discovery.connections.transaction.catalog_entries"
   | "connectors.discovery.connections.transaction.matched_connections"
   | "connectors.discovery.connections.availability" | "connectors.discovery.connections.descriptors"
   | "connectors.discovery.policy" | "connectors.discovery.on_demand_policy"
+  | "assigned_mcp.list_tools" | "assigned_mcp.prepare_listing" | "assigned_mcp.resolve_catalog" | "assigned_mcp.admit_schemas"
   | "connectors.slack.candidates" | "connectors.slack.authority" | "connectors.slack.profile"
   | "connectors.slack.settings" | "connectors.slack.identity" | "connectors.slack.credentials" | "connectors.slack.revision"
   | "connectors.slack.authority.transaction" | "connectors.slack.authority.transaction.entry" | "connectors.slack.authority.transaction.commit" | "connectors.slack.authority.transaction.rollback"
@@ -116,14 +126,29 @@ export type ExecutionPhase =
   | "storage.snapshot.verify" | "storage.snapshot.download" | "storage.snapshot.decrypt" | "storage.snapshot.verify_plaintext"
   | "storage.snapshot.publish" | "workspace.snapshot.sandbox_restore"
   | "workspace.snapshot.sandbox_upload" | "workspace.snapshot.sandbox_extract"
+  | "workspace.remote.export_cleanup" | "workspace.remote.snapshot_lookup" | "workspace.remote.retired_check"
+  | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
+  | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
+  | "workspace.remote.initial_stage" | "workspace.remote.initial_save"
+  | "environment.acquire.settle_wait" | "environment.acquire.fingerprint" | "environment.acquire.pass_over"
+  | "environment.acquire.candidates" | "environment.acquire.guards" | "environment.acquire.last_run"
+  | "environment.acquire.snapshot_qualification" | "environment.acquire.guard_export_pending" | "environment.acquire.guard_legacy_shutdown"
+  | "environment.acquire.guard_never_launched"
   | "execution.runtime" | "execution.workspace_ownership" | "execution.workspace_finalize" | "execution.workspace_restore" | "execution.workspace_commit"
   | "execution.workspace_ownership_wait" | "execution.realtime"
   | "execution.usage" | "execution.native_finalize"
+  | "execution.warm_predecessor_retire"
   | "execution.plugin_dispatch" | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
-  | "execution.usage_startup" | "execution.mcp_handoff" | "execution.dispatch_admission" | "execution.budget_reservation"
+  | "environment.acquire.resolve_environment" | "environment.acquire.reusable_lease_probe" | "environment.acquire.lease" | "environment.acquire.activity_log" | "environment.acquire.resolve_transport"
+  | "environment.acquire.config" | "environment.acquire.resume_rpc" | "environment.acquire.create_rpc" | "environment.acquire.db_record"
+  | "environment.realize.remote_target" | "environment.realize.remote_prepare" | "environment.realize.remote_persist"
+  | "environment.realize.supports_tasks" | "environment.realize.lease_metadata_pre" | "environment.realize.driver_realize" | "environment.realize.provision" | "environment.realize.persist_metadata" | "environment.realize.resolve_target"
+  | "execution.usage_startup" | "execution.mcp_handoff" | "execution.secret_store" | "execution.dispatch_admission" | "execution.budget_reservation" | "execution.dispatch_gate"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
   | "response.transaction" | "response.transaction.entry" | "response.transaction.commit" | "response.transaction.rollback" | "response.row_lock" | "response.write"
-  | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish";
+  | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish"
+  | "warm_close.release" | "warm_close.retire_controller" | "warm_close.checkpoint"
+  | "warm_close.checkpoint.sync_out" | "warm_close.checkpoint.row_lock";
 
 // recordRunId: the run whose preparation log receives nested measureRunPhase
 // steps. A traced step opens its own scope, so it carries its preparation
@@ -190,7 +215,19 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
+/** What a step may say about itself beyond its timing: sizes, the dispatched method, and for a retirement the reason it was taken. */
+export type PhaseDetails = { fileCount?: number; bytes?: number; reason?: string; method?: string };
+export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed";
+  attributes?: { reason?: string; method?: string } };
+function detailAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
+  if (!details) return undefined;
+  const attributes: NonNullable<RecordedPreparationPhase["attributes"]> = {};
+  for (const key of ["reason", "method"] as const) {
+    const value = details[key];
+    if (typeof value === "string" && /^[\x20-\x7e]{1,120}$/.test(value)) attributes[key] = value;
+  }
+  return Object.keys(attributes).length > 0 ? attributes : undefined;
+}
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
@@ -204,8 +241,19 @@ const MAX_RECORDED_RUNS = 256;
 const recordedControllerPhases = new Map<string, RecordedPreparationPhase[]>();
 const MAX_RECORDED_CONTROLLER_PHASES_PER_RUN = 64;
 
+const PRE_DISPATCH_EXECUTION_PHASES = new Set<ExecutionPhase>([
+  "execution.mcp_handoff",
+  "execution.secret_store",
+  "execution.budget_reservation",
+  "execution.dispatch_gate",
+]);
+
 function isPreparationPhaseName(name: string): boolean {
   return name.startsWith("heartbeat.prepare.");
+}
+
+export function recordPreDispatchPhase(runId: string, phase: RecordedPreparationPhase): void {
+  recordPreparationPhase(runId, phase);
 }
 
 function isControllerPhaseName(name: string): boolean {
@@ -241,7 +289,7 @@ export function drainRunControllerPhases(runId: string): RecordedPreparationPhas
   return phases;
 }
 
-function measure<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: { fileCount?: number; bytes?: number } = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
+function measure<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: PhaseDetails = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
   const startedAtMs = Date.now();
   // The board's startup status follows the same timed steps (run-startup-stage).
   try { noteRunStartupStep(runId, name); } catch { /* Status display never fails the work. */ }
@@ -263,7 +311,7 @@ function measure<T>(runId: string, name: string, work: () => T | Promise<T>, ind
   return operation;
 }
 
-function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: { fileCount?: number; bytes?: number } = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
+function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T>, independent = false, counts: PhaseDetails = {}, activeParent?: Context, recordRunId?: string): Promise<T> {
   let operation: Promise<T> | undefined;
   const run = (span?: Span, parent?: Context) => {
     if (operation) return operation;
@@ -291,7 +339,8 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
     // No tracer: still scope the run so nested measureRunPhase steps reach the run log.
     const previous = ownership.getStore();
     const owned: RunScope = { runId, phase: name, parent: undefined, ended: false,
-      details: !independent && previous?.runId === runId ? previous.details : new Map<string, number>() };
+      details: !independent && previous?.runId === runId ? previous.details : new Map<string, number>(),
+      recordRunId };
     return withDatabaseOperation(name, () => ownership.run(owned, async () => {
       try { return await work(); } finally { owned.ended = true; }
     }));
@@ -299,12 +348,17 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   try {
     const parent = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
     const trigger = parent ? undefined : trace.getActiveSpan()?.spanContext();
+    const details = detailAttributes(counts);
+    const reason = details?.reason;
+    const method = details?.method;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
+        ...(method ? { [EXECUTION_PREPARATION_SPAN_ATTRS.method]: method } : {}),
+        ...(reason ? { "paperclip.execution.reason": reason } : {}),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
     }, parent ?? ROOT_CONTEXT, span => {
@@ -333,7 +387,7 @@ export function withRunResponsePresentationTiming<T>(runId: string, work: () => 
   return measure(runId, "task.response_presentation", work, true);
 }
 
-export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promise<T>, counts?: { fileCount?: number; bytes?: number }): Promise<T> {
+export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promise<T>, counts?: PhaseDetails): Promise<T> {
   return withDatabaseOperation(phase, async () => {
     const owned = ownership.getStore();
     if (!owned || owned.ended) return work();
@@ -341,7 +395,10 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
     if (count >= 16) return work();
     owned.details.set(phase, count + 1);
     // A step inside a preparation phase reaches the run log with or without a tracer.
-    const recordedRunId = isPreparationPhaseName(owned.phase) ? owned.runId : owned.recordRunId ?? null;
+    const recordedRunId =
+      isPreparationPhaseName(owned.phase) || PRE_DISPATCH_EXECUTION_PHASES.has(phase)
+        ? owned.runId
+        : owned.recordRunId ?? null;
     const startedAtMs = Date.now();
     let outcome: RecordedPreparationPhase["outcome"] = "failed";
     try {
@@ -353,7 +410,10 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
       outcome = "ok";
       return value;
     } finally {
-      if (recordedRunId) recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome });
+      if (recordedRunId) {
+        const attributes = detailAttributes(counts);
+        recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome, ...(attributes ? { attributes } : {}) });
+      }
     }
   });
 }

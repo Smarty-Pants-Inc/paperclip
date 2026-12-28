@@ -57,7 +57,10 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const responsibleUserId = options?.responsibleUserId ?? options?.createdByUserId;
         const values: typeof agents.$inferInsert = {
           ...prepared,
-          ...(setup ? { permissions: preserveAgentInteractionPermissions(setup.permissions, prepared.permissions) } : {}),
+          // Fork: finishing a setup draft that does not mention permissions keeps the draft's: an omission is
+          // never read as "standard" (it would lift a trust restriction the draft was saved with).
+          ...(setup ? { permissions: data.permissions === undefined ? setup.permissions
+            : preserveAgentInteractionPermissions(setup.permissions, prepared.permissions) } : {}),
           createdByUserId: setup?.createdByUserId ?? options?.createdByUserId ?? null,
           lifecycleState,
           lifecycleVersion: !setup ? 1 : joinsPreparation ? setup.lifecycleVersion : setup.lifecycleVersion + 1,
@@ -77,6 +80,9 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
           : tx.insert(agents).values(values))
           .returning()
           .then((rows) => rows[0]);
+        if (setup) await effects.afterHirePermissionsChange?.(txDb, {
+          companyId, agentId: created.id, before: setup.permissions, after: created.permissions, source: "hire_completion",
+        });
         await effects.initializeHire(txDb, created, options);
         if (!options?.setupOnly && status !== "pending_approval" && status !== "terminated"
           && created.budgetMonthlyCents > 0 && options?.initialBudgetPolicyUserId) {
@@ -156,6 +162,9 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
           .returning()
           .then((rows) => rows[0] ?? null);
         if (!updated) return null;
+        await effects.afterHirePermissionsChange?.(txDb, {
+          companyId: existing.companyId, agentId: updated.id, before: existing.permissions, after: updated.permissions, source: "hire_approval",
+        });
         await effects.completeHireApproval(txDb, updated, existing);
         await effects.recordCreation(txDb, existing.companyId, updated.id);
         const agent = await agentRecordQueries(txDb).getById(updated.id);

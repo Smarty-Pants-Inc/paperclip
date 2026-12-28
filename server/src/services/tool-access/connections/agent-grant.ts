@@ -1,9 +1,11 @@
+import { lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { and, desc, eq, exists, inArray, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
 import type { CreateToolConnection } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
 import { connectionActorUserId } from "../actor.js";
+import { retireConnectionIntentGrants } from "../connection-intent-policies.js"; // Fork: remove delegated grants atomically.
 import type { ActorInfo } from "../types.js";
 
 type ConnectionGrant = typeof connectionGrants.$inferSelect;
@@ -60,6 +62,7 @@ export async function reauthorizeAgentGrant(
   const accountChanged = Boolean(next.externalId && previousExternalId && next.externalId !== previousExternalId);
   const authorizerChanged = Boolean(next.authorizingUserId && next.authorizingUserId !== current.createdByUserId);
   if (accountChanged || authorizerChanged) {
+    await retireConnectionIntentGrants(tx, grant.companyId, [grant.id], "all"); // Fork: only delegations end here.
     await tx.delete(connectionGrantDelegations).where(and(
       eq(connectionGrantDelegations.companyId, grant.companyId),
       eq(connectionGrantDelegations.grantId, grant.id),
@@ -87,28 +90,16 @@ export function createAgentGrantStore(db: Db) {
   /** Upsert the one active agent grant; a grant for another agent is a conflict. */
   async function upsertConnectAgentGrant(input: {
     companyId: string;
-    connectionId: string;
+    connection: typeof toolConnections.$inferSelect;
     subjectAgentId: string;
     credentialSecretRefs: CreateToolConnection["credentialSecretRefs"];
     actor?: ActorInfo;
   }): Promise<{ previous: ConnectionGrant | null; current: ConnectionGrant }> {
+    const connectionId = input.connection.id;
     return db.transaction(async (tx) => {
-      // Lock the connection first: with no grant rows yet, locking grants
-      // alone would let two concurrent connects each add a different agent.
-      await tx
-        .select({ id: toolConnections.id })
-        .from(toolConnections)
-        .where(and(eq(toolConnections.id, input.connectionId), eq(toolConnections.companyId, input.companyId)))
-        .for("update");
-      const grants = await tx
-        .select()
-        .from(connectionGrants)
-        .where(and(
-          eq(connectionGrants.companyId, input.companyId),
-          eq(connectionGrants.connectionId, input.connectionId),
-          eq(connectionGrants.kind, "agent"),
-        ))
-        .for("update");
+      // With no grant rows yet, locking grants alone would let two concurrent
+      // connects each add a different agent. This locks the connection too.
+      const { grants } = await lockGrantsThenConnection(tx, input.connection, "agent");
       if (grants.some((grant) => grant.status === "active" && grant.subjectAgentId !== input.subjectAgentId)) {
         throw conflict(
           "This connection already belongs to another agent. Add a separate connection for this agent.",
@@ -137,7 +128,7 @@ export function createAgentGrantStore(db: Db) {
             .insert(connectionGrants)
             .values({
               companyId: input.companyId,
-              connectionId: input.connectionId,
+              connectionId,
               kind: "agent",
               subjectAgentId: input.subjectAgentId,
               credentialSecretRefs: input.credentialSecretRefs,
@@ -150,7 +141,7 @@ export function createAgentGrantStore(db: Db) {
       if (!current) throw new Error("Failed to save the agent connection grant");
       await tx.insert(toolAccessAuditEvents).values({
         companyId: input.companyId,
-        connectionId: input.connectionId,
+        connectionId,
         actorType: input.actor?.actorType ?? "system",
         actorId: input.actor?.actorId ?? null,
         action: previous ? "connection_grant.updated" : "connection_grant.created",
@@ -220,6 +211,8 @@ export function createAgentGrantStore(db: Db) {
       const removed = existing.filter((row) => !requested.includes(row.agentId)).map((row) => row.id);
       const added = requested.filter((agentId) => !existing.some((row) => row.agentId === agentId));
       if (removed.length > 0) {
+        // Fork: a replacement ends only the omitted agents' delegations.
+        await retireConnectionIntentGrants(tx, input.companyId, [grant.id], existing.filter(row => removed.includes(row.id)).map(row => row.agentId));
         await tx.delete(connectionGrantDelegations).where(and(
           eq(connectionGrantDelegations.companyId, input.companyId),
           inArray(connectionGrantDelegations.id, removed),

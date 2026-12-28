@@ -1,9 +1,12 @@
+import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnectionGrant } from "./projection.js";
+import { retireConnectionIntentGrants } from "../connection-intent-policies.js"; // Fork: retire access with the grant.
 import { actorBinding } from "../actor.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
@@ -30,61 +33,85 @@ type GrantDependencies = {
   secrets: Pick<ReturnType<typeof secretService>, "remove">;
 };
 
+export async function readConnectionGrantRows(
+  db: Db,
+  companyId: string,
+  connectionId: string,
+  schedule?: <T>(task: () => Promise<T>) => Promise<T>,
+) {
+  const run = schedule ?? (<T>(task: () => Promise<T>) => task());
+  const grants = await run(() =>
+    db
+      .select()
+      .from(connectionGrants)
+      .where(
+        and(
+          eq(connectionGrants.companyId, companyId),
+          eq(connectionGrants.connectionId, connectionId),
+        ),
+      )
+      .orderBy(
+        desc(connectionGrants.isDefault),
+        desc(connectionGrants.updatedAt),
+      )
+      .then((rows) => rows),
+  );
+  const grantIds = grants.map((grant) => grant.id);
+  const [members, delegations] =
+    grantIds.length === 0
+      ? [[], []]
+      : await Promise.all([
+          run(() =>
+            db
+              .select()
+              .from(connectionGrantMembers)
+              .where(
+                and(
+                  eq(connectionGrantMembers.companyId, companyId),
+                  inArray(connectionGrantMembers.grantId, grantIds),
+                ),
+              )
+              .then((rows) => rows),
+          ),
+          run(() =>
+            db
+              .select()
+              .from(connectionGrantDelegations)
+              .where(
+                and(
+                  eq(connectionGrantDelegations.companyId, companyId),
+                  inArray(connectionGrantDelegations.grantId, grantIds),
+                ),
+              )
+              .then((rows) => rows),
+          ),
+        ]);
+  return grants.map((grant) => ({
+    ...toConnectionGrant(grant),
+    members: members.filter((member) => member.grantId === grant.id),
+    delegations: delegations.filter((delegation) => delegation.grantId === grant.id),
+  }));
+}
+
 export function createConnectionGrants(db: Db, { getConnectionRow, assertSecretRefs, vercelConnect, currentCloudConnector, secrets }: GrantDependencies) {
   const managedGoogleAccess = createManagedGoogleAccessRemoval(db, { currentCloudConnector });
   const antigravitySignIn = createAntigravitySignInRemoval(db, { secrets });
   return {
-    listConnectionGrants: async (idOrUid: string, companyId?: string) => {
-      const connection = await getConnectionRow(idOrUid, companyId);
-      const grants = await db
-        .select()
-        .from(connectionGrants)
-        .where(
-          and(
-            eq(connectionGrants.companyId, connection.companyId),
-            eq(connectionGrants.connectionId, connection.id),
-          ),
-        )
-        .orderBy(
-          desc(connectionGrants.isDefault),
-          desc(connectionGrants.updatedAt),
-        );
-      const grantIds = grants.map((grant) => grant.id);
-      const [members, delegations] =
-        grantIds.length === 0
-          ? [[], []]
-          : await Promise.all([
-              db
-                .select()
-                .from(connectionGrantMembers)
-                .where(
-                  and(
-                    eq(connectionGrantMembers.companyId, connection.companyId),
-                    inArray(connectionGrantMembers.grantId, grantIds),
-                  ),
-                ),
-              db
-                .select()
-                .from(connectionGrantDelegations)
-                .where(
-                  and(
-                    eq(
-                      connectionGrantDelegations.companyId,
-                      connection.companyId,
-                    ),
-                    inArray(connectionGrantDelegations.grantId, grantIds),
-                  ),
-                ),
-            ]);
+    listConnectionGrants: async (
+      idOrUid: string,
+      companyId?: string,
+      existingConnection?: typeof toolConnections.$inferSelect,
+    ) => {
+      const connection =
+        existingConnection
+        && (existingConnection.id === idOrUid || existingConnection.uid === idOrUid)
+        && (companyId === undefined || existingConnection.companyId === companyId)
+          ? existingConnection
+          : await getConnectionRow(idOrUid, companyId);
+      const grants = await readConnectionGrantRows(db, connection.companyId, connection.id);
       return {
         connection: { id: connection.id, uid: connection.uid },
-        grants: grants.map((grant) => ({
-          ...toConnectionGrant(grant),
-          members: members.filter((member) => member.grantId === grant.id),
-          delegations: delegations.filter(
-            (delegation) => delegation.grantId === grant.id,
-          ),
-        })),
+        grants,
       };
     },
     /**
@@ -409,6 +436,8 @@ replaceConnectionGrantMembers: async (
         const [target] = await tx.select({ agentId: connectionGrantDelegations.agentId }).from(connectionGrantDelegations)
           .where(and(eq(connectionGrantDelegations.id, delegationId), eq(connectionGrantDelegations.companyId, connection.companyId), eq(connectionGrantDelegations.grantId, grantId)));
         if (!target) return undefined;
+        // Fork: the delegation still identifies the agent here, inside the grant lock.
+        await retireConnectionIntentGrants(tx, connection.companyId, [grantId], [target.agentId]);
         await tx.select({ id: agents.id }).from(agents)
           .where(and(eq(agents.companyId, connection.companyId), eq(agents.id, target.agentId))).for("no key update");
         const [removed] = await tx
@@ -452,33 +481,39 @@ replaceConnectionGrantMembers: async (
         connection.companyId,
         input.credentialSecretRefs ?? [],
       );
-      if (input.isDefault) {
-        await db
-          .update(connectionGrants)
-          .set({ isDefault: false, updatedAt: new Date() })
-          .where(
-            and(
-              eq(connectionGrants.connectionId, connection.id),
-              eq(connectionGrants.kind, "organization"),
-            ),
-          );
-      }
       const binding = actorBinding(actor);
-      const [grant] = await db
-        .insert(connectionGrants)
-        .values({
-          companyId: connection.companyId,
-          connectionId: connection.id,
-          kind: "organization",
-          providerTenant: input.providerTenant,
-          credentialSecretRefs: input.credentialSecretRefs ?? [],
-          status: "active",
-          isDefault: input.isDefault ?? false,
-          createdByAgentId:
-            binding.actorType === "agent" ? binding.actorId : null,
-          createdByUserId: connectionActorUserId(actor),
-        })
-        .returning();
+      const grant = await db.transaction(async (tx) => {
+        const { connection: locked } = await lockGrantsThenConnection(tx, connection, "organization");
+        if (!locked) throw notFound("Tool connection not found");
+        await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
+        if (input.isDefault) {
+          await tx
+            .update(connectionGrants)
+            .set({ isDefault: false, updatedAt: new Date() })
+            .where(
+              and(
+                eq(connectionGrants.connectionId, connection.id),
+                eq(connectionGrants.kind, "organization"),
+              ),
+            );
+        }
+        const [created] = await tx
+          .insert(connectionGrants)
+          .values({
+            companyId: connection.companyId,
+            connectionId: connection.id,
+            kind: "organization",
+            providerTenant: input.providerTenant,
+            credentialSecretRefs: input.credentialSecretRefs ?? [],
+            status: "active",
+            isDefault: input.isDefault ?? false,
+            createdByAgentId:
+              binding.actorType === "agent" ? binding.actorId : null,
+            createdByUserId: connectionActorUserId(actor),
+          })
+          .returning();
+        return created;
+      });
       if (!grant) throw new Error("Failed to create connection installation");
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
@@ -550,13 +585,15 @@ replaceConnectionGrantMembers: async (
       const releasedWaitPublications: ActivityPublication[] = [];
       const grant = await db.transaction(async (tx) => {
         await notifyGitHubCredentialChange(tx, connection);
-        const [lockedGrant] = await tx.select({ id: connectionGrants.id, kind: connectionGrants.kind }).from(connectionGrants)
+        const [lockedGrant] = await tx.select({ id: connectionGrants.id, kind: connectionGrants.kind, status: connectionGrants.status }).from(connectionGrants)
           .where(and(eq(connectionGrants.id, grantId), eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
           .for("update");
         if (!lockedGrant) throw notFound("Connection grant not found");
-        await tx.select({ id: agents.id }).from(agents)
-          .where(and(eq(agents.companyId, connection.companyId), notInArray(agents.status, ["pending_approval", "terminated"])))
-          .orderBy(agents.id).for("no key update");
+        // Fork: resolve the affected agents before the grant loses its delegation rows.
+        if (lockedGrant.status !== "revoked") {
+          await retireConnectionIntentGrants(tx, connection.companyId, [grantId]);
+        }
+        await lockAgentRuntimeEvents(tx, connection.companyId, { allActive: true });
         const removedDelegations = lockedGrant.kind === "agent" ? [] : await tx
           .delete(connectionGrantDelegations)
           .where(
@@ -587,6 +624,8 @@ replaceConnectionGrantMembers: async (
           )
           .returning();
         if (!updated) throw notFound("Connection grant not found");
+        // Revoking a grant that was already revoked ends no access: nothing is started again.
+        if (lockedGrant.status !== "revoked")
         await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "access_revoked", contentDeletionActor(actor));
         if (removedDelegations.length > 0) {
           await tx.insert(toolAccessAuditEvents).values(

@@ -1,7 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { githubLatestTaskResponseUrl, githubRunPublishedReviewCheck, githubRunReplyState } from "../../chat-run-publications.js";
 import { baseThreadId, isMainPullThread } from "./response-target.js";
-import { FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
+import { closedBeforeRun, FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
 export { responseRunColumns as githubResponseRunColumns } from "./response-run-state.js";
 
 export type GitHubResponseExecutionInput = {
@@ -12,6 +12,8 @@ export type GitHubResponseExecutionInput = {
   deliveryId: string;
   sourceMessageId: string | null;
   issueStatus: string;
+  pausedNoticeVersionAt?: string;
+  checkClosedPause?: boolean;
   deliveryCreatedAt: Date;
   /** The request's conversation thread, such as `github:owner/repo:12` or `github:owner/repo:12:rc:34`. */
   threadId: string;
@@ -28,6 +30,7 @@ const STATUS_TEXT = {
 } as const;
 /** The status of a request whose run published its review check (githubRunPublishedReviewCheck). */
 export const GITHUB_HANDLED_CHECK_STATUS_TEXT = STATUS_TEXT.handled_check;
+export const GITHUB_PAUSED_STATUS_TEXT = STATUS_TEXT.paused;
 
 const finished = (status: string | undefined) => (FINISHED_RUN_STATUSES as readonly string[]).includes(status ?? "");
 
@@ -67,8 +70,11 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   // Once the task is idle, a request whose own run finished earlier settles
   // from that run; otherwise its placeholder would wait for a run that never comes.
   const requestRun = settlesFromRequestRun(state, input.issueStatus) ? finishedRequestRun : null;
-  const run = requestRun ?? (terminal && (ownsLatestRequest || input.issueStatus === "blocked") ? latestRun : null);
   const answersRequest = ownsLatestRequest || !!requestRun;
+  // A later block for unrelated work cannot pause an already skipped request again.
+  const closedPause = !answersRequest && (input.pausedNoticeVersionAt || input.checkClosedPause) && await closedBeforeRun(db, input)
+    ? (input.pausedNoticeVersionAt ? new Date(input.pausedNoticeVersionAt) : input.deliveryCreatedAt) : null;
+  const run = closedPause ? null : requestRun ?? (terminal && (ownsLatestRequest || input.issueStatus === "blocked") ? latestRun : null);
 
   const reply = run && answersRequest ? await githubRunReplyState(db, {
     companyId: input.companyId, endpointId: input.endpointId, issueId: input.issueId, runId: run.id,
@@ -78,8 +84,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const reviewCheck = !!run && answersRequest && reply === "none" && await githubRunPublishedReviewCheck(db, {
     companyId: input.companyId, endpointId: input.endpointId, issueId: input.issueId, runId: run.id, deliveryId: input.deliveryId,
   });
-  const paused = !!run ? input.issueStatus === "blocked" && !answersRequest
-    : input.issueStatus === "blocked" && latestRun?.status !== "running";
+  const paused = !closedPause && input.issueStatus === "blocked" && (run ? !answersRequest : latestRun?.status !== "running");
   const presentationPending = !!run && answersRequest && run.nativePresentationPending && reply === "none";
   const passiveResponseWait = !!run && answersRequest && run.passiveResponseWait && reply === "none";
   const unanswered = !!run && !presentationPending && reply === "none" && !reviewCheck && !paused;
@@ -93,6 +98,7 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
     awaitsAutomaticContinuation(latestRun, run.id === latestRun.id || (run.id === requestRun?.id && latestContinuesRequestRun));
   const outcome: keyof typeof STATUS_TEXT | "link" | "waiting" | null =
     presentationPending ? null
+    : closedPause ? "stopped"
     : !run ? paused ? "paused" : null
     : reply === "confirmed" ? "handled"
     : reviewCheck ? "handled_check"
@@ -104,12 +110,13 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const body = outcome === null || outcome === "waiting" ? undefined
     : outcome === "link" ? latestResponse! : STATUS_TEXT[outcome];
   return {
-    body, outcome, paused, reply, reviewCheck, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
+    body, outcome, paused, closingPause: !!closedPause, reply, reviewCheck, running: requestRunning, presentationPending, passiveResponseWait, awaitingContinuation,
     continuationDeadline: outcome === "waiting" && awaitingContinuation && latestRun ? latestRun.updatedAt.getTime() + GITHUB_CONTINUATION_WAIT_MS : undefined,
     /** When the run this request settles from started: a status notice saved before it is about an earlier run. */
     runCreatedAt: run?.createdAt,
-    versionAt: run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
-      : paused ? input.deliveryCreatedAt : undefined,
+    // Close a pause at its own version. The failed run that caused it may postdate the delivery.
+    versionAt: closedPause ?? (run ? new Date(Math.max(run.updatedAt.getTime(), input.deliveryCreatedAt.getTime()))
+      : paused ? input.deliveryCreatedAt : undefined),
     version: JSON.stringify([latestRun?.id ?? null, latestRun?.status ?? null,
       latestRun?.updatedAt.toISOString() ?? null, ownsLatestRequest, input.issueStatus === "blocked", reply, requestRun?.id ?? null]),
   };

@@ -31,6 +31,7 @@ export const SETTING_DEFAULTS_ENV_KEY = "PAPERCLIP_SETTING_DEFAULTS";
 /** Instance → General fields whose schema default an operator may replace. */
 export const DEFAULTABLE_GENERAL_SETTINGS = [
   "feedbackDataSharingPreference",
+  "reasoningDisplayDefault", // Fork: "Show reasoning" for a person who has not chosen.
   "uiTheme",
 ] as const;
 
@@ -117,8 +118,8 @@ export function applyOperatorGeneralDefaults(
     const value = defaults[key];
     if (value === undefined) continue;
     if (general[key] === schemaDefaults[key] && general[key] !== value) {
-      next ??= { ...general };
-      (next as Record<DefaultableGeneralSetting, unknown>)[key] = value;
+      // Fork: written so fields of different types type-check; same result.
+      next = { ...(next ?? general), [key]: value };
     }
   }
   return next ?? general;
@@ -158,8 +159,8 @@ export function stripOperatorGeneralEchoes(
       next[key] === value &&
       next[key] !== schemaDefaults[key]
     ) {
-      result ??= { ...next };
-      (result as Record<DefaultableGeneralSetting, unknown>)[key] = schemaDefaults[key];
+      // Fork: as above, for fields of different types.
+      result = { ...(result ?? next), [key]: schemaDefaults[key] };
     }
   }
   return result ?? next;

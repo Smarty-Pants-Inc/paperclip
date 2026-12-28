@@ -371,6 +371,7 @@ export function needsAudienceContextInSummary(
     addresseeUserId?: string | null;
     requestedByUserId?: string | null;
     ownerUserId?: string | null;
+    chatAudience?: { activeUserId: string | null };
   },
   change: { since: Date | string; required?: boolean },
   now: number,
@@ -378,6 +379,7 @@ export function needsAudienceContextInSummary(
 ): boolean {
   if (!input.issueId) return false;
   if (input.companyScoped) return false;
+  if (input.chatAudience) return input.chatAudience.activeUserId == null;
   if (input.addresseeUserId || input.requestedByUserId || input.ownerUserId) {
     if (change.required !== true) return false;
     const sinceMs = new Date(change.since).getTime();
