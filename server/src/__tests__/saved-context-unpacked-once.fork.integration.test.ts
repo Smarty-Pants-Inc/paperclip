@@ -56,6 +56,9 @@ describe.skipIf(!support.supported)("small keys of a large saved context", () =>
     await db.insert(projects).values([projectId, otherProjectId].map(id => ({ id, companyId, name: `Project ${id}` })));
     return { companyId, agentId, otherAgentId, projectId, otherProjectId };
   }
+  /** Runs as they were saved before their registries had a copy (heartbeat_run_secret_registries): these are read from the context. */
+  const savedBeforeCopies = (runIds: string[]) =>
+    db.execute(sql`delete from heartbeat_run_secret_registries where run_id = any(${sql.param(runIds)}::uuid[])`);
   const registries = /jsonb_build_object\(\s*'paperclipSecretRedactions'/;
   const accessCheck = /jsonb_build_object\('executionPolicy'[\s\S]*= ANY\(/;
 
@@ -64,6 +67,7 @@ describe.skipIf(!support.supported)("small keys of a large saved context", () =>
     const runIds = Array.from({ length: 12 }, () => randomUUID());
     for (const id of runIds) await db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "succeeded",
       contextSnapshot: { text: randomBytes(300_000).toString("base64"), paperclipSecretRedactions: [], paperclipOutputSecretRedactions: [] } });
+    await savedBeforeCopies(runIds);
     const read = await statement(registries, () => registeredSecretValuesForRuns(db, companyId, runIds));
     expect(await run(read)).toHaveLength(runIds.length);
     const once = await unpackedOnce(runIds);
@@ -133,8 +137,12 @@ describe.skipIf(!support.supported)("small keys of a large saved context", () =>
     const ids = rows.map(row => row.id);
     const before = byId(await db.execute(oldRegistries(companyId, ids)));
     expect(before.size).toBeGreaterThan(7_000);
-    expect(byId(await run(text(await statement(registries, () => registeredSecretValuesForRuns(db, companyId, ids)))))).toEqual(before);
-    expect(byId(await run(text(await statement(registries, () => companyRegisteredSecretValues(db, companyId)))))).toEqual(byId(await db.execute(oldRegistries(companyId, null))));
+    const everyThird = ids.filter((_, index) => index % 3 === 0);
+    for (const [copies, without] of [["all with a copy", []], ["a third without", everyThird], ["none with a copy", ids]] as const) {
+      if (without.length) await savedBeforeCopies([...without]);
+      expect(byId(await run(text(await statement(registries, () => registeredSecretValuesForRuns(db, companyId, ids))))), copies).toEqual(before);
+      expect(byId(await run(text(await statement(registries, () => companyRegisteredSecretValues(db, companyId))))), copies).toEqual(byId(await db.execute(oldRegistries(companyId, null))));
+    }
   }, 120_000);
 
   it("still refuses a malformed registry, reads no other company's run, and masks a value of either registry", async () => {

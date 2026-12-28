@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issues } from "@paperclipai/db";
+import { heartbeatRuns, heartbeatRunSecretRegistries, issues } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE, redactNativeResultText } from "../redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
@@ -423,12 +424,17 @@ export function createRunOutputSecretStore(db: Db) {
  * a non-array or a null, fails the read with run_secret_registry_unreadable. A caller that withholds on a failed read
  * therefore never treats a malformed registry as empty. The product's other readers skip such an entry silently.
  * runIds null reads every run of the company that carries either key.
+ *
+ * A run's registries come from their copy in heartbeat_run_secret_registries, which a database trigger keeps equal to the
+ * two keys of the context, so the context itself stays closed. A run without a copy has not come over yet: its registries
+ * are read from its context in the same statement. A missing copy is never read as "nothing registered".
  */
 async function readBothRegistries(db: Db, companyId: string, runIds: readonly string[] | null) {
   // A saved context can hold megabytes, and PostgreSQL unpacks a stored value again for every use of its column.
   // Unpack it once per run: joining an empty object returns the unpacked value itself, and OFFSET 0 keeps the planner
   // from putting the column back in place of it. All reads below use that value.
   // It stands in the FROM expression, so the statement stays a plain select, from and where; the id is then an expression.
+  // A copy is unpacked in the same way. It has the same two keys as the context, so everything below reads both alike.
   const context = sql`unpacked.context`;
   const rows = await db.select({
     id: sql<string>`${heartbeatRuns.id}`,
@@ -437,7 +443,10 @@ async function readBothRegistries(db: Db, companyId: string, runIds: readonly st
       'paperclipOutputSecretRedactions', ${context} -> 'paperclipOutputSecretRedactions',
       'present', jsonb_build_array(jsonb_exists(${context}, 'paperclipSecretRedactions'),
         jsonb_exists(${context}, 'paperclipOutputSecretRedactions')))`,
-  }).from(sql`${heartbeatRuns} cross join lateral (select ${heartbeatRuns.contextSnapshot} || '{}'::jsonb as context offset 0) unpacked`)
+  }).from(sql`${heartbeatRuns} left join ${heartbeatRunSecretRegistries} on ${heartbeatRunSecretRegistries.runId} = ${heartbeatRuns.id}
+      and ${heartbeatRunSecretRegistries.companyId} = ${heartbeatRuns.companyId}
+    cross join lateral (select (case when ${heartbeatRunSecretRegistries.runId} is null then ${heartbeatRuns.contextSnapshot}
+      else ${heartbeatRunSecretRegistries.registries} end) || '{}'::jsonb as context offset 0) unpacked`)
     .where(and(eq(heartbeatRuns.companyId, companyId),
       sql`(jsonb_exists(${context}, 'paperclipSecretRedactions') or jsonb_exists(${context}, 'paperclipOutputSecretRedactions'))`,
       // One array, so that every number of runs is the same statement.
@@ -455,6 +464,71 @@ async function readBothRegistries(db: Db, companyId: string, runIds: readonly st
     });
     return { id: row.id, entries };
   });
+}
+
+/** Every run that names the issue in any of the ways a run can: its task columns, or its saved context. */
+export function runsOfIssue(companyId: string, issueId: string) {
+  return and(
+    eq(heartbeatRuns.companyId, companyId),
+    or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
+      sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
+  );
+}
+
+const REGISTRY_COPY_BATCH = 50;
+
+/**
+ * Brings the issue's finished runs that were saved before heartbeat_run_secret_registries was there over to it, so that
+ * their contexts are opened once more here and then never again for masking. A start does this before its first read. When
+ * none is left it is one indexed read.
+ *
+ * It is only a help, never a reason to stop: a batch that fails is logged, and its runs are read from their contexts as
+ * before (readBothRegistries). `db` must be the pool, not a caller's transaction: each batch commits on its own, so a write
+ * of one of its runs waits for that batch at most.
+ *
+ * - A batch takes the lock that a write of a run takes (FOR NO KEY UPDATE), in the order of the runs' ids, and skips a run
+ *   that is locked. So it never waits for a writer, and what it copies is the newest context. A weaker lock would let a
+ *   writer in beside it: each could then wait for the other on a copy's row.
+ * - A run still under way is left out, so its events never wait for this. The next write of its context brings it over.
+ */
+export async function keepIssueRunRegistries(db: Db, companyId: string, issueId: string): Promise<void> {
+  let runs = 0, failed = 0, code: string | undefined;
+  const note = (count: number, error: unknown) => {
+    failed += count;
+    code ??= databaseErrorCode(error);
+  };
+  try {
+    const missing = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      runsOfIssue(companyId, issueId),
+      notInArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
+      sql`not exists (select 1 from ${heartbeatRunSecretRegistries} where ${heartbeatRunSecretRegistries.runId} = ${heartbeatRuns.id})`,
+    ));
+    const ids = missing.map((row) => row.id).sort();
+    runs = ids.length;
+    for (let at = 0; at < ids.length; at += REGISTRY_COPY_BATCH) {
+      const batch = ids.slice(at, at + REGISTRY_COPY_BATCH);
+      await db.execute(sql`insert into ${heartbeatRunSecretRegistries} (run_id, company_id, registries)
+        select run.id, run.company_id, paperclip_run_secret_registries(run.context_snapshot) from (
+          select ${heartbeatRuns.id}, ${heartbeatRuns.companyId}, ${heartbeatRuns.contextSnapshot} from ${heartbeatRuns}
+          where ${heartbeatRuns.companyId} = ${companyId}::uuid and ${heartbeatRuns.id} = any(${sql.param(batch)}::uuid[])
+          order by ${heartbeatRuns.id} for no key update skip locked) run
+        on conflict (run_id) do nothing`).catch((error: unknown) => note(batch.length, error));
+    }
+  } catch (error) {
+    note(0, error);
+  }
+  // Numbers and PostgreSQL's own code only: an error's text can quote a row.
+  if (failed || code) logger.warn({ companyId, issueId, runs, failed, code }, "some runs keep their secret registries in their saved contexts only");
+}
+
+/** PostgreSQL's code of a failed statement, wrapped by the query builder or not; never its text. */
+function databaseErrorCode(error: unknown): string {
+  for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 5; cause = (cause as { cause?: unknown }).cause, depth++) {
+    const { code } = cause as { code?: unknown };
+    if (typeof code === "string") return code;
+  }
+  return "unknown";
 }
 
 /** Decrypts each distinct entry once for this call; nothing is kept after it. */
@@ -562,22 +636,30 @@ export function createRunSecretRedactionRegistry(db: Db) {
     end`;
   };
 
+  /** A run's tool registry from its copy, or from its context while it has none (see readBothRegistries). */
+  const toolRegistryFor = (alias: string) => sql`jsonb_build_object('paperclipSecretRedactions',
+    (case when kept.run_id is null then ${sql.raw(alias)}.context_snapshot else kept.registries end) -> 'paperclipSecretRedactions')`;
+
   async function valuesForIssue(companyId: string, issueId: string) {
+    // The conditions stand literally as in the partial indexes, so finding the runs opens no context. A run that names the
+    // issue in both ways is found twice. That changes nothing, because valuesForRuns takes each distinct entry once; to
+    // leave it out here would open its context for the comparison.
     const rows = await db
       .select({ contextSnapshot: sql<unknown>`matched.context_snapshot` })
       .from(
         sql`(
-          select jsonb_build_object('paperclipSecretRedactions', hr_ctx.context_snapshot -> 'paperclipSecretRedactions') as context_snapshot
+          select ${toolRegistryFor("hr_ctx")} as context_snapshot
           from ${heartbeatRuns} hr_ctx
+          left join ${heartbeatRunSecretRegistries} kept on kept.run_id = hr_ctx.id and kept.company_id = hr_ctx.company_id
           where hr_ctx.company_id = ${companyId}::uuid
             and (hr_ctx.context_snapshot ->> 'issueId') = ${issueId}
             and ${hasRegisteredSecretRedactionsFor("hr_ctx")}
           union all
-          select jsonb_build_object('paperclipSecretRedactions', hr_legacy.context_snapshot -> 'paperclipSecretRedactions') as context_snapshot
+          select ${toolRegistryFor("hr_legacy")} as context_snapshot
           from ${heartbeatRuns} hr_legacy
+          left join ${heartbeatRunSecretRegistries} kept on kept.run_id = hr_legacy.id and kept.company_id = hr_legacy.company_id
           where hr_legacy.company_id = ${companyId}::uuid
             and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = ${issueId}
-            and (hr_legacy.context_snapshot ->> 'issueId') is distinct from ${issueId}
             and ${hasRegisteredSecretRedactionsFor("hr_legacy")}
         ) as matched`,
       )

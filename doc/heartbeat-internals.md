@@ -623,6 +623,17 @@ company-scoped query per response. Registry reads project only
 prompt/context JSON. Decrypted values live only for that request and each run
 uses its own registry.
 
+A start masks its text with the registries of every run of the task, several
+times. `heartbeat_run_secret_registries` holds a copy of both registries of each
+run, so these reads (`readBothRegistries` and `valuesForIssue` in
+`run-secret-redaction.ts`) do not open the saved contexts. The context stays the
+record. A trigger on `heartbeat_runs` writes the copy in the transaction of every
+write of a context, so a new writer needs no code for it. A run saved before the
+table existed has no row. Its registries are then read from its context, never
+taken as empty. The next start of its task brings such finished runs over in small
+batches (`keepIssueRunRegistries`). A failed batch is logged and does not stop the
+start.
+
 Hidden browser tabs suspend the company live-events connection and transcript
 log reads. Returning to a visible tab refreshes active queries once and resumes
 transcript reads from their retained offsets. A queued live-event invalidation

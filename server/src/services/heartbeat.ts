@@ -647,7 +647,7 @@ import {
 } from "./agent-invokability.js";
 
 
-import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, keepIssueRunRegistries, runContextWithRedactionHistory } from "./run-secret-redaction.js";
 import { endMaskedTexts, keepMaskedTexts, maskProviderInputAfterEnvironment, type ProviderExcerpts } from "./provider-input-redaction.js";
 import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
@@ -3862,13 +3862,17 @@ export function heartbeatService(
         keepMaskedTexts(startExcerpts);
         preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
           context,
-          prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
-            run, agent,
-            task: { issueRef, issueContext, context, taskSession },
-            policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
-            services: { issuesSvc, getPinnedSkillTestContext },
-            providerExcerpts: startExcerpts,
-          })),
+          prepareTaskContext: () => timePreparation("task_context", async () => {
+            // Ours: this start reads the secret registries of all the task's runs several times, first here.
+            if (issueRef) await keepIssueRunRegistries(db, agent.companyId, issueRef.id);
+            return prepareHeartbeatTaskContext(db, {
+              run, agent,
+              task: { issueRef, issueContext, context, taskSession },
+              policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
+              services: { issuesSvc, getPinnedSkillTestContext },
+              providerExcerpts: startExcerpts,
+            });
+          }),
           persistLedgerScope,
           selectWorkspace: selectWorkspaceWithWarmPrefetch,
         });
