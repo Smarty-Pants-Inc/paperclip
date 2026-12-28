@@ -194,11 +194,11 @@ async function runReleaseDrain(
       continue;
     }
     // A comment held for its reader's rest is older than any later close or handover of the task, so those decide, whoever
-    // made them and whoever edits the task afterwards. A mention is owed to the mentioned agent itself.
+    // made them and whoever edits the task afterwards.
     const heldUntil = rewakeHeldUntil(candidate.payload);
     if (heldUntil !== null) {
       const readerOwnsTask = candidate.agentId === issue.assigneeAgentId;
-      if (readerOwnsTask ? issue.status === "done" || issue.status === "cancelled" : candidate.wakeReason !== "issue_comment_mentioned") {
+      if (!readerOwnsTask || issue.status === "done" || issue.status === "cancelled") {
         await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
           reason: readerOwnsTask ? TERMINAL_TASK_DEFERRED_WAKE_REASON : "Deferred task messages now belong to the current assignee",
           now: input.now });

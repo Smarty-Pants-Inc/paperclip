@@ -8,14 +8,9 @@ import { notifyDeferredExecutionWork } from "../deferred-execution-notifications
 import type { IssueRewakeThrottleDecision } from "../issue-rewake-throttle.js";
 import { mergeCoalescedContextSnapshot } from "./run-preparation.js";
 
-const MENTION = "issue_comment_mentioned";
-const isMention = (payload: Record<string, unknown> | null | undefined) =>
-  (payload?.[DEFERRED_WAKE_CONTEXT_KEY] as { wakeReason?: unknown } | undefined)?.wakeReason === MENTION;
-
 /**
  * Save an agent's comment to an agent that rests after quiet runs. The deferred receipt worker starts the reader once,
- * when the rest ends. Later comments join the same saved wake, in order, so one run reads them all. A mention keeps its
- * own wake: it is owed to the mentioned agent even when the task gets another assignee.
+ * when the rest ends. Later comments join the same saved wake, in order, so one run reads them all.
  *
  * The caller holds the task's lock.
  */
@@ -27,12 +22,10 @@ export async function holdCommentUntilRewake(
   rest: Extract<IssueRewakeThrottleDecision, { blocked: true }>,
 ): Promise<void> {
   const { issueId, payload, ...request } = wake;
-  const wakeReason = sql`${agentWakeupRequests.payload}#>>${`{${DEFERRED_WAKE_CONTEXT_KEY},wakeReason}`}`;
   const [held] = await tx.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, isRewakeHeldSql,
-    isMention(payload) ? sql`${wakeReason} = ${MENTION}` : sql`${wakeReason} is distinct from ${MENTION}`,
   )).orderBy(...wakeDispatchOrder).limit(1).for("update");
   const commentIds = [...new Set([...queuedCommentIdsFromWakePayload(held?.payload),
     ...queuedCommentIdsFromRunContext(payload[DEFERRED_WAKE_CONTEXT_KEY]), commentId])];

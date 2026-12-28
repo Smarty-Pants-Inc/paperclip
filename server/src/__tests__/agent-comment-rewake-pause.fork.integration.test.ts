@@ -38,6 +38,8 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
   let leadArrived: () => void;
   const leadWorks = new Promise<void>(resolve => { leadArrived = resolve; });
   const runsSeen = new Map<string, number>();
+  /** The agents whose next run stays at work until the test lets it go. */
+  const kept = new Map<string, { arrived: () => void; letGo?: () => void }>();
   const desk = createHttpServer(async (request, response) => {
     if (request.url === "/lead") {
       let body = "";
@@ -49,6 +51,12 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
     }
     const seen = (runsSeen.get(request.url!) ?? 0) + 1;
     runsSeen.set(request.url!, seen);
+    const keep = kept.get(request.url!);
+    if (keep && !keep.letGo) {
+      keep.letGo = () => response.end("speak");
+      keep.arrived();
+      return;
+    }
     response.end(seen > 2 ? "speak" : "");
   });
   const deskUrl = () => `http://127.0.0.1:${(desk.address() as AddressInfo).port}`;
@@ -208,6 +216,21 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
     // A person writes during the pause, after the agent's comment.
     const asked = await restAfterTwoQuietRuns("Asked");
     const askedComments = [await comment(leadAgent, asked, "The figures are ready."), await comment(person, asked, "Please answer me now.")];
+    // A person marks a passage in the task's document as a question. That starts a run for the mark alone, which takes no
+    // comment along. While it works, the person also writes a comment: it must not join the one that waits for the pause.
+    const marked = await restAfterTwoQuietRuns("Marked");
+    const markedComments = [await comment(leadAgent, marked, "The figures are ready.")];
+    const passage = "Send the figures on Friday.";
+    const document = await person("PUT", `/issues/${marked.task}/documents/plan`, { title: "Plan", format: "markdown", body: passage });
+    const note = await person("POST", `/issues/${marked.task}/documents/plan/annotations`, {
+      baseRevisionId: document.latestRevisionId, baseRevisionNumber: document.latestRevisionNumber, body: "This Friday?",
+      selector: { quote: { exact: passage, prefix: "", suffix: "" },
+        position: { normalizedStart: 0, normalizedEnd: passage.length, markdownStart: 0, markdownEnd: passage.length } } });
+    const works = new Promise<void>(resolve => { kept.set(`/${marked.agent}`, { arrived: resolve }); });
+    await person("PUT", `/issues/${marked.task}/documents/plan/annotations/${note.id}/comments/${note.comments[0].id}/reactions/question`);
+    await works;
+    markedComments.push(await comment(person, marked, "Please answer me now."));
+    kept.get(`/${marked.agent}`)!.letGo!();
     // A wake that brings nothing new.
     const poked = await restAfterTwoQuietRuns("Poked");
     await leadAgent("POST", `/agents/${poked.agent}/wakeup`, { source: "automation", triggerDetail: "system",
@@ -217,7 +240,7 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
     const carrying = async (resting: Resting) => (await newRuns(resting)).filter(run => run.comments.length > 0);
     await expect.poll(async () => (await carrying(asked)).map(run => run.status), { timeout: 30_000, interval: 500 }).toEqual(["succeeded"]);
 
-    const all = { one, two, moved, closed, asked, poked };
+    const all = { one, two, moved, closed, asked, marked, poked };
     await until(Math.max(...Object.values(all).map(resting => resting.pauseEnds)) + NOTHING_FOLLOWS_MS); // test-budget:allow-sleep: the pause is the subject, and nothing may follow it twice.
 
     // Only the runs that carry a comment: Paperclip starts more runs of its own once an agent has worked again.
@@ -229,6 +252,9 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
       .toEqual([{ status: "succeeded", comments: twoComments, inThePause: false }]);
     expect.soft(await started(asked), "the person's message starts the agent in the pause and brings the agent's comment along, once")
       .toEqual([{ status: "succeeded", comments: askedComments, inThePause: true }]);
+    expect.soft(await started(marked), "the person's message behind a running turn starts the agent in the pause, the agent's when it ends")
+      .toEqual([{ status: "succeeded", comments: [markedComments[1]], inThePause: true },
+        { status: "succeeded", comments: [markedComments[0]], inThePause: false }]);
     expect.soft(await newRuns(moved), "the former assignee does not start").toEqual([]);
     expect.soft(await newRuns(closed), "a task that a person closed starts nobody").toEqual([]);
     expect.soft((await person("GET", `/issues/${closed.task}`) as Task).status, "a task that a person closed stays closed").toBe("done");
