@@ -17,7 +17,7 @@
  *
  * It refuses, and says why, unless: the pull request is open; the commit is its head now; the run belongs to that commit,
  * is finished and whole (no job cancelled, missing or skipped without need); policy, types and build are green; asker and
- * reader are two; and a ready pull request without `hold` is meant to land. The name of the status is fixed here, so no
+ * reader are two; nobody has set the mark to `failure` on this commit; and a ready pull request without `hold` is meant to land. The name of the status is fixed here, so no
  * comment can set another one. Whether the reasons are right, a program can't tell: that stays the reader's answer.
  */
 import { execFile } from "node:child_process";
@@ -57,8 +57,11 @@ export function readComment(body) {
 }
 
 /** What stands against the mark. Nothing in it = the mark may be set. */
-export function checkCount({ request, pull, run, jobs }) {
+export function checkCount({ request, pull, run, jobs, statuses }) {
   const problems = [];
+  // The newest comes first. A no that somebody set stays until a new commit is there.
+  const last = statuses.find((status) => status.context === CONTEXT);
+  if (last && ["failure", "error"].includes(last.state)) problems.push(`Somebody has set \`${CONTEXT}\` to ${last.state} on this commit: ${last.description ?? "no reason given"}`);
   if (pull.state !== "open") problems.push(`The pull request is ${pull.state}.`);
   if (pull.head.sha !== request.commit) problems.push(`Its head is ${pull.head.sha} now, the word was for ${request.commit}. A new head needs a new count.`);
   const hold = pull.labels.some((label) => label.name === "hold");
@@ -110,7 +113,8 @@ export async function handle({ repository, number, body, api = gh }) {
     jobs.push(...part);
     if (part.length < 100) break;
   }
-  const problems = checkCount({ request, pull, run, jobs });
+  const statuses = await api(`${base}/commits/${request.commit}/statuses?per_page=100`);
+  const problems = checkCount({ request, pull, run, jobs, statuses });
   if (problems.length > 0) return { set: false, problems };
   const red = jobs.filter((job) => job.conclusion === "failure").length;
   const about = `Run ${request.run} on ${request.commit}: ${jobs.length} jobs, ${red} with reds. Read by ${request.readBy}, asked for by ${request.askedBy}. Reasons: ${request.reasons}`;

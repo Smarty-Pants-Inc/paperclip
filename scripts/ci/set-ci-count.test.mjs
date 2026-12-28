@@ -10,11 +10,12 @@ const green = ["policy", "Typecheck + Release Registry", "Build"].map((name) => 
 const shards = (total, conclusion = "failure") => Array.from({ length: total }, (_, index) => ({ name: `General tests (server (${index + 1}/${total}))`, conclusion, status: "completed" }));
 
 /** GitHub as the script sees it, with what it wrote. */
-function github({ pull = {}, run = {}, jobs = [...green, ...shards(8)], moves = null } = {}) {
+function github({ pull = {}, run = {}, jobs = [...green, ...shards(8)], moves = null, statuses = [] } = {}) {
   const written = []; let pulls = 0;
   const api = async (...args) => {
     if (args[0] === "-X") { written.push(args); return {}; }
     if (args[0].includes("/jobs?")) { const page = Number(/&page=(\d+)/.exec(args[0])[1]); return { jobs: jobs.slice((page - 1) * 100, page * 100) }; }
+    if (args[0].includes("/statuses?")) return statuses;
     if (args[0].includes("/actions/runs/")) return { path: ".github/workflows/fix-line-ci.yml", head_sha: COMMIT, status: "completed", ...run };
     pulls += 1;
     return { state: "open", draft: true, labels: [], head: { sha: moves && pulls > 1 ? moves : COMMIT }, ...pull };
@@ -92,6 +93,12 @@ test("a ready pull request without hold needs the word that it may land", async 
   assert.equal((await ask(comment({ land: "yes" }), ready)).set, true);
   assert.equal((await ask(comment(), { pull: { draft: false, labels: [{ name: "hold" }] } })).set, true);
   refused(await ask(comment({ land: "soon" }), ready), /can only be `yes`/);
+});
+
+test("a no that somebody set on this commit is never overwritten", async () => {
+  const no = { context: "ci-count", state: "failure", description: "1 own red" }, yes = { context: "ci-count", state: "success" };
+  refused(await ask(comment(), { statuses: [no, yes] }), /to failure on this commit: 1 own red/);
+  assert.equal((await ask(comment(), { statuses: [{ ...no, context: "review" }, { ...no, state: "pending" }] })).set, true);
 });
 
 test("a comment that only looks like the command is refused", () => {
