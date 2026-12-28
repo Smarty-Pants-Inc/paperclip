@@ -6,7 +6,7 @@ import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restar
 import { isUserCommentContinuationReason } from "../explicit-native-continuation.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { loadLatestAttemptRunIdsForIssues, taskAttemptCondition } from "../task-retry-eligibility.js";
-import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { neverHadTurn } from "../earlier-start-without-turn.fork.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "../native-runtime/kept-restart-source.fork.js";
@@ -195,6 +195,19 @@ async function namedByFallenStarts(db: Pick<Db, "select">, { companyId, issueId,
     else had.push(...ids);
   }
   return { named: named.filter(id => !had.includes(id)), ownerId: chat.ownerId };
+}
+
+/** Fork: the same for a message in a chat that waited behind the start that fell. Only for the author of that message. */
+export async function broughtToWaitingMessage(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string; userId: string; commentId: string }) {
+  const { companyId, issueId, agentId, userId, commentId } = input;
+  const [own] = await db.select({ id: issueComments.id }).from(issueComments).innerJoin(issues, and(eq(issues.id, issueComments.issueId), isNotNull(issues.conversationAgentId))).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), sql`${issueComments.id}::text = ${commentId}`, eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, userId)));
+  const found = own ? await interruptedCommentsForFollowup(db, input) : null;
+  if (!found || found.heldRunId) return [];
+  const { unansweredHandedInputs } = await import("../conversation-owed-input.js"), others = found.agentIds ?? [];
+  const owed = await unansweredHandedInputs(db, companyId, issueId, found.ids.filter(id => !others.includes(id)));
+  const had = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: others });
+  return found.ids.filter(id => id !== commentId && (others.includes(id) ? !had.has(id) : owed.includes(id)));
 }
 
 /** A comment can win the issue lock before the restart Retry is requested or

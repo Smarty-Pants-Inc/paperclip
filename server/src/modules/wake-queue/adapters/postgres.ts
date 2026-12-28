@@ -115,6 +115,7 @@ import { parseIssueExecutionState } from "../../../services/issue-execution-poli
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
+  withQueuedCommentIdsInRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
@@ -1017,6 +1018,17 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       const receivingRunId = randomUUID();
       if (freshAfterHandback.has(input.wakeId)) input.contextSnapshot.forceFreshSession = true;
+      // Fork: a message that waited behind a start which then fell takes along what that start was given, as one that comes after the fall does.
+      const commentId = readNonEmptyString(input.contextSnapshot.wakeCommentId);
+      if (commentId && input.responsibleUserId && ["failed", "timed_out", "interrupted"].includes(run.status)) {
+        const { broughtToWaitingMessage } = await import("../../../services/heartbeat/restart-interrupted-turn.js"), own = queuedCommentIdsFromRunContext(input.contextSnapshot);
+        const brought = await broughtToWaitingMessage(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id, userId: input.responsibleUserId, commentId });
+        if (brought.length) {
+          const ids = [...new Set([...brought, ...(own.length ? own : [commentId])])];
+          Object.assign(input.contextSnapshot, withQueuedCommentIdsInRunContext(input.contextSnapshot, ids), { carriedQuestionCommentIds: brought });
+          await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(input.payload, ids) }).where(eq(agentWakeupRequests.id, input.wakeId));
+        }
+      }
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, receivingRunId, context: input.contextSnapshot });
       await notifyQueuedRunDispatch(tx, {

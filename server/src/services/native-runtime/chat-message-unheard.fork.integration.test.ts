@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { chatCompletionDeliveryService } from "../chat-completion-delivery.js";
@@ -67,6 +67,11 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     expect(run.contextSnapshot).toMatchObject({ wakeReason: "chat_task_completed" });
     return run.status;
   }
+  /** The database ends one of two transactions that wait for each other, here so many times the one in which a run takes the chat. */
+  const deadlocks = (times: number) => t.db.execute(sql.raw(`create sequence deadlocks; create function deadlock() returns trigger language plpgsql as $$ begin
+    if nextval('deadlocks') <= ${times} then raise exception 'deadlock detected' using errcode = '40P01'; end if; return new; end $$;
+    create trigger deadlock before update on issues for each row when (new.checkout_run_id is not null and new.checkout_run_id is distinct from old.checkout_run_id) execute function deadlock()`));
+  const noDeadlocks = () => t.db.execute(sql.raw("drop trigger deadlock on issues; drop function deadlock; drop sequence deadlocks"));
   /** `then` happens while `begin` stands still at its first such write. */
   async function during(write: string, when: string, begin: () => unknown, then: () => unknown) {
     await t.db.execute(sql.raw(`create or replace function holds_write() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(${HELD}); return new; end $$;
@@ -123,17 +128,32 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     else {
       await say(t.owner, "Check March.");
       expect((await last()).status).toBe("succeeded");
-      // The database ends one of two transactions that wait for each other, here the one in which the run takes the chat.
-      await t.db.execute(sql.raw(`create sequence deadlocks; create function deadlock() returns trigger language plpgsql as $$ begin
-        if nextval('deadlocks') <= ${words.length} then raise exception 'deadlock detected' using errcode = '40P01'; end if; return new; end $$;
-        create trigger deadlock before update on issues for each row when (new.checkout_run_id is not null and new.checkout_run_id is distinct from old.checkout_run_id) execute function deadlock()`));
+      await deadlocks(words.length);
     }
     for (const body of words) { await say(t.owner, body); expect(await last()).toMatchObject({ status: "failed", errorCode: "setup_failed" }); }
-    if (!sandbox) await t.db.execute(sql.raw("drop trigger deadlock on issues; drop function deadlock; drop sequence deadlocks"));
+    if (!sandbox) await noDeadlocks();
     t.provider.refuseAcquire = false;
     await say(t.owner, C);
     await settled();
     expect(await asked()).toEqual([[...words, C]]);
+  }, 240_000);
+
+  boxIt.each(["Codex, her own", "Pi, her own", "Codex, another person's"] as const)("goes along with the message that waited behind the start that fell: %s", async whose => {
+    const other = whose.includes("another");
+    await say(t.owner, "Check March.");
+    expect((await last()).status).toBe("succeeded");
+    await deadlocks(1);
+    let first!: Promise<unknown>;
+    await during("update on heartbeat_runs", "old.status = 'running' and new.status = 'failed'", () => { first = say(t.owner, A).then(() => t.drain()); }, async () => {
+      await say(other ? ben : t.owner, other ? B : C);
+      expect(await t.db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.agentId} = ${t.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`)).toHaveLength(1);
+    });
+    await first;
+    await settled();
+    await noDeadlocks();
+    // Another person's message goes alone, and hers comes along with her own next one.
+    if (other) { expect(await asked()).toEqual([[B]]); await say(t.owner, C); }
+    await onceTogether(t.owner);
   }, 240_000);
 
   boxIt.each(["at once", "at once, in a new chat", "at once, and the server's own next start comes too", "when the server's own next start is planned"] as const)("is answered once when the server died at its claim and the person writes again %s", async when => {
