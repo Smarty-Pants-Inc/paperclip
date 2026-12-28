@@ -36,9 +36,10 @@ export function retryWithinWarmCloseHold(retryAt: string, lease: Parameters<type
  * close it owes (running, busy or retried). The task's next run stays queued until that
  * release stops and keeps the sandbox, then resumes it with the saved session. The
  * release bounds the hold (WARM_CLOSE_HOLD_MS from the mark, never renewed).
+ * Fork: `namesNoServer` asks only for a close that names no server. Nobody comes back to that one by himself.
  */
 export async function runOwingWarmClose(db: Db, input: {
-  companyId: string; agentId: string; issueId: string; runId: string;
+  companyId: string; agentId: string; issueId: string; runId?: string; namesNoServer?: true;
 }): Promise<string | null> {
   const [owing] = await db.select({ runId: heartbeatRuns.id }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
@@ -50,7 +51,8 @@ export async function runOwingWarmClose(db: Db, input: {
       eq(environmentLeases.leasePolicy, "reuse_by_environment"),
       sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
       sql`${environmentLeases.metadata}->${WARM_CLOSE_OWED_KEY}->>'leaseId' = ${environmentLeases.id}::text`,
-      ne(environmentLeases.heartbeatRunId, input.runId),
+      input.runId ? ne(environmentLeases.heartbeatRunId, input.runId) : undefined,
+      input.namesNoServer ? sql`not (${environmentLeases.metadata}->${WARM_CLOSE_OWED_KEY} ? 'borrowedCloseBootId')` : undefined,
       inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
     )).limit(1);
   return owing?.runId ?? null;

@@ -57,6 +57,7 @@ import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitText } from "
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { runStopPresentationJson } from "../run-cancellation.js";
+import { runOwingWarmClose, WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
 import type { WakeupOptions } from "../heartbeat/run-preparation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
@@ -73,6 +74,7 @@ import {
   CONTINUATION_REFUSED_MESSAGE,
   CONTINUATION_REFUSED_AGAIN_MESSAGE,
   CONTINUATION_BASE_BACKOFF_MS,
+  CONTINUATION_MAX_BACKOFF_MS,
   CONTINUATION_REVIEW_MESSAGE,
   CONTINUATION_CAP_WINDOW_MS,
   evaluateAssignedWork,
@@ -1008,6 +1010,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         return { verdict, outcome: stall?.personWork ? "left_person_work" : "left_stalled_replacement",
           retryAt: new Date(at.getTime() + CONTINUATION_CAP_WINDOW_MS) };
       }
+    }
+    // Fork: while an ended run of the task still owes the close of its sandbox, every new start is turned away (heartbeat/queue.ts). One of
+    // the server's own would only take Retry off the page and swallow the person's next message. It comes once nothing is owed any more.
+    if (await runOwingWarmClose(db, { companyId: issue.companyId, agentId: issue.assigneeAgentId!, issueId: issue.id, namesNoServer: true })) {
+      const holdEnds = (facts.latestRun?.finishedAt?.getTime() ?? 0) + WARM_CLOSE_HOLD_MS + 30_000;
+      return { verdict, outcome: "waiting_on_recovery", retryAt: new Date(holdEnds > at.getTime() ? holdEnds : at.getTime() + CONTINUATION_MAX_BACKOFF_MS) };
     }
     const key = stateKey(facts, verdict);
     const refusals = await refusalsInState(issue, key, at);
