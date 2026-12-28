@@ -1,6 +1,6 @@
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
-import { refuseAgentShellErrorText } from "../services/shell-error-text.fork.js";
+import { refuseAgentShellErrorText, refuseShellErrorText } from "../services/shell-error-text.fork.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -15823,9 +15823,9 @@ export function issueRoutes(
       }
       next();
     },
-    refuseAgentShellErrorText("comment"),
     (req, res, next) => (req.body?.literalComment === true ? validateIssueMutationBody(updateIssueRouteSchema.extend({ comment: z.string().min(1).optional() })) : validateIssueMutationBody(updateIssueRouteSchema))(req, res, next),
     async (req, res) => {
+      if (req.actor.type === "agent") refuseShellErrorText(req.body.comment);
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
       if (req.body.expectedExecutionPolicy !== undefined && (

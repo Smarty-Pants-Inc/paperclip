@@ -80,6 +80,8 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
   let work: string, base: string, companyId: string;
   let child: ChildProcess | undefined, exited: Promise<void>;
   let own: Json, other: Json, answers: Record<string, string>, bodies: string[], runs: Json[];
+  let explained: Json, trailing: Json, beforeTrailing: Json;
+  const explanation = "Note: The report is missing.";
 
   async function api(method: string, url: string, body?: unknown): Promise<any> {
     const response = await fetch(`${base}/api${url}`, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -93,6 +95,16 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     return found.length > 0 && found.every(run => !["queued", "running"].includes(run.status)) && found;
   });
   const comments = async (id: string) => (await api("GET", `/issues/${id}/comments`) as Json[]).map(comment => comment.body as string);
+  const apiAnswer = (name: string) => {
+    const answer = JSON.parse(answers[name]);
+    return JSON.parse(answer.contentItems[0].text).result;
+  };
+  const readerState = async (id: string) => ({
+    priority: (await api("GET", `/issues/${id}`)).priority,
+    comments: await comments(id),
+    runs: (await api("GET", `/issues/${id}/runs`) as Json[]).map(({ runId, status }) => ({ runId, status })),
+    activity: (await api("GET", `/issues/${id}/activity`) as Json[]).map(entry => entry.id).sort(),
+  });
   const agent = async (name: string) => {
     const { id } = await api("POST", `/companies/${companyId}/agents`, { name, role: "engineer", adapterType: "paperclip_runner",
       adapterConfig: { provider: "codex", model: "test-model", lifecycleMode: "per_turn" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
@@ -127,17 +139,30 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     companyId = (await api("POST", "/companies", { name: "Made-up company" })).id;
     const writer = await agent("Writer"), reader = await agent("Reader");
 
-    other = await api("POST", `/companies/${companyId}/issues`, { title: "Read the report", status: "todo", priority: "low", assigneeAgentId: reader });
-    await settled(other.id);
+    const readerTask = async (title: string) => {
+      const task = await api("POST", `/companies/${companyId}/issues`, { title, status: "todo", priority: "low", assigneeAgentId: reader });
+      await settled(task.id);
+      return task;
+    };
+    trailing = await readerTask("Check the attachment");
+    // The run can finish before its last answer appears in the comments.
+    await until("the reader's initial answer", async () => (await comments(trailing.id)).includes(FINAL));
+    other = await readerTask("Read the report");
+    explained = await readerTask("Read the explanation");
+    beforeTrailing = await readerState(trailing.id);
     own = await api("POST", `/companies/${companyId}/issues`, { title: "Send the report", status: "backlog", assigneeAgentId: writer });
     const comment = { operationId: "POST /api/issues/{id}/comments", pathParams: { id: other.id } };
-    const change = { operationId: "PATCH /api/issues/{id}", pathParams: { id: other.id } };
+    const change = (id: string) => ({ operationId: "PATCH /api/issues/{id}", pathParams: { id } });
     const create = { operationId: "POST /api/companies/{companyId}/issues", pathParams: { companyId } };
     writeFileSync(path.join(work, "calls.json"), JSON.stringify([
       { name: "report", tool: "report_progress", arguments: { body: gone("report"), idempotencyKey: "report" } },
       { name: "tool", tool: "comment_on_task", arguments: { taskId: other.id, body: `\n${gone("tool")}\n`, resume: true } },
       { name: "route", tool: "call_api", arguments: { ...comment, body: { body: "bash: line 1: ./report.sh: Permission denied", resume: true } } },
-      { name: "change", tool: "call_api", arguments: { ...change, body: { comment: gone("change"), priority: "high" } } },
+      { name: "change", tool: "call_api", arguments: { ...change(other.id), body: { comment: gone("change"), priority: "high" } } },
+      { name: "explained", tool: "call_api", arguments: { ...change(explained.id),
+        body: { comment: `${explanation}\\n${gone("explained")}`, priority: "high", resume: true } } },
+      { name: "trailing", tool: "call_api", arguments: { ...change(trailing.id),
+        body: { comment: `${gone("trailing")}\\n`, priority: "high", resume: true } } },
       { name: "task", tool: "create_task", arguments: { title: "Refused by the tool", description: gone("task"), status: "backlog", idempotencyKey: "task" } },
       { name: "task-route", tool: "call_api", arguments: { ...create, body: { title: "Refused by the route", description: gone("task-route"), status: "backlog" } } },
       { name: "child-route", tool: "call_api", arguments: { operationId: "POST /api/issues/{id}/children", pathParams: { id: own.id },
@@ -150,7 +175,7 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
       { name: "tool-again", tool: "comment_on_task", arguments: { taskId: other.id, body: besides("tool-again"), resume: true } },
     ]));
     await api("PATCH", `/issues/${own.id}`, { status: "todo" });
-    await until("the last answer", async () => lines("answers.log").length === 12);
+    await until("the last answer", async () => lines("answers.log").length === 14);
     runs = await settled(own.id);
     // The reader's task is done, and each comment asks to resume it. The one that is saved starts the reader. A refused one
     // before it would be in that turn or an earlier one.
@@ -179,6 +204,22 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     expect.soft((await api("GET", `/companies/${companyId}/issues`) as Json[]).map(issue => issue.title).filter(title => title.startsWith("Refused"))).toEqual([]);
     expect.soft((await api("GET", `/issues/${own.id}/documents`) as Json[]).map(document => document.key)).toEqual([]);
     expect.soft(lines("turns.log").filter(turn => /cat: (tool|change)\.md|report\.sh/.test(turn))).toEqual([]);
+  });
+
+  it("saves an explanation separated by an escaped newline and wakes the reader", async () => {
+    expect.soft(apiAnswer("explained").status).toBe(200);
+    expect.soft(await comments(explained.id)).toContain(`${explanation}\n${gone("explained")}`);
+    expect.soft((await api("GET", `/issues/${explained.id}`)).priority).toBe("high");
+    await settled(explained.id);
+    expect(lines("turns.log").some(turn => turn.includes("explained.md"))).toBe(true);
+  });
+
+  it("refuses a shell error with a trailing escaped newline without changing the task or waking the reader", async () => {
+    const result = apiAnswer("trailing");
+    expect.soft(result.status).toBe(422);
+    expect.soft(result.data.code).toBe("text_is_shell_error");
+    expect.soft(await readerState(trailing.id)).toEqual(beforeTrailing);
+    expect(lines("turns.log").some(turn => turn.includes("trailing.md"))).toBe(false);
   });
 
   it("goes through with a sentence beside it", () => {
