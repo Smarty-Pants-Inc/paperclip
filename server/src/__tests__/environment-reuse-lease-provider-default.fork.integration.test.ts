@@ -20,11 +20,14 @@ const provider = (driverKey: string, reuseLease: Record<string, unknown>) => ({
   driverKey, kind: "sandbox_provider", displayName: driverKey,
   configSchema: { type: "object", properties: { reuseLease: { type: "boolean", ...reuseLease } } },
 });
+const replacements = [
+  { driverKey: "replacement-on", disabled: false, running: true },
+  { driverKey: "replacement-off", disabled: true, running: false },
+];
 const manifest = {
-  id: "test.reuse-lease-defaults", apiVersion: 1, version: "1.0.0", displayName: "Reuse lease defaults",
+  apiVersion: 1, version: "1.0.0", displayName: "Reuse lease defaults",
   description: "Sandbox providers with different reuseLease defaults.", author: "Test", categories: ["automation"],
   capabilities: ["environment.drivers.register"], entrypoints: { worker: "./worker.js" },
-  environmentDrivers: [provider("default-on", { default: true }), provider("default-off", { default: false }), provider("no-default", {})],
 };
 const worker = `import { createInterface } from "node:readline";
 createInterface({ input: process.stdin }).on("line", line => {
@@ -49,16 +52,21 @@ describe.skipIf(!support.supported)("the provider's reuseLease default for an en
   let companyId = "";
   const output: string[] = [];
 
+  async function installPlugin(name: string, environmentDrivers: ReturnType<typeof provider>[]) {
+    const pluginRoot = join(home, name);
+    await mkdir(pluginRoot);
+    await writeFile(join(pluginRoot, "package.json"), JSON.stringify({ name, version: "1.0.0",
+      type: "module", paperclipPlugin: { manifest: "./manifest.js", worker: "./worker.js" } }));
+    const declaration = { ...manifest, id: `test.${name}`, environmentDrivers };
+    await writeFile(join(pluginRoot, "manifest.js"), `export default ${JSON.stringify(declaration)};\n`);
+    await writeFile(join(pluginRoot, "worker.js"), worker);
+    return api("POST", "/plugins/install", { packageName: pluginRoot, isLocalPath: true });
+  }
+
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("reuse-lease-default-");
     db = createDb(database.connectionString);
     home = await mkdtemp(join(tmpdir(), "reuse-lease-default-"));
-    const pluginRoot = join(home, "plugin");
-    await mkdir(pluginRoot);
-    await writeFile(join(pluginRoot, "package.json"), JSON.stringify({ name: "test-reuse-lease-defaults", version: "1.0.0",
-      type: "module", paperclipPlugin: { manifest: "./manifest.js", worker: "./worker.js" } }));
-    await writeFile(join(pluginRoot, "manifest.js"), `export default ${JSON.stringify(manifest)};\n`);
-    await writeFile(join(pluginRoot, "worker.js"), worker);
     await writeFile(join(home, "master.key"), randomBytes(32).toString("base64"), { mode: 0o600 });
     const reservation = createNetServer();
     await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
@@ -109,7 +117,18 @@ describe.skipIf(!support.supported)("the provider's reuseLease default for an en
     const { user } = await signUp.json() as { user: { id: string } };
     await db.insert(instanceUserRoles).values({ userId: user.id, role: "instance_admin" });
     companyId = (await api("POST", "/companies", { name: "Made-up company" })).id;
-    await api("POST", "/plugins/install", { packageName: pluginRoot, isLocalPath: true });
+    const old = await installPlugin("old-reuse-lease-defaults", [
+      ...replacements.map(({ driverKey, disabled }) => provider(driverKey, { default: disabled })),
+      provider("disabled-only", { default: true }),
+    ]);
+    expect((await api("POST", `/plugins/${old.id}/disable`)).status).toBe("disabled");
+    await installPlugin("reuse-lease-defaults", [
+      provider("default-on", { default: true }),
+      provider("default-off", { default: false }),
+      provider("no-default", {}),
+      provider("non-boolean-default", { default: "true" }),
+      ...replacements.map(({ driverKey, running }) => provider(driverKey, { default: running })),
+    ]);
   }, 300_000);
 
   afterAll(async () => {
@@ -138,8 +157,22 @@ describe.skipIf(!support.supported)("the provider's reuseLease default for an en
     ["default-on", { reuseLease: true }, true],
     ["default-off", {}, false],
     ["no-default", {}, false],
+    ["non-boolean-default", {}, false],
   ])("a new environment on %s with %j is saved with reuseLease %s", async (name, config, expected) => {
     expect(await saved(await create("sandbox", { provider: name, ...config }))).toBe(expected);
+  });
+
+  it.each(replacements)(
+    "uses the running plugin's default ($running), not the disabled plugin's ($disabled), for $driverKey",
+    async ({ driverKey, running }) => {
+      expect(await saved(await create("sandbox", { provider: driverKey }))).toBe(running);
+    },
+  );
+
+  it("rejects a provider served only by a disabled plugin", async () => {
+    await expect(create("sandbox", { provider: "disabled-only" })).rejects.toThrow(
+      /answered 422: .*plugin worker is not running/,
+    );
   });
 
   it("an environment that changes to a sandbox takes the provider's default", async () => {
