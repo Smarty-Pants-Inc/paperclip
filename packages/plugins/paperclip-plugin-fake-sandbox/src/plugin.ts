@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmodSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdir, mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
   PluginEnvironmentAcquireLeaseParams,
@@ -69,8 +70,12 @@ interface FakeTemplateState {
 const leases = new Map<string, FakeLeaseState>();
 const setupSessions = new Map<string, FakeSetupState>();
 const templates = new Map<string, FakeTemplateState>();
+const ROOT_DIR_PREFIX = "paperclip-fake-sandbox-";
+// What Paperclip stages again on the next run. Everything else in the sandbox may be the only copy.
+const RESTAGED_RUNTIME_FILES = ["provider-pack", "bin/paperclip-runnerd", "disk-reserve", "disk-reserve.partial"];
 const DEFAULT_FAKE_SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const FAKE_SANDBOX_SIGKILL_GRACE_MS = 250;
+const SERVER_STOP_GRACE_MS = 30_000;
 const REDACTED_FAKE_SSH_COMMAND = "ssh sandbox@[fake-setup-host-redacted] -p [fake-port-redacted]";
 
 function parseConfig(raw: Record<string, unknown>): FakeDriverConfig {
@@ -86,7 +91,7 @@ async function createLeaseState(input: {
   image: string;
   reuseLease: boolean;
 }): Promise<FakeLeaseState> {
-  const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-fake-sandbox-"));
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), ROOT_DIR_PREFIX));
   const remoteCwd = path.join(rootDir, "workspace");
   await mkdir(remoteCwd, { recursive: true });
   const state = {
@@ -180,12 +185,88 @@ function cancelStatusFromReason(
   return "cancelled";
 }
 
-async function removeLease(providerLeaseId: string | null | undefined): Promise<void> {
-  if (!providerLeaseId) return;
-  const state = leases.get(providerLeaseId);
-  leases.delete(providerLeaseId);
-  if (state) {
-    await rm(state.rootDir, { recursive: true, force: true });
+/** The folder a lease names, only when it is a fake sandbox directly in the temporary folder. */
+function recordedRootDir(metadata: Record<string, unknown> | undefined): string | null {
+  const rootDir = metadata?.fakeRootDir;
+  if (typeof rootDir !== "string") return null;
+  const name = path.basename(rootDir);
+  if (!name.startsWith(ROOT_DIR_PREFIX) || rootDir !== path.join(os.tmpdir(), name)) return null;
+  return lstatSync(rootDir, { throwIfNoEntry: false })?.isDirectory() ? rootDir : null;
+}
+
+/** A restarted worker has an empty `leases`; the lease's own metadata still names its folder. */
+function findLease(params: {
+  providerLeaseId: string | null;
+  leaseMetadata?: Record<string, unknown>;
+  config: Record<string, unknown>;
+}): FakeLeaseState | null {
+  if (!params.providerLeaseId) return null;
+  const known = leases.get(params.providerLeaseId);
+  if (known) return known;
+  const rootDir = recordedRootDir(params.leaseMetadata);
+  if (!rootDir) return null;
+  const config = parseConfig(params.config);
+  const state = {
+    providerLeaseId: params.providerLeaseId,
+    rootDir,
+    remoteCwd: path.join(rootDir, "workspace"),
+    image: config.image,
+    reuseLease: config.reuseLease,
+  };
+  leases.set(params.providerLeaseId, state);
+  return state;
+}
+
+function makeDirectoriesWritable(directory: string): void {
+  chmodSync(directory, 0o700);
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) makeDirectoriesWritable(path.join(directory, entry.name));
+  }
+}
+
+function removeTree(target: string): void {
+  // Paperclip leaves read-only directories in a sandbox, and `rm` cannot empty those.
+  if (lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) makeDirectoriesWritable(target);
+  rmSync(target, { recursive: true, force: true });
+}
+
+function removeLease(state: FakeLeaseState | null | undefined): void {
+  if (!state) return;
+  removeTree(state.rootDir);
+  leases.delete(state.providerLeaseId);
+}
+
+/** The program path of every process. The Runner is started by its absolute path inside the sandbox. */
+function runningPrograms(): string[] {
+  if (process.platform !== "linux") {
+    return execFileSync("ps", ["-A", "-ww", "-o", "args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\n");
+  }
+  return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map((pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0", 1)[0]!;
+    } catch {
+      return ""; // The process ended.
+    }
+  });
+}
+
+/** Runs as the worker exits, so it is synchronous. Session files, logs and the workspace stay. */
+function removeRestagedRuntimeFiles(): void {
+  const programs = runningPrograms();
+  const tmpDir = realpathSync(os.tmpdir());
+  for (const { rootDir, remoteCwd } of leases.values()) {
+    // A Runner in the middle of a turn outlives the server, which adopts it after the restart.
+    if (programs.some((program) => program.startsWith(`${rootDir}/`))) continue;
+    for (const file of RESTAGED_RUNTIME_FILES) {
+      const target = path.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", file);
+      try {
+        // A sandboxed command can replace a directory with a link to one outside.
+        const directory = realpathSync(path.dirname(target));
+        if (directory === path.join(tmpDir, path.relative(os.tmpdir(), path.dirname(target)))) removeTree(target);
+      } catch {
+        // Not staged, or not removable: the next file and the next sandbox still get their turn.
+      }
+    }
   }
 }
 
@@ -261,6 +342,12 @@ async function runCommand(params: PluginEnvironmentExecuteParams, timeoutMs: num
 
 const plugin = definePlugin({
   async setup(ctx) {
+    // A stopping server sends its workers no shutdown request. It closes their input, and the worker exits.
+    process.once("exit", removeRestagedRuntimeFiles);
+    // A signal to the server's process group reaches this worker too. The server still needs it to close its Runners.
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.once(signal, () => setTimeout(() => process.exit(0), SERVER_STOP_GRACE_MS));
+    }
     ctx.logger.info("Fake sandbox provider plugin ready");
   },
 
@@ -321,8 +408,7 @@ const plugin = definePlugin({
     params: PluginEnvironmentResumeLeaseParams,
   ): Promise<PluginEnvironmentLease> {
     const config = parseConfig(params.config);
-    const existing = leases.get(params.providerLeaseId);
-    const state = existing ?? await createLeaseState({
+    const state = findLease(params) ?? await createLeaseState({
       providerLeaseId: params.providerLeaseId,
       image: config.image,
       reuseLease: config.reuseLease,
@@ -342,18 +428,18 @@ const plugin = definePlugin({
   ): Promise<void> {
     const config = parseConfig(params.config);
     if (!config.reuseLease) {
-      await removeLease(params.providerLeaseId);
+      removeLease(findLease(params));
     }
   },
 
   async onEnvironmentInspectLease(params: PluginEnvironmentInspectLeaseParams): Promise<PluginEnvironmentLeaseObservation> {
-    return { providerLeaseId: params.providerLeaseId, state: leases.has(params.providerLeaseId) ? "active" : "destroyed" };
+    return { providerLeaseId: params.providerLeaseId, state: findLease(params) ? "active" : "destroyed" };
   },
 
   async onEnvironmentDestroyLease(
     params: PluginEnvironmentDestroyLeaseParams,
   ): Promise<void> {
-    await removeLease(params.providerLeaseId);
+    removeLease(findLease(params));
   },
 
   async onEnvironmentRealizeWorkspace(
@@ -451,7 +537,7 @@ const plugin = definePlugin({
     templates.set(templateRef, template);
     state.status = "promoted";
     state.capturedTemplateRef = templateRef;
-    await removeLease(state.providerLeaseId);
+    removeLease(leases.get(state.providerLeaseId));
 
     return {
       templateRef,
@@ -474,7 +560,7 @@ const plugin = definePlugin({
     const state = params.providerLeaseId ? setupSessions.get(params.providerLeaseId) : undefined;
     if (state) {
       state.status = status;
-      await removeLease(state.providerLeaseId);
+      removeLease(leases.get(state.providerLeaseId));
     }
     return {
       status,
