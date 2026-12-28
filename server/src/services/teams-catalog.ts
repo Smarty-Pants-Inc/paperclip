@@ -851,6 +851,7 @@ export function teamsCatalogService(db: Db) {
     const portabilityPreview = await portability.previewImport(previewInput, {
       mode: "agent_safe",
       sourceCompanyId: companyId,
+      ...(options.actor?.actorType === "agent" ? { requestedByAgent: true } : {}),
     });
     portabilityPreview.warnings.push(...prepared.warnings);
     portabilityPreview.errors.push(...prepared.errors);
@@ -927,6 +928,7 @@ export function teamsCatalogService(db: Db) {
     const importPreview = await portability.previewImport(importInput, {
       mode: "agent_safe",
       sourceCompanyId: companyId,
+      ...(options.actor?.actorType === "agent" ? { requestedByAgent: true } : {}),
     });
     if (importPreview.errors.length > 0) {
       throw unprocessable(`Catalog team import preview has errors: ${importPreview.errors.join("; ")}`);
@@ -949,6 +951,7 @@ export function teamsCatalogService(db: Db) {
       {
         mode: "agent_safe",
         sourceCompanyId: companyId,
+        ...(options.actor?.actorType === "agent" ? { requestedByAgent: true } : {}),
       },
     );
     warnings.push(...await prepareSkillInstalls(companyId, prepared));

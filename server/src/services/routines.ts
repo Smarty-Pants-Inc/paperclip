@@ -85,6 +85,7 @@ import { issueService } from "./issues.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";
+import { assertAgentMaySaveScopedEnv } from "./scoped-environment-names.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { parseCron, validateCron } from "./cron.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -2902,6 +2903,8 @@ export function routineService(
             strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
             fieldPath: "env",
           });
+      // Fork: some names are for a person to set (also in update and restoreRevision below).
+      if (actor.agentId) assertAgentMaySaveScopedEnv(null, env);
       const variables = syncRoutineVariablesWithTemplate(
         [input.title, input.description],
         sanitizeRoutineVariableInputs(input.variables),
@@ -3069,6 +3072,7 @@ export function routineService(
             ...(patch.description !== undefined && patch.description !== locked.description ? [patch.description ?? ""] : []),
           ], lock: true });
         previousResponsibleUserId = locked.responsibleUserId;
+        if (actor.agentId && nextEnv !== undefined) assertAgentMaySaveScopedEnv(locked.env, nextEnv);
 
         if (patch.baseRevisionId && patch.baseRevisionId !== locked.latestRevisionId) {
           throw conflict("Routine was updated by someone else", {
@@ -3527,6 +3531,7 @@ export function routineService(
           });
         }
         await options.assertMayRestoreAssignee?.(routineSnapshot.assigneeAgentId ?? null, txDb);
+        if (actor.agentId) assertAgentMaySaveScopedEnv(locked.env, routineSnapshot.env);
 
         const currentTriggers = await txDb
           .select({ id: routineTriggers.id, signingMode: routineTriggers.signingMode })
