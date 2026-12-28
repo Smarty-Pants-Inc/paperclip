@@ -114,7 +114,7 @@ export function startMuseMaintenance(
                 if (!(error instanceof HttpError && [401, 403, 404, 410].includes(error.status))) {
                   failed = true;
                   requested.add(hint);
-                  logger.warn({ err: error, bindingId: b.id }, "Connection check could not be sent; will retry.");
+                  logger.warn({ reason: "readiness_check_failed", bindingId: b.id }, "Connection check could not be sent; will retry.");
                 }
               }
             }
