@@ -179,7 +179,9 @@ function mocks({ code, text }) {
     const parameter = factory && (factory[1] ?? factory[2]);
     const usesOriginal =
       parameter && new RegExp("\\b" + parameter + "\\s*(?:<|\\()").test(rest.slice(factory[0].length));
-    const keeps = Boolean(usesOriginal || /\bvi\s*\.\s*importActual\s*(?:<|\()/.test(rest));
+    // With { spy: true } Vitest keeps the real module and only records its calls.
+    const spies = /^\s*\)?\s*,\s*\{\s*spy\s*:\s*true\s*,?\s*\}/.test(rest);
+    const keeps = Boolean(usesOriginal || spies || /\bvi\s*\.\s*importActual\s*(?:<|\()/.test(rest));
     found.push({ name, keeps });
   }
   return found;

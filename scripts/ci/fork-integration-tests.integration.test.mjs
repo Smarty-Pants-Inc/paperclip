@@ -121,6 +121,8 @@ test("partial replacements can be named for review or refused", () => {
       'vi.mock("./x", async importOriginal => ({ ...await importOriginal<typeof import("./x")>(), now: () => 0 }));',
     "actual.integration.test.ts":
       real + 'vi.doMock("@paperclipai/db", async () => ({ ...await vi.importActual("@paperclipai/db") }));',
+    // Vitest keeps the real module here and only records its calls.
+    "spy.integration.test.ts": real + 'vi.mock("./x", { spy: true });',
   });
   for (const mode of ["name", "refuse"]) {
     const result = check(head, "future-line", before, "--partial", mode);
@@ -129,8 +131,9 @@ test("partial replacements can be named for review or refused", () => {
     assert.deepEqual(result.files, {
       "original.integration.test.ts": verdict,
       "actual.integration.test.ts": verdict,
+      "spy.integration.test.ts": verdict,
     });
-    assert.match(result.summary, / partial=2 /);
+    assert.match(result.summary, / partial=3 /);
   }
   assert.equal(check(head, "fix-line", before, "--partial", "refuse").status, 0);
 });
