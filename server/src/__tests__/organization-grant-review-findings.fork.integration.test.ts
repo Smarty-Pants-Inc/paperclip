@@ -3976,4 +3976,36 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
   });
+
+  // Setup can give an app that nobody signed in to another address while a
+  // sign-in at the earlier one is still open in a browser.
+  describe("56: a sign-in that is answered after its app got another address", () => {
+    it("is refused before the new address's sign-in service hears of it, and a sign-in there works", async () => {
+      const company = await companyWithManager();
+      const earlier = await startOAuthMcpServer(), later = await startOAuthMcpServer();
+      const app = toolAccessApp(db);
+      const name = `Signing in ${randomUUID()}`;
+      try {
+        const connect = async (origin: string, reconnectConnectionId?: string) => {
+          const connected = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`)
+            .send({ link: `${origin}/mcp`, name, grantKind: "organization", ...(reconnectConnectionId ? { reconnectConnectionId } : {}) });
+          expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+          return { id: connected.body.connectionId as string, state: new URL(connected.body.auth.startUrl).searchParams.get("state") };
+        };
+        const answer = (state: string | null) => request(app).get("/api/tools/oauth/callback").query({ state, code: "synthetic-code" });
+        const first = await connect(earlier.origin);
+        const second = await connect(later.origin, first.id);
+        expect(second.id).toBe(first.id);
+        expect((await answer(first.state)).status).toBe(400);
+        // The service hands out its token only for a code, and the listing after a sign-in carries that token.
+        expect(later.authorizations()).not.toContain(`Bearer ${later.accessToken}`);
+        expect((await answer(second.state)).status).toBe(200);
+        expect(later.authorizations()).toContain(`Bearer ${later.accessToken}`);
+        expect(earlier.authorizations()).not.toContain(`Bearer ${later.accessToken}`);
+      } finally {
+        await earlier.close();
+        await later.close();
+      }
+    });
+  });
 });

@@ -1,7 +1,7 @@
 // Fork: a request carries a saved credential only to the address it was saved for.
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { toolConnections, type Db } from "@paperclipai/db";
+import { toolConnections, toolOauthStates, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { CREDENTIAL_DESTINATION_CHANGED, credentialDestinations, sameDestinations } from "./connection-credential-destination.js";
 
@@ -37,4 +37,18 @@ export function assertIssuedForAddress(
   throw conflict("This app's address changed while you were signing in. Start the sign-in again.", {
     code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id,
   });
+}
+
+/**
+ * Ends the sign-ins that were started at a connection's earlier address when
+ * setup gives it another one. Their answer comes from the earlier address's
+ * sign-in service, and would be handed to the new one's.
+ */
+export async function endSignInsAtEarlierAddress(
+  db: Pick<Db, "delete">,
+  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId" | "config">,
+  config: Record<string, unknown>,
+): Promise<void> {
+  if (sameDestinations(credentialDestinations(connection.config), credentialDestinations(config))) return;
+  await db.delete(toolOauthStates).where(and(eq(toolOauthStates.companyId, connection.companyId), eq(toolOauthStates.connectionId, connection.id)));
 }

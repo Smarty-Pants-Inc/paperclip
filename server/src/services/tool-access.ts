@@ -160,6 +160,7 @@ import { connectionCredentialConfigPath as credentialRefConfigPath, isConnection
 import { restrictConnectionTokensLeftWithoutRef } from "./connection-secret-consumers.js";
 import { keepsTakenOffRefs, TAKEN_OFF_REFS_GRANT } from "./connection-taken-off-refs-grant.js";
 import { assertKeyKeepsSavedAddress, assertNewAddressComesWithKey } from "./connection-saved-address.js";
+import { endSignInsAtEarlierAddress } from "./connection-address-current.js";
 
 import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
@@ -3168,6 +3169,7 @@ export function toolAccessService(
           const [locked] = await tx.select().from(toolConnections).where(eq(toolConnections.id, previous.id)).for("update");
           const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
           await assertKeyKeepsSavedAddress(tx, companyId, config, credentialSecretRefs);
+          await endSignInsAtEarlierAddress(tx, locked ?? previous, config);
           return tx
           .update(toolConnections)
           .set({
