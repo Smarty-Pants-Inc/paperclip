@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Fork test layout: a pull request into the fork's lines may add end-to-end and black-box integration tests,
-// but no new unit-shaped test file, unless the file arrived from upstream. No list admits one. A fix's RED is shown
-// with an integration or e2e test (real database, real git, the real route), not a new unit test.
-// Rule: prove a change end to end or black box; no new unit tests. It judges only files the pull
+// but no new unit-shaped test file, unless the file arrived from upstream or is a copy of one that upstream has had.
+// No list admits one. A fix's RED is shown with an integration or e2e test (real database, real git, the real route),
+// not a new unit test. Rule: prove a change end to end or black box; no new unit tests. It judges only files the pull
 // request ADDS; files already on the line, moves and edits are not judged.
 //
 // node scripts/ci/fork-test-layout.mjs --base <sha> --head <sha> [--upstream-ref <ref>] [--report-only]
@@ -77,6 +77,15 @@ function addedFromUpstream(path) {
   return Boolean(first) && gitOk("merge-base", "--is-ancestor", first, upstreamRef);
 }
 
+// Upstream's file also arrives as a copy, in a commit of the fork's own. It counts as upstream's when its content is
+// exactly one that upstream has had under the same path: today's or any earlier one, because the copy can be older.
+// --find-object searches the whole history, side branches too; -m adds what only a merge wrote.
+function sameAsUpstream(path) {
+  if (!upstreamRef) return false;
+  const blob = git("rev-parse", `${head}:${path}`).trim();
+  return git("--literal-pathspecs", "log", "-1", "--format=%H", "-m", `--find-object=${blob}`, upstreamRef, "--", path).trim() !== "";
+}
+
 let refused = 0;
 const lines = [];
 for (const path of added) {
@@ -84,6 +93,7 @@ for (const path of added) {
   let verdict;
   if (kind !== "unit-shaped") verdict = `PASS ${kind}`;
   else if (addedFromUpstream(path)) verdict = "PASS upstream";
+  else if (sameAsUpstream(path)) verdict = "PASS upstream-content";
   else {
     verdict = "REFUSE unit-shaped";
     refused += 1;
