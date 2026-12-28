@@ -194,7 +194,9 @@ export function museIdentity(db: Db) {
     async authenticateComputerKey(value:string,options:{stopControl?:boolean}={}):Promise<AgentConnectionSubject> {
       const refused=()=>unauthorized("Connect this computer again.");
       const [row]=await db.select({b:bindings,keyId:agentApiKeys.id}).from(agentApiKeys)
-        .innerJoin(bindings,and(eq(bindings.apiKeyId,agentApiKeys.id),eq(bindings.kind,"own_computer"),isNull(bindings.revokedAt)))
+        .innerJoin(bindings,and(eq(bindings.apiKeyId,agentApiKeys.id),eq(bindings.companyId,agentApiKeys.companyId),
+          eq(bindings.agentId,agentApiKeys.agentId),eq(bindings.operatorId,agentApiKeys.responsibleUserId),
+          eq(bindings.kind,"own_computer"),isNull(bindings.revokedAt)))
         .where(and(eq(agentApiKeys.keyHash,museCredentialHash(value)),isNull(agentApiKeys.revokedAt)));
       if(!row)throw refused();
       const b=row.b,subject:AgentConnectionSubject={provider:"muse",credentialSource:"computer_key",companyId:b.companyId,agentId:b.agentId,
@@ -204,7 +206,8 @@ export function museIdentity(db: Db) {
         if(!options.stopControl)throw forbidden("Connecting a person's own computer is switched off on this server.");
         await assertMuseDisabledStopControlCredential(db,subject);
       }
-      await db.update(bindings).set({workerActivityAt:new Date()}).where(and(eq(bindings.id,b.id),isNull(bindings.revokedAt)));
+      await db.update(bindings).set({workerActivityAt:new Date()}).where(and(eq(bindings.id,b.id),eq(bindings.companyId,b.companyId),
+        eq(bindings.agentId,b.agentId),eq(bindings.generation,b.generation),eq(bindings.apiKeyId,row.keyId),isNull(bindings.revokedAt)));
       return subject;
     },
     async authenticateOAuthAccess(value:string,publicOrigin?: LiveOrigin<string | undefined>,options:{stopControl?:boolean}={}):Promise<AgentConnectionSubject> {

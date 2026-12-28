@@ -615,9 +615,12 @@ export function boardAuthService(db: Db) {
 
   /** The key's number, and whether the agent is the approving person's own. Never the key. */
   async function describeApprovedAgentKey(challenge: typeof cliAuthChallenges.$inferSelect) {
+    const { requestedCompanyId: companyId, approvedAgentId: agentId } = challenge;
+    if (!companyId || !agentId) return { agentApiKeyId: null, bindingId: null, isPersonsOwnAgent: false };
     const [key] = await db.select({ id: agentApiKeys.id }).from(agentApiKeys).where(and(
-      eq(agentApiKeys.keyHash, challenge.pendingKeyHash), eq(agentApiKeys.agentId, challenge.approvedAgentId!)));
+      eq(agentApiKeys.companyId, companyId), eq(agentApiKeys.keyHash, challenge.pendingKeyHash), eq(agentApiKeys.agentId, agentId)));
     const [binding] = key ? await db.select({ id: museAgentBindings.id }).from(museAgentBindings).where(and(
+      eq(museAgentBindings.companyId, companyId), eq(museAgentBindings.agentId, agentId),
       eq(museAgentBindings.apiKeyId, key.id), isNull(museAgentBindings.revokedAt))) : [];
     const ownAgentId = challenge.requestedCompanyId && challenge.approvedByUserId
       ? await personsOwnAgentId(db, challenge.requestedCompanyId, challenge.approvedByUserId) : null;

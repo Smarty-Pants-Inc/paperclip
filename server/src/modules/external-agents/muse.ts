@@ -186,7 +186,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     return live.map(a=>a.runId);
   }
   async function revokeOAuthAuthority(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect) {
-    if(b.apiKeyId)await tx.update(agentApiKeys).set({revokedAt:new Date()}).where(and(eq(agentApiKeys.id,b.apiKeyId),eq(agentApiKeys.agentId,b.agentId),isNull(agentApiKeys.revokedAt)));
+    if(b.apiKeyId)await tx.update(agentApiKeys).set({revokedAt:new Date()}).where(and(eq(agentApiKeys.id,b.apiKeyId),eq(agentApiKeys.companyId,b.companyId),eq(agentApiKeys.agentId,b.agentId),eq(agentApiKeys.responsibleUserId,b.operatorId),isNull(agentApiKeys.revokedAt)));
     if(!b.grantId)return;
     await tx.update(mcpOauthGrants).set({revokedAt:new Date()}).where(and(eq(mcpOauthGrants.id,b.grantId),eq(mcpOauthGrants.companyId,b.companyId),eq(mcpOauthGrants.agentId,b.agentId),eq(mcpOauthGrants.userId,b.operatorId)));
     await tx.update(mcpOauthTokens).set({usedAt:new Date(),expiresAt:new Date()}).where(eq(mcpOauthTokens.grantId,b.grantId));
@@ -194,7 +194,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   async function revokeBinding(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect,operatorId:string,reason:string,actorType:"user"|"system"="user") {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, "*");
     const runs=await fence(tx,b,reason);
-    await tx.update(bindings).set({status:"revoked",revokedAt:new Date(),ticketHash:null,challengeHash:null,cleanupExpiresAt:new Date(Date.now()+MUSE_CLEANUP_TTL_MS),deadlineEnforcedAt:b.deadlineEnforcedAt??(b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()?new Date():null),revision:b.revision+1,updatedAt:new Date()}).where(eq(bindings.id,b.id));
+    await tx.update(bindings).set({status:"revoked",revokedAt:new Date(),ticketHash:null,challengeHash:null,cleanupExpiresAt:new Date(Date.now()+MUSE_CLEANUP_TTL_MS),deadlineEnforcedAt:b.deadlineEnforcedAt??(b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()?new Date():null),revision:b.revision+1,updatedAt:new Date()}).where(and(eq(bindings.id,b.id),eq(bindings.companyId,b.companyId),eq(bindings.agentId,b.agentId),eq(bindings.generation,b.generation)));
     await tx.update(credentials).set({revokedAt:new Date()}).where(and(eq(credentials.bindingId,b.id),inArray(credentials.kind,["access","refresh","signal"])));
     await tx.update(credentials).set({expiresAt:new Date(Date.now()+MUSE_CLEANUP_TTL_MS)}).where(and(eq(credentials.bindingId,b.id),inArray(credentials.kind,["cleanup","detector_cleanup"]),isNull(credentials.revokedAt)));
     await revokeOAuthAuthority(tx,b);
@@ -280,7 +280,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, "*");
         const [created]=await tx.insert(bindings).values({companyId:input.companyId,agentId:input.agentId,operatorId:input.ownerId,kind:"own_computer",apiKeyId:input.apiKeyId,
           generation:(latest?.generation??0)+1,status:"connected",pairedAt:now,workerActivityAt:now}).returning();
-        await updateAgentConfigurationInTransaction(tx as unknown as Db,agent.id,{adapterConfig:{...agent.adapterConfig,museBindingId:created!.id}},{recordRevision:{createdByUserId:input.ownerId,source:"own-computer"}});
+        await updateAgentConfigurationInTransaction(tx as unknown as Db,agent.id,{adapterConfig:{...agent.adapterConfig,museBindingId:created!.id,museBindingGeneration:created!.generation}},{recordRevision:{createdByUserId:input.ownerId,source:"own-computer"}});
         await logActivity(tx as unknown as Db,{companyId:input.companyId,actorType:"user",actorId:input.ownerId,action:"own_computer.connected",entityType:"agent",entityId:input.agentId,details:{bindingId:created!.id,generation:created!.generation,agentApiKeyId:input.apiKeyId}});
         return {bindingId:created!.id,replacedRuns};
       });

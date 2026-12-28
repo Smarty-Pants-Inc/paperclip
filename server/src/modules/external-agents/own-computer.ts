@@ -1,6 +1,10 @@
-import { isMuseWireProvider, OWN_COMPUTER_PROVIDER } from "@paperclipai/shared";
-import { and, asc, desc, eq, gte, isNull, lte, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, museAgentBindings, runIdentityContexts, type Db } from "@paperclipai/db";
+import { isMuseWireProvider, isUuidLike, OWN_COMPUTER_PROVIDER, type InstanceSettings } from "@paperclipai/shared";
+import { and, asc, desc, eq, gt, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import {
+  agentApiKeys, agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns,
+  museAgentBindings, runIdentityContexts, userCompanyPreferences, type Db,
+} from "@paperclipai/db";
+import { isExecutionForcedToKubernetes } from "../../services/execution-allowlist.js";
 
 /**
  * An agent whose work is done by one person's own computer. It speaks the Muse
@@ -17,10 +21,44 @@ export function isOwnComputerAgent(agent: Pick<AgentRef, "adapterType" | "adapte
     && (agent.adapterConfig as Record<string, unknown> | null)?.provider === OWN_COMPUTER_PROVIDER;
 }
 
-/** Whether a run's connection leads to a person's own computer. Read from the saved row, never from the run's input. */
-export async function isOwnComputerBinding(db: Reader, bindingId: string): Promise<boolean> {
-  const [binding] = await db.select({ kind: museAgentBindings.kind }).from(museAgentBindings).where(eq(museAgentBindings.id, bindingId));
-  return binding?.kind === "own_computer";
+export type OwnComputerPlacement = {
+  companyId: string; agentId: string; bindingId: string; bindingGeneration: number;
+};
+
+export function configuredOwnComputer(agent: AgentRef): OwnComputerPlacement | null {
+  if (!isOwnComputerAgent(agent)) return null;
+  const { museBindingId, museBindingGeneration } = agent.adapterConfig as Record<string, unknown>;
+  if (typeof museBindingId !== "string" || typeof museBindingGeneration !== "number") return null;
+  return { companyId: agent.companyId, agentId: agent.id, bindingId: museBindingId, bindingGeneration: museBindingGeneration };
+}
+
+/** The exception is for a live controller connection, never just an adapter label or a saved run.
+ * Compare the provider snapshot to the independent execution scope and current pairing at each fence. */
+export async function isOwnComputerBinding(db: Reader, scope: { companyId: string; agentId: string },
+  binding: OwnComputerPlacement, settings: Pick<InstanceSettings, "general" | "experimental"> | null): Promise<boolean> {
+  if (!settings?.experimental.enableOwnComputer || !settings.experimental.enableNativeRunner ||
+      isExecutionForcedToKubernetes(settings.general) || binding.companyId !== scope.companyId || binding.agentId !== scope.agentId ||
+      !isUuidLike(binding.bindingId) || !Number.isSafeInteger(binding.bindingGeneration) || binding.bindingGeneration < 1) return false;
+  const b = museAgentBindings;
+  const now = new Date();
+  const [live] = await db.select({ id: b.id }).from(b)
+    .innerJoin(agents, and(eq(agents.companyId, b.companyId), eq(agents.id, b.agentId),
+      eq(agents.adapterType, "paperclip_runner"), sql`${agents.adapterConfig}->>'provider' = 'own_computer'`,
+      sql`${agents.adapterConfig}->>'museBindingId' = ${b.id}::text`,
+      sql`${agents.adapterConfig}->>'museBindingGeneration' = ${b.generation}::text`))
+    .innerJoin(companies, and(eq(companies.id, b.companyId), eq(companies.status, "active")))
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, b.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, b.operatorId), eq(companyMemberships.status, "active")))
+    .innerJoin(userCompanyPreferences, and(eq(userCompanyPreferences.companyId, b.companyId),
+      eq(userCompanyPreferences.userId, b.operatorId), eq(userCompanyPreferences.primaryAgentId, b.agentId)))
+    .innerJoin(agentApiKeys, and(eq(agentApiKeys.id, b.apiKeyId), eq(agentApiKeys.companyId, b.companyId),
+      eq(agentApiKeys.agentId, b.agentId), eq(agentApiKeys.responsibleUserId, b.operatorId), isNull(agentApiKeys.revokedAt),
+      or(isNull(agentApiKeys.expiresAt), gt(agentApiKeys.expiresAt, now))))
+    .where(and(eq(b.companyId, scope.companyId), eq(b.agentId, scope.agentId), eq(b.id, binding.bindingId),
+      eq(b.generation, binding.bindingGeneration), eq(b.kind, "own_computer"), eq(b.status, "ready"),
+      isNotNull(b.receiverContactAt), isNotNull(b.verifiedReplyAt), isNull(b.revokedAt),
+      or(isNull(b.qualificationExpiresAt), gt(b.qualificationExpiresAt, now))));
+  return !!live;
 }
 
 /** The person whose computer does this agent's work, or null while none is connected. */
@@ -111,7 +149,8 @@ export async function countRepeatedRefusal(db: Pick<Db, "select" | "update">, in
   )).orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
   if (!saved) return false;
   await db.update(agentWakeupRequests).set({ coalescedCount: sql`${agentWakeupRequests.coalescedCount} + 1`, updatedAt: new Date() })
-    .where(eq(agentWakeupRequests.id, saved.id));
+    .where(and(eq(agentWakeupRequests.id, saved.id), eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.agentId, input.agentId)));
   return true;
 }
 

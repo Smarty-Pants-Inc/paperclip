@@ -1,4 +1,5 @@
 import { isOwnComputerBinding } from "../../modules/external-agents/own-computer.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
@@ -14936,9 +14937,10 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       undefined, input.runnerExecutionTarget, { waiting: { db: input.db, ...input.execution.binding } },
     );
     if ((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") && isCloudManagedInstance()
-        && !(input.execution.provider.kind === "muse" && await isOwnComputerBinding(input.db, input.execution.provider.binding.bindingId))
         && (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote"
-          || input.runnerExecutionTarget.transport !== "sandbox")) {
+          || input.runnerExecutionTarget.transport !== "sandbox")
+        && !(input.execution.provider.kind === "muse" && await isOwnComputerBinding(input.db, input.execution.binding,
+          input.execution.provider.binding, await instanceSettingsService(input.db).getReadOnly()))) {
       throw new Error(input.execution.provider.kind === "muse" ? "muse_cloud_requires_managed_runner" : "dot_cloud_requires_managed_runner");
     }
     if (!input.useRunnerd) {
