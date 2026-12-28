@@ -1,5 +1,6 @@
 import type { ActorInfo } from "../types.js";
 import { toolApplications, toolConnections } from "@paperclipai/db";
+import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { badRequest, HttpError, unprocessable } from "../../../errors.js";
 import { parseRemoteHttpEndpoint } from "../../remote-http-endpoint-guard.js";
 import { guardedRemoteHttpFetch } from "../../remote-http-fetch.js";
@@ -51,9 +52,18 @@ export function createConnectionTokenExchange(now: () => Date, secrets: ReturnTy
         ref.configPath !== "oauth.refresh_token" &&
         ref.configPath !== "oauth.client_secret",
     );
+    // Fork: a shared connection keeps a secret ref for each of its headers too,
+    // so its first secret ref says nothing about the credential named here. The
+    // name decides, by the path at which the connection keeps that credential.
+    const namedHeader = configuredPath || !configuredName ? undefined
+      : connection.credentialRefs.find((ref) => ref.name === configuredName);
+    const namedPath = namedHeader && connectionCredentialConfigPath(namedHeader);
     const secretRef = configuredPath
       ? connection.credentialSecretRefs.find(
           (ref) => ref.configPath === configuredPath,
+        )
+      : namedPath ? secretCandidates.find(
+          (ref) => connectionCredentialConfigPath({ name: ref.configPath }) === namedPath,
         )
       : (secretCandidates.find(
           (ref) => ref.configPath === "credentials.deploy_token",

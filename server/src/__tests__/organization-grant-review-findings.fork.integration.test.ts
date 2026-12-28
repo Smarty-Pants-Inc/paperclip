@@ -3748,4 +3748,71 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
   });
+
+  // A connection's token requests carry one of its keys to the broker. When it
+  // holds several, `parentCredentialName` says which. A shared connection keeps
+  // a secret ref for each of its headers, whichever list a request named them in.
+  describe("52: which of a connection's keys a token request carries", () => {
+    const SECOND = "headers.x-extra-key";
+    it.each([
+      ["headers only", "shared"], ["headers only", "per_user_with_fallback"], ["both lists", "shared"], ["headers only, then an edit of the other key", "shared"],
+    ] as const)("(%s, %s) the one that the settings name, and only that one", async (form, policy) => {
+      const allowedHosts = process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS;
+      process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS = "127.0.0.1";
+      const company = await companyWithManager();
+      const first = synthetic(), named = synthetic(), later = synthetic();
+      const exchanged: string[] = [];
+      const remote = await startRecordingMcpServer();
+      const broker = await startAnsweringServer(200, JSON.stringify({ token: "synthetic-issued", access_token: "synthetic-issued", expires_in: 300 }), (headers) => {
+        exchanged.push(String(headers.authorization ?? null).replaceAll(first, "first").replaceAll(named, "named").replaceAll(later, "later"));
+      });
+      try {
+        const [firstSecret, namedSecret, laterSecret] = [
+          await createSecretThroughRoute(db, company.id, first), await createSecretThroughRoute(db, company.id, named), await createSecretThroughRoute(db, company.id, later),
+        ];
+        const namedHeader = { ...headerRef(namedSecret.id), name: SECOND, key: "x-extra-key", prefix: null };
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          credentialPolicy: policy, credentialRefs: [headerRef(firstSecret.id), namedHeader],
+          ...(form === "both lists" ? { credentialSecretRefs: [secretRef(firstSecret.id), secretRef(namedSecret.id, SECOND)] } : {}),
+          config: { url: remote.url, tokenBroker: {
+            enabled: true, path: "exchange", protocol: "generic", tokenUrl: `${broker.url}exchange`, parentCredentialName: SECOND, parentScopes: ["read"],
+          } },
+        });
+        if (form.includes("edit")) expect((await patchConnection(db, connection.id, { credentialRefs: [headerRef(laterSecret.id), namedHeader] })).status).toBe(200);
+        expect((await tokenRequest(company.id, connection.id)).status).toBe(200);
+        expect(exchanged).toEqual(["Bearer named"]);
+      } finally {
+        await remote.close();
+        await broker.close();
+        if (allowedHosts === undefined) delete process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS;
+        else process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS = allowedHosts;
+      }
+    });
+
+    // One agent's token request, with an install, a run and a profile that allow it.
+    async function tokenRequest(companyId: string, connectionId: string) {
+      const [agent] = await db.insert(agents).values({
+        companyId, name: `Agent ${randomUUID()}`, role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+      }).returning();
+      expect((await refreshCatalog(db, connectionId)).status).toBe(200);
+      await prepareAgentCall(db, companyId, connectionId, db, { agent: agent!, responsibleUserId: BOARD_USER });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agent!.id));
+      await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: agent!.id });
+      const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: `broker-${randomUUID()}`, name: `Broker ${randomUUID()}`, defaultAction: "deny" }).returning();
+      await db.insert(toolProfileBindings).values({ companyId, profileId: profile!.id, targetType: "agent", targetId: agent!.id });
+      await db.insert(toolProfileEntries).values([
+        { companyId, profileId: profile!.id, selectorType: "connection", effect: "include", connectionId },
+        { companyId, profileId: profile!.id, selectorType: "tool_name", effect: "include", toolName: "connection_token.mint" },
+      ]);
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "agent", agentId: agent!.id, companyId, runId: run!.id, source: "agent_jwt" };
+        next();
+      });
+      app.use("/api", toolAccessRoutes(db));
+      app.use(errorHandler);
+      return request(app).post(`/api/agents/me/connections/${connectionId}/token`).send({});
+    }
+  });
 });
