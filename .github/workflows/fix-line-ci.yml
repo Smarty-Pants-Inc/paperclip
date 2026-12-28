@@ -407,6 +407,9 @@ jobs:
           done
           if (( ${#tests[@]} > 0 )); then node "$CI_NODE_TEST" "${tests[@]}"; fi
 
+      - name: Test the check for new test files
+        run: node "$CI_NODE_TEST" ./scripts/ci/fork-test-layout.integration.test.mjs
+
       - name: Test standalone package build concurrency
         run: node "$CI_NODE_TEST" ./scripts/__tests__/build-standalone-concurrency.test.mjs
 
