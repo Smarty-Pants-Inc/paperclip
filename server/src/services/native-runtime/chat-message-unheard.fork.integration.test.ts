@@ -3,12 +3,14 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { chatCompletionDeliveryService } from "../chat-completion-delivery.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
+import { hasOwnerChatInstructionAuthority } from "../owner-chat-instruction-authority.js";
+import { settleStartupStop } from "../person-stop-before-turn.js";
 import { requestTaskRetry } from "../task-retry.js";
 
 const A = "Check April too.", B = "Count the crates.", C = "Check May as well.", HELD = 340_002;
@@ -38,6 +40,12 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
         source: "issue.comment", wakeReason: "issue_commented" } });
     return comment!.id;
   }
+  /** As the page's chat sends it: with a receipt that lets the agent do what its own person asks for there. */
+  async function sayOnThePage(who: string, body: string) {
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: who, body, clientRequestId: randomUUID() }).returning();
+    await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: who, idempotencyKey: `conversation-comment:${comment!.id}`,
+      payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+  }
   const last = async () => (await t.drain()).at(-1)!;
   /** All that the server still does by itself, also an hour from now. */
   const settled = () => expect.poll(async () => { const later = new Date(Date.now() + 3_600_000); await settleUnrecoverableExecutions(t.db, later); await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
@@ -55,14 +63,17 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     expect((await last()).error).toContain("runner_remote_provider_archive_extract_failed");
     return id;
   }
-  /** A task that the chat had handed on is done, and the agent reports it. */
-  async function report() {
+  /** A task that the chat had handed on is done, and the agent is to report it. */
+  async function reports() {
     const taskId = randomUUID();
     await t.db.insert(issues).values({ id: taskId, companyId: t.companyId, title: "Count the ledgers", status: "in_progress", responsibleUserId: t.owner, createdByAgentId: t.agentId });
     await t.db.insert(chatTaskHandoffs).values({ companyId: t.companyId, taskId, conversationId: t.issueId, agentId: t.agentId, sessionGeneration: 0 });
     await issueService(t.db).update(taskId, { status: "done" });
     const [due] = await t.db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, taskId));
     await chatCompletionDeliveryService(t.db, { wakeup: t.heartbeat.wakeup as never }).deliver(due!.id);
+  }
+  async function report() {
+    await reports();
     const run = await last();
     expect(run.contextSnapshot).toMatchObject({ wakeReason: "chat_task_completed" });
     return run.status;
@@ -83,6 +94,37 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
       await then();
     });
     await t.db.execute(sql.raw(`drop trigger holds_write on ${write.split(" ").at(-1)}`));
+  }
+  const waiting = async () => (await t.db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.agentId} = ${t.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`)).length;
+  /** This person writes while the turn that `begin` brings is at work. The message waits, and that turn ends well. */
+  async function waitsBehind(begin: () => Promise<unknown>, who: string, body: string) {
+    const known = (await t.turns()).length, already = await waiting();
+    await t.hold("answer");
+    let ended: Promise<unknown> | undefined;
+    try {
+      ended = begin().then(() => t.drain());
+      await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBeGreaterThan(known);
+      const atWork = (await t.runs()).find(run => run.status === "running")!;
+      await say(who, body);
+      expect(await waiting(), JSON.stringify((await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId))).map(wake => [wake.reason, wake.status, wake.payload]))).toBe(already + 1);
+      await t.release("answer");
+      await ended;
+      expect((await t.runs()).find(run => run.id === atWork.id)?.status).toBe("succeeded");
+    } finally { await t.release("answer"); await ended; }
+  }
+  /** The person presses Stop while the next start still sends its files. `givesBack`: the first half of the page's Stop, which returns the messages; the start then falls before the
+   * second half, which cancels it. */
+  function stopsTheNextStart(givesBack = false) {
+    let press: Promise<unknown> | undefined;
+    t.provider.refuse = async ({ direction }) => {
+      if (direction !== "in" || press) return false;
+      press = t.runs().then(async runs => {
+        const run = runs.filter(run => run.status === "running").at(-1)!;
+        await (givesBack ? settleStartupStop(t.db, run, { userId: t.owner, pressedAt: new Date().toISOString() }) : t.heartbeat.cancelRun(run.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } }));
+      });
+      await expect.poll(async () => (await t.runs()).some(run => Object.keys(run.resultJson ?? {}).some(key => /ancellation|cancelledBy/.test(key))), { timeout: 20_000 }).toBe(true);
+      return true;
+    };
   }
   /** Another server claims the run of A and dies, before that run has a sandbox or, `later`, just before the Runner is chosen for it. This one
    * sees it, and `atOnce` happens before it plans its own next start for A. */
@@ -156,6 +198,89 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     await onceTogether(t.owner);
   }, 240_000);
 
+  // The run that ends before the waiting message isn't the one that fell, and it ends well.
+  boxIt.each(["a report, Pi", "a report, Codex", "another person's turn", "a report, and another person writes", "her own turn"] as const)("goes along with the message that waited behind a turn that ends well: %s", async what => {
+    if (what.endsWith("Codex")) {
+      await say(t.owner, "Check March.");
+      expect((await last()).status).toBe("succeeded");
+      await deadlocks(1);
+      await say(t.owner, A);
+      expect(await last()).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+      await noDeadlocks();
+    } else { await begun(1); await fell(t.owner, A); }
+    // A message for an ordinary turn goes into it at once, unless the agent keeps them for its next run. Into a report's turn it never does.
+    if (what.endsWith("turn")) await t.db.update(agents).set({ runtimeConfig: { heartbeat: { chatDelivery: "queue" } } }).where(eq(agents.id, t.agentId));
+    if (what === "her own turn") {
+      // Her own turn has already taken A along. What waits behind it goes alone.
+      await waitsBehind(() => say(t.owner, C), t.owner, B);
+      await settled();
+      expect(await asked()).toEqual([[A, C], [B]]);
+    } else if (what.endsWith("writes")) {
+      await waitsBehind(reports, ben, B);
+      await settled();
+      expect(await asked()).toEqual([[B]]);
+      await say(t.owner, C);
+    } else await waitsBehind(what.startsWith("another") ? () => say(ben, B) : reports, t.owner, C);
+    await onceTogether(t.owner);
+  }, 240_000);
+
+  // What the agent may do for the chat's own person is read from the request of the waiting message, never from the message that comes along.
+  boxIt.each([["her own from the page", true], ["her own from elsewhere", false], ["another person's from the page", false]] as const)("leaves the waiting message's own authority as it is, Codex: %s", async (whose, may) => {
+    const who = whose.startsWith("another") ? ben : t.owner;
+    await say(t.owner, "Check March.");
+    expect((await last()).status).toBe("succeeded");
+    await deadlocks(1);
+    let first!: Promise<unknown>;
+    await during("update on heartbeat_runs", "old.status = 'running' and new.status = 'failed'", () => { first = sayOnThePage(who, A).then(() => t.drain()); }, () => (whose.endsWith("page") ? sayOnThePage : say)(who, C));
+    await first;
+    await settled();
+    await noDeadlocks();
+    expect(await asked()).toEqual([[A, C]]);
+    const run = (await t.runs()).at(-1)!, ask = (userId: string) => hasOwnerChatInstructionAuthority(t.db, { companyId: t.companyId, agentId: t.agentId, runId: run.id, userId });
+    expect(run.contextSnapshot?.carriedQuestionCommentIds).toHaveLength(1);
+    expect([await ask(t.owner), await ask(ben)]).toEqual([may, false]);
+  }, 240_000);
+
+  // The server's own next start for A stands while the start that took A along can still have its turn, and goes on when that one had none.
+  boxIt.each(["falls", "falls after the server's own next start came due", "is stopped"] as const)("is answered by the server's own next start when the start that took it along %s", async what => {
+    let cameDue = "scheduled_retry";
+    await begun(0);
+    expect(await diesAtTheClaim(true, async () => {
+      if (what === "is stopped") stopsTheNextStart(); else falls = 1;
+      let due = what.endsWith("due");
+      t.provider.before = async method => {
+        if (!due || method !== "environmentExecute") return;
+        due = false;
+        await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 60_000 }).toBe("scheduled_retry");
+        await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 3_600_000));
+        cameDue = (await t.runs()).at(-1)!.status;
+      };
+      await say(t.owner, C);
+    })).toBe("scheduled_retry");
+    await t.drain();
+    expect(cameDue).toBe("scheduled_retry");
+    expect((await t.runs()).find(run => run.contextSnapshot?.carriedQuestionCommentIds)?.status).toBe("failed");
+    await settled();
+    expect(await asked()).toEqual([[A]]);
+    // C comes with her next message, unless she had stopped it.
+    await say(t.owner, "Thanks.");
+    await settled();
+    expect(await asked()).toEqual(what === "is stopped" ? [[A]] : [[A], [C]]);
+  }, 240_000);
+
+  // Her Stop gives both messages back to her: they are hers to send again.
+  boxIt("is not sent by the server's own next start when a Stop of the start that took it along gave it back", async () => {
+    await begun(0);
+    expect(await diesAtTheClaim(true, async () => { stopsTheNextStart(true); await say(t.owner, C); })).toBe("scheduled_retry");
+    await t.drain();
+    const stopped = (await t.runs()).find(run => run.contextSnapshot?.carriedQuestionCommentIds)!;
+    expect((stopped.resultJson?.personStop as { returned?: string[] }).returned).toHaveLength(2);
+    await settled();
+    await say(t.owner, "Thanks.");
+    await settled();
+    expect(await asked()).toEqual([]);
+  }, 240_000);
+
   boxIt.each(["at once", "at once, in a new chat", "at once, and the server's own next start comes too", "when the server's own next start is planned"] as const)("is answered once when the server died at its claim and the person writes again %s", async when => {
     const planned = when.endsWith("planned"), later = when.endsWith("too");
     if (!when.endsWith("new chat")) await begun(0);
@@ -166,19 +291,13 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
     expect(await asked()).toEqual([[A], [C]]);
   }, 240_000);
 
-  boxIt.each(["it was stopped", "it was deleted", "a Retry answered it", "a new conversation began", "its turn had begun and was cut"] as const)("is not brought along when %s", async what => {
-    const cut = what.endsWith("cut"), stopped = what.endsWith("stopped"), fresh = what.includes("new conversation");
+  boxIt.each(["it was stopped", "it was deleted", "a Retry answered it", "a new conversation began", "its turn had begun and was cut",
+    "it was stopped and the next one waits behind a report", "/new waits behind a report"] as const)("is not brought along when %s", async what => {
+    const cut = what.endsWith("cut"), stopped = what.includes("stopped"), waits = what.endsWith("behind a report"), fresh = what.includes("new conversation");
     await begun(cut || stopped ? 0 : 1);
     if (cut) await t.cutNextTurn();
     if (stopped) {
-      // The person presses Stop while the start still sends its files.
-      let press: Promise<unknown> | undefined;
-      t.provider.refuse = async ({ direction }) => {
-        if (direction !== "in" || press) return false;
-        press = t.runs().then(runs => t.heartbeat.cancelRun(runs.at(-1)!.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } }));
-        await expect.poll(async () => Object.keys((await t.runs()).at(-1)!.resultJson ?? {}).some(key => /ancellation|cancelledBy/.test(key)), { timeout: 20_000 }).toBe(true);
-        return true;
-      };
+      stopsTheNextStart();
     }
     if (cut || stopped) { await say(t.owner, A); await last(); }
     else {
@@ -191,8 +310,10 @@ describeEmbeddedPostgres("a chat message whose start fell before its turn", () =
         expect((await last()).status).toBe("succeeded");
       }
     }
-    if (!fresh) await report();
-    await say(t.owner, C);
+    if (waits) await waitsBehind(reports, t.owner, stopped ? C : "/new");
+    else if (!fresh) await report();
+    if (what.startsWith("/new")) await settled();
+    if (!waits || !stopped) await say(t.owner, C);
     await settled();
     const heard = (await asked()).flat();
     expect(heard.filter(words => words === A)).toHaveLength(what.includes("Retry") || cut ? 1 : 0);

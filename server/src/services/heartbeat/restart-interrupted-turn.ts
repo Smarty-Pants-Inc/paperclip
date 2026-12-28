@@ -176,21 +176,23 @@ export async function agentWroteInRun(db: Pick<Db, "select">, companyId: string,
 }
 
 /** Fork: the messages that fallen starts in a chat were given since this person's last turn, in that order, without those that another person's run may
- * have given to the model. The first of this person's own runs that isn't proven to have had no turn ends the search. Null when this is no chat of the agent. */
+ * have given to the model. The first of this person's own runs that isn't proven to have had no turn ends the search. Only the server's own next start for
+ * a fallen one takes nothing else along, so behind it the search goes on. Null when this is no chat of the agent. */
 async function namedByFallenStarts(db: Pick<Db, "select">, { companyId, issueId, agentId, userId }: { companyId: string; issueId: string; agentId: string; userId: string }) {
   const run = heartbeatRuns, [chat] = await db.select({ generation: issues.conversationSessionGeneration, ownerId: issues.conversationUserId }).from(issues).where(and(
     eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.conversationAgentId, agentId), eq(issues.assigneeAgentId, agentId)));
   if (!chat) return null;
   const { preTurnFailure } = await import("../native-runtime/pre-turn-session.js"), named: unknown[] = [], had: unknown[] = [];
   // The task is locked, and what a run has saved can be megabytes: they are opened one by one. One that fell at its claim has no session number yet.
-  const recent = await db.select({ id: run.id, person: run.responsibleUserId, status: run.status }).from(run).where(and(eq(run.companyId, companyId), eq(run.issueId, issueId),
+  const recent = await db.select({ id: run.id, person: run.responsibleUserId, status: run.status, retryOf: run.retryOfRunId }).from(run).where(and(eq(run.companyId, companyId), eq(run.issueId, issueId),
     eq(run.agentId, agentId), taskAttemptCondition())).orderBy(desc(run.createdAt), desc(run.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
-  for (const { id, person, status } of recent) {
+  for (const { id, person, status, retryOf } of recent) {
     const [saved] = await db.select({ context: heartbeatRunJsonKeys(run.contextSnapshot, ["wakeReason", "conversationSessionGeneration", "wakeCommentIds", "wakeCommentId"]),
       stop: heartbeatRunJsonKeys(run.resultJson, ["personStop", "personStopHeld", "startupCancellation", "cancelledByUserId", "cancellation"]) }).from(run).where(eq(run.id, id));
     const context = saved?.context ?? {}, stop = saved?.stop ?? {}, ids = [...queuedCommentIdsFromRunContext(context), context.wakeCommentId];
     if (person && (context.conversationSessionGeneration ?? chat.generation) === chat.generation && !Object.keys(stop).length && ["failed", "timed_out", "interrupted"].includes(status)
       && (await preTurnFailure(db, { companyId, issueId, agentId, runId: id }) || await neverHadTurn(db as Db, (await db.select().from(run).where(eq(run.id, id)))[0]!, { issueId }))) named.unshift(...ids);
+    else if (person === userId && retryOf && context.wakeReason === "transient_failure_retry" && !Object.keys(stop).length) had.push(...ids);
     else if (!person || person === userId && context.wakeReason !== "chat_task_completed" || stop.cancelledByUserId === userId || asRecord(stop.personStop).userId === userId) break;
     else had.push(...ids);
   }
