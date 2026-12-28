@@ -1,3 +1,4 @@
+-- paperclip:migration-compat online_compatible: every new column is nullable or has a constant default, and the previous release neither reads nor writes one. The foreign key stands on a column that this file adds, so each saved row is null there, and the scan of this small table holds its lock only briefly.
 ALTER TABLE "muse_agent_bindings" ADD COLUMN "kind" text DEFAULT 'muse' NOT NULL;--> statement-breakpoint
 ALTER TABLE "muse_agent_bindings" ADD COLUMN "api_key_id" uuid;--> statement-breakpoint
 ALTER TABLE "muse_agent_bindings" ADD COLUMN "paid_usage_allowed_by_user_id" text;--> statement-breakpoint
