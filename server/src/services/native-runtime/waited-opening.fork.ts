@@ -31,7 +31,7 @@ export async function openingToPrepareAgain(tx: Db, run: Run, issueId: string): 
     gt(issueComments.updatedAt, new Date((run.startedAt ?? run.createdAt).getTime() - CLOCK_MARGIN_MS)),
     or(isNotNull(issueComments.deletedAt), sql`${issueComments.updatedAt} > ${issueComments.createdAt}`))).orderBy(issueComments.id);
   const changes = comments.length ? nativeSha256(comments.map(comment => [comment.id, comment.at.toISOString()])) : null;
-  const changed = changes !== null && changes !== context[OPENING_KNOWS];
+  const changed = changes !== null && changes !== context[OPENING_KNOWS] || await openingHoldsRemovedMessage(tx, run, issueId);
   const blockers = await issueService(tx).getDependencyReadiness(issueId, tx), told = context.unresolvedBlockerIssueIds;
   const ids = blockers.unresolvedBlockerIssueIds;
   const alreadyTold = context.dependencyBlockedInteraction === true && Array.isArray(told) && ids.every(id => told.includes(id));
@@ -48,6 +48,16 @@ export async function openingToPrepareAgain(tx: Db, run: Run, issueId: string): 
 function openingMessageIds(context: Record<string, unknown>): string[] | null {
   const { messages } = parseObject(context.executionContinuation);
   return Array.isArray(messages) ? messages.map(message => String(parseObject(message).id)) : null;
+}
+
+/** A message that its author cancels in the queue leaves no row that says so. An opening prepared again no longer holds it. */
+async function openingHoldsRemovedMessage(tx: Db, run: Run, issueId: string): Promise<boolean> {
+  const held = openingMessageIds(run.contextSnapshot ?? {});
+  if (!held?.length) return false;
+  const rows = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId)));
+  const there = new Set(rows.map(row => row.id));
+  return held.some(id => !there.has(id));
 }
 
 /**

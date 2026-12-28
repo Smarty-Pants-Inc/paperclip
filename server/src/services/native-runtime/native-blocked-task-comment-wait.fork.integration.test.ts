@@ -5,6 +5,7 @@
 // is a process of its own. The provider and sandbox service are stand-ins.
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
+import express from "express";
 import { companySkillService } from "../company-skills.js";
 import { buildSkillMentionHref } from "@paperclipai/shared";
 import { getStorageService } from "../../storage/index.js";
@@ -12,7 +13,7 @@ import { chmod, cp, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
-import { agents, agentWakeupRequests, assets, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, toolApplications, toolConnections, toolInvocations, workspaceOperations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, assets, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships, issueAttachments, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueThreadInteractions, issueTreeHolds, nativeRunFinalizations, providerTraceRecords, toolApplications, toolConnections, toolInvocations, workspaceOperations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { currentProcessStartedAtMs } from "../controller-process-identity.js";
@@ -28,6 +29,7 @@ import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { describeReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
 import { issueService } from "../issues.js";
+import { issueRoutes } from "../../routes/issues.js";
 import { logActivity } from "../activity-log.js";
 import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory, waiterEnd } from "./native-controller-recovery.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
@@ -410,6 +412,66 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(await tellings(words)).toEqual([]);
     const saved = await t.db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'commentId' = ${id}`);
     expect(saved.map(wake => wake.status)).toEqual(["deferred_issue_execution"]);
+  }, 260_000);
+
+  /** What her page asks of this server. */
+  async function page(method: "GET" | "DELETE", path: string, body?: Record<string, unknown>) {
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      Object.assign(req, { actor: { type: "board", userId: t.owner, source: "local_implicit", isInstanceAdmin: true } });
+      next();
+    });
+    app.use("/api", issueRoutes(t.db, getStorageService()));
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise(resolve => server.once("listening", resolve));
+    try {
+      const reply = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/issues/${t.issueId}/${path}`, { method,
+        headers: { "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      expect(reply.status, path).toBe(200);
+      return await reply.json() as Record<string, unknown>;
+    } finally { server.close(); }
+  }
+
+  boxIt.each(["she cancels the message", "she takes the message out of the queue", "another task comes up"])("tells an answer whose run waits with a queued message in its opening: %s", async what => {
+    await setup(false);
+    const { db, owner, issueId, companyId, agentId } = t, words = `Use invoice ${randomUUID()}.`, choice = `April ${randomUUID()}`;
+    // The other server is full once its turn ends, so this one starts what was saved behind that turn.
+    const other = await withFreePlaces(1, () => t.otherServer());
+    await t.hold("answer");
+    await t.refuseSteer();
+    const turn = t.say("Check March.", {}, other.wakeup);
+    await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(1);
+    const leave = await takePlace(), [running] = await t.runs();
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions",
+      status: "answered", continuationPolicy: "wake_assignee", createdByAgentId: agentId, sourceRunId: running!.id,
+      payload: { version: 1, questions: [{ id: "months", prompt: "Which month next?", selectionMode: "single", options: [{ id: "april", label: choice }] }] },
+      result: { version: 1, answers: [{ questionId: "months", optionIds: ["april"] }] }, resolvedByUserId: owner, resolvedAt: new Date() }).returning();
+    await wakeFor("issue_commented", "issue.interaction.respond", "user", owner, { interactionId: card!.id, interactionKind: card!.kind,
+      interactionStatus: card!.status, sourceCommentId: null, sourceRunId: running!.id, mutation: "interaction" });
+    const comment = await writes(words);
+    await t.release("answer");
+    await turn;
+    await t.drain();
+    await leave();
+    const waiting = (await t.runs())[1]!;
+    expect((await finalization(waiting.id)).failureDetail, "it waits for the other server").toMatchObject({ waitingForOwner: { runId: running!.id } });
+    expect(JSON.stringify(waiting.runnerProfileJson!.nativeExecutionInput), "its opening holds the message").toContain(words);
+    await expect.poll(async () => (await finalization(running!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    if (what === "she cancels the message") await page("DELETE", `comments/${comment.id}`);
+    else if (what === "another task comes up") await openDependency();
+    else {
+      const { queueId, revision, entries } = await page("GET", "queued-comments");
+      expect(entries).toMatchObject([{ comment: { id: comment.id } }]);
+      await page("DELETE", `queued-comments/${comment.id}`, { queueId, revision });
+    }
+    const kept = what === "another task comes up";
+    expect(await db.$count(issueComments, eq(issueComments.id, comment.id))).toBe(kept ? 1 : 0);
+    await turnEnds(waiting.id);
+    await t.drain();
+    expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
+    expect(await preparedAgain(waiting.id)).toBe(1);
+    expect(await tellings(choice), "her answer").toEqual([1]);
+    expect(await tellings(words)).toEqual(kept ? [1] : []);
   }, 260_000);
 
   // Setup reached the configuration comparison (heartbeat/workspaces.ts), not a project command.
