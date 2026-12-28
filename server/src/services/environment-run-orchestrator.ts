@@ -20,8 +20,9 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  */
 
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
+import { LEGACY_WORKSPACE_RECOVERY_KEY } from "./workspace-restore-recovery-state.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
@@ -255,6 +256,11 @@ export type PredecessorStopPlan = {
 type PredecessorStopScope = Pick<PredecessorStopPlan, "companyId" | "environmentId" | "heartbeatRunId" | "agentId"
   | "issueId" | "executionWorkspaceId">;
 
+/** Fork: a reusable sandbox that is held for its files and told to stop. The confirmed stop gives it back (settleRestoreHoldsAfterLateStop), so the
+ * next start waits for that one, too. Else it takes another sandbox, which may not open the conversation before the old one has stopped. */
+const heldUntilItsStop = () => and(eq(environmentLeases.leasePolicy, "retain_on_failure"), eq(environmentLeases.status, "pending_cleanup"),
+  sql`${environmentLeases.metadata}->${LEGACY_WORKSPACE_RECOVERY_KEY}->>'originalLeasePolicy' = 'reuse_by_environment'`);
+
 async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
   const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata,
     runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
@@ -263,7 +269,7 @@ async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
     .where(and(
       eq(environmentLeases.companyId, scope.companyId),
       eq(environmentLeases.environmentId, scope.environmentId),
-      eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+      or(eq(environmentLeases.leasePolicy, "reuse_by_environment"), heldUntilItsStop()),
       ne(environmentLeases.heartbeatRunId, scope.heartbeatRunId),
       scope.executionWorkspaceId
         ? eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId)
