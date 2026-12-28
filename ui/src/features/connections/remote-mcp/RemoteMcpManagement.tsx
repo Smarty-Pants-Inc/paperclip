@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { keyStillWorksNotice } from "../googleAccessRemoval";
 
 /** Shared by the saved connection and its interactive review stories. */
 export function RemoteMcpManagement({ providerName, connected = true, canReconnect = true, canDisconnect = true, busy = false, onReconnect, onManage, onDisconnect }: {
@@ -25,7 +26,7 @@ export function RemoteMcpManagement({ providerName, connected = true, canReconne
         <AlertDialogContent className={ANALYTICS_MASK_CLASS}>
           <AlertDialogHeader>
             <AlertDialogTitle>Disconnect {providerName}?</AlertDialogTitle>
-            <AlertDialogDescription>Delete this connection’s saved credentials and stop further calls through Paperclip. Other connections are unaffected. Actions already sent to the provider may still complete. Connecting again requires a new sign-in or key.</AlertDialogDescription>
+            <AlertDialogDescription>Agents lose access immediately. {keyStillWorksNotice(providerName)} Other connections are unaffected. Actions already sent to the provider may still complete. To connect it again later, sign in or enter a key again.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>

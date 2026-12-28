@@ -314,6 +314,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
   const appName = connection
     ? connectionDisplayNameForOwner(connection, baseAppName, owner)
     : "App";
+  // The name the remove dialogs use for the app.
+  const ownAppName = logoEntry ? appDefinitionName(logoEntry) : application?.name ?? baseAppName;
   // A connection made from the catalog belongs to a plugin page; anything else goes back to the marketplace.
   const pluginHref = logoEntry ? appPluginHref(appGalleryPluginKey(appDefinitionSlug(logoEntry))) : null;
   const successNoticeShownFor = useRef<string | null>(null);
@@ -404,6 +406,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       pushToast(connectionRemovalToast({
         title: "Disconnected",
         body: "The connection was removed and agents can no longer use it.",
+        appName: ownAppName,
         providerAccess: removed?.removal?.providerAccess,
       }));
       navigate("/apps");
@@ -883,6 +886,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       </section>
       {grantsQuery.data?.capabilities.canConfigure === true && <DangerZone
         appName={appName}
+        ownAppName={ownAppName}
         removing={disconnectRemote.isPending}
         onRemove={() => disconnectRemote.mutate()}
       />}
@@ -1250,6 +1254,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 <AdvancedPanel
                   connection={connection}
                   appName={appName}
+                  ownAppName={ownAppName}
                   galleryEntry={logoEntry}
                   removing={disconnectRemote.isPending}
                   onRemove={() => disconnectRemote.mutate()}

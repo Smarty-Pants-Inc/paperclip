@@ -1,4 +1,4 @@
-import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
+import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE, keyStillWorksNotice, removalEndsGoogleAccess } from "@/features/connections/googleAccessRemoval";
 import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
 import { isGoogleWorkspaceConnectionConfig, isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
@@ -134,6 +134,7 @@ export function Connections() {
     appName: string;
     remainingConnectionCount: number;
     googleWorkspace: boolean;
+    endsGoogleAccess: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -207,8 +208,9 @@ export function Connections() {
       queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId!) });
       const body = target.remainingConnectionCount > 0
         ? `${target.appName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
-        : `${target.appName} is no longer available to agents and its credentials are deleted. Connecting it again needs a new sign-in or key.`;
-      pushToast(connectionRemovalToast({ title: "Connection deleted", body, providerAccess: removed?.removal?.providerAccess, signInRemoval: removed?.removal?.signInRemoval }));
+        : `${target.appName} is no longer available to agents.`;
+      const reconnect = target.remainingConnectionCount > 0 ? undefined : "To connect it again later, sign in or enter a key again.";
+      pushToast(connectionRemovalToast({ title: "Connection deleted", body, appName: target.appName, reconnect, providerAccess: removed?.removal?.providerAccess, signInRemoval: removed?.removal?.signInRemoval }));
       setConnectionToDelete(null);
     },
     onError: (error) =>
@@ -530,7 +532,7 @@ export function Connections() {
                                   appName: application.name,
                                   remainingConnectionCount: row.remainingAgentAvailableConnectionCount,
                                   googleWorkspace: isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig, application.metadata),
-
+                                  endsGoogleAccess: removalEndsGoogleAccess(connection),
                                 });
                               }}
                             >
@@ -567,8 +569,8 @@ export function Connections() {
             </AlertDialogTitle>
             <AlertDialogDescription>
               {connectionToDelete && connectionToDelete.remainingConnectionCount > 0
-                ? `This connection's saved credentials are deleted and agents lose access through it immediately. Agents can still use ${connectionToDelete.appName} through ${connectionToDelete.remainingConnectionCount} other active ${connectionToDelete.remainingConnectionCount === 1 ? "connection" : "connections"}.`
-                : "The saved credentials are deleted and agents lose access immediately. Connecting it again later needs a new sign-in or key."}
+                ? `Agents lose access through this connection immediately.${connectionToDelete.endsGoogleAccess ? "" : ` ${keyStillWorksNotice(connectionToDelete.appName)}`} Agents can still use ${connectionToDelete.appName} through ${connectionToDelete.remainingConnectionCount} other active ${connectionToDelete.remainingConnectionCount === 1 ? "connection" : "connections"}.`
+                : `Agents lose access immediately.${connectionToDelete && !connectionToDelete.endsGoogleAccess ? ` ${keyStillWorksNotice(connectionToDelete.appName)}` : ""} To connect it again later, sign in or enter a key again.`}
               {connectionToDelete?.googleWorkspace ? ` ${GOOGLE_CONTENT_DELETION_NOTICE}` : null}
             </AlertDialogDescription>
           </AlertDialogHeader>
