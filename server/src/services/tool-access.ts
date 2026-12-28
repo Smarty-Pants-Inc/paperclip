@@ -4361,8 +4361,10 @@ export function toolAccessService(
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
     await assertExperimentalConnectorSetupEnabled(connection.config.sourceTemplateKey, connection.status !== "draft");
-    if (connection.status === "archived")
-      throw conflict("Archived app connections cannot be reconnected");
+    const assertNotRemoved = (row: Pick<typeof connection, "status">) => {
+      if (row.status === "archived") throw conflict("Archived app connections cannot be reconnected");
+    };
+    assertNotRemoved(connection);
     if (connection.credentialSource === "vercel_connect") {
       throw conflict(
         "Manage this connector in Vercel Connect, then run a Paperclip health check to verify it.",
@@ -4448,6 +4450,8 @@ export function toolAccessService(
       // earlier copy back would undo it.
       const locked = await lockConnectionAddress(tx, connection);
       const current = locked ?? connection;
+      // It may have been removed since: a key saved now would stay behind.
+      assertNotRemoved(current);
       await lockGrantsAddedMeanwhile(tx, current);
       // The same holds for the agent's grant: another reconnect may have
       // replaced its key since it was selected.

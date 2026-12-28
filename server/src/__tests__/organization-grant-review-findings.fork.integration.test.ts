@@ -3815,4 +3815,49 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       return request(app).post(`/api/agents/me/connections/${connectionId}/token`).send({});
     }
   });
+
+  // Remove reads the connection, ends each way to it, archives it and then
+  // deletes its keys. A reconnect can commit at any point before that, and one
+  // that read the connection before it was archived can still arrive after it.
+  describe("53: a reconnect and Remove at once", () => {
+    const bindings = async (connectionId: string) => (await db.select().from(companySecretBindings).where(eq(companySecretBindings.targetId, connectionId))).length;
+
+    it.each(["by this release", "by an older release"] as const)("(a key saved %s) wherever in Remove the reconnect lands, no key of the connection stays", async (left) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const answers: number[] = [];
+        for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+          const connection = await connectionWithOwnKey(company.id, remote.url, "shared", left);
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => {
+            answers.push((await reconnectRequest(db, connection.id, { [HEADER_PATH]: synthetic() })).status);
+          } };
+          const removed = await request(toolAccessApp(readingAcross(db, gap))).delete(`/api/tool-connections/${connection.id}`);
+          expect(removed.status, JSON.stringify(removed.body?.error ?? null)).toBe(200);
+          landed = gap.between === null;
+          expect({ point: reads, keys: await ownKeysLeft(company.id), bindings: await bindings(connection.id) }).toEqual({ point: reads, keys: [], bindings: 0 });
+        }
+        // It landed while the connection was still there, and it was refused once it was archived.
+        expect(answers.filter((status) => status === 200).length).toBeGreaterThan(2);
+        expect(answers.at(-1)).toBe(409);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("a reconnect that read the connection before it was removed answers 409 and saves no key", async () => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await connectionWithOwnKey(company.id, remote.url, "shared");
+        const gap: Gap = { reader: "edit", copied: false, between: async () => { await removeThroughRoute(connection.id); } };
+        const late = await reconnectRequest(readingAcross(db, gap), connection.id, { [HEADER_PATH]: synthetic() });
+        expect(gap.between).toBeNull();
+        expect({ status: late.status, error: late.body.error, keys: await ownKeysLeft(company.id), bindings: await bindings(connection.id) })
+          .toEqual({ status: 409, error: "Archived app connections cannot be reconnected", keys: [], bindings: 0 });
+      } finally {
+        await remote.close();
+      }
+    });
+  });
 });

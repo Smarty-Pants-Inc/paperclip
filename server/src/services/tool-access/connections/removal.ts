@@ -779,11 +779,18 @@ async function removeConnection(
     // `secrets.remove` marks the row deleted before it calls the provider, so a
     // provider error leaves an unresolvable secret and a resumable removal
     // rather than a half-open app.
+    // Fork: a reconnect may have saved another key since this removal read the
+    // connection. None does once it is archived, so its row and its grants as
+    // they are from then on name every key beside the ones read at the start.
+    const grantRowsAtArchive = await db.select({ credentialSecretRefs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)));
     const candidateSecretIds = [
-      ...Object.values(asRecord(connection.config.aggregatorDiscovery)).flatMap(value => typeof asRecord(value).secretId === "string" ? [asRecord(value).secretId as string] : []),
-      ...connection.credentialRefs.map((ref) => ref.secretId),
-      ...connection.credentialSecretRefs.map((ref) => ref.secretId),
-      ...grantRows.flatMap((grant) =>
+      ...[connection, archived.connection].flatMap((row) => [
+        ...Object.values(asRecord(row.config.aggregatorDiscovery)).flatMap(value => typeof asRecord(value).secretId === "string" ? [asRecord(value).secretId as string] : []),
+        ...row.credentialRefs.map((ref) => ref.secretId),
+        ...row.credentialSecretRefs.map((ref) => ref.secretId),
+      ]),
+      ...[...grantRows, ...grantRowsAtArchive].flatMap((grant) =>
         (grant.credentialSecretRefs ?? []).map((ref) => ref.secretId),
       ),
     ];
@@ -795,7 +802,7 @@ async function removeConnection(
       const removed = await secrets.remove(secretId);
       if (removed) secretsRevoked += 1;
     }
-    await keepRetainedSignInTokensRestricted(connection, grantRows, retained, heldElsewhere);
+    await keepRetainedSignInTokensRestricted(connection, [...grantRows, archived.connection, ...grantRowsAtArchive], retained, heldElsewhere);
 
     const credentialRefsCleared =
       connection.credentialRefs.length + connection.credentialSecretRefs.length;
