@@ -8517,13 +8517,22 @@ export async function stageWarmCustodyBackup(input: NativeHarnessBackupManifestI
   return manifest;
 }
 
+/** Fork: another server takes up a start that never reached its Runner, so the session is still its predecessor's. */
+function startNeverReachedRunner(recovery?: NativeRestartRecoveryClaim): boolean {
+  return recovery?.kind === "bootstrap_incomplete" && recovery.predecessorWarmFollowUp === true;
+}
+
 async function promoteWarmNativeCheckpoint(input: {
   db: Db; execution: NativeExecutionInput; runnerExecutionTarget?: AdapterExecutionTarget | null;
+  restartRecovery?: NativeRestartRecoveryClaim;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }, root: string): Promise<void> {
   const target = input.runnerExecutionTarget;
   if (!warmHarnessCheckpointEnabled(input.execution, target) || target?.kind !== "remote" || target.transport !== "sandbox"
-    || !["created", "replacement"].includes(target.sandboxLeaseAcquisition?.outcome ?? "")) return;
+    // Fork: a start that another server takes up again finds its own new sandbox `resumed`. The predecessor's leases have
+    // to be over all the same, and none of them may be for this sandbox.
+    || ![...(startNeverReachedRunner(input.restartRecovery) ? ["resumed"] : []), "created", "replacement"]
+      .includes(target.sandboxLeaseAcquisition?.outcome ?? "")) return;
   const identity = readRunnerdDurableIdentity(root);
   if (!identity || identity.runId === input.execution.binding.runId || !durableIdentityMatchesSession(identity, input.execution)) return;
   const ended = () => priorRemoteSandboxLeasesEnded(input.db, { companyId: input.execution.binding.companyId,
@@ -8562,7 +8571,8 @@ async function promoteWarmNativeCheckpoint(input: {
         { companyId: input.execution.binding.companyId, runId: identity.runId });
         if (!stamped.length) throw new Error("runner_warm_checkpoint_source_changed");
       } });
-    await removeNativeHarnessBackup(privateRoot);
+    // Fork: the private copy stays until a later save replaces it. The store may not have this turn yet, and a server that
+    // takes this start up again restores the store's older one first.
     await input.onLog?.("stdout", "[paperclip-runner] promoted the saved warm turn after its sandbox leases ended\n");
   } finally { await removeNativeHarnessBackup(pendingRoot); }
 }
@@ -9145,6 +9155,8 @@ async function migrateRunnerdStateRoot(input: {
     const recovered = await recoverPluginRunnerCheckpoint({ ...input, loadPriorRun }, scoped);
     if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
     if (recovered?.quarantinedOwnerRetired) input.onPriorOwnerRetired?.();
+  }
+  if ((!input.restartRecovery || startNeverReachedRunner(input.restartRecovery)) && !input.retainedWarmOwnerRunId && !pluginCheckpointUnavailableConfirmed && !input.pluginCheckpointRecoveryAttempted) {
     await promoteWarmNativeCheckpoint(input, scoped).catch(error => {
       logger.warn({ err: error, runId: input.execution.binding.runId }, "warm runner checkpoint promotion refused");
     });
