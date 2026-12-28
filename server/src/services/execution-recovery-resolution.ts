@@ -45,6 +45,7 @@ import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { SAVED_CONVERSATION_UNREAD_ACTION } from "./native-runtime/unread-saved-conversation.fork.js";
+import { parkedDuringRun } from "./native-runtime/person-block.fork.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
@@ -1375,26 +1376,28 @@ export async function settleUnrecoverableExecutions(
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
           await notifyRoutineExecutionStatus(tx, task.id, task.companyId);
+          const parked = await parkedDuringRun(tx as unknown as Db, task, run); // Fork
+          const blocks = task.status !== "blocked" && !parked;
           const [projected] = await tx
             .update(issues)
             .set({
-              status: "blocked",
-              ...(task.status !== "blocked" ? { blockedTransitionAt: now, blockedOwnerNotifiedAt: null } : {}),
+              ...(parked ? {} : { status: "blocked" }),
+              ...(blocks ? { blockedTransitionAt: now, blockedOwnerNotifiedAt: null } : {}),
               executionRunId: null,
               checkoutRunId: null,
               updatedAt: now,
             })
             .where(eq(issues.id, task.id)).returning();
-          await emitSystemTaskBlockedAfterCommit(tx, projected!, task.status);
+          if (!parked) await emitSystemTaskBlockedAfterCommit(tx, projected!, task.status);
           // Only a transition owned by this failure grants a recovery receipt.
           // An already-blocked task may have a separate human/dependency hold.
-          if (task.status !== "blocked" && run.runtimeMode === "native") {
+          if (blocks && run.runtimeMode === "native") {
             nativeFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion };
           }
-          if (task.status !== "blocked" && run.runtimeMode === "legacy" && run.status === "cancelled") {
+          if (blocks && run.runtimeMode === "legacy" && run.status === "cancelled") {
             legacyCancellationBlock = { runId: run.id, statusVersion: projected!.statusVersion, previousStatus: task.status };
           }
-          if (task.status !== "blocked" && isInterruptedNativePreparationCandidate(run)) {
+          if (blocks && isInterruptedNativePreparationCandidate(run)) {
             nativeBootstrapFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion, previousStatus: task.status };
           }
         }

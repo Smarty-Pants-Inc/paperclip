@@ -52,6 +52,8 @@ import { projectHumanInteractionResponse } from "../../../services/execution-con
 import type { QueuedCommentActor, QueuedCommentSteeringPort, QueuedCommentSteeringTransaction, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSteeringTarget,
   type SteerQueuedCommentResult } from "../application/queued-comment-use-cases.js";
+import { PERSON_BLOCK_WAIT } from "../../../services/native-runtime/person-block.fork.js";
+import { personDecisionWait } from "../../../services/person-set-aside.fork.js";
 import { parseObject } from "../domain/values.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
@@ -761,13 +763,16 @@ export async function readBoardQueuedComments(input: {
   // settling is not something to read about under the composer; the task
   // notice owns any wait that needs the user.
   const interruptHandoff = queueState?.state === "deferred" && parseObject(wake?.payload).queuedCommentInterrupt != null;
+  // Fork: a task that was set aside after the message holds it, whatever else it also waits for.
+  const setAside = wake && comments.length ? await personDecisionWait(input.executor as Db, input.issue.id, wake) : null;
   const queue = buildQueuedCommentQueueSnapshot({
     issueId: input.issue.id,
-    executionWait: interruptHandoff ? QUEUED_INTERRUPT_HANDOFF_WAIT
-      : typeof wait.reason === "string" && typeof wait.message === "string"
-        ? { reason: wait.reason, message: wait.message } : null,
+    executionWait: setAside ?? (interruptHandoff ? QUEUED_INTERRUPT_HANDOFF_WAIT
+      : typeof wait.reason === "string" && typeof wait.message === "string" && wait.reason !== PERSON_BLOCK_WAIT.reason
+        ? { reason: wait.reason, message: wait.message } : null),
     queueId: wake?.id ?? null,
-    state: queueState?.state ?? null,
+    // Its run, if one is queued already, won't start: the page must not draw the message as starting.
+    state: setAside ? "deferred" : queueState?.state ?? null,
     activeRunId: activeRun?.id ?? null,
     protocol: steering.protocol,
     steeringDisposition,
