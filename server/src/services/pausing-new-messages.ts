@@ -2,6 +2,7 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, type Db } from "@paperclipai/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { personMessageWakeRequestSql } from "./person-own-wake.js";
+import { taskTextWakeSql } from "./task-text-turn.fork.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 
 /**
@@ -23,7 +24,7 @@ const arrivedWhilePausingSql = sql`exists (select 1 from ${agents}
  * saved input) naming the comment (or chat receipt) it carries.
  */
 const carriesPersonMessageSql = sql`(${personMessageWakeRequestSql} and (
-  coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
+  coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%' or ${taskTextWakeSql}
   or coalesce(jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'
     then ${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' end), 0) > 0
   or coalesce(${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeCommentId}', ${agentWakeupRequests.payload}->>'wakeCommentId',

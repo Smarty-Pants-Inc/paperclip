@@ -9,6 +9,7 @@ import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-disp
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
+import { saveTaskTextTurn } from "./task-text-turn.fork.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -13753,6 +13754,8 @@ export function issueService(db: Db) {
         expectedExecutionLock?: { executionRunId: string | null; checkoutRunId: string | null; keepUntilSettlement?: boolean };
         /** Defaults to `flatten` for parent changes. Board-user routes pass `allow_nested`. */
         parentDepthPolicy?: IssueParentDepthPolicy;
+        /** Fork: when the person began to type the title or text being saved (task-text-turn.fork.ts). */
+        textEditStartedAt?: string;
         /**
          * The placed parent the caller authorized. A different placement (the
          * tree changed since that check) is rejected instead of written.
@@ -13869,8 +13872,10 @@ export function issueService(db: Db) {
         expectedParentId: _expectedParentId,
         // Creation provenance never changes after create.
         originIssueId: _originIssueId,
+        textEditStartedAt,
         ...issueData
       } = data;
+      const textSince = new Date(textEditStartedAt ?? Date.now());
       if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
         throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
       }
@@ -14658,6 +14663,7 @@ export function issueService(db: Db) {
           userId: actorUserId ?? null,
         });
         await recordChatCompletion(tx, receiptExisting, updated);
+        await saveTaskTextTurn(tx, { before: receiptExisting, after: updated, actorAgentId, actorUserId, since: textSince });
         // An operator explicitly choosing a disposition owns that decision,
         // including choosing In Review while the conversation is Idle.
         if (actorUserId && issueData.status !== undefined) {

@@ -7,6 +7,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
+import { taskTextWakeSql } from "../task-text-turn.fork.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean; operatorRetry?: boolean; forced?: boolean; gateCleared?: boolean };
@@ -104,6 +105,7 @@ export function registerDeferredReceiptWork(
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
               dependencyResolvedWakePayloadSql,
               assignmentWakePayloadSql,
+              taskTextWakeSql,
               sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
                 and r.runtime_mode = 'legacy' and r.status = 'cancelled'
                 and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,

@@ -203,6 +203,15 @@ async function runReleaseDrain(
       continue;
     }
 
+    // Fork: a turn owed for a changed title or text is spent once a turn had that text.
+    const spent = candidate.payload.mutation === "task_text_change" && await ports.transaction.spentTaskTextTurn?.(
+      { companyId: run.companyId, issueId: issue.id, agentId: candidate.agentId });
+    if (spent) {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id,
+        agentId: candidate.agentId, reason: spent, now: input.now });
+      continue;
+    }
+
     // Settle only the exact response this successful live run already read.
     // Completion of the task is independent of delivery of its answer. Keep
     // unrelated input coalesced into the receipt, and explicit resume intent.
@@ -521,6 +530,11 @@ async function promoteDeferredWake(
     }
     if (owed === "deliver") shouldReopen = reopenForAnswer = true;
     if (owed === "question") shouldReopen = true;
+  }
+
+  // Fork: the agent finished without the new text. A person's close already dropped this wake.
+  if (!shouldReopen && currentIssue.status === "done" && workingCandidate.payload.mutation === "task_text_change") {
+    shouldReopen = true;
   }
 
   // Agent continuations can outlive the work they addressed. Live,

@@ -166,6 +166,8 @@ export interface WakeQueueTransaction {
   recheckSavedStoppedInput?(input: {
     companyId: string; issueId: string; candidate: DeferredWakeCandidate; now: Date;
   }): Promise<DeferredWakeCandidate | "withdrawn" | null>;
+  /** Fork: why a saved text turn must not start (task-text-turn.fork.ts), or null while it is owed. */
+  spentTaskTextTurn?(input: { companyId: string; issueId: string; agentId: string }): Promise<string | null>;
   getPauseHoldFacts(input: {
     companyId: string;
     issueId: string;

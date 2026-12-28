@@ -1168,6 +1168,9 @@ export const updateIssueSchema = objectWithoutDefaults(
     /** Assignment-only handoff; the following structured goal action owns the wake. */
     deferWakeForGoal: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
+    /** Fork: when the person began to type the title or description being saved (first key). */
+    textEditStartedAt: z.string().datetime()
+      .refine((at) => Date.parse(at) <= Date.now(), "textEditStartedAt cannot be in the future").optional(),
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;

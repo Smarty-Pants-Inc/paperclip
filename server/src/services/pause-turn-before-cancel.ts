@@ -4,6 +4,7 @@ import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { personMessageWakeRequestSql } from "./person-own-wake.js";
+import { taskTextWakeSql } from "./task-text-turn.fork.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
@@ -178,7 +179,7 @@ const personCommentSql = (waiting: SQL) => and(waiting,
   // A person's answer to the agent's own question is kept as a message is. Its wake can name no comment: it stays bound to the message its card took
   // up without presenting it again (question-response-delivery.ts).
   sql`(coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null
-    or coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%')`,
+    or coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%' or ${taskTextWakeSql})`,
 )!;
 const personSavedCommentSql = personCommentSql(and(eq(agentWakeupRequests.status, "deferred_issue_execution"), personWaitingWakeSql)!);
 /** The same comment while it is still queued, or already saved. */

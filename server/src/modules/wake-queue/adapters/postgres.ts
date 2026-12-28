@@ -37,6 +37,7 @@ import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runt
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION } from "../../../services/native-runtime/native-checkpoint-resume-stop.js";
 import { automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
+import { spentTaskTextTurn, taskTextWakeSql } from "../../../services/task-text-turn.fork.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
@@ -481,7 +482,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(...wakeDispatchOrder)
+          // Fork: a text turn goes last, so the turn another wake starts carries the new text too.
+          .orderBy(sql`(${taskTextWakeSql}) is true`, ...wakeDispatchOrder)
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -762,6 +764,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS)))
         .returning();
       return rewritten ? toDeferredWakeCandidate(rewritten) : null;
+    },
+
+    async spentTaskTextTurn(scope) {
+      return spentTaskTextTurn(tx as unknown as Db, scope);
     },
 
     async getPauseHoldFacts({ companyId, issueId, wakeAgentId, deferredContextSeed, requestedByActorType, requestedByActorId }) {
@@ -1705,6 +1711,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             eq(agentWakeupRequests.agentId, agentId),
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+            // Fork: a comment keeps its own wake beside an owed text turn, with a comment's own rules.
+            sql`(${taskTextWakeSql}) is not true`,
             // Fork: don't merge later input into the chosen review during release.
             sql`(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,savedInputFreshContinuation}' is null
               or coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%')`,

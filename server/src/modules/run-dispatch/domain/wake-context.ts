@@ -193,6 +193,8 @@ export function allowsDependencyBlockedWake(
 ): boolean {
   return (
     allowsIssueInteractionWake(contextSnapshot, interactionWakeReasons) ||
+    // Fork: blockers treat a changed task text as they treat a waiting comment: its turn may run.
+    contextSnapshot?.wakeReason === "issue_text_changed" ||
     verifiedBlockerStall ||
     verifiedInteractionResponse ||
     verifiedIssueMonitor
