@@ -8,6 +8,9 @@
 //                                         tests/e2e/playwright-*.config.ts
 //                                         is listed, every listed one exists
 //   node scripts/native-e2e.mjs           the guard, then every config
+//   node scripts/native-e2e.mjs --journeys   the guard, then the configs marked
+//                                         "journeys": those Fix-line CI also
+//                                         runs, before a merge
 //
 // The job prebuilds server/ui-dist (PAPERCLIP_E2E_SKIP_UI_BUILD=1): the
 // native configs add a NODE_OPTIONS loader that the server's own UI build
@@ -29,6 +32,7 @@ function readList() {
   for (const entry of list.configs) {
     if (!["strict", "report"].includes(entry.mode)) throw new Error(`${entry.config}: mode must be strict or report`);
     if (entry.mode === "report" && !entry.reason) throw new Error(`${entry.config}: a report config needs its reason`);
+    if (entry.journeys && entry.mode !== "strict") throw new Error(`${entry.config}: a config that runs before a merge must be strict`);
     if (entry.server && !["local_trusted", "authenticated"].includes(entry.server)) throw new Error(`${entry.config}: unknown server ${entry.server}`);
     if (entry.server && !Number.isInteger(entry.port)) throw new Error(`${entry.config}: a server config needs its port`);
   }
@@ -99,6 +103,8 @@ async function runConfig(entry) {
   const reportEnv = { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: path.join(ROOT, "tests/e2e/playwright-report", `native-${name}`) };
   const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`)], reportEnv);
   console.log("::endgroup::");
+  // The count of own reds (scripts/ci/ci-count.mjs) reads this: a known red in one config never covers a start that failed in another.
+  console.log(`ci-count: ${entry.config} ended with ${result.code}`);
   if (server) stopGroup(server);
   return { name, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
 }
@@ -110,7 +116,8 @@ if (process.argv.includes("--check")) {
   process.exit(0);
 }
 
-const ordered = [...configs.filter((entry) => entry.mode === "strict"), ...configs.filter((entry) => entry.mode === "report")];
+const due = process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : configs;
+const ordered = [...due.filter((entry) => entry.mode === "strict"), ...due.filter((entry) => entry.mode === "report")];
 const rows = [];
 let strictFailed = false;
 for (const entry of ordered) {
