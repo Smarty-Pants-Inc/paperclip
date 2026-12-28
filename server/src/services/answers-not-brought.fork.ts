@@ -65,16 +65,19 @@ export async function answersOnTheWay(db: Pick<Db, "select">, input: { companyId
 /**
  * Ours: said to the turn that brings an answer which the person gave while the turn that asked was still at work. That turn can have seen the answer and
  * acted on it; nothing in the records says so for certain, so the answer comes in a turn of its own all the same (queued-interaction-response.ts).
+ * Where an outside chat has to do with the answer, its delivery has cut the turn that asked off at that moment (outside-chat-answers.fork.ts): said as well.
  */
 export async function answersMaybeUsed(db: Pick<Db, "select">, input: { companyId: string; issueId: string; runId: string; cardIds: string[] }): Promise<string | null> {
   if (!input.cardIds.length) return null;
-  const cards = await db.select({ title: issueThreadInteractions.title }).from(issueThreadInteractions)
+  const cards = await db.select({ title: issueThreadInteractions.title, cut: sql<boolean>`${heartbeatRuns.errorCode} is not distinct from 'external_chat_continuation'` }).from(issueThreadInteractions)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issueThreadInteractions.sourceRunId), eq(heartbeatRuns.companyId, issueThreadInteractions.companyId)))
     .where(and(eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), inArray(issueThreadInteractions.id, input.cardIds),
       eq(issueThreadInteractions.kind, "ask_user_questions"), ne(heartbeatRuns.id, input.runId), sql`${heartbeatRuns.finishedAt} > ${issueThreadInteractions.resolvedAt}`))
     .orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id).limit(5);
   if (!cards.length) return null;
   const names = cards.map(card => JSON.stringify((card.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
+  if (cards.some(card => card.cut)) return `Paperclip note, not from the person: they answered ${names} while your turn that asked was still at work, and Paperclip stopped that turn there, because an outside chat `
+    + "is connected with this work. Steps after the question may be missing or half done. Look at what that turn did before you go on: do what is missing, then what depends on the answer, and nothing twice.";
   return `Paperclip note, not from the person: they answered ${names} while your turn that asked was still at work, so that turn may have used the answer already. `
     + "Look at what it did and said. What it has done with the answer, don't do again; if it has also told the person, one short line is enough now. Whatever it left open, do now.";
 }

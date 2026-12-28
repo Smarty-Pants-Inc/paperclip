@@ -1,5 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
+import { mayBeBroughtBy } from "./outside-chat-answers.fork.js";
 
 /** The exact resolved response returned to a live assignee run by its tools. */
 export const INTERACTION_RESPONSE_READ_EVENT = "interaction.response_read";
@@ -41,6 +42,7 @@ export function consumedInteractionResponseExists(companyId: string, issueId: st
         OR response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb))
       AND consuming_run.agent_id = consumed_task.assignee_agent_id
       AND (issue_thread_interactions.kind = 'connection_intent' OR consuming_run.id IS DISTINCT FROM issue_thread_interactions.source_run_id)
+      AND ${mayBeBroughtBy(sql.raw("consuming_run.id"))}
       AND response_read.created_at >= issue_thread_interactions.resolved_at
       AND response_read.created_at >= consuming_run.started_at
       AND consuming_run.finished_at >= date_trunc('milliseconds', response_read.created_at)

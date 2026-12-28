@@ -19,6 +19,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
 import { answerStartsTurnCondition, answerWouldStartTurn, markOf, payloadOfNewCard, staysOpenOnDone, withoutMark } from "./question-answer-mark.fork.js";
+import { pageAnswerMark } from "./outside-chat-answers.fork.js";
 import { resultRevisionSql } from "./queued-interaction-response.js";
 import { leftNativeReviewerCondition } from "./native-runtime/native-review-round.js";
 import {
@@ -245,6 +246,8 @@ type InteractionActor = {
   resolutionDetails?: Record<string, unknown>;
   /** Set only by resolveConfirmationFromComment for its verified reply author. */
   relayedHumanUserId?: string | null;
+  /** Ours: set only by the page's answer route, for a person who is signed in here (outside-chat-answers.fork.ts). */
+  answeredOnPage?: boolean;
 };
 
 async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; companyId: string }, actor: InteractionActor, texts: string[] = []) {
@@ -7922,7 +7925,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
-            payload: { ...normalizeAskUserQuestionsPayloadForStorage(payload), ...markOf(current.payload) },
+            payload: { ...normalizeAskUserQuestionsPayloadForStorage(payload), ...markOf(current.payload), ...pageAnswerMark(actor) },
             status: "answered",
             result: {
               version: 1,

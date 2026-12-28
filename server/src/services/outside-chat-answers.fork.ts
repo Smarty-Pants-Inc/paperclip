@@ -28,20 +28,62 @@ function outsideChatReasons(live: SQL) {
             and brought.interaction_id::text = shown.payload->>'interactionId'))))))`;
 }
 
-const cameFromOutside = (run: "asking" | "live") => sql.raw(`(btrim(${run}.context_snapshot->>'source') like 'chat:%' or btrim(${run}.context_snapshot->>'source') = 'external_chat.interaction.resolve')`);
+const cameFromOutside = (run: "asking" | "live" | "bringing") => sql.raw(`(btrim(${run}.context_snapshot->>'source') like 'chat:%' or btrim(${run}.context_snapshot->>'source') = 'external_chat.interaction.resolve')`);
 
-/** For the delivery of an answer, with the live runs that it has read. */
-export async function answerMeetsOutsideChat(db: Pick<Db, "select">, card: { id: string; companyId: string }, liveRunIds: readonly string[]): Promise<boolean> {
-  const live = liveRunIds.length ? inArray(sql`live.id`, [...liveRunIds]) : sql`false`;
-  const [row] = await db.select({ meets: sql<boolean>`${outsideChatReasons(live)}` }).from(issueThreadInteractions)
-    .where(and(eq(issueThreadInteractions.id, card.id), eq(issueThreadInteractions.companyId, card.companyId)));
-  return row?.meets === true;
+const PAGE_MARK = "answeredOnPage";
+type Caller = { type?: string; source?: string; userId?: string | null; sessionId?: string | null; runId?: string | null; supportSession?: boolean };
+
+/** A person who is signed in here and answers on the page. Everything else is no: a key, a sign-in from elsewhere, a support login, a request that names a run, and a server without sign-in. */
+export const signedInOnPage = (caller: Caller) =>
+  caller.type === "board" && caller.source === "session" && Boolean(caller.userId) && Boolean(caller.sessionId) && !caller.runId && !caller.supportSession;
+
+/** Saved with the answer, in one write. No request can bring it: the payload's schema drops it, as it does the question's own mark (question-answer-mark.fork.ts). */
+export const pageAnswerMark = (actor: { answeredOnPage?: boolean; userId?: string | null; agentId?: string | null; runId?: string | null }): Record<string, true> =>
+  actor.answeredOnPage === true && actor.userId && !actor.agentId && !actor.runId ? { [PAGE_MARK]: true } : {};
+
+/**
+ * Whether the answer stays here: a turn that was started here had asked, and a person who is signed in here answered on the page. Then its turn is an ordinary
+ * one of this task. It used to be started as the outside chat's, which needs the proof of a message there (external-chat-question-response.ts); there is none, so
+ * it was refused and the answer was lost. Everything that isn't known for certain stays under that proof: an answer from outside, by a key or from an earlier
+ * version of the server, and one whose asking turn came from outside, goes on for an answer from there, or can't be read.
+ */
+export function answeredHere() {
+  const card = CARD;
+  return sql`(coalesce(issue_thread_interactions.payload->${sql.raw(`'${PAGE_MARK}'`)} = 'true'::jsonb, false)
+    and issue_thread_interactions.resolved_by_user_id is not null and issue_thread_interactions.resolved_by_agent_id is null and issue_thread_interactions.resolved_by_run_id is null
+    and exists (select 1 from ${heartbeatRuns} asking where asking.id = ${card.sourceRunId} and asking.company_id = ${card.companyId}
+      and coalesce(btrim(asking.context_snapshot->>'source'), '') <> '' and not ${cameFromOutside("asking")}
+      and asking.context_snapshot->'externalChatContinuation' is distinct from 'true'::jsonb and not (asking.context_snapshot ? 'paperclipExternalChatQuestionResponse')))`;
 }
 
 /**
+ * An answer that stays here isn't brought by a turn of the outside chat, though that turn can see it: in the task's history, by a look at its cards, or because
+ * the same person writes there after a Stop has held the answer. Its reply goes out, and the answer would be crossed off. So the person outside gets the reply to
+ * what they wrote, and the answer keeps a turn of its own. Over issue_thread_interactions; `run` is the id of the turn that would count.
+ */
+export const mayBeBroughtBy = (run: SQL) => sql`not (${answeredHere()} and exists (select 1 from ${heartbeatRuns} bringing where bringing.id = ${run}
+  and bringing.company_id = issue_thread_interactions.company_id and (${cameFromOutside("bringing")} or bringing.context_snapshot->'externalChatContinuation' = 'true'::jsonb)))`;
+
+/** For the delivery of an answer, with the live runs that it has read: does an outside chat have to do with it, and does the answer stay here all the same? */
+export async function outsideChatOfAnswer(db: Pick<Db, "select">, card: { id: string; companyId: string }, liveRunIds: readonly string[]): Promise<{ meets: boolean; staysHere: boolean }> {
+  const live = liveRunIds.length ? inArray(sql`live.id`, [...liveRunIds]) : sql`false`;
+  const [row] = await db.select({ meets: sql<boolean>`${outsideChatReasons(live)}`, here: sql<boolean>`${answeredHere()}` }).from(issueThreadInteractions)
+    .where(and(eq(issueThreadInteractions.id, card.id), eq(issueThreadInteractions.companyId, card.companyId)));
+  return { meets: row?.meets === true, staysHere: row?.meets === true && row.here === true };
+}
+
+/**
+ * What the delivery writes into the wake and the run of an answer that stays here. Two places read it, so that nothing of it goes out: the answer isn't put into
+ * a turn at work, which can be the outside chat's (chatAnswerGoesAsNextTurn), and the words of its turn, and of those that go on from it, aren't sent to the
+ * chat where the question was published (resolveChatOriginPublicationBindings; there the answer itself is asked as well, for another turn here can take it along).
+ */
+export const STAYS_HERE = "answerStaysHere";
+export const answerStaysHere = (saved: Record<string, unknown> | null | undefined) => saved?.[STAYS_HERE] === true;
+
+/**
  * For the turn that asks: what is known when it asks. Only runs that were there before the card count, so a turn that has been told that it goes on isn't ended
- * at a later step because another run comes up from outside meanwhile. If one does, the answer can still cut the turn off. A run that can't be read counts as
- * one from outside.
+ * at a later step because another run comes up from outside meanwhile. If one does, the answer can still cut the turn off, and the next one is told
+ * (answersMaybeUsed). A run that can't be read counts as one from outside.
  */
 export function askedWithOutsideChatCondition() {
   const card = CARD;

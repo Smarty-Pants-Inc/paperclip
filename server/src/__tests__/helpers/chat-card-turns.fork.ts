@@ -262,11 +262,11 @@ export function chatCardTurns({ alone = false } = {}) {
   }, 60_000);
   afterEach(async () => { resetProcessRunAdmissionForTests(); await leave(); vi.unstubAllEnvs(); }, 60_000);
 
-  /** The person at the page, through the real routes. */
-  const person = () => {
+  /** The person through the real routes: at a server without sign-in, signed in at the page, or with a key of theirs. */
+  const person = (as: "local_implicit" | "session" | "board_key" = "local_implicit") => {
     const app = express();
     app.use(express.json(), (req, _res, next) => {
-      (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [environment.current.companyId], source: "local_implicit", isInstanceAdmin: true };
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [environment.current.companyId], source: as, isInstanceAdmin: true, ...(as === "session" ? { sessionId: "signed-in" } : {}) };
       next();
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), headlessQueuesEventsRoutes(db, { deploymentMode: "local_trusted" } as never), agentRoutes(db), errorHandler);
@@ -283,11 +283,11 @@ export function chatCardTurns({ alone = false } = {}) {
     const [issue] = await db.insert(issues).values({ companyId, title: "Garden", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId,
       ...(conversation ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) }).returning();
     const f = { companyId, agentId, issueId: issue!.id };
-    const send = async (body: string, chatDeliveryIntent: typeof issueComments.$inferInsert.chatDeliveryIntent = null) => {
+    const send = async (body: string, chatDeliveryIntent: typeof issueComments.$inferInsert.chatDeliveryIntent = null, source = "issue.comment") => {
       const [message] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user", authorUserId: userId, body, chatDeliveryIntent }).returning();
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
         idempotencyKey: `conversation-comment:${message!.id}`, payload: { issueId: f.issueId, commentId: message!.id },
-        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, taskKey: f.issueId, source: "issue.comment", wakeReason: "issue_commented", commentId: message!.id, wakeCommentId: message!.id } });
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, taskKey: f.issueId, source, wakeReason: "issue_commented", commentId: message!.id, wakeCommentId: message!.id } });
       return message!.id;
     };
     /** Sent while the turn works: the steering worker puts it in. */

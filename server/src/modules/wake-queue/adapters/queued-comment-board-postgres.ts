@@ -27,6 +27,7 @@ import {
   steeredOpeningInstruction,
   steeringDeliveryIsUncertain,
 } from "../../../services/queued-comment-steering.js";
+import { answerStaysHere, STAYS_HERE } from "../../../services/outside-chat-answers.fork.js";
 import { rejectOwnPlace } from "../../../services/open-steering-acceptance.fork.js";
 import { acceptSteeredIdentity, isStillCallersPlace, keepsSteeredPlace, PendingSteeredIdentityError, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
@@ -129,6 +130,7 @@ async function findQueuedCommentWake(
         'interactionKind', ${agentWakeupRequests.payload}->'interactionKind',
         'sourceRunId', ${agentWakeupRequests.payload}->'sourceRunId',
         'externalChatContinuation', ${agentWakeupRequests.payload}->'externalChatContinuation',
+        ${sql.raw(`'${STAYS_HERE}'`)}, ${agentWakeupRequests.payload}->${sql.raw(`'${STAYS_HERE}'`)},
         'pendingManualSteers', ${agentWakeupRequests.payload}->'pendingManualSteers',
         'executionWait', jsonb_build_object(
           'reason', ${agentWakeupRequests.payload}->'executionWait'->'reason',
@@ -255,10 +257,11 @@ type AutomaticSteeringIssue = Pick<IssueRow, "id" | "companyId" | "assigneeAgent
  * alike, and the automatic head search leaves it. Keep the three on this predicate.
  * On a task the same holds for the answer to a question of the turn that is running. That turn goes on after its question and is told that the answer starts the next one; an answer put into it
  * would count as heard, whatever its last words are about.
+ * And for an answer that stays here though an outside chat has to do with the task: the turn at work can be that chat's, and its reply goes there.
  */
 function chatAnswerGoesAsNextTurn(issue: { conversationAgentId?: string | null }, wake: Pick<IssueQueueWake, "payload"> | null | undefined, liveRunId?: string | null) {
   return Boolean(wake) && Boolean(queuedInteractionId(wake!.payload)) &&
-    (Boolean(issue.conversationAgentId) || (Boolean(liveRunId) && wake!.payload?.interactionKind === "ask_user_questions" && wake!.payload?.sourceRunId === liveRunId));
+    (Boolean(issue.conversationAgentId) || answerStaysHere(wake!.payload) || (Boolean(liveRunId) && wake!.payload?.interactionKind === "ask_user_questions" && wake!.payload?.sourceRunId === liveRunId));
 }
 
 function isInteractionWake(wake: Pick<IssueQueueWake, "payload">) {

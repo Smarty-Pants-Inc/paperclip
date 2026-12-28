@@ -36,7 +36,7 @@ import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-import { answerMeetsOutsideChat } from "./outside-chat-answers.fork.js";
+import { mayBeBroughtBy, outsideChatOfAnswer, STAYS_HERE } from "./outside-chat-answers.fork.js";
 import { reopenForAnswer } from "./question-answer-reopens.fork.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -796,7 +796,8 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
     attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId),
       inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
-      lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
+      lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issueThreadInteractions} where ${cardScope} and ${mayBeBroughtBy(sql`${target.runId}::uuid`)})`,
+      sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
         and ${issues.companyId} = ${target.companyId} and ${issues.assigneeAgentId} = ${target.agentId})`)).returning();
   if (steerTurnId) return rows.map(row => row.interactionId);
   return projectRun(tx, target, rows);
@@ -1043,7 +1044,8 @@ async function accept(tx: Store, event: Evidence) {
           eq(delivery.companyId, event.companyId), eq(delivery.issueId, run.issueId),
           isNull(delivery.heldAt), inArray(delivery.status, ["pending", "delivering", "fallback_queued"]),
           inArray(delivery.interactionId, witnessIds),
-          eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered")))
+          eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"),
+          mayBeBroughtBy(sql`${event.runId}::uuid`)))
         .orderBy(delivery.id).for("update", { of: delivery });
       for (const { row, card } of carried) {
         if (witness[card.id] !== openingAnswerRevision(card, opening.branch === "bootstrap")) continue;
@@ -1717,7 +1719,7 @@ export function questionResponseDeliveryService(
     // coalescing would mix both turns and could disclose one provider's work
     // through another provider bot. Use a dedicated continuation instead.
     // Ours: the turn that asks looks at the same reasons, so both are in one place.
-    const externalChatBoundary = await answerMeetsOutsideChat(db, interaction, issueRunIds);
+    const { meets: externalChatBoundary, staysHere } = await outsideChatOfAnswer(db, interaction, issueRunIds);
     // `executionRunId` is the issue's authoritative active-run pointer. Fall
     // back to the newest matching running row only for legacy/racy rows where
     // the pointer has not been populated yet; choosing the oldest stale row
@@ -1931,7 +1933,8 @@ export function questionResponseDeliveryService(
                   interactionStatus: interaction.status,
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
-                  externalChatContinuation: externalChatBoundary,
+                  externalChatContinuation: externalChatBoundary && !staysHere,
+                  ...(staysHere ? { [STAYS_HERE]: true } : {}),
                   ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
                   ...(freshSourceCommentId
                     ? {
@@ -1954,7 +1957,8 @@ export function questionResponseDeliveryService(
                   mutation: "interaction",
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
-                  externalChatContinuation: externalChatBoundary,
+                  externalChatContinuation: externalChatBoundary && !staysHere,
+                  ...(staysHere ? { [STAYS_HERE]: true } : {}),
                   ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
                   ...(freshSourceCommentId
                     ? {

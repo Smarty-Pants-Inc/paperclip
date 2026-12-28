@@ -93,6 +93,7 @@ import {
   resolveIssueCreationSource,
 } from "../services/issue-creation-source.js";
 import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
+import { signedInOnPage } from "../services/outside-chat-answers.fork.js";
 import { ownCardInstruction } from "../services/answer-first-cards.fork.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import { subscribeAllCompanyLiveEvents } from "../services/live-events.js";
@@ -22186,6 +22187,7 @@ export function issueRoutes(
           runId: actor.runId,
           source: actor.actorSource,
           userId: actor.actorType === "user" ? actor.actorId : null,
+          answeredOnPage: signedInOnPage(req.actor),
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
         },
