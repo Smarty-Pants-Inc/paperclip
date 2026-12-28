@@ -118,6 +118,7 @@ import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
 import { remainingChatInput } from "./answered-chat-input.fork.js";
 import { overruledAgentDirectionWake } from "../../../services/agent-direction.fork.js";
+import { blockedTaskHeardAnswer, scopeWaitingAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -699,7 +700,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async hasConsumedInteractionResponse(input) {
-      return hasConsumedInteractionResponse(tx, input);
+      return await hasConsumedInteractionResponse(tx, input) || (!input.parkedSource && await blockedTaskHeardAnswer(tx, input));
     },
 
     async owedInteractionAnswer({ companyId, issueId, wakeId, actorId, payload }) {
@@ -916,6 +917,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       delete input.contextSnapshot.savedPersonDecision;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
+      await scopeWaitingAnswer(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id, context: input.contextSnapshot });
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({

@@ -137,6 +137,7 @@ import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js"
 import { runContextWithRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { saveRefusedPersonMessages } from "./refused-person-messages.js";
 import { saveRefusedAgentDirection } from "../../../services/agent-direction.fork.js";
+import { returnAnswerRefusedByBlock } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -1500,7 +1501,7 @@ export function createPostgresRunDispatchAdapter(
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));
         await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: restored });
       }
-      const deferredWakeRequestId = restored ?? (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
+      const deferredWakeRequestId = restored ?? await returnAnswerRefusedByBlock(tx, row, issueId, decision.errorCode, now) ?? (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         // Fork: or the comment by which another agent broke the last turn off.
         ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await saveRefusedAgentDirection(tx, row, issueId, now) : null);
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
