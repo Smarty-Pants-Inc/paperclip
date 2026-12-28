@@ -1,6 +1,7 @@
 import { and, eq, gt, isNotNull, or, sql } from "drizzle-orm";
-import { issueComments, type Db, type heartbeatRuns } from "@paperclipai/db";
+import { agentWakeupRequests, issueComments, type Db, type heartbeatRuns } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
+import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { allowsDependencyBlockedWake } from "../../modules/run-dispatch/index.js";
 import { listUnresolvedBlockerSummaries } from "../heartbeat/queue.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
@@ -41,6 +42,28 @@ export async function openingToPrepareAgain(tx: Db, run: Run, issueId: string): 
   return { [PREPARE_OPENING_AGAIN]: true, [OPENING_KNOWS]: changes, ...(answersOnly ? { dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: ids,
     unresolvedBlockerCount: blockers.unresolvedBlockerCount,
     unresolvedBlockerSummaries: await listUnresolvedBlockerSummaries(tx, companyId, issueId, ids) } : {}) };
+}
+
+/** The messages of the task that the run's opening holds, or null for a run without a list of them. */
+function openingMessageIds(context: Record<string, unknown>): string[] | null {
+  const { messages } = parseObject(context.executionContinuation);
+  return Array.isArray(messages) ? messages.map(message => String(parseObject(message).id)) : null;
+}
+
+/**
+ * The messages that an opening prepared again leaves out, because they reach the agent another way: one that came after the
+ * first opening, and one that still waits in the task's queue. This run takes those in right before it sends
+ * (first-turn-queued-input.ts), or a later run brings them. In the opening as well, the agent would get them twice.
+ */
+export async function arrivesAnotherWay(db: Db, task: { companyId: string; issueId: string; agentId: string }, context: Record<string, unknown>) {
+  const first = openingMessageIds(context), held = first && new Set(first);
+  const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.agentId, task.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${task.issueId}`,
+    // A message parked for Retry starts nothing by itself. It stays in the history, as in every opening.
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`));
+  const queued = new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+  return (commentId: string) => queued.has(commentId) || (held !== null && !held.has(commentId));
 }
 
 /** The run as it was before its opening was chosen. Its folder, its box and its conversation stay. */

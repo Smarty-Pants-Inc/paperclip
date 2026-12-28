@@ -349,6 +349,8 @@ export async function buildExecutionContinuation(input: {
   prospectiveTaskStatus?: "todo";
   /** Native-only preparation metadata, never serialized into the model prompt. */
   onNativeReadState?: (state: NativeContinuationReadState) => void;
+  /** Fork: which messages reach the agent another way than this opening (native-runtime/waited-opening.fork.ts). */
+  leftOut?: () => Promise<(commentId: string) => boolean>;
 }): Promise<ExecutionContinuationEnvelope> {
   const { db, companyId, issueId } = input;
   const [issue] = await db
@@ -462,7 +464,8 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  const leftOut = await input.leftOut?.();
+  const messages = rows.filter(row => !leftOut?.(row.id) || originCommentIds.includes(row.id)).map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);

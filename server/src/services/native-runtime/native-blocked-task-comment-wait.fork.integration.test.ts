@@ -321,6 +321,97 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(await t.heard(WORDS)).toBe(1);
   }, 200_000);
 
+  /** How often each turn that holds these words says them. */
+  const tellings = async (words: string) => (await t.turns()).map(turn => turn.text!.split(words).length - 1).filter(times => times > 0);
+  /** Somebody writes on the task, and the queue saves the message behind the run that waits. */
+  const writes = async (body: string, author: { userId: string } | { agentId: string } = { userId: t.owner }, before?: (commentId: string) => Promise<unknown>) => {
+    const comment = await issueService(t.db).addComment(t.issueId, body, author);
+    await before?.(comment.id);
+    await wakeFor("issue_commented", "issue.comment", "userId" in author ? "user" : "agent", "userId" in author ? author.userId : author.agentId,
+      { commentId: comment.id, mutation: "comment" });
+    return comment;
+  };
+  const attach = async (commentId: string) => {
+    const stored = await getStorageService().putFile({ companyId: t.companyId, namespace: "attachments", originalFilename: "june.csv",
+      contentType: "text/csv", body: Buffer.from("amount\n14\n") });
+    const [asset] = await t.db.insert(assets).values({ companyId: t.companyId, ...stored }).returning();
+    await t.db.insert(issueAttachments).values({ companyId: t.companyId, issueId: t.issueId, assetId: asset!.id, issueCommentId: commentId });
+  };
+
+  // Her own message joins the turn right before it is sent. The others start a run of their own. The opening holds none of them.
+  boxIt.each<[string, "this run" | "a later run", (waiting: Awaited<ReturnType<typeof runWaits>>, words: string) => Promise<unknown>]>([
+    ["her message, and another task to wait for", "this run", async (_waiting, words) => { await openDependency(); await writes(words); }],
+    ["her message in new words, while the first one is deleted", "this run", async ({ comment }, words) => {
+      const { id } = await writes(WITHDRAWN);
+      await t.db.update(issueComments).set({ body: words, updatedAt: new Date() }).where(eq(issueComments.id, id));
+      await issueService(t.db).tombstoneComment(comment.id, { actorType: "user", userId: t.owner });
+    }],
+    ["her message, and a preparation that fails", "this run", async (waiting, words) => { await openDependency(); await writes(words); await comesBack(waiting, "failed preparation"); }],
+    ["her message with a file", "a later run", async (_waiting, words) => { await openDependency(); await writes(words, undefined, attach); }],
+    ["another person's message", "a later run", async (_waiting, words) => {
+      const anna = randomUUID();
+      await t.db.insert(authUsers).values({ id: anna, name: "Anna", email: `${anna}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+      await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: anna, principalType: "user", status: "active", membershipRole: "owner" });
+      await openDependency();
+      await writes(words, { userId: anna });
+    }],
+    ["a colleague's comment", "a later run", async (_waiting, words) => { await openDependency(); await writes(words, { agentId: await colleague() }); }],
+  ])("gives a message of the wait once although the opening is prepared again: %s, told by %s", async (_what, teller, arrives) => {
+    const waiting = await runWaits("in_progress", false), { second } = waiting, words = `Use invoice ${randomUUID()}.`;
+    await t.refuseSteer();
+    await arrives(waiting, words);
+    await turnEnds(second.id);
+    expect(await preparedAgain(second.id)).toBe(1);
+    expect((await row(second.id)).contextSnapshot?.firstTurnQueuedInput, "its receipt names what joined the turn").toMatchObject({ commentIds: teller === "this run" ? [expect.any(String)] : [] });
+    expect((await t.turns())[1]!.text!.split(words).length - 1, "how often the turn says it").toBe(teller === "this run" ? 1 : 0);
+    await t.drain();
+    await expect.poll(async () => (await t.runs()).filter(run => !run.finishedAt).length, { timeout: 60_000 }).toBe(0);
+    expect((await t.runs()).map(run => run.status)).toEqual(Array(teller === "this run" ? 2 : 3).fill("succeeded"));
+    expect(await tellings(words), "no turn tells it again").toHaveLength(1);
+    expect(await tellings(WITHDRAWN)).toEqual([]);
+  }, 260_000);
+
+  boxIt("gives a message of the wait once, in its last words, when it is edited after the opening was prepared again", async () => {
+    await setup(false);
+    const { db, issueId } = t, peer = await t.otherServer(), words = `Use invoice ${randomUUID()}.`;
+    await t.say("Check March.", {}, peer.wakeup);
+    const [first] = await t.drain();
+    expect(peer.child.kill("SIGSTOP")).toBe(true); // Its conversation stays warm, so the run goes on waiting.
+    try {
+      await t.say(WORDS);
+      const [, second] = await t.drain();
+      expect((await finalization(second!.id)).failureDetail).toMatchObject({ waitingForOwner: { runId: first!.id } });
+      await holdTimer(second!.id);
+      await openDependency();
+      const { id } = await writes(WITHDRAWN);
+      for (let i = 0; i < 2; i++) expect(await look(second!.id)).toBe("running");
+      expect(await preparedAgain(second!.id)).toBe(1);
+      await db.update(issueComments).set({ body: words, updatedAt: new Date() }).where(eq(issueComments.id, id));
+      expect(await look(second!.id)).toBe("running");
+      await holdTimer(second!.id);
+    } finally { peer.child.kill("SIGCONT"); }
+    await expect.poll(async () => (await finalization(first!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    await turnEnds((await t.runs())[1]!.id);
+    await t.drain();
+    expect((await t.runs()).map(run => run.status), issueId).toEqual(["succeeded", "succeeded"]);
+    expect(await tellings(words)).toEqual([1]);
+    expect(await tellings(WORDS)).toHaveLength(1);
+    expect(await tellings(WITHDRAWN), "her first words").toEqual([]);
+  }, 260_000);
+
+  boxIt("keeps a message of the wait for the next run when the start fails after the opening was prepared again", async () => {
+    const { second } = await runWaits("in_progress", false), words = `Use invoice ${randomUUID()}.`;
+    await openDependency();
+    const { id } = await writes(words);
+    await t.crashNextResume();
+    await turnEnds(second.id);
+    expect(await preparedAgain(second.id)).toBe(1);
+    expect(await row(second.id)).toMatchObject({ status: "failed" });
+    expect(await tellings(words)).toEqual([]);
+    const saved = await t.db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'commentId' = ${id}`);
+    expect(saved.map(wake => wake.status)).toEqual(["deferred_issue_execution"]);
+  }, 260_000);
+
   // Setup reached the configuration comparison (heartbeat/workspaces.ts), not a project command.
   const compared = (runId: string) => t.db.insert(workspaceOperations).values({ companyId: t.companyId, heartbeatRunId: runId,
     phase: "workspace_config_freshness", status: "succeeded", finishedAt: new Date() });
