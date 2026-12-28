@@ -1,0 +1,158 @@
+// Exercise the CLI against committed trees, not the working copy.
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const rule = fileURLToPath(new URL("./fork-integration-tests.mjs", import.meta.url));
+const before = "2027-01-04T11:59:59Z",
+  cutoff = "2027-01-04T12:00:00Z";
+const nativeList = "scripts/run-vitest-stable-fork-native-suites.json";
+const stableList = "scripts/run-vitest-stable.mjs";
+const replace = 'vi.mock("./store.js", () => ({}));\n';
+const real = 'await fetch("https://example.test");\n';
+
+function repository() {
+  const cwd = mkdtempSync(join(tmpdir(), "fork-integration-tests-"));
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Fixture",
+        GIT_COMMITTER_NAME: "Fixture",
+        GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+        GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+      },
+    }).trim();
+  function commit(message, files) {
+    for (const [path, source] of Object.entries(files)) {
+      mkdirSync(dirname(join(cwd, path)), { recursive: true });
+      writeFileSync(join(cwd, path), source);
+    }
+    git("add", "-A");
+    git("commit", "-qm", message);
+    return git("rev-parse", "HEAD");
+  }
+  git("init", "-q", "-b", "local");
+  const base = commit("base", {
+    "old.integration.test.ts": replace,
+    "edit.integration.test.ts": real,
+    "existing.integration.test.ts": replace + real,
+    [nativeList]: "[]",
+    [stableList]: "export default [];",
+  });
+  function check(head, line, now, ...options) {
+    const run = spawnSync(process.execPath, [rule, "--base", base, "--head", head, "--now", now, ...options], {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_BASE_REF: line },
+    });
+    assert.equal(run.stderr, "");
+    const lines = run.stdout.trimEnd().split("\n");
+    const files = {};
+    for (const row of lines.filter((s) => s.includes("\t"))) {
+      const [verdict, path, why] = row.split("\t");
+      files[JSON.parse(path)] = verdict + " " + why;
+    }
+    return { status: run.status, files, summary: lines.at(-1) };
+  }
+  return { git, commit, check };
+}
+
+test("only additions count; fix-line reports until the cutoff, other lines refuse immediately", () => {
+  const { git, commit, check } = repository();
+  git("mv", "old.integration.test.ts", "moved.integration.test.ts");
+  const head = commit("change", {
+    "edit.integration.test.ts": replace,
+    // Keep this distinct from the moved file: Git pairs only one destination with each source.
+    "different.test.ts": 'vi.mock("./other.js");',
+    "whole.integration.test.ts": real + 'vi.mock(/* store */ "../store.js", () => ({}));',
+    "page.integration.test.tsx": real + 'vi.doMock(import("@/lib/page"), () => ({}));',
+    "both.integration.test.mts":
+      replace + 'vi.mock("@paperclipai/db", async original => ({ ...await original() }));',
+    "comments.integration.test.ts": '// vi.mock("./store");\n/* vi.doMock("@/store"); boxSupported */\n' + real,
+    "string.integration.test.js":
+      'const example = \'vi.mock("./store")\'; const template = `vi.mock("@/store")`;\n' + real,
+    "edge.integration.test.ts": 'vi.mock("node:http");\n' + real,
+    "unlisted.integration.test.ts": "const run = boxSupported ? realProcessIt : realProcessIt.skip;",
+    "listed.integration.test.ts": "realProcessIt('works', run);",
+    "stable.integration.test.ts": "if (binariesAvailable) spawn(binary);",
+    [nativeList]: JSON.stringify(["listed.integration.test.ts"]),
+    [stableList]: '// "unlisted.integration.test.ts"\nexport default ["stable.integration.test.ts"];',
+    "quiet.integration.test.ts": "/* fetch() */\nassert.equal(sum(1, 2), 3);",
+  });
+  for (const line of ["future-line", "fix-line", "other"]) {
+    for (const now of [before, cutoff]) {
+      const report = line === "fix-line" && now === before;
+      const bad = report ? "REPORTED " : "REFUSED ";
+      const result = check(head, line, now);
+      assert.equal(result.status, report ? 0 : 1);
+      assert.deepEqual(result.files, {
+        "whole.integration.test.ts": bad + "replaces-own-module",
+        "page.integration.test.tsx": bad + "replaces-own-module",
+        "both.integration.test.mts": bad + "replaces-own-module,nothing-real",
+        "comments.integration.test.ts": "PASS ok",
+        "string.integration.test.js": "PASS ok",
+        "edge.integration.test.ts": "PASS ok",
+        "unlisted.integration.test.ts": bad + "needs-runner-but-unlisted",
+        "listed.integration.test.ts": "PASS ok",
+        "stable.integration.test.ts": "PASS ok",
+        "quiet.integration.test.ts": "NAMED nothing-real",
+      });
+      assert.equal(
+        result.summary,
+        "RESULT added=10 upstream=0 ok=5 replaces-own-module=3 partial=0 needs-runner-but-unlisted=1 nothing-real=2 named=1 " +
+          (report ? "reported=4 refused=0" : "reported=0 refused=4"),
+      );
+    }
+  }
+});
+
+test("partial replacements can be named for review or refused", () => {
+  const { commit, check } = repository();
+  const head = commit("partial", {
+    "original.integration.test.ts":
+      real +
+      'vi.mock("./x", async importOriginal => ({ ...await importOriginal<typeof import("./x")>(), now: () => 0 }));',
+    "actual.integration.test.ts":
+      real + 'vi.doMock("@paperclipai/db", async () => ({ ...await vi.importActual("@paperclipai/db") }));',
+  });
+  for (const mode of ["name", "refuse"]) {
+    const result = check(head, "future-line", before, "--partial", mode);
+    assert.equal(result.status, mode === "name" ? 0 : 1);
+    const verdict = mode === "name" ? "NAMED partial" : "REFUSED partial";
+    assert.deepEqual(result.files, {
+      "original.integration.test.ts": verdict,
+      "actual.integration.test.ts": verdict,
+    });
+    assert.match(result.summary, / partial=2 /);
+  }
+  assert.equal(check(head, "fix-line", before, "--partial", "refuse").status, 0);
+});
+
+test("upstream additions and exact copies at the same path pass, including historical versions", () => {
+  const { git, commit, check } = repository();
+  const path = "dir/copy.integration.test.ts";
+  git("switch", "-qc", "upstream");
+  const original = commit("upstream addition", { [path]: replace });
+  const latest = commit("upstream edit", { [path]: replace + real });
+  const opts = ["--upstream-ref", "upstream"];
+  const judge = (head) => check(head, "future-line", before, ...opts);
+  assert.deepEqual(judge(original).files, { [path]: "PASS upstream" });
+  git("switch", "-q", "local");
+  const copy = commit("local copy", { [path]: replace, "other.integration.test.ts": replace });
+  assert.deepEqual(judge(copy).files, {
+    [path]: "PASS upstream",
+    "other.integration.test.ts": "REFUSED replaces-own-module,nothing-real",
+  });
+  const changed = commit("one different line", { [path]: replace + "// different\n" });
+  assert.equal(judge(changed).files[path], "REFUSED replaces-own-module,nothing-real");
+  const current = commit("copy current bytes", { [path]: replace + real });
+  assert.equal(judge(current).files[path], "PASS upstream");
+  assert.equal(judge(latest).status, 0);
+});
