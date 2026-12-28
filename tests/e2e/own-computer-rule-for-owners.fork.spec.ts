@@ -41,32 +41,46 @@ class Person {
       return { name: pair.slice(0, at), value: pair.slice(at + 1), domain: "127.0.0.1", path: "/", secure: pair.startsWith("__Secure-"), httpOnly: true, sameSite: "Lax" as const };
     }));
     const page = await context.newPage();
-    // The browser stands behind the same proxy as everybody else.
-    await page.route("**/api/**", route => route.continue({ headers: { ...route.request().headers(), ...PROXY, origin: ORIGIN } }));
+    // The browser stands behind the same proxy as everybody else, and the server sees only the proxy's request.
+    await page.route("**/api/**", async route => route.fulfill({ response: await route.fetch({ headers: { ...route.request().headers(), ...PROXY, origin: ORIGIN } }) }).catch(() => undefined));
     return page;
   }
 }
 
-test("a person connects their own computer, and only work that this person started reaches it", async ({ browser }) => {
-  const admin = await Person.signUp("Admin");
+/** A program on a computer asks. Without a company it is up to the person which one they mean. */
+const request = async (clientName: string, companyId?: string): Promise<Json> => (await call("/cli-auth/challenges", { method: "POST", body: { command: "claude", clientName,
+  requestedAccess: "board", ...(companyId ? { requestedCompanyId: companyId } : {}), challengeKind: "own_computer", agentName: "Anna's helper" } })).json;
+const at = (challenge: Json) => `/cli-auth/challenges/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
+const pageOf = (challenge: Json) => `/cli-auth/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
+/** What the approval page shows this person, and the approval that names it again. */
+const targets = async (person: Person, challenge: Json) => (await person.ok("GET", at(challenge))).ownComputerTargets as Json[];
+const approve = (person: Person, challenge: Json, target: Json) => person.send("POST", `/cli-auth/challenges/${challenge.id}/approve`, { token: challenge.token,
+  ownComputer: { companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected?.bindingId ?? null } });
+
+test.describe.configure({ mode: "serial" });
+let admin: Person;
+test.beforeAll(async () => {
+  admin = await Person.signUp("Admin");
   await admin.ok("POST", "/bootstrap/claim", {});
   // No agent may run on this server itself, and Muse stays off: this kind of agent has its own switch.
   await admin.ok("PATCH", "/instance/settings/experimental", { enableNativeRunner: true, enableOwnComputer: true, enableManagedSandboxOnly: true, enableAgentChat: true });
-  const company = await admin.ok("POST", "/companies", { name: "Own computer" });
-  const join = async (name: string, humanRole: string) => {
-    const person = await Person.signUp(name);
-    const invite = await admin.ok("POST", `/companies/${company.id}/invites`, { allowedJoinTypes: "human", humanRole });
-    await person.ok("POST", `/invites/${new URL(invite.inviteUrl, BASE).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
-    return person;
-  };
-  const anna = await join("Anna", "admin"), bob = await join("Bob", "operator");
+});
+const newCompany = (name: string) => admin.ok("POST", "/companies", { name });
+async function joins(person: Person, company: Json, humanRole: string) {
+  const invite = await admin.ok("POST", `/companies/${company.id}/invites`, { allowedJoinTypes: "human", humanRole });
+  await person.ok("POST", `/invites/${new URL(invite.inviteUrl, BASE).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
+  return person;
+}
+
+test("a person connects their own computer, and only work that this person started reaches it", async ({ browser }) => {
+  const company = await newCompany("Own computer");
+  const anna = await joins(await Person.signUp("Anna"), company, "admin"), bob = await joins(await Person.signUp("Bob"), company, "operator");
 
   // The program on the computer asks; Anna answers in her browser.
-  const challenge = (await call("/cli-auth/challenges", { method: "POST", body: { command: "claude", clientName: "Anna's MacBook", requestedAccess: "board",
-    requestedCompanyId: company.id, challengeKind: "own_computer", agentName: "Anna's helper" } })).json;
-  const asked = () => call(`/cli-auth/challenges/${challenge.id}?token=${encodeURIComponent(challenge.token)}`);
+  const challenge = await request("Anna's MacBook", company.id);
+  const asked = () => call(at(challenge));
   const page = await anna.page(browser);
-  await page.goto(`/cli-auth/${challenge.id}?token=${encodeURIComponent(challenge.token)}`);
+  await page.goto(pageOf(challenge));
   await expect(page.getByRole("heading", { name: "Let Anna's MacBook work for Own computer?" })).toBeVisible();
   await expect(page.getByText("full user access")).toHaveCount(0);
   await page.getByRole("button", { name: "Allow", exact: true }).click();
@@ -119,15 +133,100 @@ test("a person connects their own computer, and only work that this person start
     await anna.ok("PATCH", `/issues/${waiting}`, { status: "todo" });
     await expect.poll(() => reached(waiting), { timeout: 90_000 }).toBe(1);
 
-    // Another computer takes over: the older one's key ends in the same step.
-    const second = (await call("/cli-auth/challenges", { method: "POST", body: { command: "claude", clientName: "Anna's new MacBook", requestedAccess: "board",
-      requestedCompanyId: company.id, challengeKind: "own_computer", agentName: "Another name" } })).json;
+    // What the page says about Pause: nothing new starts, and the work waits for her.
     await expect.poll(async () => (await anna.ok("GET", `/issues/${waiting}`)).status, { timeout: 90_000 }).toBe("done");
-    await anna.ok("POST", `/cli-auth/challenges/${second.id}/approve`, { token: second.token });
+    await page.goto(`/${company.issuePrefix}/agents/${agentId}`);
+    await page.getByRole("button", { name: /^Open actions for / }).first().click();
+    await page.getByRole("button", { name: "Pause", exact: true }).click();
+    await expect.poll(async () => (await anna.ok("GET", `/agents/${agentId}`)).status).toBe("paused");
+    const submitted = await task(anna);
+    expect(submitted.status).toBe(201);
+    const paused = submitted.json.id as string;
+    expect((await anna.ok("GET", `/issues/${paused}`)).assigneeAgentId).toBe(agentId);
+    expect(await runs(paused), "no run was admitted for the paused agent").toEqual([]);
+    expect(await reached(paused), "a paused agent starts no work").toBe(0);
+    await anna.ok("POST", `/agents/${agentId}/resume`, {});
+
+    // Another computer takes over: the older one's key ends in the same step.
+    const second = await request("Anna's new MacBook", company.id);
+    await expect.poll(async () => (await anna.ok("GET", `/issues/${waiting}`)).status, { timeout: 90_000 }).toBe("done");
+    await page.goto(pageOf(second));
+    await expect(page.getByText("Anna's MacBook will be disconnected from Own computer.")).toBeVisible();
+    await page.getByRole("button", { name: "Allow", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Anna's new MacBook is allowed" })).toBeVisible();
     await expect(worker.query({ query: "mailbox", after: 0 })).rejects.toMatchObject({ status: 401 });
-    const again = (await call(`/cli-auth/challenges/${second.id}?token=${encodeURIComponent(second.token)}`)).json;
+    const again = (await call(at(second))).json;
     expect(again.agentId, "the same person keeps the same agent").toBe(agentId);
+
+    // The page names the other way to end the connection: the computer's key.
+    const newer = new OwnComputerWorker(BASE, PROXY, second.boardApiToken, again.bindingId);
+    await newer.query({ query: "mailbox", after: 0 });
+    await page.goto(`/${company.issuePrefix}/agents/${agentId}/api-keys`);
+    await page.getByText("Anna's new MacBook").first().locator("xpath=ancestor::div[.//button][1]").getByRole("button", { name: "Revoke" }).click();
+    await expect.poll(() => newer.query({ query: "mailbox", after: 0 }).then(() => "works", ({ status }) => status)).toBe(401);
   } finally {
     await worker.stop();
   }
+});
+
+test("an approval changes only what the page showed, where the person may change it", async ({ browser }) => {
+  const bakery = await newCompany("Bakery"), cafe = await newCompany("Cafe");
+  const anna = await joins(await joins(await Person.signUp("Anna"), bakery, "admin"), cafe, "admin");
+  const state = async (company: Json) => {
+    const { primaryAgentId } = await anna.ok("GET", `/companies/${company.id}/primary-agent/me`);
+    return { primaryAgentId, config: primaryAgentId ? (await admin.ok("GET", `/agents/${primaryAgentId}`)).adapterConfig : null };
+  };
+
+  // Nobody picks the organization for her: not the page, and not the server.
+  const unnamed = await request("Anna's MacBook"), page = await anna.page(browser);
+  expect(await anna.send("POST", `/cli-auth/challenges/${unnamed.id}/approve`, { token: unnamed.token })).toMatchObject({ status: 422, json: { code: "own_computer_organization_required" } });
+  await page.goto(pageOf(unnamed));
+  await expect(page.getByRole("heading", { name: "Let Anna's MacBook work for an organization?" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Allow", exact: true })).toBeDisabled();
+  await page.getByLabel("Cafe").check();
+  await expect(page.getByText("You get a Smarty of your own in Cafe.")).toBeVisible();
+  await page.getByRole("button", { name: "Allow", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Anna's MacBook is allowed" })).toBeVisible();
+  expect((await call(at(unnamed))).json).toMatchObject({ companyId: cafe.id, isPersonsOwnAgent: true });
+  expect((await state(bakery)).primaryAgentId, "the older organization is left alone").toBeNull();
+
+  // The page is open, and another computer is connected in the meantime.
+  const slow = await request("Anna's old Mac", cafe.id), quick = await request("Anna's Mac mini", cafe.id);
+  await page.goto(pageOf(slow));
+  await expect(page.getByText("Anna's MacBook will be disconnected from Cafe.")).toBeVisible();
+  expect((await approve(anna, quick, (await targets(anna, quick))[0]!)).status).toBe(200);
+  const now = await state(cafe);
+  await page.getByRole("button", { name: "Allow", exact: true }).click();
+  await expect(page.getByText("Something changed since this page was opened")).toBeVisible();
+  await expect(page.getByText("Anna's Mac mini will be disconnected from Cafe."), "the page shows how it is now").toBeVisible();
+  expect(await state(cafe)).toEqual(now);
+
+  // She may still make agents, but no longer change their settings. Her agent stays as it is.
+  const members = await admin.ok("GET", `/companies/${cafe.id}/members`);
+  const member = ((members.members ?? members) as Json[]).find(row => row.user?.name === "Anna" || row.name === "Anna")!;
+  await admin.ok("PATCH", `/companies/${cafe.id}/members/${member.id}/permissions`, { grants: [{ permissionKey: "agents:create", scope: null }] });
+  expect((await approve(anna, slow, (await targets(anna, slow))[0]!)).status).toBe(403);
+  expect(await state(cafe)).toEqual(now);
+  expect((await call(at(slow))).json.status).toBe("pending");
+
+  // Someone else's request, and an organization that she is not in.
+  const stranger = await Person.signUp("Stranger"), foreign = await request("A Mac", bakery.id);
+  expect(await targets(stranger, foreign)).toEqual([]);
+  expect((await approve(stranger, foreign, { companyId: bakery.id, agentId: null })).status).toBe(403);
+  expect((await approve(anna, foreign, { companyId: cafe.id, agentId: now.primaryAgentId })).status, "the request names the other organization").toBe(409);
+
+  // Her agent there has ended, and she connects again: she gets one that is hers.
+  expect((await approve(anna, foreign, (await targets(anna, foreign))[0]!)).status).toBe(200);
+  const first = (await state(bakery)).primaryAgentId as string;
+  await admin.ok("POST", `/agents/${first}/terminate`, {});
+  const afresh = await request("Anna's MacBook", bakery.id);
+  expect((await approve(anna, afresh, (await targets(anna, afresh))[0]!)).status).toBe(200);
+  const next = (await call(at(afresh))).json;
+  expect(next).toMatchObject({ status: "approved", isPersonsOwnAgent: true });
+  expect(next.agentId).not.toBe(first);
+
+  // A closed organization takes no computer.
+  const late = await request("Anna's MacBook", bakery.id), before = (await targets(anna, late))[0]!;
+  await admin.ok("POST", `/companies/${bakery.id}/archive`, {});
+  expect(await approve(anna, late, before)).toMatchObject({ status: 409, json: { code: "organization_closed" } });
 });
