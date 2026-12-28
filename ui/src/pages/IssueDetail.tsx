@@ -2887,7 +2887,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         (expectedSteer && queuedCommentSteerUnderway(authoritativeQueuedCommentQueue, comment.id));
       const pendingPlacement = stagedSend || expectedSteer || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
-      const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id);
+      const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id) && !(conversationMode && cardAnswerIds.has(comment.id));
       // Fork: in a chat, a person's message stands in the log from the moment it is sent, whatever its delivery waits for.
       // The queue still delivers it; it has no second place on the page. The answer to a card stands there as its own bubble:
       // the queue's copy of it is the text for the agent.
@@ -3166,6 +3166,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         setLocalInterruptPlacements((current) => {
           const next = new Map(current);
           queuedComments.forEach((comment, sequence) => {
+            // The queue's copy of a card's answer is the text for the agent: a chat never shows it.
+            if (conversationMode && effectiveQueuedCommentQueue?.entries.some(entry => entry.source && entry.comment.id === comment.id)) return;
             next.set(comment.id, { anchorAt, sequence, comment });
           });
           return next;
