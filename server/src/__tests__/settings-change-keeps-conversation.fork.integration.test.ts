@@ -753,7 +753,10 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       ?.flatMap(section => section.rows).find(row => row.label === "Reason")?.value ?? null;
   };
 
-  const endings: Record<string, { options?: Parameters<typeof seed>[0]; wake?: Record<string, unknown>; act: (t: Seeded, first: Ran) => Promise<string | void>; reason: string | null }> = {
+  const notSaved = { act: async (t: Seeded, first: Ran) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
+    sql`${heartbeatRuns.runnerProfileJson} || '{"nativeProviderStateUnsaved": {"code": "native_provider_state_incompatible", "reason": "harness_backup_not_saved"}}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
+    reason: "your last turn could not be saved, so this answer comes in a new conversation" };
+  const endings: Record<string, { options?: Parameters<typeof seed>[0]; connected?: boolean; wake?: Record<string, unknown>; act: (t: Seeded, first: Ran) => Promise<string | void>; reason: string | null }> = {
     "a new session asked for": { wake: { forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
     "an assignment that asks for a new session": { wake: { wakeReason: "issue_assigned", forceFreshSession: true }, act: async () => {}, reason: "a new session was asked for" },
     "an assignment after the model account changed": { options: { envKey: "OPENROUTER_API_KEY" }, wake: { wakeReason: "issue_assigned" }, act: t => t.rotate(), reason: "the agent's AI account changed" },
@@ -767,12 +770,12 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     "a checkpoint that cannot be proven": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
       sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,identity,agentId}', to_jsonb(${randomUUID()}::text))` }).where(eq(heartbeatRuns.id, first.row.id)); },
       reason: "the saved conversation could not be verified" },
-    "a last turn that was never saved": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
-      sql`${heartbeatRuns.runnerProfileJson} || '{"nativeProviderStateUnsaved": {"code": "native_provider_state_incompatible", "reason": "harness_backup_not_saved"}}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
-      reason: "your last turn could not be saved, so this answer comes in a new conversation" },
+    "a last turn that was never saved": { ...notSaved, connected: true },
+    "a last turn that was never saved, without an AI connection,": notSaved,
   };
   it.each(Object.entries(endings))("%s begins a new conversation, and the person reads why", async (_name, ending) => {
     const t = await seed(ending.options);
+    if (ending.connected) await connect(t);
     const first = await t.run();
     expectStarted(first, t.first);
     const value = await ending.act(t, first) ?? t.first;
@@ -781,9 +784,9 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     // The line is written beside the run's start, not by it.
     await expect.poll(() => plainReason(t, second.row.id), { timeout: 10_000 }).toBe(ending.reason);
     expect(toldAbout(second)).toBeNull();
-    // The agent is told the same, and only then.
+    // The agent is told of a lost turn, and only then. Without an AI connection it may not read the earlier session, so it is not told why.
     const told = JSON.stringify(second.turn!.message).includes("the last turn of the one before could not be saved");
-    expect(told).toBe(ending.reason?.startsWith("your last turn could not be saved") === true);
+    expect(told).toBe(ending.connected === true);
   }, 120_000);
 
   async function runAssignment(t: Seeded, agentId: string, mutation: "create" | "update") {
