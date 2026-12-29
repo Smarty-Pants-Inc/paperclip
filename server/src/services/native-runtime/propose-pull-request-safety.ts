@@ -492,10 +492,11 @@ export function validateProposedPullRequestPatch(input: {
     /^GIT binary patch$/m.test(input.patch) ||
     /^Binary files .+ differ$/m.test(input.patch)
   ) {
+    const binaries = input.files.filter(file => file.isBinary).map(file => file.path); // Fork
     return {
       ok: false,
       code: "binary_file",
-      reason: "Binary file changes are blocked for low-trust pull request proposals.",
+      reason: `Binary file changes are blocked for low-trust pull request proposals${binaries.length ? ` (${binaries.slice(0, 5).join(", ")})` : ""}.`,
     };
   }
 
