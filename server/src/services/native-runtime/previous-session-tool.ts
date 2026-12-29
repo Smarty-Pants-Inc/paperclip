@@ -85,7 +85,8 @@ export async function readPreviousSession(db: Db, caller: SessionCaller & { stor
   try {
     const actor = await authorize();
     const prior = await previousSession(db, caller);
-    if (!prior) return { outcome: "failed", code: "no_previous_session", message: "You have no previous session on this task in this conversation generation." };
+    // The same answer as for somebody else's session, so it does not tell whether there is one.
+    if (!prior) return previousSessionRefusal("not_yours");
     if (prior.refusal) return prior.refusal;
     if ((await readableRuns(db, actor, companyId, prior.ids)).size !== prior.ids.length) return previousSessionRefusal("not_yours");
     const [backup] = await db.select().from(nativeHarnessBackups).where(and(

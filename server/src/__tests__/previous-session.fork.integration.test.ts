@@ -73,7 +73,9 @@ async function readPages() {
   let at = existsSync(saved('next')) ? JSON.parse(readFileSync(saved('next'), 'utf8')) : 0;
   while (typeof at === 'number') {
     await gate('ask-' + at);
-    const page = await read(at ? { offset: at } : { limit: 2 });
+    const ask = () => read(at ? { offset: at } : { limit: 2 });
+    let page = await ask();
+    if (page.code === 'read_unavailable') page = await ask(); // As that answer says.
     await gate('got-' + at);
     said('toolResult', JSON.stringify(page));
     at = typeof page.nextOffset === 'number' ? page.nextOffset : null;
@@ -628,7 +630,8 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
   /** The tool results that the provider's saved conversation holds. */
   const conversation = async (threadId: string) => (await readFile(join(root, "transcripts", `${threadId}.jsonl`), "utf8")).split("\n")
     .filter(line => line.includes('"role":"toolResult"')).join("\n");
-  async function verifyPages(c: Company, firstId: string, runId: string, earlier = [firstId]) {
+  /** `refused`: what the first read got before it was made again. */
+  async function verifyPages(c: Company, firstId: string, runId: string, earlier = [firstId], { refused = [] }: { refused?: unknown[] } = {}) {
     const { inputs, opens, reads, requests, unexpected, finishes } = await records(runId);
     const { markers } = await records(firstId);
     expect(opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
@@ -636,11 +639,13 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expectHandoff(inputs[0]!.raw!, earlier);
     expect(unexpected).toHaveLength(0);
     expect(finishes).toHaveLength(1);
-    expect(requests.map(row => row.args)).toEqual([{ limit: 2 }, { offset: 2 }]);
-    expect(new Set(requests.map(row => row.callId)).size).toBe(2);
+    expect(requests.map(row => row.args)).toEqual([...refused.map(() => ({ limit: 2 })), { limit: 2 }, { offset: 2 }]);
+    expect(new Set(requests.map(row => row.callId)).size).toBe(requests.length);
     expect(reads.map(row => row.callId)).toEqual(requests.map(row => row.callId));
-    expect(reads[0]!.result).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }], nextOffset: 2 });
-    expect(reads[1]!.result).toEqual({ entries: [{ role: "assistant", text: markers!.second }, { role: "assistant", text: "Span inspected." }], nextOffset: null });
+    expect(reads.slice(0, refused.length).map(row => row.result)).toEqual(refused);
+    const pages = reads.slice(refused.length).map(row => row.result);
+    expect(pages[0]).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }], nextOffset: 2 });
+    expect(pages[1]).toEqual({ entries: [{ role: "assistant", text: markers!.second }, { role: "assistant", text: "Span inspected." }], nextOffset: null });
     const saved = await conversation(opens[0]!.threadId!);
     const audit = await c.audits(runId);
     expect(audit).toHaveLength(2);
@@ -1074,6 +1079,40 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(handoffOf(after.inputs[0]!.text!).includes(unsavedReason)).toBe(mode === "refuse");
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code, message }]);
     expect(await c.audits(current.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("a check that breaks off says nothing about a session, and the next call reads it", async () => {
+    const c = await company(), first = await c.firstTurn(), ask = await gate("ask-0");
+    await c.comment("Check the second span.");
+    await ask.reached;
+    const lock = await holdBackups();
+    try {
+      await ask.remove();
+      await lock.waiting();
+      // The database ends the reader's query, as it does when it is overloaded or shuts down.
+      await db.execute(sql`select pg_cancel_backend(pid) from pg_locks where not granted
+        and relation = 'native_harness_backups'::regclass and mode = 'AccessShareLock'`);
+    } finally { await lock.release(); }
+    await verifyPages(c, first.id, (await c.ended(c.issueId, 2)).id, [first.id], { refused: [{ outcome: "failed", code: "read_unavailable",
+      message: "The server cannot check this now; call this tool again in a minute." }] });
+  }, CASE_MS);
+
+  it("gives the same answer when there is no previous session as for somebody else's", async () => {
+    const c = await company(), first = await c.firstTurn(), ask = await gate("ask-0"), got = await gate("got-0");
+    await c.comment("Check the second span.");
+    await ask.reached;
+    // A person's start-over waits until the run has ended. So the case itself moves the task on to its next conversation, for this one read.
+    const count = (by: number) => db.update(issues).set({ conversationSessionGeneration: sql`${issues.conversationSessionGeneration} + ${by}` }).where(eq(issues.id, c.issueId));
+    await count(1);
+    try {
+      await ask.remove();
+      await got.reached;
+    } finally { await count(-1); }
+    await got.remove();
+    const next = await c.ended(c.issueId, 2), { reads, inputs } = await records(next.id);
+    expect(reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "not_yours", message: refusal }]);
+    expect(await c.audits(next.id)).toHaveLength(0);
+    expectHandoff(inputs[0]!.raw!, [first.id]);
   }, CASE_MS);
 
   it("reads a sealed session that the server has opened once by itself", async () => {

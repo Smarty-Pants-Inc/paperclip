@@ -24,12 +24,14 @@ const reasons = {
   verify_failed: "the backup failed verification",
   storage_unavailable: "storage is unavailable or the read timed out",
   invalid_history: "the saved messages have an invalid format",
-  read_unavailable: "the server could not complete the required checks",
 };
 
-export function previousSessionRefusal(reason: keyof typeof reasons | "not_yours") {
+export function previousSessionRefusal(reason: keyof typeof reasons | "not_yours" | "read_unavailable") {
   if (reason === "not_yours") return { outcome: "failed", code: reason,
     message: "No previous session is available to this run. Continue from the task's current state." } as const;
+  // The checks can be what failed, so this must not say whether there is a session.
+  if (reason === "read_unavailable") return { outcome: "failed", code: reason,
+    message: "The server cannot check this now; call this tool again in a minute." } as const;
   const code = reason === "no_native" ? "no_backup" : reason;
   return { outcome: "failed", code, message: `Your previous session exists but cannot be opened because ${reasons[reason]}.` } as const;
 }
