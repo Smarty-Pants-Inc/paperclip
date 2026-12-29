@@ -237,6 +237,8 @@ describe("a person's block wins over their older message (fork)", () => {
       await expectStillWaiting(c, task, message);
       await task.change({ status: "todo" });
       await expectDeliveredOnce(task, message);
+      // The run for the message gives the agent the other comment too: once, among the comments since its last turn.
+      expect((await Promise.all((await task.runs()).map(row => server.given(row.id)))).map(given => JSON.stringify(given).split("The drawings are in.").length - 1)).toEqual([0, 1]);
     }, CASE_MS);
 
     // What another agent's comment does to the block itself is not this file's subject.
@@ -296,6 +298,20 @@ describe("a person's block wins over their older message (fork)", () => {
       await expectHeld(task, run);
       await task.change({ status: "todo" });
       await expectDeliveredOnce(task, message);
+    }, CASE_MS);
+
+    it("that is taken back while it waits behind the block leaves nothing behind: the task goes on from In progress", async () => {
+      const c = await server.company(), task = await open(c);
+      await expectDeliveredOnce(task, await task.say(FIRST));
+      const work = await busy(c), message = await task.say(SECOND), run = await task.runFor(message);
+      await task.change(BLOCK);
+      await work.finish();
+      await expectHeld(task, run);
+      const { queueId, revision } = await task.queue();
+      await server.api("DELETE", `/issues/${task.id}/queued-comments/${message}`, { queueId, revision });
+      await task.change({ status: "in_progress" });
+      await until("the task to be done", async () => (await task.read()).status === "done");
+      expect(await task.deliveries(message)).toEqual([]);
     }, CASE_MS);
 
     it("that is held back is not taken along by another agent's comment", async () => {

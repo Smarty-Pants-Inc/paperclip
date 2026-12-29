@@ -1,6 +1,7 @@
 import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, issues, type Db, type heartbeatRuns } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import type { HeartbeatRunSqlAlias } from "../pre-dispatch-execution-evidence.js";
 
 /** Saved with a person's block, in the same transaction (issues.ts `update`), and tied to that block by its time. */
 export const PERSON_BLOCKED_ACTION = "issue.blocked_by_person";
@@ -84,6 +85,14 @@ export async function parkedDuringRun(db: Pick<Db, "select">, issue: BlockedIssu
 export const PERSON_BLOCK_WAIT = { reason: "task_blocked", message: "Your message waits: the task is set to Blocked." };
 /** The same for a message on a task that the person who pressed Stop then moved to the backlog. */
 export const PERSON_BACKLOG_WAIT = { reason: PERSON_BLOCK_WAIT.reason, message: "Your message waits: the task is in the backlog." };
+
+/**
+ * A run that was held back for a person's Blocked or backlog never started, and gave everything back that it had been made for. So it is no
+ * attempt at the task: a recovery pass that asks for the task's last run looks past it, and the run before it counts again, with a person's
+ * Stop of that one. The status comes first, so the large results of other runs aren't read. Never null: a run without a result counts, as ever.
+ */
+export const notHeldBackSql = (alias: HeartbeatRunSqlAlias = "heartbeat_runs") =>
+  sql.raw(`(${alias}.status <> 'cancelled' or (${alias}.result_json @> '{"heldByPerson": true}'::jsonb) is not true)`);
 
 /** An automatic start may not take a task out of the backlog, or override a person's later Blocked.
  * A server block or a message written after the person's decision still goes through ordinary admission. */

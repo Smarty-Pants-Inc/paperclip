@@ -243,6 +243,10 @@ under the task lock:
   conversation. The next run that takes the message along gets both. The message
   goes out when the task is open again. A refused Retry has nothing to give back;
   it can be pressed again.
+- A refused run is no attempt at the task. When the person takes the message back
+  and moves the task on, the recovery passes look past that run at the one before
+  it (`notHeldBackSql`). Only the step that goes on from the saved work of a run
+  that broke off still counts it.
 - The page says under the waiting message that the task is set to Blocked or in the
   backlog, from that step on, also while the message's run is still queued.
 - A block, or a move to Backlog, by the server or an agent keeps its own rules. A
