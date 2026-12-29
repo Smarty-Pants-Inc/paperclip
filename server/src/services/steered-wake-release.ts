@@ -351,6 +351,27 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
 }
 
 /**
+ * On a task a text that joined a turn is in the next run's history, but its files are not. So a message with files stays owed until the agent
+ * has copied each of them, or has completed a turn whose last answer doesn't leave the message out. One that was cut off before gets its wake
+ * back, and opens a run with its files. An accepted result is no proof: a run that lost its Runner has one, too, though nobody read the message.
+ */
+async function owedForItsFiles(tx: Tx, input: { companyId: string; runId: string; commentId: string; afterEventSeq: number }) {
+  const rows = await tx.execute(sql`select 1 as owed from issue_comments message join issues task on task.id = message.issue_id
+    where message.id::text = ${input.commentId} and message.company_id = ${input.companyId}::uuid and message.deleted_at is null and task.conversation_agent_id is null
+      and exists (select 1 from issue_attachments file where file.issue_comment_id = message.id and not exists (select 1 from activity_log copied
+        where copied.run_id = ${input.runId}::uuid and copied.action = 'runner.artifact_install' and copied.details->>'outcome' = 'completed'
+          and copied.details->>'artifactId' = file.asset_id::text))
+      and not exists (select 1 from heartbeat_run_events said join heartbeat_run_events ended on ended.run_id = said.run_id and ended.seq > said.seq
+        and ended.event_type = 'turn.completed' and ended.source_event_id is not null
+        and ended.payload#>>'{prpEvent,turnId}' = said.payload#>>'{prpEvent,turnId}'
+        where said.run_id = ${input.runId}::uuid and said.seq > ${input.afterEventSeq} and said.event_type = 'item.completed' and said.source_event_id is not null
+          and said.payload#>>'{prpEvent,payload,kind}' = 'agentMessage' and said.payload#>>'{prpEvent,payload,channel}' in ('final', 'unknown')
+          and said.payload#>>'{prpEvent,itemId}' not like '%:stopped'
+          and coalesce(said.payload#>'{prpEvent,payload,answers}' ? ${input.commentId}, true))`);
+  return rows.length > 0;
+}
+
+/**
  * A person's message steered into a running chat turn is acknowledged by the provider, and the ACK cancels the message's own wake (queued-comment-board-postgres.ts: nothing else
  * owns it any more, the live turn does). The turn owns it only until the run ends: when the run ends without a reply that COVERS the message, the message would be left with no reply
  * and no wake.
@@ -384,6 +405,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         turnId: typeof ack.turnId === "string" && ack.turnId.length > 0 ? ack.turnId : null,
+        afterEventSeq: typeof ack.afterEventSeq === "number" ? ack.afterEventSeq : 0,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
     if (acknowledgements.length === 0) return restored;
     const released = record(result.steeredWakeReleases);
@@ -419,8 +441,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         .where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
-      if (!message) continue;
-      const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
+      if (!message && !await owedForItsFiles(tx, { companyId: input.companyId, runId: run.id, ...ack })) continue;
+      const covered = !message ? [] : await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
         agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
       if (covered[0]?.covered === true) continue;
       // The run's own card was asked after the model read this message (ownCardTakingUpSql). An answered card took the
@@ -428,10 +450,10 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // sent again, it would be done twice. A card that still waits holds the message: no run starts for it before the
       // person answers, and it comes back once if the card closes unanswered. A card with no recorded tool call (made before
       // calls were recorded, or by another path) takes up nothing: the message gets its wake back, as before.
-      const card = ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
+      const card = message && ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
       if (card && !card.pending) continue;
       if (card) {
-        holds[ack.commentId] = { cardId: card.id, covers: card.covers, issueId: message.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
+        holds[ack.commentId] = { cardId: card.id, covers: card.covers, issueId: message!.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
         held = true;
         continue;
       }
