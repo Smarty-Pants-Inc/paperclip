@@ -10,7 +10,7 @@ import { hasPiTaskModelChoice, isNativePiAgent, assertAgentTaskModelPolicy, vali
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { isConversation } from "../agent-conversations.js";
 import { aiConnectionService } from "../ai-connections.js";
-import { sameModelRoute } from "../heartbeat/model-route.fork.js";
+import { modelFamily, sameModelRoute } from "../heartbeat/model-route.fork.js";
 import { isQualifiedPiSessionModel } from "../heartbeat/session-fingerprint-inputs.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -111,12 +111,11 @@ function answeredBy(asked: string, name: string | null): Asked {
   return { asked, answered: id ? `${asked.slice(0, asked.indexOf("/"))}/${id}` : null };
 }
 
-const idOf = (model: string) => model.slice(model.lastIndexOf("/") + 1);
 /** Both providers' refusals carry one code, so the model that ran tells them apart. */
 function familyOf({ asked, answered }: Asked, failure: ProviderFailure | null): "claude" | "openai" | null {
   for (const model of answered ? [answered, asked] : [asked]) {
-    if (/^claude-/.test(idOf(model))) return "claude";
-    if (/^(?:gpt-|codex-|o\d)/.test(idOf(model))) return "openai";
+    const family = modelFamily(model);
+    if (family) return family;
   }
   return isOpenAiFlagRefusal(failure) ? "openai" : null;
 }

@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { waitForCondition } from "./helpers/native-restart.js";
@@ -102,6 +102,12 @@ async function turn(input) {
   said('user', raw);
   const replies = [];
   // A resumed turn can carry the task's earlier comments too, so the newest instruction comes first.
+  if (existsSync(root + '/refuses')) {
+    // A policy that declines, as the Pi driver types it.
+    const message = 'Provider declined this request.', code = 'provider_policy_refusal';
+    return settle('failed', { code, message, providerFailure: { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'turn',
+      category: 'invalid_request', message, providerCode: code, retryability: 'requires_action' } });
+  }
   if (raw.includes('READ-ANYWAY')) await read({ limit: 2 });
   else if (raw.includes('CHOOSE-MARKERS') && !offered && !existsSync(saved('asked'))) {
     // Only this conversation's transcript gets the markers: no reply, comment or summary carries them to a later input.
@@ -392,6 +398,7 @@ describe("previous session on a fresh native turn", () => {
     targetObject = undefined;
     versioned = false;
     await rm(join(root, "boxes", "silent"), { force: true });
+    await rm(join(root, "refuses"), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
       const path = join(root, name);
@@ -463,17 +470,28 @@ describe("previous session on a fresh native turn", () => {
     return { reached, async remove() { await rm(path); await (await reached).close(); } };
   }
 
-  async function company(provider: Provider | "legacy" = "pi_rpc", chat = false, warm = false, sharedAccount = false) {
+  async function company(provider: Provider | "legacy" = "pi_rpc", chat = false, warm = false) {
     const companyId = (await api("POST", "/companies", { name: "Bridge inspection" })).id;
-    // The company's own AI account, for every person's runs. Nothing calls its address: the provider is the program above.
-    const account = sharedAccount ? await api<{ connectionId: string; grantId: string }>("POST", "/companies/" + companyId + "/ai-connections", {
-      provider: "openai", method: "api_key", ownership: "shared", name: "Company account", apiKey: "fixture-key", allAgents: true,
-      routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } }) : undefined;
+    // The company's own AI account, for every person's runs. Nothing calls its address: the provider is the program above. Every connection
+    // says "openai", as a gateway's does, whatever model runs on it.
+    const connect = async (name: string) => {
+      const { connectionId, grantId } = await api<{ connectionId: string; grantId: string }>("POST", "/companies/" + companyId + "/ai-connections", {
+        provider: "openai", method: "api_key", ownership: "shared", name, apiKey: "key-of-" + name, allAgents: true,
+        routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } });
+      return { aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } };
+    };
+    // A program from before the Runner has its own login.
+    const account = provider === "legacy" ? {} : await connect("company-account");
+    const heartbeat = { enabled: false, wakeOnDemand: true };
     const invite = await api<{ inviteUrl: string }>("POST", "/companies/" + companyId + "/invites", { allowedJoinTypes: "human", humanRole: "operator" });
     await accept(invite.inviteUrl, secondUser);
     const environment = await api("POST", "/companies/" + companyId + "/environments", { name: "Inspection " + companyId, driver: "sandbox", config: { provider: "loopback" } });
     const native = (provider: Provider) => ({ adapterType: "paperclip_runner", defaultEnvironmentId: environment.id,
-      adapterConfig: { provider, ...(warm ? { lifecycleMode: "warm", idleTimeoutMs: 600_000 } : { lifecycleMode: "per_turn" }), ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) } });
+      adapterConfig: { provider, ...(warm ? { lifecycleMode: "warm", idleTimeoutMs: 600_000 } : { lifecycleMode: "per_turn" }), ...(provider === "codex" ? { model: "gpt-sample" } : { model: "example/gpt-sample", piRpcThinkingLevel: "low" }) } });
+    /** An administrator changes the agent's model, or its AI connection, or both. */
+    const move = (change: { model?: string; connection?: object }) => api("PATCH", "/agents/" + agentId, {
+      ...(change.model ? { adapterConfig: { ...native("pi_rpc").adapterConfig, model: change.model } } : {}),
+      ...(change.connection ? { runtimeConfig: { heartbeat, ...change.connection } } : {}) });
     // There is no live account to enroll. The direct command emits the CLI's session receipt, not a native record. Like a
     // real agent it says that the task is done, with its own key.
     const command = join(root, "legacy");
@@ -489,8 +507,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       const id = randomUUID();
       await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "active",
         ...(provider === "legacy" ? { adapterType: "kimi_local", adapterConfig: { command, cwd: root, engine: "cli" } } : native(provider)),
-        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true }, ...(account ? { aiConnection: { provider: "openai", method: "api_key", mode: "shared",
-          connectionId: account.connectionId, grantId: account.grantId } } : {}) }, permissions: {} });
+        runtimeConfig: { heartbeat, ...account }, permissions: {} });
       return id;
     };
     const agentId = await agent("Worker");
@@ -555,7 +572,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
       if (provider !== "pi_rpc") await api("PATCH", "/agents/" + agentId, native("pi_rpc"));
       return first;
     }
-    return { companyId, agentId, issueId, agent, native, environment, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
+    return { companyId, agentId, issueId, agent, native, connect, move, environment, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
   }
 
   const refusal = "No previous session is available to this run. Continue from the task's current state.";
@@ -972,7 +989,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
 
   it.each([["goes on in a conversation that read nothing", false], ["starts a new conversation after the earlier session was read", true]] as const)(
     "on a shared AI account another person's message %s", async (_, reads) => {
-      const c = await company("pi_rpc", false, false, true), first = reads ? await c.firstTurn() : undefined;
+      const c = await company(), first = reads ? await c.firstTurn() : undefined;
       await c.comment(reads ? "Check the second span." : "CHOOSE-MARKERS for the first span.");
       const before = await c.ended(c.issueId, reads ? 2 : 1);
       if (first) await verifyPages(c, first.id, before.id);
@@ -1001,7 +1018,7 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
   }, CASE_MS);
 
   it("resumes an unused offer on a shared account without the earlier run ID", async () => {
-    const c = await company("pi_rpc", false, false, true), first = await c.firstTurn();
+    const c = await company(), first = await c.firstTurn();
     await c.comment("LEAVE-UNREAD for now.");
     const before = await c.ended(c.issueId, 2), offered = await records(before.id);
     expect(before.nativeSessionId).not.toBe(first.nativeSessionId);
@@ -1051,14 +1068,12 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expectHandoff(after.inputs[0]!.raw!, [first.id]);
   }, CASE_MS);
 
-  it("keeps a same-person legacy reference without a native record", async () => {
+  it("a run from before the Runner names no model and no account, so it is not offered", async () => {
     const c = await company("legacy"), first = await c.firstTurn();
     await c.comment("Inspect the second span.");
     const next = await c.ended(c.issueId, 2), after = await records(next.id);
-    expectHandoff(after.inputs[0]!.raw!, [first.id], "Your previous session exists but cannot be opened because there is no native session record.");
-    expect(after.opens.map(row => row.offered)).toEqual([true]);
-    expect(after.reads.map(row => row.result.code)).toEqual(["no_backup"]);
-    expect(await c.audits(next.id)).toHaveLength(0);
+    expect(after.inputs).toHaveLength(1);
+    await verifyRefused(c, next, [first]);
   }, CASE_MS);
 
   it.each(["agent", "task", "generation"] as const)("no reader across a different %s", async boundary => {
@@ -1133,6 +1148,91 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(handoffOf(after.inputs[0]!.text!).includes(unsavedReason)).toBe(mode === "refuse");
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code, message }]);
     expect(await c.audits(current.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  /** The server's reader itself, called for this run in a process with the server's own settings, database, store and key. Without an offer no
+   * agent gets that far, so this shows what the reader alone refuses. */
+  async function callReader(c: Company, run: Run) {
+    const program = join(root, "call-reader.mts"), at = (path: string) => JSON.stringify(join(serverRoot, path));
+    await writeFile(program, `import { createDb } from ${at("../packages/db/src/index.ts")};
+import { readPreviousSession } from ${at("src/services/native-runtime/previous-session-tool.ts")};
+const caller = JSON.parse(process.argv[2]!), db = createDb(process.env.DATABASE_URL!);
+const result = await readPreviousSession(db, caller, {}, async () => ({ type: "agent", source: "agent_jwt", companyId: caller.companyId, agentId: caller.agentId,
+  runId: caller.runId, keyScope: { kind: "standard" }, onBehalfOfUserId: caller.person }) as never);
+process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => process.exit(0));
+`);
+    const caller = { companyId: c.companyId, agentId: c.agentId, issueId: c.issueId, runId: run.id, person: run.responsibleUserId };
+    // Not a blocking call: the object store is served by this process.
+    const child = spawn(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"), program, JSON.stringify(caller)],
+      { cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"], env: { ...env, PAPERCLIP_SECRETS_MASTER_KEY_FILE: join(root, "master.key") } });
+    const said = { stdout: "", stderr: "" };
+    for (const name of ["stdout", "stderr"] as const) child[name]!.setEncoding("utf8").on("data", (text: string) => { said[name] += text; });
+    await new Promise<void>(resolve => { child.once("close", () => resolve()).once("error", () => resolve()); });
+    const line = said.stdout.split("\n").find(line => line.startsWith("READER "));
+    expect(line, said.stderr.slice(-2000)).toBeTruthy();
+    return JSON.parse(line!.slice("READER ".length)) as Record<string, unknown>;
+  }
+  const notYours = { outcome: "failed", code: "not_yours", message: refusal };
+
+  it.each([
+    ["another provider on another login", "example/claude-sample", true],
+    ["Gemini on another login, where both connections say the same provider", "example/gemini-sample", true],
+    ["DeepSeek behind the same login", "example/deepseek-sample", false],
+    ["another login of the same provider", undefined, true],
+  ] as const)("no offer and no read after a move to %s", async (_, model, another) => {
+    const c = await company();
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    await c.move({ model, ...(another ? { connection: await c.connect("other-account") } : {}) });
+    if (!another) await c.reset(); // Behind one login a change of the model alone goes on in the conversation.
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    // The person reads that a new session began, and why. The agent reads no reason, only the one sentence.
+    const said = await db.select().from(issueComments).where(and(eq(issueComments.issueId, c.issueId), eq(issueComments.authorType, "system")));
+    expect(said.map(row => row.body)).toEqual(["New session · Earlier messages are still available."]);
+    if (another) expect(JSON.stringify(said[0]!.metadata)).toContain("the AI account's credential changed");
+    await verifyRefused(c, next, [first]);
+    expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
+  it("no offer and no read after a refused turn and a move to another provider", async () => {
+    const c = await company();
+    await writeFile(join(root, "refuses"), "");
+    await c.comment("Check the first span.");
+    await waitForCondition("the refused run", async () => (await c.runs(c.issueId))[0]?.status === "failed", STEP_MS);
+    await rm(join(root, "refuses"));
+    const refused = (await c.runs(c.issueId))[0]!;
+    await c.move({ model: "example/claude-sample", connection: await c.connect("other-account") });
+    await c.comment("Check the second span.");
+    await waitForCondition("the run on the other provider", async () => {
+      const run = (await c.runs(c.issueId)).at(-1)!;
+      return run.id !== refused.id && run.status === "succeeded";
+    }, STEP_MS);
+    const runs = await c.runs(c.issueId), next = await c.ended(c.issueId, runs.length);
+    await verifyRefused(c, next, runs.slice(0, -1));
+    expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
+  it("an agent without an AI connection names no account on its runs, so nothing is offered", async () => {
+    const c = await company();
+    // The agent's page keeps a connection that an update does not name. So the case takes it off the row, as it also made the row.
+    await db.update(agents).set({ runtimeConfig: sql`${agents.runtimeConfig} - 'aiConnection'` }).where(eq(agents.id, c.agentId));
+    const first = await c.firstTurn();
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    for (const run of [first, next]) expect(run.contextSnapshot).not.toHaveProperty("aiConnection");
+    await verifyRefused(c, next, [first]);
+    expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
+  it("another model of the same provider on the same login still reads the earlier session", async () => {
+    const c = await company(), first = await c.firstTurn();
+    await c.move({ model: "example/gpt-other" });
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    await verifyPages(c, first.id, next.id);
+    expect(await callReader(c, next)).toMatchObject({ entries: [{ role: "user" }, { role: "assistant" }, { role: "assistant" }, { role: "assistant" }], nextOffset: null });
   }, CASE_MS);
 
   it("a check that breaks off says nothing about a session, and the next call reads it", async () => {

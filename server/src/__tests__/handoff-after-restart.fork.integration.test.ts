@@ -297,13 +297,17 @@ describe("a run started again before its provider conversation opened", () => {
   /** A company with one agent on this provider. Each agent has its own sandbox environment. */
   async function company(provider: Provider) {
     const companyId = (await api("POST", "/companies", { name: "Made-up company" })).id;
+    // Only an agent on an AI connection is told of its earlier session. Nothing calls this address.
+    const account = provider === "pi_rpc" ? await api<{ connectionId: string; grantId: string }>("POST", `/companies/${companyId}/ai-connections`, { provider: "openai", method: "api_key",
+      ownership: "shared", name: "Company account", apiKey: "fixture-key", allAgents: true, routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } }) : null;
     // Inserted, because the route first checks a new agent's provider account, and the scripted provider has none.
     const agent = async (name: string) => {
       const environment = await api("POST", `/companies/${companyId}/environments`, { name: `${name} ${companyId}`, driver: "sandbox", config: { provider: "loopback" } });
       const [row] = await db.insert(agents).values({ companyId, name, role: "engineer", status: "active", adapterType: "paperclip_runner",
         defaultEnvironmentId: environment.id, adapterConfig: { provider, lifecycleMode: "per_turn",
           ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) },
-        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, permissions: {} }).returning({ id: agents.id });
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true }, ...(account ? { aiConnection: { provider: "openai", method: "api_key", mode: "shared",
+          connectionId: account.connectionId, grantId: account.grantId } } : {}) }, permissions: {} }).returning({ id: agents.id });
       return row!.id;
     };
     const agentId = await agent("Worker");

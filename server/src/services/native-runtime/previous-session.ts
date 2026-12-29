@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { nativeHarnessBackups, heartbeatRuns, issues, issueComments, runIdentityContexts, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { conversationIdentityPredicate } from "../heartbeat/conversation-keep-rule.fork.js";
+import { modelFamily, sameModelProvider } from "../heartbeat/model-route.fork.js";
 import { witnessedConversation } from "../heartbeat/session-continuity.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { lastDeliveredTurnAt, lastWorkedAt } from "./native-run-order.fork.js";
@@ -103,6 +104,20 @@ function onlyParticipant(person: SQL) {
   )`;
 }
 
+/** The AI account and the model that a run's own record names. The connection's `provider` field is no proof: one kind of connection serves
+ * several providers. */
+const accountAndModel = sql`r.context_snapshot#>>'{aiConnection,sessionIdentity}' account,
+  r.runner_profile_json#>>'{nativeExecutionInput,provider,model}' model, r.runner_profile_json#>>'{providerResponseModel,name}' answered`;
+type AccountAndModel = { account: string | null; model: string | null; answered: string | null };
+
+/** One login and one provider. What a record does not name counts as another one. A gateway can also answer with another provider's model. */
+function sameAccountAndProvider(earlier: AccountAndModel, current: AccountAndModel): boolean {
+  if (!current.account || !current.model || earlier.account !== current.account || !earlier.model
+    || !sameModelProvider(earlier.model, current.model)) return false;
+  const wanted = modelFamily(current.model), answered = earlier.answered ? modelFamily(earlier.answered) : null;
+  return !wanted || !answered || answered === wanted;
+}
+
 /** Use the admission, not the clock at tool call time or the detached continuity write.
  * A queued run can start after a newer one finished. Missing generations predate the first reset. */
 async function previousConversation(db: Db, caller: SessionCaller) {
@@ -111,13 +126,13 @@ async function previousConversation(db: Db, caller: SessionCaller) {
     generation: number; person: string | null; boundary: string | null; cutoff: string;
     same_person: boolean; work_mode: string;
     jwt_scope: unknown; skill_test: unknown; saved_mode: string | null;
-  }>(sql`
+  } & AccountAndModel>(sql`
     select i.conversation_session_generation generation, r.responsible_user_id person,
       b.created_at boundary, coalesce(r.started_at,r.created_at) cutoff,
       ${onlyParticipant(sql`r.responsible_user_id`)} same_person, i.work_mode,
       r.context_snapshot->'paperclipAgentJwtScope' jwt_scope,
       r.context_snapshot->'paperclipSkillTest' skill_test,
-      r.context_snapshot#>>'{paperclipIssue,workMode}' saved_mode
+      r.context_snapshot#>>'{paperclipIssue,workMode}' saved_mode, ${accountAndModel}
     from ${heartbeatRuns} r join ${issues} i on i.company_id = r.company_id and i.id = r.native_issue_id
     left join ${issueComments} b on b.company_id = i.company_id and b.issue_id = i.id and b.id = i.conversation_boundary_comment_id
     where r.company_id = ${companyId} and r.agent_id = ${agentId} and r.id = ${runId}
@@ -143,8 +158,8 @@ async function previousConversation(db: Db, caller: SessionCaller) {
   const lineage = prior.nativeSessionId
     ? sql`r.native_session_id = ${prior.nativeSessionId}`
     : sql`r.id = ${prior.id} and r.native_session_id is null`;
-  const rows = await db.execute<{ id: string; allowed: boolean; same_person: boolean; pi: boolean; policy: unknown }>(sql`
-    select r.id, r.context_snapshot->'executionPolicy' policy,
+  const rows = await db.execute<{ id: string; allowed: boolean; same_person: boolean; pi: boolean; policy: unknown } & AccountAndModel>(sql`
+    select r.id, r.context_snapshot->'executionPolicy' policy, ${accountAndModel},
       -- Runtime selection records the driver that ran each turn. Check the earlier
       -- conversation's own driver, never the caller's.
       coalesce(r.driver_kind = 'pi_rpc', false) pi,
@@ -159,6 +174,8 @@ async function previousConversation(db: Db, caller: SessionCaller) {
     from ${heartbeatRuns} r where r.company_id = ${companyId} and ${lineage}
     order by r.created_at desc, r.id desc`);
   if (!rows.some(row => row.id === prior.id) || !rows.every(row => row.same_person && row.allowed &&
+    // Pi histories are cumulative: a later turn's text holds what every earlier account and provider was given.
+    sameAccountAndProvider(row, current) &&
     resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy: row.policy } }).kind === "standard")) {
     return { allowed: false } as const;
   }
