@@ -606,9 +606,10 @@ export async function firstTurnTakesAllQueuedComments(
   if (input.commentIds.length === 0 || !input.responsibleUserId) return false;
   const rows = await tx.select({
     id: issueComments.id,
-    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId, chat: false })})
-      and not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
-        and ${issueAttachments.issueCommentId} = ${issueComments.id}), false)`,
+    // Nested, so that both tables keep their names in the inner query.
+    eligible: sql<boolean>`coalesce((${and(firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId, chat: false }),
+      sql`not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
+        and ${issueAttachments.issueCommentId} = ${issueComments.id})`)}), false)`,
   }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     inArray(issueComments.id, input.commentIds), isNull(issueComments.deletedAt)));
   return rows.length > 0 && rows.every(row => row.eligible === true);
