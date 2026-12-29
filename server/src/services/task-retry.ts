@@ -324,6 +324,9 @@ type TaskRetryRequest = {
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
   initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
+  /** Only the automatic retry for a positively identified refusal block.
+   * Compare again under the task lock before transferring ownership. */
+  refusalBlock?: { updatedAt: Date; statusVersion: number; decisionId: string | null };
   /** Validated input from a lost runner, before its first provider turn. */
   restartCommentIds?: string[];
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
@@ -419,6 +422,11 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
+    const block = input.refusalBlock;
+    if (block && (issue.status !== "blocked" || Number(issue.statusVersion) !== block.statusVersion
+      || issue.lastStatusDecisionId !== block.decisionId || issue.updatedAt.getTime() !== block.updatedAt.getTime())) {
+      throw conflict("The task changed after the refusal");
+    }
     await assertTaskNotHeld(db, issue);
     // R53: a refused Git-state Retry already restored the last saved files; a turn
     // with no new message would repeat the last request. The person's message continues.
@@ -777,6 +785,16 @@ function admitTaskRetry(input: TaskRetryRequest) {
         await updateSystemRecovery(db, { companyId: issue.companyId, issueId: issue.id, runId: previous.sourceRunId,
           actionId: action.id }, previous, next);
       }
+    }
+    if (block && !active && !busy) {
+      // The durable Retry now owns the wait. Remove the human-owned
+      // blocker in the same transaction, not before Retry admission.
+      const { issueService } = await import("./issues.js");
+      const restored = await issueService(db).update(issue.id, { status: "in_progress" }, db);
+      if (!restored) throw conflict("The refusal no longer owns this task");
+      await persistActivity(db, { companyId: issue.companyId, actorType: "system", actorId: "account-refusal",
+        action: "issue.updated", entityType: "issue", entityId: issue.id, runId: latest.id,
+        details: { previousStatus: "blocked", status: "in_progress", reason: "account_refused_wait" } });
     }
     await persistActivity(db, { companyId: issue.companyId, ...automaticRetryActor(input),
       action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,

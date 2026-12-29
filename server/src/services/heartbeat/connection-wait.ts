@@ -1,10 +1,16 @@
 import { and, asc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { agents, aiConnectionPools, aiProviderDefaults, authUsers, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import { aiRuntimeConnectionBindingSchema, type AiConnectionBinding } from "@paperclipai/shared";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 
-export const connectionPacing = { perMinute: 10 } as const;
+/** How work goes on after a wait, and when an account counts as refused: so many tasks, over so long, and one test in that time. */
+export const connectionPacing = { perMinute: 10, tasks: 3, interval: 15 * 60_000 } as const;
 export type WorkHold = { since: string; by: string };
+/** An account that refuses every call since then (account-refusal.ts). `next` is when the next test is due and `probe` the run of the
+ * last one. After a hold by hand only an answer later than `lifted` ends the wait. `blocked` is there when tasks that were blocked
+ * even earlier belong to it, too. */
+export type AccountWait = { open: true; id: string; since: number; next: number; probe?: string; lifted?: number; blocked?: number };
 /** What a waiting run waits for: its agent's account, or for a task of a pool the first of several connections. `pool` is there
  * when the task isn't tied to one of them: an edit of the pool can give it another account. */
 export type ConnectionWait = { connectionIds: string[]; grantId?: string; pool?: { id: string; revision: number } };
@@ -20,6 +26,23 @@ export function workHold(config: Record<string, unknown>): WorkHold | null {
 
 export function holdMessage(hold: WorkHold) {
   return `New work on this AI account is on hold, set by ${hold.by}. This work continues once the hold is lifted. Replies wait too.`;
+}
+
+export function accountWait(config: Record<string, unknown>, grantId: string): AccountWait | null {
+  const state = (config.aiRefusals as Record<string, Partial<AccountWait>> | undefined)?.[grantId];
+  return state?.open === true ? state as AccountWait : null;
+}
+
+/** Whether work has to wait for this connection now, or for this account on it. */
+export const workWaits = (config: Record<string, unknown>, grantId?: string) => Boolean(workHold(config) ?? (grantId && accountWait(config, grantId)));
+
+const refusedAccounts = (config: Record<string, unknown>) => Object.keys(config.aiRefusals ?? {}).filter(grantId => accountWait(config, grantId));
+
+export const ACCOUNT_WAIT_MESSAGE = "The AI account refuses every call. This work continues by itself once the account answers.";
+
+/** Wakes the worker that opens, tests and ends the waits of refused accounts. */
+export async function signalAccounts(tx: Db, companyId: string) {
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.providerLimitResume, JSON.stringify({ companyId }));
 }
 
 /** The settings of these AI connections. A removed one is left out: nobody can lift its hold, so it holds nothing new. */
@@ -78,14 +101,16 @@ export async function accountActive(db: Db, companyId: string, grantId: string) 
   return row?.active === true;
 }
 
-// Publish the earliest new deadline through the same transaction, never a local timer.
-export async function releaseConnectionWork(tx: Db, companyId: string, connectionId: string) {
+// Publish the earliest new deadline through the same transaction, never a local timer. An answer frees the work of its own
+// account, and a lift the work of every account that isn't refused.
+export async function releaseConnectionWork(tx: Db, companyId: string, connectionId: string, grantId?: string) {
   await notifyScheduledRetryDispatch(tx, { companyId });
   await tx.execute(sql`
     with waiting as (
       select r.id, row_number() over (order by (i.scope = 'chat') desc nulls last, r.created_at, r.id) - 1 as ordinal
       from heartbeat_runs r left join issues i on i.company_id = r.company_id and i.id = r.issue_id
       where ${waitsFor(companyId, connectionId)} and r.scheduled_retry_at is null and ${accountThere}
+        and ${grantId ? sql`r.result_json #>> '{connectionWait,grantId}' = ${grantId}` : sql`r.error_code is distinct from 'account_refused_wait'`}
     ), releases as (
       select id, now() + (ordinal / ${connectionPacing.perMinute}) * interval '1 minute' as due from waiting
     )
@@ -101,13 +126,16 @@ export async function releaseConnectionWork(tx: Db, companyId: string, connectio
 export async function settleConnectionWork(tx: Db, companyId: string, connection: { id: string; config: Record<string, unknown> }, runId?: string) {
   const waiting = sql`${waitsFor(companyId, connection.id)} ${runId ? sql`and r.id = ${runId}` : sql``}`;
   // Groups that have been let go but haven't started yet wait again, too.
-  const wait = (error: string) => sql`update heartbeat_runs r set scheduled_retry_at = null, error_code = 'connection_on_hold', error = ${error}, updated_at = now()`;
+  const wait = (error: string, code = "connection_on_hold") => sql`update heartbeat_runs r set scheduled_retry_at = null, error_code = ${code}, error = ${error}, updated_at = now()`;
   // The work of an account that is gone keeps waiting for another one, because starting it now would only fail.
   await tx.execute(sql`${wait(ACCOUNT_GONE_MESSAGE)} where ${waiting} and not ${accountThere}`);
   const hold = workHold(connection.config);
   // A task that isn't tied to one account of its pool looks at them again when it starts.
   if (hold) return void await tx.execute(sql`${wait(holdMessage(hold))} where ${waiting} and ${accountThere}
     and (r.scheduled_retry_at is null or r.result_json #> '{connectionWait,pool}' is null)`);
+  const refused = refusedAccounts(connection.config);
+  if (refused.length > 0) await tx.execute(sql`${wait(ACCOUNT_WAIT_MESSAGE, "account_refused_wait")} where ${waiting} and ${accountThere}
+    and r.scheduled_retry_at is null and ${JSON.stringify(refused)}::jsonb ? (r.result_json #>> '{connectionWait,grantId}')`);
   await releaseConnectionWork(tx, companyId, connection.id);
 }
 
@@ -115,6 +143,7 @@ export async function settleConnectionWork(tx: Db, companyId: string, connection
 export async function accountChanged(tx: Db, companyId: string, connectionId: string) {
   const [connection] = await lockConnections(tx, companyId, [connectionId]);
   if (!connection) return;
+  if (connection.config.aiRefusals) await signalAccounts(tx, companyId);
   await settleConnectionWork(tx, companyId, connection);
 }
 
@@ -135,11 +164,15 @@ export async function setWorkHold(db: Db, companyId: string, connectionId: strin
     const tx = transaction as unknown as Db;
     const [row] = await lockConnections(tx, companyId, [connectionId]);
     if (!row || Boolean(row.config.aiWorkHold) === enabled) return;
+    // What an account answered under the hold doesn't count. After the lift one task tests it, as before.
+    const refusals = { ...row.config.aiRefusals as Record<string, AccountWait> };
+    for (const grantId of refusedAccounts(row.config)) refusals[grantId] = { ...refusals[grantId]!, lifted: Date.now() };
+    if (!enabled && row.config.aiRefusals) await signalAccounts(tx, companyId);
     await tx.update(toolConnections).set({
       config: enabled ? sql`${toolConnections.config} || ${JSON.stringify({ aiWorkHold: hold })}::jsonb`
-        : sql`${toolConnections.config} - 'aiWorkHold'`,
+        : sql`(${toolConnections.config} - 'aiWorkHold') || ${JSON.stringify(row.config.aiRefusals ? { aiRefusals: refusals } : {})}::jsonb`,
       updatedAt: new Date(),
     }).where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, connectionId)));
-    await settleConnectionWork(tx, companyId, { id: connectionId, config: enabled ? { aiWorkHold: hold } : {} });
+    await settleConnectionWork(tx, companyId, { id: connectionId, config: enabled ? { aiWorkHold: hold } : { aiRefusals: refusals } });
   });
 }

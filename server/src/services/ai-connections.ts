@@ -1,3 +1,4 @@
+import { accountSignedIn } from "./heartbeat/account-refusal.js";
 import { accountChanged, setWorkHold, workHold } from "./heartbeat/connection-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
@@ -1104,7 +1105,10 @@ export function aiConnectionService(db: Db) {
         .from(toolConnections)
         .where(eq(toolConnections.id, id));
       await syncConnectionCredentialBindings(tx, savedConnection, refs);
-      if (reconnect) await accountChanged(tx as unknown as Db, companyId, id);
+      if (reconnect) {
+        await accountSignedIn(tx as unknown as Db, { companyId, connectionId: id, grantId });
+        await accountChanged(tx as unknown as Db, companyId, id);
+      }
       if (input.ownership === "personal" && !routing) {
         await tx.insert(aiProviderDefaults).values({ companyId, userId, provider: input.provider, grantId }).onConflictDoNothing();
       }

@@ -249,6 +249,7 @@ it("shows a hold only to those who can lift it, also after an edit", async () =>
     .set("X-Member-Of", f.companyId).send({ onHold: true }).expect(200);
   for (const { connectionId } of [f, theirs]) {
     // Refusals are saved in the same place.
+    await f.db.execute(sql`update tool_connections set config = config || '{"aiRefusals":{"some-account":{"since":1}}}'::jsonb where id = ${connectionId}`);
     await request(f.app).patch(`/api/tool-connections/${connectionId}`)
       .set(connectionId === theirs.connectionId ? { "X-Member-Of": f.companyId } : {}).send({ name: "Renamed" }).expect(200);
   }
@@ -256,7 +257,7 @@ it("shows a hold only to those who can lift it, also after an edit", async () =>
     `/api/tool-connections/${theirs.connectionId}`, `/api/companies/${f.companyId}/tools/apps/attention`];
   for (const headers of [{}, { "X-Member-Of": f.companyId }] as Record<string, string>[]) for (const page of pages) {
     const { text } = await request(f.app).get(page).set(headers);
-    expect(text).not.toMatch(/aiWorkHold/);
+    expect(text).not.toMatch(/aiWorkHold|aiRefusals|some-account/);
   }
   const holds = async (headers: Record<string, string>) => Object.fromEntries((await request(f.app)
     .get(`/api/companies/${f.companyId}/ai-connections`).set(headers).expect(200)).body.connections

@@ -1,6 +1,7 @@
 import { readSetupWait, setupWaitLeftText } from "./setup-wait.fork.js";
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
+import { accountRefusalNotices } from "./account-refusal-notice.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
@@ -2471,6 +2472,23 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }, incident.thresholdType === "hard" && incident.approvalId
             ? { key: `approval:${incident.approvalId}`, anchor: true }
             : null);
+        }
+
+        // One card for an account that stopped working. It names no task, so its reader learns nothing about one.
+        for (const notice of await accountRefusalNotices(readDb, companyId, options.userId)) {
+          const at = toIso(notice.at);
+          add(createItem({
+            companyId, sourceKind: "failed_run", dedupKey: `account-refusal:${notice.id}`,
+            subject: { kind: "run", id: notice.id, companyId, title: `The AI account “${notice.name}” refuses every call`,
+              identifier: null, status: "failed", href: `/${prefix}/apps/${notice.connectionId}` },
+            whyNow: notice.text,
+            decisionVerbs: decisionVerbs({ id: "inspect", label: "Open connection", description: "Open this AI connection." }),
+            inlineResolvable: false,
+            entryRule: "The account refused calls on multiple tasks without an answer.",
+            exitRule: "The account answers again.",
+            severity: "high", activityAt: at, createdAt: at, updatedAt: at, relatedIssue: null,
+            detail: null,
+          }), { issueId: null, skipsServiceAccounts: true, addresseeUserId: notice.ownerUserId }, { content: null, since: notice.at });
         }
 
         const knownLimitRuns = new Set(collected.flatMap(item => item.providerLimit ? [item.providerLimit.runId] : []));

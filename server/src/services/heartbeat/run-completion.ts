@@ -145,7 +145,9 @@ import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
 import { ChatCompletionSupersededError } from "../chat-completion-delivery.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
+import { accountAnswered, isAccountRefusal, noteRefusal } from "./account-refusal.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
@@ -1197,6 +1199,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           agentId: run.agentId,
         });
       }
+      // A refusal before the first turn, and the answer of a harness without events, are known only now.
+      const settledAccount = persistedRun.status === "failed" && isAccountRefusal(persistedRun.resultJson?.providerFailure) ? noteRefusal
+        : persistedRun.status === "succeeded" && persistedRun.contextSnapshot?.aiConnection ? accountAnswered : null;
+      await settledAccount?.(db, run.companyId, run.id).catch((err: unknown) => logger.warn({ ...boundedErrorFields(err), runId: run.id }, "account state not updated from a run"));
       // Accounting recovery is independent of workspace or issue finalization.
       await measureRunPhase("completion.cost", () => accountRunCost(db, persistedRun!.id, budgetHooks)).catch((err) => {
         logger.error({ err, runId: run.id }, "Run accounting queued for recovery");

@@ -349,7 +349,7 @@ export const AttentionQueueRow = memo(function AttentionQueueRow({
         <span className={cn("line-clamp-2 text-sm font-medium text-foreground", ANALYTICS_MASK_CLASS)} title={item.subject.title ?? undefined}>
           {item.subject.title ?? meta.label}
         </span>
-        <p className={cn("mt-0.5 line-clamp-2 text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>{detailLine}</p>
+        <p className={cn("mt-0.5 text-xs text-muted-foreground", !item.dedupKey.startsWith("account-refusal:") && "line-clamp-2", ANALYTICS_MASK_CLASS)}>{detailLine}</p>
       </div>
 
       {/* Why this card is here (PAP-749 plan §1, Rule 4): "Why me?", "For

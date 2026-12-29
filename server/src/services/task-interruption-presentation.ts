@@ -680,9 +680,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
-  // Work that waits for its AI account goes on by itself, at no set time. Retry doesn't start it.
-  if (run.status === "scheduled_retry" && run.errorCode === "connection_on_hold" && run.error && !system)
-    return { ...base, state: "working", canRetry: false,
+  // Work that waits for its AI account goes on by itself, at no set time. Retry tries a refused account at once, never a hold.
+  if (run.status === "scheduled_retry" && ["connection_on_hold", "account_refused_wait"].includes(run.errorCode ?? "") && run.error && !system)
+    return { ...base, state: "working", canRetry: run.errorCode === "account_refused_wait",
       setupWait: { state: "waiting", title: "Waiting for the AI account", message: run.error } };
   if (run.status === "scheduled_retry" && resourceWaitRetryReasons().has(run.scheduledRetryReason ?? "") && !system)
     return { ...base, state: "working" };

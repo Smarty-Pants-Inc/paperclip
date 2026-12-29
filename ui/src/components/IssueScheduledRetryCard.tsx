@@ -78,6 +78,7 @@ export function IssueScheduledRetryCard({
       ? scheduledRetry.scheduledRetryAttempt
       : null;
 
+  const accountWait = scheduledRetry.errorCode === "account_refused_wait";
   const manualQuotaWait = reasonCode === "provider_limit_wait" && !dueAtIso;
   const badgeLabel = toolLimit ? reason : manualQuotaWait ? "Retry paused" : continuation ? "Continuation scheduled" : "Retry scheduled";
   const titleAction = continuation ? "Automatic continuation" : "Automatic retry";
@@ -90,9 +91,9 @@ export function IssueScheduledRetryCard({
     titleSuffix = "pending schedule";
   }
   const title = toolLimit ? CONTINUATION_WAIT_LABEL
-    : manualQuotaWait ? "The provider hasn't said when this quota resets. Retry now, or reply, to check again." : `${titleAction} ${titleSuffix}`;
+    : accountWait ? "Waiting for the AI account" : manualQuotaWait ? "The provider hasn't said when this quota resets. Retry now, or reply, to check again." : `${titleAction} ${titleSuffix}`;
 
-  const helperIdle = manualQuotaWait ? "Checks the quota now" : continuation
+  const helperIdle = accountWait ? "Tries this task now" : manualQuotaWait ? "Checks the quota now" : continuation
     ? "Requests an earlier start"
     : "Pulls retry forward immediately";
   const isError = retryNow.isError || retryNow.lastError !== null;
@@ -194,7 +195,7 @@ export function IssueScheduledRetryCard({
           </Button>
           <span className="text-right text-xs text-muted-foreground sm:max-w-(--sz-12rem)">
             {retryNow.isPending
-              ? manualQuotaWait ? "Checking quota" : continuation ? "Starting continuation" : "Promoting scheduled retry"
+              ? accountWait ? "Checking account" : manualQuotaWait ? "Checking quota" : continuation ? "Starting continuation" : "Promoting scheduled retry"
               : isSuccessTransient
                 ? retryNow.data?.outcome === "already_promoted"
                   ? "Already promoted — run starting"

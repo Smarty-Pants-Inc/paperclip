@@ -610,6 +610,20 @@ when somebody edits it.
 **Lift hold** needs no running agent; it schedules waiting chats first, then tasks, in
 groups of ten per minute.
 
+New work also waits when a driver reports that the account refuses every request. That
+takes refusals of three tasks over 15 minutes, on a model that answered on this account
+before, and no answer on the account since the first of them. Other failures, outages and
+connection pools don't start it. One task at a time tests the account, at most every 15
+minutes, and at once after somebody has signed in again; a person's message or Retry
+starts its task at once. An answer lets the waiting work go in the same groups. While that
+answer is the only one, a single further refusal brings the wait back, for new work too.
+Once anything on the account has answered again, the ordinary rule counts. A lift of a hold
+by hand never makes one refusal enough on an account that wasn't refused before the hold.
+Tasks that the refusals had blocked wait and go on with the others, also when the account
+answers soon after. The Inbox shows one notice, to the owner of a personal account and
+otherwise to the decision owner. Nothing is tested under a hold by hand, or on an account
+that was removed, disconnected or switched off.
+
 For ordinary usage waits, the first three retries follow the provider clock,
 then retries wait at least 15 minutes and, after six missed resets, an hour.
 Daily checks before a reported reset and work held before dispatch do not

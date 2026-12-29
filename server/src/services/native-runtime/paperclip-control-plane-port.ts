@@ -1,3 +1,4 @@
+import { observeAccount } from "../heartbeat/account-refusal.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { checkpointProfileForRun } from "../tool-access/connections/content-cleaning.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
@@ -700,6 +701,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     const pendingObservation = this.#deferredEventObservers.get(observerKey);
     const persisted = await appendHeartbeatRunEvent(this.#db, input)
       .catch((error: unknown) => { this.#noticeOwnerLost(error); throw error; });
+    await observeAccount(this.#db, this.#binding, event, persisted.row.seq);
     if (event.eventType === "usage.reported" && event.sourceKind === "runner"
       && event.payload.provider === "pi_rpc" && typeof event.payload.model === "string" && event.payload.model.trim()) {
       // Pi's upgraded proxy puts only message_end.responseModel in params.model.

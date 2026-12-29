@@ -5,9 +5,9 @@ import { connectionGrants, toolConnectionInstalls, toolConnections } from "@pape
 import type { ToolConnection, ToolConnectionInstall } from "@paperclipai/shared";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 
-/** Who may see this reads it in the connection's account settings. */
+/** Who may see these has other places to look: the connection's account settings and the Inbox. */
 function withoutWaits(config: Record<string, unknown> | null) {
-  const { aiWorkHold: _hold, ...shown } = config ?? {};
+  const { aiWorkHold: _hold, aiRefusals: _refusals, ...shown } = config ?? {};
   return shown;
 }
 

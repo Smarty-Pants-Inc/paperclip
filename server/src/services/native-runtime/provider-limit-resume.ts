@@ -9,6 +9,7 @@ import {
 } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
+import { checkAccount, hasAnswered, type Account } from "../heartbeat/account-refusal.js";
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { logger } from "../../middleware/logger.js";
@@ -320,7 +321,81 @@ export async function requestProviderLimitResumeRetry(db: Db, input: {
 
 type Scope = { companyId: string };
 const LOAD_PAGE_SIZE = 500;
-type Entry = { id: string; companyId: string; dueAt: number };
+type Entry = { id: string; companyId: string; dueAt: number; account?: Account };
+
+async function accountsToCheck(db: Db, scope?: Scope): Promise<Entry[]> {
+  const rows = await db.execute(sql`
+    select c.company_id, c.id, g.id as grant_id
+    from tool_connections c join connection_grants g on g.company_id = c.company_id and g.connection_id = c.id
+    where c.connection_purpose = 'ai' and c.enabled and c.status = 'active' and g.status = 'active'
+      and c.config->'aiRefusals' ? g.id::text and c.config->'aiWorkHold' is null
+      ${scope ? sql`and c.company_id = ${scope.companyId}` : sql``}`);
+  return rows.map(r => ({ id: "account:" + r.grant_id, companyId: String(r.company_id), dueAt: 0,
+    account: { companyId: String(r.company_id), connectionId: String(r.id), grantId: String(r.grant_id) } }));
+}
+
+// Admit the ordinary Retry under its own task lock. A distinct failed run
+// owns each key; two workers can never consume the same input twice.
+async function restoreRefusals(db: Db, account: Account, { since, until }: { since: number; until?: number },
+  resume: (companyId: string, requestId: string) => Promise<unknown>, prepareChatRetry?: PrepareChatRetry) {
+  // A failed turn has a status decision, not necessarily a recovery action.
+  // Startup failures have the converse receipt. Never infer ownership from
+  // the task's current status or proximity to a failed run alone.
+  const rows = await db.execute(sql`
+    select r.id, r.runner_profile_json #>> '{nativeExecutionInput,provider,model}' as model, i.id as issue_id, r.responsible_user_id, i.updated_at, i.status_version, i.last_status_decision_id
+    from issues i
+    left join status_decisions d on d.company_id = i.company_id and d.issue_id = i.id
+      and d.id = i.last_status_decision_id and d.application_state = 'applied'
+      and d.to_status = 'blocked' and d.from_status <> 'blocked'
+      and d.reason_code in ('native_run_failed_continuation_exhausted', 'native_provider_overloaded_exhausted')
+      and d.decision_json->'projectedStatusVersion' = to_jsonb(i.status_version)
+    left join issue_recovery_actions a on a.company_id = i.company_id and a.source_issue_id = i.id
+      and a.kind = 'active_run_watchdog' and a.status = 'active' and a.resolved_at is null
+      and a.evidence #>> '{nativeFailureBlock,runId}' = a.evidence->>'runId'
+      and a.evidence #> '{nativeFailureBlock,statusVersion}' = to_jsonb(i.status_version)
+    join heartbeat_runs r on r.company_id = i.company_id and r.issue_id = i.id
+      and r.id::text = coalesce(a.evidence->>'runId', d.run_id::text)
+    join agents agent on agent.id = i.assignee_agent_id and agent.company_id = i.company_id
+    where i.company_id = ${account.companyId} and i.status = 'blocked' and i.assignee_agent_id = r.agent_id
+      and i.execution_run_id is null and r.status = 'failed' and r.finished_at >= ${new Date(since).toISOString()}::timestamptz
+      ${until === undefined ? sql`` : sql`and coalesce(r.started_at, r.created_at) <= ${new Date(until).toISOString()}::timestamptz`}
+      and r.context_snapshot #>> '{aiConnection,grantId}' = ${account.grantId} and r.context_snapshot->'aiRouterSelection' is null
+      and agent.runtime_config #>> '{aiConnection,mode}' <> 'router'
+      and (agent.runtime_config #>> '{aiConnection,grantId}' = ${account.grantId}
+        or (agent.runtime_config #>> '{aiConnection,mode}' = 'responsible_user' and exists (
+          select 1 from ai_provider_defaults p where p.company_id = i.company_id and p.user_id = r.responsible_user_id
+            and p.grant_id = ${account.grantId})))
+      and r.result_json #>> '{providerFailure,providerCode}' = 'account_refused'
+      and r.result_json #>> '{providerFailure,provider}' = 'pi_rpc'
+      and r.result_json->'personStop' is null and r.responsible_user_id is not null
+      and not exists (select 1 from activity_log l where l.company_id = i.company_id and l.entity_type = 'issue'
+        and l.entity_id = i.id::text and l.created_at >= coalesce(a.created_at, d.created_at)
+        and l.actor_type in ('user', 'agent') and l.run_id is distinct from r.id)
+      and not exists (select 1 from issue_relations edge join issues blocker on blocker.id = edge.issue_id
+        and blocker.company_id = edge.company_id where edge.company_id = i.company_id and edge.related_issue_id = i.id
+          and edge.type = 'blocks' and blocker.status not in ('done','cancelled'))
+      and not exists (select 1 from issue_recovery_actions other where other.company_id = i.company_id
+        and other.source_issue_id = i.id and other.id is distinct from a.id and other.status in ('active', 'escalated'))
+    order by (i.scope = 'chat') desc, r.finished_at`);
+  const answered = new Map<unknown, boolean>();
+  for (const row of rows) {
+    const actorId = String(row.responsible_user_id);
+    // A model that never answered here can be a wrong name, which stays the task's own fault.
+    if (!answered.has(row.model)) answered.set(row.model, await hasAnswered(db, account, String(row.model)));
+    if (!answered.get(row.model)) continue;
+    try {
+      const receipt = await requestTaskRetry({ db, companyId: account.companyId, issueId: String(row.issue_id), actorId,
+        actorSource: actorId === "local-board" ? "local_implicit" : "session", observedRunId: String(row.id),
+        initiatedBy: "provider_limit_reset", idempotencyKey: `account-refused:${row.id}`, prepareChatRetry,
+        refusalBlock: { updatedAt: new Date(row.updated_at as string), statusVersion: Number(row.status_version),
+          decisionId: row.last_status_decision_id as string | null } });
+      if (receipt.accepted && receipt.requestId) await resume(account.companyId, receipt.requestId);
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      logger.info({ status: error.status }, "Account retry no longer applies");
+    }
+  }
+}
 
 /**
  * Deadline owner for usage-limit holds: one entry per hold, due at its
@@ -358,10 +433,16 @@ export function registerProviderLimitResumeWork(
       const complete = rows.length < LOAD_PAGE_SIZE;
       if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
       // check() reads each hold's reset and returns its real deadline.
-      return { rows: rows.map(row => ({ ...row, dueAt: 0 })), complete };
+      const accounts = cursor ? [] : await accountsToCheck(db, scope);
+      return { rows: [...accounts, ...rows.map(row => ({ ...row, dueAt: 0 }))], complete };
     },
     check: async entry => {
       if (await owner.schedulingSuppressed()) return { ...entry, dueAt: Date.now() + 5 * 60_000 };
+      if (entry.account) {
+        const { account } = entry;
+        const dueAt = await checkAccount(db, account, blocked => restoreRefusals(db, account, blocked, owner.resume, owner.prepareChatRetry?.()));
+        return dueAt === null ? null : { ...entry, dueAt };
+      }
       const outcome = await requestProviderLimitResumeRetry(db, { companyId: entry.companyId, actionId: entry.id,
         prepareChatRetry: owner.prepareChatRetry?.() });
       if ("waitUntil" in outcome) return { ...entry, dueAt: outcome.waitUntil.getTime() };

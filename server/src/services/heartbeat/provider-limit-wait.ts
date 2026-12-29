@@ -7,7 +7,8 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiConnectionMetadataSchema, aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure,
   supportsAiConnectionUsage, type AiConnectionBinding, type AiConnectionUsage } from "@paperclipai/shared";
-import { ACCOUNT_GONE_MESSAGE, accountActive, boundAccount, connectionWaitOver, currentAccount, holdMessage, readConnections, workHold, type ConnectionWait } from "./connection-wait.js";
+import { mustWaitForAccount } from "./account-refusal.js";
+import { ACCOUNT_GONE_MESSAGE, ACCOUNT_WAIT_MESSAGE, accountActive, boundAccount, connectionWaitOver, currentAccount, holdMessage, readConnections, workHold, type ConnectionWait } from "./connection-wait.js";
 import { taskProviderReset } from "./provider-reset.js";
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
@@ -149,6 +150,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   ): Promise<boolean> {
     if (options.resumingAdmittedRun) return false;
     // A hold is a person's decision and not quota evidence: it counts for a chat and a manual run too, and a failed read starts nothing.
+    // So does an account that refuses every call.
     const held = await connectionHold(run, agent, options);
     if (held) return waitForConnection(run, agent, held.wait, held.message, !options.accountKnown);
     if (options.conversation) return false;
@@ -315,11 +317,15 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     const hold = config && workHold(config);
     // What has waited for an account that is gone by now goes on waiting, because starting it would only fail.
     const gone = !hold && account !== null && Boolean(run.resultJson?.connectionWait) && !await accountActive(db, run.companyId, account.grantId);
-    if ((!hold && !gone) || (!options.accountKnown && await deps.accountUndecided?.(agent, run))) return null;
+    // Codex and Antigravity have their own ways to deal with a refusal.
+    const refusals = !hold && !gone && !isAntigravityAgent(agent) && agent.adapterType !== "codex_local" && agent.adapterConfig?.provider !== "codex"
+      && account && (config?.aiRefusals as Record<string, unknown> | undefined)?.[account.grantId];
+    if ((!hold && !gone && !refusals) || (!options.accountKnown && await deps.accountUndecided?.(agent, run))) return null;
     // A harness that signs in on its own host doesn't use the connection.
     const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication : await deps.sshAuthentication?.(agent, run);
     if (ssh === "host" || (ssh !== "managed" && agent.adapterType === "paperclip_runner" && agent.adapterConfig?.homeMode === "preconfigured")) return null;
-    return { wait: { connectionIds: [account!.connectionId], grantId: account!.grantId }, message: hold ? holdMessage(hold) : ACCOUNT_GONE_MESSAGE };
+    if (!hold && !gone && !await mustWaitForAccount(db, { ...account, companyId: run.companyId }, config!, run)) return null;
+    return { wait: { connectionIds: [account!.connectionId], grantId: account!.grantId }, message: hold ? holdMessage(hold) : gone ? ACCOUNT_GONE_MESSAGE : ACCOUNT_WAIT_MESSAGE };
   }
 
   /** Puts a run that hasn't started back in line, without a deadline: a lift, another account or a person makes it due. */
