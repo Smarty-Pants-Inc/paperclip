@@ -6116,8 +6116,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
       // The server has recorded the Stop and what it hands back. A queued run stops at once and nothing else reads the chat's run history again: read it now.
       for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref);
-      // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
-      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
+      // A cold Pi start can take 330 s (0234). Wait for the reply to stop, not for its machine: that proof is hours late or never comes.
+      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000, replyOnly: true });
     },
     onSettled: () => Promise.all(
       issueCacheRefs.flatMap((ref) => [
