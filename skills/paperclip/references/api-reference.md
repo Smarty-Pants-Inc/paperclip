@@ -107,9 +107,9 @@ POST /api/companies/company-1/exports
 }
 ```
 
-**Issue Activity (`GET /api/issues/:issueId/activity`)**
+**Issue Activity (`GET /api/issues/:issueId/activity?view=recent`)**
 
-Returns the issue's activity history, including actor, action, timestamp, and sanitized details. Sandbox agents can call this read-only route for issues their identity may read. Company boundaries and issue-read authorization still apply; this does not grant company-wide audit access.
+Returns the 50 newest rows of the issue's activity, including actor, action, timestamp, and sanitized details. Never call this route without `?view=recent`. Sandbox agents can call this read-only route for issues their identity may read. Company boundaries and issue-read authorization still apply; this does not grant company-wide audit access.
 
 An automatic stale-recovery cancellation has `action: "issue.recovery_action_resolved"` and `details.source: "source_revalidation"`. Page reads use `details.trigger: "read_projection"`. These cancellations belong to the system. Historical reader-attributed rows with that source and trigger do not count as inbox participation or recent issue activity.
 
