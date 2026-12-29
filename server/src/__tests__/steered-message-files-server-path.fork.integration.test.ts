@@ -479,4 +479,23 @@ describe("a message with a file while the agent works, on the real server (fork)
       expect([t.opened(shot), t.opened(large)]).toEqual([1, 1]);
     } finally { await sam.req("PATCH", "/api/instance/settings/experimental", { enableQueuedMessageSteerCountdown: false }); }
   }, 600_000);
+
+  /** The turn that the running run is in, once the server has it. */
+  const started = async (run: string) => until("the turn's start", async () =>
+    (await sam.req<any[]>("GET", `/api/heartbeat-runs/${run}/events`)).some(event => event.eventType === "turn.started"), 30_000);
+
+  realProcessIt("comes again when the Runner is lost in the first turn, before the agent opened it", async () => {
+    const t = await atWork("task", {}, true), shot = picture(), words = "What is wrong here?";
+    await until("the start to be held", () => t.mine().some(entry => entry.event === "starting"), 60_000);
+    await t.say(sam, words, [shot]);
+    flag("BLIND", true); flag("STARTING", false);
+    await started(await t.began());
+    expect([t.turns(words).length, t.opened(shot)]).toEqual([1, 0]);
+    flag("BLIND", false); flag("HOLD", false);
+    lose(t.turns(words)[0]!.pid);
+    await until("the picture opened", () => t.opened(shot), 90_000).catch(() => undefined);
+    const runs = await t.ends(15_000);
+    console.log("OBS lost first", JSON.stringify({ runs: runs.map(run => run.status), turns: t.turns(words).length, opened: t.opened(shot) }));
+    expect(t.opened(shot)).toBe(1);
+  }, 600_000);
 });
