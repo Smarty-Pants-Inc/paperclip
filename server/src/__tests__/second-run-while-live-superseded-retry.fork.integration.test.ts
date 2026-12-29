@@ -116,33 +116,19 @@ describeEmbeddedPostgres("a second run waiting on a busy workspace whose native 
       await db.update(issues).set({ executionRunId: owner }).where(eq(issues.id, issueId));
       if (variant === "chain with process start") await db.insert(heartbeatRunEvents).values({ companyId, agentId,
         runId: chain[1]!, seq: 99, eventType: PROCESS_START_REQUESTED });
-      if (variant.startsWith("chain parked")) {
-        expect(await claim()).toMatchObject([{ kind: "blocked", reason: "issue_execution_lock_changed" }]);
-        expect((await task()).executionRunId).toBe(owner);
-        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "execution_reconciliation_required" })
-          .where(eq(heartbeatRuns.id, owner!));
-        await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
-      }
     } else if (variant.endsWith("after process start")) {
       await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: variant.startsWith("parked") ? waiting.id : waiter.id,
         seq: 99, eventType: PROCESS_START_REQUESTED });
     } else if (variant === "unrelated retry") {
       await db.update(heartbeatRuns).set({ retryOfRunId: endedWriterId }).where(eq(heartbeatRuns.id, waiting.id));
-    } else {
-      if (variant === "parked") {
-        // A scheduled waiter still owns its lock. Don't take it or terminalize the writer.
-        expect(await claim()).toMatchObject([{ kind: "blocked", reason: "issue_execution_lock_changed" }]);
-        expect((await task()).executionRunId).toBe(waiting.id);
-        expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, firstRunId)))[0])
-          .toMatchObject({ phase: "retryable_failure", attempt: 1 });
-      }
+    } else if (variant !== "parked") {
       // Match a later dispatch refusal and release, when the retry can reclaim the free lock.
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: failedAt, errorCode: "execution_reconciliation_required" })
         .where(eq(heartbeatRuns.id, waiting.id));
       await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issueId));
       if (variant === "legacy success") {
         await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null, resultJson: null }).where(eq(heartbeatRuns.id, waiter.id));
-      } else if (variant !== "parked" && variant !== "legacy") {
+      } else if (variant !== "legacy") {
         // The same gate after native selection rather than before it.
         await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, runtimeModeResolvedAt: waiter.startedAt,
           ...(variant === "unproven" ? { resultJson: sql`${heartbeatRuns.resultJson} - 'executionRecovery'` }
@@ -170,7 +156,18 @@ describeEmbeddedPostgres("a second run waiting on a busy workspace whose native 
       expect(await claim()).toMatchObject([{ kind: "blocked", reason: "native_retry_source_superseded" }]);
       return;
     }
+    // A scheduled waiter holds the task's lock, but it waits for this very writer. The writer takes the lock back, and the waiter keeps its place.
+    if (variant === "parked") {
+      // Another server has the waiter in its hand at this moment, perhaps to start it: its lock stays.
+      await db.transaction(async tx => {
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting.id)).for("update");
+        expect(await claim()).toMatchObject([{ kind: "blocked", reason: "issue_execution_lock_changed" }]);
+      });
+      expect((await task()).executionRunId).toBe(waiting.id);
+    }
+    if (variant.includes("parked")) expect((await task()).executionRunId).toBe((await readRuns()).find(run => run.status === "scheduled_retry")!.id);
     expect(await claim()).toMatchObject([{ kind: "reattach_remote_runner", runId: firstRunId }]);
+    if (variant.includes("parked")) expect((await readRuns()).filter(run => run.status === "scheduled_retry")).toHaveLength(1);
     expect((await task()).executionRunId).toBe(firstRunId);
     expect((await claim()).some(d => d.kind === "reattach_remote_runner")).toBe(false);
     expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, firstRunId),

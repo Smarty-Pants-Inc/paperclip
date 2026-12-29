@@ -3,6 +3,7 @@ import { environmentLeases, sandboxCreationOperations, type Db } from "@papercli
 import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextReplacedSandboxCleanupAt } from "./replaced-sandbox-cleanup.js";
+import { nextStopAfterDoubtAt } from "./sandbox-open-in-doubt.fork.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
 
 export const ENVIRONMENT_CLEANUP_RETRY_MS = 5 * 60_000;
@@ -80,8 +81,9 @@ export function recoverableSandboxCreationCondition() {
 }
 
 export function recoveredCleanupFirstAttemptSql() {
-  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed',
-      'company_emergency_stop')
+  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed')
+    or (${environmentLeases.failureReason} = 'company_emergency_stop'
+      and ${environmentLeases.metadata}#>>'{sandboxStopAndRetain,leaseId}' = ${environmentLeases.id}::text)
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)
@@ -111,7 +113,8 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
   const expiry = await nextAbandonedWorkspaceFileHoldExpiryAt(db);
   const warmStop = await nextWarmSandboxStopAt(db);
   const replaced = await nextReplacedSandboxCleanupAt(db, backoffMs);
-  const deadlines = [row?.next, creation?.next, expiry, warmStop, replaced].filter((value): value is string | number => value != null).map(Number);
+  const doubted = await nextStopAfterDoubtAt(db);
+  const deadlines = [row?.next, creation?.next, expiry, warmStop, replaced, doubted].filter((value): value is string | number => value != null).map(Number);
   const saved = deadlines.length ? Math.min(...deadlines) : null;
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
   return saved === null ? buffered : buffered === null ? saved : Math.min(saved, buffered);

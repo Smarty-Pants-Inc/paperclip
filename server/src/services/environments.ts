@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { cleanupLastUsedAt, REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxKeptAfterReplacement, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1689,11 +1689,13 @@ export function environmentService(db: Db) {
                     lastUsedAt: now,
                     updatedAt: now,
                     cleanupStatus: "success",
+                    // Fork: this run has it now, so nothing is owed any more.
+                    metadata: sql`${environmentLeases.metadata} - ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text`,
                   })
                   .where(
                     and(
                       eq(environmentLeases.id, input.replacesReusableLeaseId),
-                      reusableSandboxNotKeptAfterReplacementSql(),
+                      reusableSandboxFreeForSql(input.heartbeatRunId),
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       sql`${environmentLeases.provider} is not distinct from ${input.provider ?? null}`,
@@ -1755,7 +1757,7 @@ export function environmentService(db: Db) {
                   .where(
                     and(
                       eq(environmentLeases.id, input.reusesReusableLeaseId),
-                      reusableSandboxNotKeptAfterReplacementSql(),
+                      reusableSandboxFreeForSql(input.heartbeatRunId),
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       input.executionWorkspaceId
@@ -1839,7 +1841,13 @@ export function environmentService(db: Db) {
             sql`${executionWorkspaces.metadata}->'remoteWorkspace'->'location'->>'leaseId' = ${id}`,
           )).orderBy(asc(executionWorkspaces.id)).for("update");
         }
-        const condition = and(eq(environmentLeases.id, id), options?.expectedPendingCleanupAttemptId
+        // A late, unqualified release is not authority to undo an emergency
+        // reservation or discard the resulting receipt. Only the selected
+        // cleanup attempt or a caller comparing the exact state may settle it.
+        const condition = and(eq(environmentLeases.id, id),
+          options?.expectedState || options?.expectedPendingCleanupAttemptId ? undefined
+            : sql`${environmentLeases.metadata}#>>'{emergencySandboxClose,leaseId}' is distinct from ${environmentLeases.id}::text`,
+          options?.expectedPendingCleanupAttemptId
           ? and(eq(environmentLeases.status, "pending_cleanup"),
               sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
           : undefined, options?.expectedState

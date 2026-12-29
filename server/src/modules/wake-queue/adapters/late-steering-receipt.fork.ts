@@ -59,9 +59,14 @@ async function settle(db: Db, late: { companyId: string; issueId: string; queueI
       if (!now || now.updatedAt.toISOString() !== saved.commentUpdatedAt || steeringMessageDigest(now.body) !== saved.messageDigest) return false;
       const [identity] = await tx.select().from(runIdentityContexts).where(and(eq(runIdentityContexts.companyId, companyId),
         eq(runIdentityContexts.runId, runId), eq(runIdentityContexts.messageId, commentId), eq(runIdentityContexts.cause, "steering"))).limit(1);
-      return await locked.acceptAcknowledgement({ identity: identity ?? null, turnId,
-        combinedOpeningId: typeof saved.combinedOpeningId === "string" ? saved.combinedOpeningId : undefined, remainingIds: ids.filter(id => id !== commentId) }) !== null;
+      const accepted = await locked.acceptAcknowledgement({ identity: identity ?? null, turnId,
+        combinedOpeningId: typeof saved.combinedOpeningId === "string" ? saved.combinedOpeningId : undefined, remainingIds: ids.filter(id => id !== commentId) });
+      if (accepted === null) return false;
+      // Older reservations have no record of the press. Attribute only the system's settlement then.
+      return { userId: typeof saved.steerUserId === "string" ? saved.steerUserId : null, automatic: saved.automatic };
     });
-  if (settled) await logActivity(db, { companyId, ...actor, action: "issue.queued_comment_steered", entityType: "issue", entityId: issueId,
-    details: { commentId, targetRunId: runId, turnId, duplicate: false, automatic: false } });
+  if (settled) await logActivity(db, { companyId, actorType: settled.userId ? "user" : "system", actorId: settled.userId ?? "late-steering-receipt",
+    action: "issue.queued_comment_steered", entityType: "issue", entityId: issueId,
+    details: { commentId, targetRunId: runId, turnId, duplicate: false,
+      ...(typeof settled.automatic === "boolean" ? { automatic: settled.automatic } : {}) } });
 }
