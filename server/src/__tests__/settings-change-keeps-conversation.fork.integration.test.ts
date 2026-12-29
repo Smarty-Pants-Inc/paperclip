@@ -446,7 +446,13 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
   /** The message "One." finds the turn before it unsaved, and fails. */
   const refusedSave = async (ordinary = false) => {
     const t = await seed({ warm: true });
-    if (ordinary) await t.db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, t.issueId));
+    if (ordinary) {
+      await t.db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, t.issueId));
+      // Only an agent on an AI connection is told of its earlier session: that one names the account on each run.
+      const { connectionId, grantId } = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared",
+        name: "Company account", agentIds: [], allAgents: true, routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } } as never, "fixture-key");
+      await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } } }).where(eq(agents.id, t.agentId));
+    }
     const first = await t.run();
     expectStarted(first, t.first);
     await t.saveSettings({ idleTimeoutMs: 200_000 });
@@ -454,6 +460,15 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect((await t.message("One."))?.row.status).toBe("failed");
     return { t, first };
   };
+
+  // A retry starts with a copy of the record of the run before it. That run's account must not pass for its own.
+  it("a run without an AI connection does not keep a copied account on its record", async () => {
+    const t = await seed(), copied = { provider: "openai", connectionId: randomUUID(), grantId: randomUUID(), sessionIdentity: "copied" };
+    const { row } = await t.run({ aiConnection: copied, copiedMark: true });
+    expect(row.status, JSON.stringify([row.error, row.errorCode])).toBe("succeeded");
+    expect(row.contextSnapshot, "the copy did reach this run").toHaveProperty("copiedMark");
+    expect(row.contextSnapshot).not.toHaveProperty("aiConnection");
+  }, 120_000);
 
   it("a conversation lost only when the program starts: the message is answered in a new one, and nobody is told that a turn was not saved", async () => {
     const t = await seed({ warm: true });
