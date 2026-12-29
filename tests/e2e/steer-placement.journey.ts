@@ -175,9 +175,9 @@ for (const order of orders) {
       if (starting) rmSync(join(chat.dir, "hold"));
       await chat.expectSteered();
       const history = page.getByTestId("task-chat-history-content");
-      // The two that wait are outlined wherever they stand, the text the reply took is not.
+      // The one that waits is outlined wherever it stands. The file joined the reply as the text did.
       const unheard = page.locator('[data-delivery-state="unheard"]');
-      await expect(unheard.filter({ hasText: file })).toHaveCount(1);
+      await expect(unheard.filter({ hasText: file })).toHaveCount(0);
       await expect(unheard.filter({ hasText: queued })).toHaveCount(1);
       for (const waiting of [file, queued]) await expect(history.getByText(waiting, { exact: true }).first()).toBeVisible();
       await expect(history.getByText("checklist.txt").first()).toBeVisible();

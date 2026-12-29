@@ -423,7 +423,8 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   // The boundary is the run's creation (or Infinity behind a carried opening): a message saved before it is the pre-creation backlog, and the loop below marks it, as the head search holds it. It must
   // not return here: the boundary equals the creation time, so an early return on "boundary <= creation" skipped the marking for every chat run.
   const boundary = separate ? Infinity : !conversationAgentId ? 0 : await chatSteeringBoundary(executor, issue, run);
-  const steers = queue.steeringDisposition !== "unsupported";
+  // While the turn is starting, or can't be steered at all, no Steer is offered that would have to be taken away.
+  const steers = queue.steeringDisposition === "available";
   const files = !conversationAgentId && !steers ? new Set<string>() : await waitingFileCommentIds(executor, issue, run.id, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
   // A message whose files this turn can't take, or one from before this run, waits for its own turn, without holding later texts.
   for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {

@@ -17,7 +17,7 @@ import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
 const repoRoot = path.resolve(import.meta.dirname, "../../..");
 const SECRET = `made-up-${randomBytes(12).toString("hex")}`;
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
-type Heard = { event: "turn" | "steer" | "opened" | "refused" | "end"; text?: string; name?: string; sha256?: string; pid: number };
+type Heard = { event: "starting" | "turn" | "steer" | "opened" | "refused" | "end"; text?: string; name?: string; sha256?: string; pid: number };
 
 type Server = { child: ChildProcess; url: string; exited: Promise<void> };
 const servers: Server[] = [];
@@ -56,7 +56,7 @@ class Person {
   }
 }
 
-/** The model's command. HOLD: the turn stays open. BLIND: it has accepted messages, but doesn't take them in yet. */
+/** The model's command. HOLD: the turn stays open. BLIND: it has accepted messages, but doesn't take them in yet. STARTING: its conversation doesn't open yet. */
 function writeModel(dir: string) {
   const command = path.join(dir, "codex");
   writeFileSync(command, `#!${process.execPath}
@@ -142,7 +142,10 @@ createInterface({ input: process.stdin }).on("line", line => {
     for (const [, place] of plain.matchAll(/"workspaceRelativePath":"([^"]+)"/g))
       note({ event: "opened", name: place, sha256: createHash("sha256").update(readFileSync(join(cwd, place))).digest("hex") });
   }
-  child.stdin.write(line.split("prv1-").join("provider-") + "\\n");
+  const pass = () => child.stdin.write(line.split("prv1-").join("provider-") + "\\n");
+  if (frame.method !== "thread/start" || !existsSync(dir + "/STARTING")) return pass();
+  note({ event: "starting" });
+  const wait = setInterval(() => { if (!existsSync(dir + "/STARTING")) { clearInterval(wait); pass(); } }, 50);
 });
 process.stdin.on("end", () => child.stdin.end());
 child.on("exit", code => process.exit(code ?? 0));
@@ -154,7 +157,7 @@ child.on("exit", code => process.exit(code ?? 0));
 describe("a message with a file while the agent works, on the real server (fork)", () => {
   const sam = new Person("sam"), pat = new Person("pat");
   let companyId = "", shared = { connectionId: "", grantId: "" };
-  const flag = (name: "HOLD" | "BLIND", on: boolean) => on ? writeFileSync(path.join(model, name), "") : rmSync(path.join(model, name), { force: true });
+  const flag = (name: "HOLD" | "BLIND" | "STARTING", on: boolean) => on ? writeFileSync(path.join(model, name), "") : rmSync(path.join(model, name), { force: true });
   const heard = (): Heard[] => existsSync(path.join(model, "heard.jsonl")) ? readFileSync(path.join(model, "heard.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
 
   beforeAll(async () => {
@@ -207,7 +210,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     await sam.req("PATCH", "/api/instance/settings/experimental", { enableAgentChat: true });
   }, 600_000);
 
-  afterEach(() => { if (model) { flag("HOLD", false); flag("BLIND", false); } });
+  afterEach(() => { if (model) { flag("HOLD", false); flag("BLIND", false); flag("STARTING", false); } });
   afterAll(async () => {
     try {
       for (const { child, exited } of servers) if (child.exitCode === null && child.signalCode === null) {
@@ -234,7 +237,7 @@ describe("a message with a file while the agent works, on the real server (fork)
   };
 
   /** An agent of its own, and its turn at work: on a task, or in the person's chat with it. */
-  async function atWork(where: "task" | "chat", agentConfig: Record<string, unknown> = {}) {
+  async function atWork(where: "task" | "chat", agentConfig: Record<string, unknown> = {}, starting = false) {
     flag("HOLD", true);
     const since = heard().length, tag = randomUUID().slice(0, 8);
     const agentId = (await sam.req("POST", `/api/companies/${companyId}/agents`, { name: `Relay ${tag}`, role: "engineer", adapterType: "paperclip_runner",
@@ -243,7 +246,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     flag("HOLD", false);
     await until("agent setup", async () => !["paused", "pending_approval"].includes((await sam.req("GET", `/api/agents/${agentId}`)).status));
     await until("its setup turn to end", async () => !(await sam.req<any[]>("GET", `/api/companies/${companyId}/live-runs`)).length);
-    flag("HOLD", true);
+    flag("HOLD", true); flag("STARTING", starting);
     const opening = `Check March ${tag}.`;
     const say = async (person: Person, body: string, files: File[] = []) => {
       const attachmentIds: string[] = [];
