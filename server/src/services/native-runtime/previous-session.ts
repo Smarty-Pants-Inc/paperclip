@@ -1,9 +1,10 @@
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { nativeHarnessBackups, heartbeatRuns, issues, issueComments, runIdentityContexts, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { conversationIdentityPredicate } from "../heartbeat/conversation-keep-rule.fork.js";
 import { witnessedConversation } from "../heartbeat/session-continuity.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { lastDeliveredTurnAt, lastWorkedAt } from "./native-run-order.fork.js";
 import { nativeRunKeyScope } from "./native-skill-test-scope.js";
 import { readableRuns } from "./trace-search-tool.js";
 
@@ -25,6 +26,8 @@ const reasons = {
   storage_unavailable: "storage is unavailable or the read timed out",
   invalid_history: "the saved messages have an invalid format",
 };
+/** In the reader's answer only, never in a first input: that stays in the conversation, and another person can go on in it. */
+export const LAST_TURN_NOT_IN_COPY = "The last turn of this session is not in this copy. The task's history has what was kept of it.";
 
 export function previousSessionRefusal(reason: keyof typeof reasons | "not_yours" | "read_unavailable") {
   if (reason === "not_yours") return { outcome: "failed", code: reason,
@@ -59,6 +62,19 @@ export async function previousSession(db: Db, caller: SessionCaller) {
   if (byteSize > MAX_BACKUP_BYTES) return unavailable("backup_too_large");
   return { ids: prior.ids, nativeId: prior.nativeId, providerId: prior.providerId, backupId: backup.id,
     byteSize, refusal: null };
+}
+
+/** Whether a run of this conversation had a turn after the work of the run whose copy is read. This order of runs also decides which save is the
+ * current one. A run that only waited, or never opened its provider, delivered no turn, so nothing of it is missing. */
+export async function newestTurnIsMissing(db: Db, { companyId, ids, savedRunId }: { companyId: string; ids: string[]; savedRunId: string }) {
+  const saved = sql`(select coalesce(${lastWorkedAt(sql.raw("own"))}, '-infinity'::timestamptz) from ${heartbeatRuns} own
+    where own.company_id = ${companyId}::uuid and own.id = ${savedRunId}::uuid)`;
+  const [later] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, ids), ne(heartbeatRuns.id, savedRunId),
+    // A run that ended before then had no later turn, so its events need not be read.
+    sql`coalesce(${heartbeatRuns.finishedAt}, 'infinity'::timestamptz) > ${saved}`,
+    sql`${lastDeliveredTurnAt()} > ${saved}`)).limit(1);
+  return later !== undefined;
 }
 
 /** The run, launch identity, steering history and starting messages must all agree. */

@@ -11,7 +11,7 @@ import type { AuthorizationActor } from "../authorization.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "../run-secret-redaction.js";
 import { NativeHarnessSessionExportError, verifiedPiSession } from "./native-harness-session-export.js";
-import { countedBackupBytes, previousSession, previousSessionRefusal, type SessionCaller } from "./previous-session.js";
+import { countedBackupBytes, LAST_TURN_NOT_IN_COPY, newestTurnIsMissing, previousSession, previousSessionRefusal, type SessionCaller } from "./previous-session.js";
 import { companyScreenValues, readableRuns, unsafeField } from "./trace-search-tool.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
 
@@ -98,7 +98,9 @@ export async function readPreviousSession(db: Db, caller: SessionCaller & { stor
     const session = await verifiedPiSession({ db, backup, agentId, expectedProvider: prior.providerId,
       storage: caller.storage ?? getStorageService(), cipher: createLocalEncryptedCipher("read", { readOnly: true }),
       signal: AbortSignal.timeout(60_000) });
-    const result = await page(db, companyId, prior.ids, session, parsed.data.offset, parsed.data.limit);
+    const missing = await newestTurnIsMissing(db, { companyId, ids: prior.ids, savedRunId: backup.runId });
+    const result = { ...(missing ? { note: LAST_TURN_NOT_IN_COPY } : {}),
+      ...await page(db, companyId, prior.ids, session, parsed.data.offset, parsed.data.limit) };
     const current = await previousSession(db, caller);
     if (!current || current.refusal || current.backupId !== prior.backupId || current.nativeId !== prior.nativeId || current.providerId !== prior.providerId || current.ids.join() !== prior.ids.join()
       || (await readableRuns(db, await authorize(), companyId, current.ids)).size !== current.ids.length) return previousSessionRefusal("not_yours");

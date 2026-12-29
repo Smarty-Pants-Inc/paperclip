@@ -233,7 +233,7 @@ describe("previous session on a fresh native turn", () => {
   let root = "", origin = "", env: NodeJS.ProcessEnv;
   const storage = createMaintenanceS3Boundary();
   // Faults at the object store boundary only. Damage bytes in transit, never the sealed object.
-  let fault: "refuse" | "away" | "damage" | undefined, faultCount = 0;
+  let fault: "refuse" | "away" | "damage" | "unconfirmed" | undefined, faultCount = 0;
   let targetObject: string | undefined;
   // A store with versions names the version of each copy that it took, and answers a HEAD with the sum that came with it. Before the
   // sandbox goes, the server opens such a copy by itself and notes that on the copy's row.
@@ -254,6 +254,8 @@ describe("previous session on a fresh native turn", () => {
     }
     const upstream = request({ host: "127.0.0.1", port: (storage.server.address() as AddressInfo).port,
       path: url.pathname + url.search, method: req.method, headers: req.headers }, reply => {
+      // The store has the copy, and the server never hears of it.
+      if (backup && fault === "unconfirmed" && req.method === "PUT") { faultCount++; reply.resume(); return; }
       res.writeHead(reply.statusCode!, { ...reply.headers, ...(copy ? { "x-amz-version-id": copy.version } : {}),
         ...(copy && req.method !== "GET" ? { "x-amz-checksum-sha256": copy.sum, "x-amz-checksum-type": "FULL_OBJECT" } : {}) });
       if (action !== "damage") return void reply.pipe(res);
@@ -630,8 +632,9 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
   /** The tool results that the provider's saved conversation holds. */
   const conversation = async (threadId: string) => (await readFile(join(root, "transcripts", `${threadId}.jsonl`), "utf8")).split("\n")
     .filter(line => line.includes('"role":"toolResult"')).join("\n");
-  /** `refused`: what the first read got before it was made again. */
-  async function verifyPages(c: Company, firstId: string, runId: string, earlier = [firstId], { refused = [] }: { refused?: unknown[] } = {}) {
+  const lastTurnMissing = "The last turn of this session is not in this copy. The task's history has what was kept of it.";
+  /** `note`: the copy lacks the newest turn, and each page says so. `refused`: what the first read got before it was made again. */
+  async function verifyPages(c: Company, firstId: string, runId: string, earlier = [firstId], { note, refused = [] }: { note?: string; refused?: unknown[] } = {}) {
     const { inputs, opens, reads, requests, unexpected, finishes } = await records(runId);
     const { markers } = await records(firstId);
     expect(opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
@@ -644,8 +647,10 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(reads.map(row => row.callId)).toEqual(requests.map(row => row.callId));
     expect(reads.slice(0, refused.length).map(row => row.result)).toEqual(refused);
     const pages = reads.slice(refused.length).map(row => row.result);
+    expect(pages.map(page => page.note)).toEqual([note, note]);
+    expect(inputs[0]!.raw!.includes(lastTurnMissing), "only the reader says it").toBe(false);
     expect(pages[0]).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }], nextOffset: 2 });
-    expect(pages[1]).toEqual({ entries: [{ role: "assistant", text: markers!.second }, { role: "assistant", text: "Span inspected." }], nextOffset: null });
+    expect(pages[1]).toEqual({ ...(note ? { note } : {}), entries: [{ role: "assistant", text: markers!.second }, { role: "assistant", text: "Span inspected." }], nextOffset: null });
     const saved = await conversation(opens[0]!.threadId!);
     const audit = await c.audits(runId);
     expect(audit).toHaveLength(2);
@@ -850,11 +855,60 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     // The lost turn is not sent again, and the conversation that it was in gets no more input.
     expect((await records(lost.id)).inputs).toHaveLength(1);
     expect(retry.nativeSessionId).not.toBe(lost.nativeSessionId);
-    expect(await verifyPages(c, first.id, retry.id, [lost.id, first.id])).not.toBe(during.opens[0]!.threadId);
+    expect(await verifyPages(c, first.id, retry.id, [lost.id, first.id], { note: lastTurnMissing })).not.toBe(during.opens[0]!.threadId);
     // The lost turn is in no sealed copy. The server can keep a record of it, which no conversation goes on from, and nothing of it comes back.
     expect((await c.backups(lost.id)).filter(row => ["current", "superseded"].includes(row.status))).toHaveLength(0);
     expect(during.lost).toBeTruthy();
     expect(input.includes(during.lost!) || JSON.stringify(follow.reads).includes(during.lost!)).toBe(false);
+  }, CASE_MS);
+
+  it("a succeeded turn whose save was never confirmed: the reader gives the last confirmed copy and says that a turn is missing", async () => {
+    const c = await company(), a = server!;
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    fault = "unconfirmed";
+    await c.comment("CHOOSE-MARKERS for the second span.");
+    await waitForCondition("the store to have the second copy", () => faultCount > 0, STEP_MS);
+    await kill(a);
+    fault = undefined;
+    await start();
+    // The next server settles the run on its answer. It does not save the turn again.
+    await waitForCondition("the second run to be settled", async () => (await c.runs(c.issueId))[1]?.status === "succeeded"
+      && !(await db.select({ holder: issues.executionRunId }).from(issues).where(eq(issues.id, c.issueId)))[0]!.holder, STEP_MS);
+    const second = (await c.runs(c.issueId))[1]!;
+    expect(second.nativeSessionId).toBe(first.nativeSessionId);
+    await c.comment("Check the third span.");
+    // The sandbox is a new one. A start that opens nothing can come before the run that begins the new conversation.
+    await waitForCondition("a new conversation", async () => {
+      const { nativeSessionId } = (await c.runs(c.issueId)).at(-1)!;
+      return !!nativeSessionId && nativeSessionId !== first.nativeSessionId;
+    }, 2 * STEP_MS);
+    const runs = await c.runs(c.issueId), next = await c.ended(c.issueId, runs.length), before = runs.slice(0, -1), { markers } = await records(second.id);
+    const { inputs, reads } = await records(next.id), handoff = handoffOf(inputs[0]!.text!);
+    console.info("after a save that was never confirmed", { next: next.id, before: before.map(run => [run.id, run.status, run.error]), why: handoff.includes(anyReason) });
+    for (const run of before.slice(2)) expect((await records(run.id)).processes).toHaveLength(0);
+    expect((await c.backups(first.id)).map(row => row.status)).toEqual(["current"]);
+    expect((await c.backups(second.id)).map(row => row.status)).toEqual(["pending"]);
+    await verifyPages(c, first.id, next.id, [first.id, second.id], { note: lastTurnMissing });
+    expect(before.filter(run => handoff.includes(run.id))).toHaveLength(0);
+    for (const marker of [markers!.first!, markers!.second!]) expect(inputs[0]!.raw!.includes(marker) || JSON.stringify(reads).includes(marker)).toBe(false);
+  }, 2 * CASE_MS);
+
+  it("a run that was stopped before its turn is no missing turn", async () => {
+    const c = await company();
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1), opening = await gate("open");
+    await c.comment("Inspect the second span.");
+    await opening.reached;
+    const stopped = (await c.runs(c.issueId)).at(-1)!;
+    await api("POST", "/heartbeat-runs/" + stopped.id + "/cancel", {});
+    await opening.remove();
+    await waitForCondition("the stop to settle", async () => (await c.runs(c.issueId))[1]?.status === "cancelled", STEP_MS);
+    expect((await c.runs(c.issueId))[1]!.nativeSessionId).toBe(first.nativeSessionId);
+    expect((await records(stopped.id)).inputs).toHaveLength(0);
+    await c.reset();
+    await c.comment("Check the third span.");
+    await verifyPages(c, first.id, (await c.ended(c.issueId, 3)).id, [first.id, stopped.id]);
   }, CASE_MS);
 
   it("another person's handoff after a lost Runner", async () => {
