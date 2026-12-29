@@ -1,3 +1,4 @@
+import { withTrueRecoveredWords } from "../services/recovered-work-words.fork.js";
 import {
   hasPluginAvailabilitySubscription,
   lockSubscription,
@@ -7875,7 +7876,7 @@ export function issueRoutes(
     nextStatus: string,
   ) {
     if (req.actor.type !== "agent" || issue.status !== "blocked" || nextStatus === "blocked" || isClosedIssueStatus(nextStatus)) return true;
-    const hold = await getExecutionBlocker(db, issue.companyId, issue.id, { recoveryHoldOnly: true });
+    const hold = withTrueRecoveredWords(await getExecutionBlocker(db, issue.companyId, issue.id, { recoveryHoldOnly: true })); // Fork
     if (!hold?.recoveryActionId) return true;
     res.status(409).json({
       error: `Issue stays blocked until its execution recovery hold is released. ${hold.nextAction}`,
@@ -11599,7 +11600,7 @@ export function issueRoutes(
       ...(visibleBlockerAttention ? { blockerAttention: visibleBlockerAttention } : {}),
       ...(reviewAttention ? { reviewAttention } : {}),
       successfulRunHandoff: successfulRunHandoffStates.get(issue.id) ?? null,
-      executionBlocker,
+      executionBlocker: withTrueRecoveredWords(executionBlocker), // Fork
       interruption,
       scheduledRetry,
       activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, revalidatedActiveRecoveryAction),

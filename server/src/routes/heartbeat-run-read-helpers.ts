@@ -12,6 +12,7 @@ import {
   withoutGoogleOperationsForSupportSession,
 } from "../services/cloud-support-session.js";
 import { isHeartbeatRunTerminalStatus } from "../services/heartbeat/terminal-status.js";
+import { trueRecoveredWords } from "../services/recovered-work-words.fork.js";
 import type { accessService, heartbeatService, workspaceOperationService } from "../services/index.js";
 
 export type RunRedactionClient = {
@@ -185,6 +186,7 @@ export async function readAndRedactHeartbeatRunEvents(input: {
       redactCurrentUserValue(
         {
           ...event,
+          message: trueRecoveredWords(event.message), // Fork
           payload: redactEventPayload(event.payload),
         },
         currentUserRedactionOptions,
@@ -201,6 +203,7 @@ export async function readAndRedactHeartbeatRunEvents(input: {
     redactCurrentUserValue(
       {
         ...event,
+        message: trueRecoveredWords(event.message), // Fork
         payload: redactEventPayload(event.payload),
       },
       currentUserRedactionOptions,

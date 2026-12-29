@@ -9,6 +9,7 @@ import { credentialAccessConnectionNameSql } from "./credential-access-visibilit
 import { secretOutputForms } from "./agent-identity-redaction.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
+import { trueRecoveredWords } from "./recovered-work-words.fork.js";
 
 /**
  * A run row's `error` without SQL statement text. Rows saved before run errors
@@ -19,7 +20,7 @@ function withoutSqlRunError<T>(value: T): T {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const record = value as Record<string, unknown>;
   if (typeof record.error !== "string") return value;
-  const error = withoutSqlStatementText(record.error, readRunFailureCause(record.resultJson));
+  const error = trueRecoveredWords(withoutSqlStatementText(record.error, readRunFailureCause(record.resultJson))); // Fork
   return error === record.error ? value : { ...record, error } as T;
 }
 

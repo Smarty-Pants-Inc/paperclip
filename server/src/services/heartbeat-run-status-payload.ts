@@ -1,5 +1,6 @@
 import type { heartbeatRuns } from "@paperclipai/db";
 import { buildHeartbeatRunIssueComment } from "./heartbeat-run-summary.js";
+import { trueRecoveredWords } from "./recovered-work-words.fork.js";
 
 export function buildHeartbeatRunStatusLiveEventPayload(
   run: Pick<
@@ -36,7 +37,7 @@ export function buildHeartbeatRunStatusLiveEventPayload(
     status: run.status,
     invocationSource: run.invocationSource,
     triggerDetail: run.triggerDetail,
-    error: run.error ?? null,
+    error: trueRecoveredWords(run.error ?? null), // Fork
     errorCode: run.errorCode ?? null,
     contextSource:
       typeof run.contextSnapshot?.source === "string" &&
