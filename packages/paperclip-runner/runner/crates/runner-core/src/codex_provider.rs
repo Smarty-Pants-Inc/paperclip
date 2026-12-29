@@ -2784,6 +2784,15 @@ impl CodexProvider {
     }
 
     pub fn interrupt_turn(&mut self, reason: Option<&str>) -> Result<Value, LocalRunnerError> {
+        self.interrupt_turn_until(reason, None)
+    }
+
+    /// Fork: `answer_by` bounds the wait for the answer. `last_request_got_no_reply` then says whether none came.
+    pub(crate) fn interrupt_turn_until(
+        &mut self,
+        reason: Option<&str>,
+        answer_by: Option<std::time::Instant>,
+    ) -> Result<Value, LocalRunnerError> {
         let turn_id = self
             .active_provider_turn_id
             .clone()
@@ -2794,7 +2803,13 @@ impl CodexProvider {
         if let (Some(reason), "pi_rpc") = (reason, self.config.provider.as_str()) {
             params["reason"] = json!(reason);
         }
-        self.request("turn/interrupt", params)
+        self.request_classified_until("turn/interrupt", params, answer_by.or(self.start_deadline))
+            .map_err(ProviderRequestError::into_inner)
+    }
+
+    /// Fork: whether the last request ended without an answer from a provider that still runs.
+    pub(crate) fn last_request_got_no_reply(&self) -> bool {
+        self.last_request_got_no_reply
     }
 
     pub(crate) fn cursor_cloud_terminal_delivery(

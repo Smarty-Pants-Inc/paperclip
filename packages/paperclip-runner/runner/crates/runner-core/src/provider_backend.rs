@@ -69,6 +69,11 @@ const MAX_QUEUED_PROVIDER_EVENTS: usize =
     MAX_REGULAR_QUEUED_PROVIDER_EVENTS + MAX_TERMINAL_SETTLEMENT_EVENTS;
 const MAX_RECEIPT_LIMIT_INTERRUPT_ATTEMPTS: u8 = 3;
 const RECEIPT_LIMIT_INTERRUPT_TERMINAL_DEADLINE_MS: u64 = 2_000;
+/// Fork: how long a provider may take to answer an interrupt whose turn has a time to end. It answers at once; one that is silent
+/// this long is frozen. Less than the 10 s that the server waits for the answer to its command.
+const INTERRUPT_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// The reason of a person's stop on the wire. The turn it ends hands back what the provider had not used.
+const PERSON_STOP: &str = "person_stop";
 const RECEIPT_LIMIT_ACCEPTED_TERMINAL_DEADLINE_MS: u64 = 30_000;
 const GENERIC_INVALID_TOOL_CALL_MESSAGE: &str = "Paperclip rejected this semantic tool call";
 
@@ -1629,6 +1634,15 @@ struct CodexProviderState {
     receipt_limit_interrupt_attempts: u8,
     #[serde(default)]
     receipt_limit_interrupt_deadline_unix_ms: Option<u64>,
+    /// Fork: the turn a person interrupted to send their next message, and by when it must have ended (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interrupted_turn_ends_by: Option<(String, u64)>,
+    /// Fork: the turn whose provider has taken a person's stop. A second one would only empty what it hands back to the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person_stopped_turn_id: Option<String>,
+    /// Fork: the messages steered into this turn that its provider has not taken into the conversation yet, by their comment ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unused_steers: Vec<String>,
     #[serde(default)]
     active_provider_result_fingerprint: Option<String>,
     #[serde(default)]
@@ -1742,6 +1756,9 @@ impl CodexProviderState {
             receipt_limit_interrupt_accepted: false,
             receipt_limit_interrupt_attempts: 0,
             receipt_limit_interrupt_deadline_unix_ms: None,
+            interrupted_turn_ends_by: None,
+            person_stopped_turn_id: None,
+            unused_steers: Vec::new(),
             active_provider_result_fingerprint: None,
             active_provider_result_disposition: None,
             active_terminal_tool_rejected: false,
@@ -2478,6 +2495,8 @@ pub struct CodexCommandExecutor {
     /// Fork: a stop ended the start that was to restore the provider. What follows (a stop, a drain, a suspend) must not start it
     /// again; a new opening does.
     restore_stopped: bool,
+    /// Fork: the last poll read all that the provider had written.
+    provider_output_read: bool,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2509,6 +2528,7 @@ impl CodexCommandExecutor {
             delta_coalesce_hold_ms: 0,
             owned_states: std::cell::RefCell::default(),
             restore_stopped: false,
+            provider_output_read: false,
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -2973,7 +2993,23 @@ impl CodexCommandExecutor {
             &|group| local_process_definitely_gone(group, true),
         )?;
         self.settle_turn_left_open()?; // Fork: see there.
+        self.end_turn_interrupted_before_restart()?;
         self.restore_provider_if_needed()
+    }
+
+    /// Fork: the Runner before this one had an interrupt for the turn that its state still has open, and ended before the turn did. Its provider
+    /// is gone with it and cannot go on with that turn, so nobody has to wait for the turn's time. It ends as one that a person's stop has ended,
+    /// and not as a lost one, which the controller would start again.
+    fn end_turn_interrupted_before_restart(&mut self) -> Result<(), DurableRunnerError> {
+        let interrupted = self.state.as_ref().is_some_and(|state| {
+            state.lifecycle == "turn_active"
+                && state.active_provider_result_fingerprint.is_none()
+                && matches!(&state.interrupted_turn_ends_by, Some((turn_id, _)) if state.active_provider_turn_id.as_ref() == Some(turn_id))
+        });
+        if !interrupted || self.provider.is_some() || self.awaiting_new_run_attach {
+            return Ok(());
+        }
+        self.end_interrupted_turn("The provider ended with its Runner after the stop.")
     }
 
     /// Fork: an earlier program could end itself between a turn's completion and writing it down, when that turn's accounts
@@ -5274,6 +5310,7 @@ impl CodexCommandExecutor {
         state.active_provider_result_disposition = None;
         state.clear_terminal_tool_rejection();
         state.last_agent_message = None;
+        state.unused_steers.clear();
         state.lifecycle = "turn_active".to_owned();
         let provider_label = state.config.provider.clone();
         self.save_state()?;
@@ -5288,6 +5325,14 @@ impl CodexCommandExecutor {
     }
 
     fn interrupt_turn(&mut self, reason: &str) -> Result<CommandExecution, DurableRunnerError> {
+        self.interrupt_turn_within(reason, None)
+    }
+
+    fn interrupt_turn_within(
+        &mut self,
+        reason: &str,
+        ends_within_ms: Option<u64>,
+    ) -> Result<CommandExecution, DurableRunnerError> {
         self.restore_provider_if_needed()?;
         let provider_turn_id = self
             .state
@@ -5307,6 +5352,26 @@ impl CodexCommandExecutor {
         // stop, not a turn lost to an earlier restart.
         next_state.restored_active_provider_turn_id = None;
         next_state.runner_interrupted_provider_turn_id = provider_turn_id.clone();
+        if let (Some(turn_id), Some(ms)) = (&provider_turn_id, ends_within_ms) {
+            // The first interrupt of a turn counts, not a later one.
+            if !matches!(&next_state.interrupted_turn_ends_by, Some((known, _)) if known == turn_id)
+            {
+                next_state.interrupted_turn_ends_by =
+                    Some((turn_id.clone(), receipt_limit_deadline_after(ms)?));
+            }
+        }
+        if reason == PERSON_STOP
+            && next_state.interrupted_turn_ends_by.is_some()
+            && next_state.person_stopped_turn_id == provider_turn_id
+        {
+            self.persist_state(&next_state)?;
+            self.state = Some(next_state);
+            return Ok(CommandExecution::result(json!({
+                "status": "interrupt_requested",
+                "reason": reason,
+                "providerTurnId": provider_turn_id,
+            })));
+        }
         next_state
             .tool_bridge
             .cancel_pending_calls("provider_turn_stopped")
@@ -5328,16 +5393,109 @@ impl CodexCommandExecutor {
         // Record cause and pending identities before touching the provider.
         self.persist_state(&next_state)?;
         self.state = Some(next_state);
-        self.ensure_provider()?
-            .interrupt_turn(Some(reason))
-            .map_err(|error| {
-                DurableRunnerError::invalid(format!("Codex turn interrupt failed: {error}"))
-            })?;
+        let provider = self.ensure_provider()?;
+        let answer_by = ends_within_ms.map(|_| std::time::Instant::now() + INTERRUPT_ANSWER_WAIT);
+        if let Err(error) = provider.interrupt_turn_until(Some(reason), answer_by) {
+            if ends_within_ms.is_none() || !provider.last_request_got_no_reply() {
+                return Err(DurableRunnerError::invalid(format!(
+                    "Codex turn interrupt failed: {error}"
+                )));
+            }
+            // Its time is over now. The next poll ends the turn, once all is read that came before and during this wait.
+            if let (Some(state), Some(turn_id)) = (self.state.as_mut(), &provider_turn_id) {
+                state.interrupted_turn_ends_by = Some((turn_id.clone(), current_unix_ms()?));
+            }
+        }
+        if reason == PERSON_STOP {
+            if let Some(state) = self.state.as_mut() {
+                state.person_stopped_turn_id = provider_turn_id.clone();
+            }
+            self.save_state()?;
+        }
         Ok(CommandExecution::result(json!({
             "status": "interrupt_requested",
             "reason": reason,
             "providerTurnId": provider_turn_id,
         })))
+    }
+
+    /// Fork: the person's next message waits for the end of this turn, and its provider doesn't end it. The provider is stopped, and the
+    /// turn ends as one that a person's stop has ended: what was written stays, and the next run opens the conversation again.
+    fn end_interrupted_turn(&mut self, message: &str) -> Result<(), DurableRunnerError> {
+        let shutdown_failed = self
+            .provider
+            .take()
+            .is_some_and(|mut provider| provider.shutdown().is_err());
+        let identity = self.event_identity()?;
+        let state = self
+            .state
+            .as_mut()
+            .expect("provider state remains available while its turn is ended");
+        let turn_id = state.active_provider_turn_id.clone();
+        state.settle_active_provider_turn_identity()?;
+        let settled = state
+            .tool_bridge
+            .settle_turn("provider_turn_stopped")
+            .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
+        for result in settled {
+            state.push_terminal_event(semantic_result_event(&identity, &result))?;
+        }
+        state.active_provider_turn_id = None;
+        state.interrupted_turn_ends_by = None;
+        state.last_agent_message = Some("Stopped.".to_owned());
+        // As after a provider that has exited between two turns: a Runner that is kept for the next run starts it again.
+        state.lifecycle = "provider_exited".to_owned();
+        let provider = state.config.provider.clone();
+        // As the provider does at the end of a stopped turn: what it had not used goes back, or out with the queue that waits.
+        let unused = std::mem::take(&mut state.unused_steers);
+        let mut ended = if unused.is_empty() {
+            Vec::new()
+        } else {
+            normalize_codex_notification(
+                "warning",
+                &json!({
+                    "code": "pi_stop_returned_input", "message": "Your message went back to the input box",
+                    "returned": unused.iter().map(|id| json!({"commentId": id})).collect::<Vec<_>>(),
+                }),
+            )
+        };
+        ended.extend([
+            ("harness.diagnostic", json!({
+                "provider": provider, "providerTurnId": turn_id, "code": "interrupted_turn_did_not_end",
+                "message": message,
+                "providerShutdownFailed": shutdown_failed,
+            })),
+            ("item.completed", json!({
+                "provider": provider, "providerTurnId": turn_id, "kind": "agentMessage", "channel": "final",
+                "itemId": format!("{}:stopped", turn_id.as_deref().unwrap_or("turn")), "text": "Stopped.",
+            })),
+            ("turn.completed", json!({
+                "provider": provider, "providerTurnId": turn_id, "status": "completed", "error": Value::Null,
+            })),
+        ]
+        .map(|(event_type, payload)| NormalizedProviderEvent {
+            event_type: event_type.to_owned(),
+            priority: EventPriority::P0,
+            payload,
+        }));
+        let terminal = terminal_events(state, "turn.completed", None);
+        state.extend_terminal_events(with_terminal_outcome(ended, terminal))?;
+        self.save_state()
+    }
+
+    /// Fork: an interrupted turn that is still open after its time is ended, once all is read that its provider had written.
+    fn end_interrupted_turn_if_overdue(&mut self) -> Result<(), DurableRunnerError> {
+        let ends_by = self.state.as_ref().and_then(|state| {
+            let (turn_id, at) = state.interrupted_turn_ends_by.as_ref()?;
+            (state.active_provider_turn_id.as_ref() == Some(turn_id)).then_some(*at)
+        });
+        match ends_by {
+            Some(at) if self.provider_output_read && current_unix_ms()? >= at => self
+                .end_interrupted_turn(
+                    "The provider did not react to the stop in time, so it was ended.",
+                ),
+            _ => Ok(()),
+        }
     }
 
     fn stop_turn_for_suspension(
@@ -5447,6 +5605,12 @@ impl CodexCommandExecutor {
             .map_err(|error| {
                 DurableRunnerError::invalid(format!("Codex turn steer failed: {error}"))
             })?;
+        if let (Some(id), Some(state)) = (correlation_id, self.state.as_mut()) {
+            if state.config.provider == "pi_rpc" {
+                state.unused_steers.push(id.to_owned());
+                self.save_state()?;
+            }
+        }
         Ok(CommandExecution::result(json!({"status": "steered"})))
     }
 
@@ -6460,7 +6624,8 @@ impl CodexCommandExecutor {
         // terminal that arrived after interruption acceptance but before this
         // observation remains authoritative even when several fast controller
         // polls have already exhausted the interruption-attempt budget.
-        self.settle_receipt_limit_interrupt_if_deadline_elapsed()
+        self.settle_receipt_limit_interrupt_if_deadline_elapsed()?;
+        self.end_interrupted_turn_if_overdue()
     }
 
     fn poll_provider_frames(
@@ -6471,6 +6636,7 @@ impl CodexCommandExecutor {
         if allow_control && !receipt_limit_terminal_poll {
             self.retry_deferred_tool_requests()?;
         }
+        self.provider_output_read = false;
         for _ in 0..MAX_EVENTS_PER_POLL {
             let provider = self
                 .provider
@@ -6484,7 +6650,10 @@ impl CodexCommandExecutor {
             .map_err(|error| {
                 DurableRunnerError::invalid(format!("Codex provider failed: {error}"))
             })?;
-            let Some(event) = event else { break };
+            let Some(event) = event else {
+                self.provider_output_read = true;
+                break;
+            };
             let trace_frame_id = self
                 .provider
                 .as_mut()
@@ -6782,6 +6951,13 @@ impl CodexCommandExecutor {
                         .expect("Codex state remains available while polling");
                     if method == "item/completed" {
                         let item = params.get("item").unwrap_or(&params);
+                        if let Some((_, taken)) = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| id.split_once(":input:"))
+                        {
+                            state.unused_steers.retain(|id| id != taken);
+                        }
                         if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
                             state.last_agent_message = item
                                 .get("text")
@@ -7400,12 +7576,13 @@ impl CommandExecutor for CodexCommandExecutor {
                 "session.goal.get" => self.get_goal(),
                 "session.goal.set" => self.set_goal(&command.payload),
                 "session.goal.clear" => self.clear_goal(&command.payload),
-                "turn.interrupt" | "run.cancel" => self.interrupt_turn(
+                "turn.interrupt" | "run.cancel" => self.interrupt_turn_within(
                     command
                         .payload
                         .get("reason")
                         .and_then(Value::as_str)
                         .unwrap_or(&command.command_type),
+                    command.payload.get("endsWithinMs").and_then(Value::as_u64),
                 ),
                 "turn.stop" => self.stop_turn_for_suspension(&command.command_type),
                 "request.resolve" => self.resolve_request(&command.payload),
@@ -10110,6 +10287,9 @@ done
             receipt_limit_interrupt_accepted: false,
             receipt_limit_interrupt_attempts: 0,
             receipt_limit_interrupt_deadline_unix_ms: None,
+            interrupted_turn_ends_by: None,
+            person_stopped_turn_id: None,
+            unused_steers: Vec::new(),
             active_provider_result_fingerprint: None,
             active_provider_result_disposition: None,
             active_terminal_tool_rejected: false,
