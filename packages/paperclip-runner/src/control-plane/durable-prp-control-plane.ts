@@ -3582,10 +3582,14 @@ export class DurablePrpControlPlane {
    * in-flight and failed dispatches remain. */
   #liveDispatchedSemanticCalls = new Set<string>();
   #semanticCallbacksRetired = false;
+  /** Called at the end of each tool call, once its answer is queued. */
+  #semanticCallEnded: () => void = () => {};
   #queuedCommandResults = new Map<string, { count: number; queuedAt: number }>();
   #inboundFrameSettledAt = 0;
   #eventCommittedAt: number | null = null;
   #semanticResultPersistenceFailed = false;
+  /** The calls whose answer came and could not be queued. The flag above also holds for a call that was rejected: no answer comes. */
+  #unqueuedSemanticAnswers = new Set<string>();
   #semanticResultFailures: Array<{
     callId: string;
     operationId: string;
@@ -4441,6 +4445,7 @@ export class DurablePrpControlPlane {
         await this.flushCheckpoint();
       } finally {
         this.#pendingSemanticCalls.delete(commandId);
+        this.#semanticCallEnded();
       }
     }
   }
@@ -4462,6 +4467,8 @@ export class DurablePrpControlPlane {
           + "Do not repeat it; ask for less, such as a filter or a smaller limit.",
       } } }, commandId, true);
     }
+    // Queued after all: retireFailedCloseWriter waits for it to be saved, like any other answer.
+    this.#unqueuedSemanticAnswers.delete(commandId);
   }
 
   get connectUrl(): string {
@@ -4528,6 +4535,30 @@ export class DurablePrpControlPlane {
       await Promise.allSettled([...this.#connectionProcessing.values()]);
       assertIngressStopped();
     }
+  }
+
+  /** A failed close can outlive its drain deadline. Join the admitted frames
+   * and the writes they queued (including fire-and-forget flushes) without
+   * starting a new checkpoint or claiming a successful save. A tool call that
+   * is still at work writes its answer when it ends, however late: the next
+   * controller finds it in the journal, so this writer is not done before. */
+  async retireFailedCloseWriter(): Promise<void> {
+    await this.drainPendingConnectionProcessing();
+    while (this.#pendingSemanticCalls.size > 0) await new Promise<void>(resolve => { this.#semanticCallEnded = resolve; });
+    this.retireSemanticToolCallbacks();
+    // A last write that failed is over as well: nothing writes after it. The next controller goes on from the save before it, and
+    // the Runner still holds each event that was not saved. Only an answer that it never confirmed can be missing for good.
+    await this.#persistenceTail.catch((error: unknown) => {
+      if (this.#store.state.commands.some(command => command.type === "semantic_tool.result" && command.status !== "completed")) throw error;
+    });
+    // A synchronous enqueue failure leaves the previous successful tail
+    // in place. It says nothing about the missing tool answer. A rejected
+    // call has no answer to write: its input stays unsettled in the journal.
+    // Nor does an earlier run's: its inputs left the journal with that run.
+    const { state } = this.#store;
+    if (state.committedEvents.some(event => unsettledSemanticInput(event, state)
+      && this.#unqueuedSemanticAnswers.has(semanticInputCommandId(event, state.identity.runId) ?? "")))
+      throw new Error("semantic_tool_result_persistence_failed");
   }
 
   /** Retire this journal writer after stopped ingress is fully joined. A late
@@ -7153,6 +7184,7 @@ export class DurablePrpControlPlane {
         const commandId = liveCommandId;
         const recordFailure = (stage: "persist_result" | "dispatch", error: unknown) => {
           this.#semanticResultPersistenceFailed = true;
+          if (stage === "persist_result") this.#unqueuedSemanticAnswers.add(commandId);
           // Keep diagnostics bounded and content-free. Exception messages can
           // contain tool bodies or credentials; retain only known error codes.
           const storageCode = error && typeof error === "object" && "code" in error ? error.code : null;
@@ -7206,7 +7238,10 @@ export class DurablePrpControlPlane {
             // rolled back. Do not fabricate a final failure or retry the write.
             recordFailure("dispatch", error);
           })
-          .finally(() => this.#pendingSemanticCalls.delete(commandId));
+          .finally(() => {
+            this.#pendingSemanticCalls.delete(commandId);
+            this.#semanticCallEnded();
+          });
       }
       this.#sendJson(connection,
         this.#controlEnvelope(
@@ -7220,7 +7255,10 @@ export class DurablePrpControlPlane {
         true,
       );
     } finally {
-      if (ownsLiveDispatch && !dispatched) this.#pendingSemanticCalls.delete(liveCommandId!);
+      if (ownsLiveDispatch && !dispatched) {
+        this.#pendingSemanticCalls.delete(liveCommandId!);
+        this.#semanticCallEnded();
+      }
     }
   }
 }
