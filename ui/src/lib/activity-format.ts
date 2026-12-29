@@ -28,6 +28,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.read_marked": "read",
   "issue.read_unmarked": "marked unread",
   "issue.checked_out": "checked out",
+  "issue.earlier_settings_removed": "took off the settings of an earlier agent on",
   "issue.released": "released",
   "issue.comment_added": "commented on",
   "issue.comment_cancelled": "cancelled a queued comment on",
@@ -144,6 +145,7 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.created": "created the issue",
   "issue.updated": "updated the issue",
   "issue.checked_out": "checked out the issue",
+  "issue.earlier_settings_removed": "Settings of an earlier agent were taken off",
   "issue.released": "released the issue",
   "issue.comment_added": "added a comment",
   "issue.comment_cancelled": "cancelled a queued comment",
@@ -475,6 +477,17 @@ function formatIssueUpdatedAction(details: ActivityDetails, options: ActivityFor
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
+/** Each setting that was taken off a task with its whole value, so that a person can put it back by hand. */
+function formatRemovedSettings(details: ActivityDetails): string {
+  const settings: string[] = [];
+  for (const [key, value] of Object.entries(asRecord(details?.settings) ?? {})) {
+    const config = key === "adapterConfig" ? asRecord(value) : null;
+    if (!config) settings.push(`${key}: ${JSON.stringify(value)}`);
+    else for (const [name, setting] of Object.entries(config)) settings.push(`adapterConfig.${name}: ${JSON.stringify(setting)}`);
+  }
+  return settings.sort().join(", ");
+}
+
 function formatStructuredIssueChange(input: {
   action: string;
   details: ActivityDetails;
@@ -578,6 +591,11 @@ export function formatIssueActivityAction(
     forIssueDetail: true,
   });
   if (structuredChange) return structuredChange;
+
+  if (action === "issue.earlier_settings_removed") {
+    const settings = formatRemovedSettings(details);
+    if (settings) return `${ISSUE_ACTIVITY_LABELS[action]}: ${settings}`;
+  }
 
   if (action === "issue.accepted_plan_decomposition_updated") {
     const detail = formatAcceptedPlanDecompositionDetail(details);

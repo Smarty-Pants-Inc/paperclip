@@ -195,7 +195,7 @@ Structured coordination update rules:
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
 
-**One-time handovers:** An agent acting for an active company member can give another person's main agent a new task (including a child or an accepted plan's task), or reassign a task that already has that member as its responsible person. The assignment runs for the requesting member. This does not authorize a recurring assignment or a direct wake.
+**One-time handovers:** An agent acting for an active company member can give another person's main agent a new task (including a child or an accepted plan's task), or reassign a task that already has that member as its responsible person. The assignment runs for the requesting member. This does not authorize a recurring assignment or a direct wake. Run settings other than the model and the reasoning level stay with the main agent's owner.
 
 **Responsible user transfer on assignment:** When a human board user assigns an unassigned non-closed task (`assigneeAgentId: null` and `assigneeUserId: null`, status other than `done` or `cancelled`) to an agent, `responsibleUserId` transfers to that acting user so agent runs execute under their credentials and approval authority. `createdByUserId` is unchanged, `changes.responsibleUserId` records the transfer, and on agent-created private tasks the previous responsible user keeps an explicit read grant. Existing `responsibleUserId` is preserved when reassigning an already-assigned task, assigning to a human, updating a closed task without reopening, running agent/system/workflow-controlled assignments, or updating direct agent chats and personal dashboard conversations.
 

@@ -1111,13 +1111,15 @@ const support = await getEmbeddedPostgresTestSupport();
       await heartbeatService(s2.db).resumeQueuedRuns();
       await expect.poll(async () => (await waiting()).map((run) => run.status), { timeout: 20_000 }).toEqual(["cancelled"]);
       expect(started).toEqual([]);
-      // Made again, the thread is the current agent's.
+      await s2.db.update(issues).set({ assigneeAdapterOverrides: { adapterConfig: { model: "sample-model", command: "sample" } } }).where(eq(issues.id, thread));
+      // Made again, the thread is the current agent's, with the model that was chosen for it.
       const remade = await request(s2.origin).post(`/api/companies/${w.b1}/primary-agent-links`).set(asPerson(w.admin2)).send({ userId: p.two,
         peer: { server: s1.origin, companyId: w.a1, userId: p.one, companyName: "Alder Labs" }, checkedAt: new Date().toISOString() });
       expect({ status: remade.status, remade: remade.body.remade }).toEqual({ status: 200, remade: true });
       expect((await send(s1, p.run, p.link1, { body: "For the next one.", idempotencyKey: "next" })).body.state).toBe("delivered");
       const [taken] = await s2.db.select().from(issues).where(eq(issues.id, thread));
       expect([taken!.assigneeAgentId, await threadOf(s2, p.link2)]).toEqual([next, thread]);
+      expect(taken!.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: "sample-model" } });
     } finally {
       await heartbeatService(s2.db).drainActiveRunExecutions();
       spy.mockRestore();

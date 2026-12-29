@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, companyMemberships, heartbeatRuns, issues,
+  activityLog, agentWakeupRequests, agents, authUsers, channels, companies, companyMemberships, heartbeatRuns, instanceUserRoles, issues, labels,
   companySkills, connectionGrants, issueComments, principalPermissionGrants, routines, userCompanyPreferences,
   toolApplications, toolConnectionInstalls, toolConnections, toolProfiles, toolProfileBindings, toolProfileEntries,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { dispatchManagedChannelPool } from "../services/headless-managed-pool.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
+import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
 import { acceptPlan, hold, untilDatabase, waitForBlocker } from "./helpers/private-work-switch.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -17,6 +23,7 @@ describe("handing one-time work to another person's main agent", () => {
   const oldSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
   const oldPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
   const oldSplit = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+  const oldSignInLimit = process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED;
   let companyId: string, foreignCompanyId: string;
   let personP: string, personQ: string, foreignPerson: string;
   const third = randomUUID(), unattended = randomUUID();
@@ -28,6 +35,8 @@ describe("handing one-time work to another person's main agent", () => {
     process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
     // The API admits the wake. No controller or model runs in this test process.
     process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
+    // More people sign in here within seconds than one address may.
+    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false";
     server = await startRunnerApiTestServer({ humanSessions: true });
     const { db } = server;
     companyId = randomUUID();
@@ -112,6 +121,8 @@ describe("handing one-time work to another person's main agent", () => {
     else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = oldPrivacy;
     if (oldSplit === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
     else process.env.PAPERCLIP_CROSS_PROCESS_WORK = oldSplit;
+    if (oldSignInLimit === undefined) delete process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED;
+    else process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = oldSignInLimit;
   });
 
   function agentToken(agentId: string, actorCompanyId: string, person: string | null, runId = runIds.get(agentId)!) {
@@ -205,7 +216,7 @@ describe("handing one-time work to another person's main agent", () => {
     const { db } = server;
     return {
       tasks: await db.select({ id: issues.id, title: issues.title, assignee: issues.assigneeAgentId, person: issues.responsibleUserId,
-        status: issues.status, version: issues.statusVersion }).from(issues).where(eq(issues.companyId, company)).orderBy(issues.id),
+        status: issues.status, version: issues.statusVersion, settings: issues.assigneeAdapterOverrides }).from(issues).where(eq(issues.companyId, company)).orderBy(issues.id),
       comments: await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.companyId, company)).orderBy(issueComments.id),
       wakes: await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.companyId, company)).orderBy(agentWakeupRequests.id),
@@ -728,15 +739,14 @@ describe("handing one-time work to another person's main agent", () => {
     await observed(await humanCall(personP, "PATCH", `/issues/${blocked.id}`,
       { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for my word" } }), 200);
     const before = await state();
-    const response = await callH("PATCH", `/issues/${blocked.id}`, { assigneeAgentId: mainAgentM });
-    expect([200, 403, 409, 422]).toContain(response.status);
+    await observed(await callH("PATCH", `/issues/${blocked.id}`, { assigneeAgentId: mainAgentM }), 200);
     // Wakes are written after the answer; a later one shows that they have arrived.
     const open = await task(personP);
     await observed(await callH("PATCH", `/issues/${open.id}`, { assigneeAgentId: mainAgentM }), 200);
     await expectWakeFor(open.id, "open work");
     const saved = (await state()).tasks.find((row) => row.id === blocked.id)!;
     expect(saved.status).toBe("blocked");
-    expect(saved.assignee).toBe(response.ok ? mainAgentM : before.tasks.find((row) => row.id === blocked.id)!.assignee);
+    expect(saved.assignee).toBe(mainAgentM);
     const mine = await server.db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload })
       .from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, mainAgentM));
     expect(mine.filter((row) => (row.payload as { issueId?: string } | null)?.issueId === blocked.id && row.status === "queued")).toEqual([]);
@@ -827,5 +837,486 @@ describe("handing one-time work to another person's main agent", () => {
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, mainAgentM),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${waiting.id}`)), { timeout: 10_000 })
       .toEqual([{ status: "queued", reason: "issue_status_changed" }]);
+  });
+
+  describe("run settings of the work", () => {
+    // A run may write to other tasks only so often; every case has its own.
+    beforeEach(async () => {
+      const id = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id, companyId, agentId: ordinaryAgentH, status: "running", responsibleUserId: personP,
+        runtimeMode: "native", invocationSource: "assignment", contextSnapshot: {} });
+      runIds.set(ordinaryAgentH, id);
+    });
+
+    // Settings of a task: `chosen` comes with the work, `extra` belongs to the main agent's owner.
+    const chosen = { model: "sample-model", modelReasoningEffort: "high" };
+    const extra = { command: "sample", env: { SAMPLE: "1" }, instructionsFilePath: "sample.md" };
+    const settings = (config: object, more: object = {}) => ({ assigneeAdapterOverrides: { adapterConfig: config, ...more } });
+    const savedSettings = async (id: string) => (await server.db.select({ value: issues.assigneeAdapterOverrides })
+      .from(issues).where(eq(issues.id, id)))[0]!.value;
+    const wakesFor = async (id: string) => (await server.db.select({ agentId: agentWakeupRequests.agentId, status: agentWakeupRequests.status,
+      reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.companyId, companyId)))
+      .filter((row) => (row.payload as { issueId?: string } | null)?.issueId === id)
+      .map(({ agentId, status, reason }) => ({ agentId, status, reason }));
+
+    /** Each prepares what a request needs, and returns the request with these fields added. */
+    const roads = {
+      "a new task": async () => (body: object) => callH("POST", `/companies/${companyId}/issues`,
+        { title: randomUUID(), status: "todo", assigneeAgentId: mainAgentM, ...body }),
+      "a child": async () => {
+        const parent = await task(personP);
+        return (body: object) => callH("POST", `/issues/${parent.id}/children`, { title: randomUUID(), status: "todo", assigneeAgentId: mainAgentM, ...body });
+      },
+      "a plan's second task": async () => {
+        const source = await task(personP, ordinaryAgentH);
+        const { endpoint, revisionId } = await acceptPlan(async (method, path, body) => {
+          const response = await humanCall(personP, method, path, body as object);
+          return { status: response.status, body: await bodyOf(response), setCookie: [] };
+        }, source.id);
+        return (body: object) => callH("POST", endpoint, { acceptedPlanRevisionId: revisionId, children: [
+          { title: randomUUID(), status: "todo", assigneeAgentId: mainAgentM },
+          { title: randomUUID(), status: "todo", assigneeAgentId: mainAgentM, ...body },
+        ] });
+      },
+      "a move": async () => {
+        const existing = await task(personP, ownerAgentK);
+        return (body: object) => callH("PATCH", `/issues/${existing.id}`, { assigneeAgentId: mainAgentM, ...body });
+      },
+      "an edit of the requester's task": async () => {
+        const existing = await task(personP, mainAgentM);
+        return (body: object) => callH("PATCH", `/issues/${existing.id}`, body);
+      },
+      "an edit of the recipient's task": async () => {
+        const existing = await task(personQ, mainAgentM);
+        return (body: object) => callH("PATCH", `/issues/${existing.id}`, body);
+      },
+      "an edit by a person": async () => {
+        const existing = await task(personP, mainAgentM);
+        return (body: object) => humanCall(personP, "PATCH", `/issues/${existing.id}`, body);
+      },
+      "an edit in a run without a person": async () => {
+        const existing = await task(null, mainAgentM);
+        return (body: object) => agentCall(unattended, companyId, null, "PATCH", `/issues/${existing.id}`, body);
+      },
+    };
+    const everyRoad = Object.keys(roads) as (keyof typeof roads)[];
+
+    it.each(everyRoad)("keeps other run settings with the main agent's owner: %s", async road => {
+      const send = await roads[road]();
+      const before = await state();
+      const refused = await observed(await send(settings({ ...chosen, ...extra })), 403);
+      for (const name of Object.keys(extra)) expect(refused.error).toContain(`adapterConfig.${name}`);
+      expect(refused.error).not.toContain("adapterConfig.model");
+      expect(await state()).toEqual(before);
+    });
+
+    it.each(everyRoad)("takes the model and the reasoning level with the work: %s", async road => {
+      const send = await roads[road]();
+      const result = await bodyOf(await send(settings(chosen)));
+      const id = (result.newlyCreatedChildIssueIds as string[] | undefined)?.[1] ?? result.id as string;
+      expect(id, JSON.stringify(result)).toEqual(expect.any(String));
+      expect(await savedSettings(id)).toEqual({ adapterConfig: chosen });
+    });
+
+    it.each([
+      ["useProjectWorkspace", settings({}, { useProjectWorkspace: true })],
+      ["adapterConfig.chrome", settings({ chrome: true })],
+      ["adapterConfig.fastMode", settings({ fastMode: true })],
+      ["adapterConfig.aLaterSetting", settings({ ...chosen, aLaterSetting: "on" })],
+      ["adapterConfig.model", settings({ model: { name: "sample-model" } })],
+    ])("names a setting that its owner chooses: %s", async (field, body) => {
+      const existing = await task(personP, mainAgentM);
+      const before = await state();
+      const refused = await observed(await callH("PATCH", `/issues/${existing.id}`, body), 403);
+      expect(refused).toMatchObject({ error: expect.stringContaining(field), details: { fields: [field] } });
+      expect(await state()).toEqual(before);
+    });
+
+    it.each(["piRpcThinkingLevel", "modelReasoningEffort", "reasoningEffort", "effort", "thinking", "variant"])(
+      "takes %s as a reasoning level", async key => {
+        const existing = await task(personP, mainAgentM);
+        await observed(await callH("PATCH", `/issues/${existing.id}`, settings({ [key]: "high" })), 200);
+        expect(await savedSettings(existing.id)).toEqual({ adapterConfig: { [key]: "high" } });
+      });
+
+    it("leaves the settings that the owner has chosen as they are", async () => {
+      const existing = await task(personP, mainAgentM);
+      const path = `/issues/${existing.id}`, own = settings({ ...chosen, ...extra }, { useProjectWorkspace: false });
+      await observed(await humanCall(personQ, "PATCH", path, own), 200);
+      expect(await observed(await callH("PATCH", path, { title: "Edited" }), 200)).toMatchObject({ title: "Edited" });
+      await observed(await callH("PATCH", path, settings({ ...extra, model: "other-model" }, { useProjectWorkspace: false })), 200);
+      const saved = { adapterConfig: { ...extra, model: "other-model" }, useProjectWorkspace: false };
+      expect(await savedSettings(existing.id)).toEqual(saved);
+      for (const body of [settings({ ...extra, command: "other" }, { useProjectWorkspace: false }), settings(chosen), { assigneeAdapterOverrides: null }]) {
+        await observed(await callH("PATCH", path, body), 403);
+        expect(await savedSettings(existing.id)).toEqual(saved);
+      }
+    });
+
+    it.each(["its owner", "its owner's worker", "the main agent"])("takes every setting from %s", async who => {
+      const runId = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: mainAgentM, status: "running",
+        responsibleUserId: null, runtimeMode: "native", invocationSource: "timer", contextSnapshot: {} });
+      const call = (method: string, path: string, body: object) => who === "its owner" ? humanCall(personQ, method, path, body)
+        : who === "the main agent" ? agentCall(mainAgentM, companyId, null, method, path, body, runId) : callK(method, path, body);
+      const all = settings({ ...chosen, ...extra }, { useProjectWorkspace: true });
+      const created = await observed(await call("POST", `/companies/${companyId}/issues`,
+        { title: randomUUID(), status: "todo", assigneeAgentId: mainAgentM, ...all }), 201);
+      expect(await savedSettings(created.id as string)).toEqual(all.assigneeAdapterOverrides);
+      const held = await task(personQ, mainAgentM);
+      await observed(await call("PATCH", `/issues/${held.id}`, all), 200);
+      expect(await savedSettings(held.id)).toEqual(all.assigneeAdapterOverrides);
+      // Settings that come with the move count whole, whatever the task had before.
+      const moved = await task(personQ, ordinaryAgentH);
+      await observed(await callH("PATCH", `/issues/${moved.id}`, settings({ command: "earlier" })), 200);
+      await observed(await call("PATCH", `/issues/${moved.id}`, { assigneeAgentId: mainAgentM, ...all }), 200);
+      expect(await savedSettings(moved.id)).toEqual(all.assigneeAdapterOverrides);
+    });
+
+    it("keeps every setting of a task for an ordinary agent", async () => {
+      const all = settings({ ...chosen, ...extra }, { useProjectWorkspace: true });
+      const created = await observed(await callH("POST", `/companies/${companyId}/issues`,
+        { title: randomUUID(), status: "todo", assigneeAgentId: ordinaryAgentH, ...all }), 201);
+      await observed(await callH("PATCH", `/issues/${created.id}`, { assigneeAgentId: ownerAgentK }), 200);
+      expect(await savedSettings(created.id as string)).toEqual(all.assigneeAdapterOverrides);
+      await observed(await agentCall(unattended, companyId, null, "PATCH", `/issues/${created.id}`, settings({ ...extra, command: "other" })), 200);
+      expect(await savedSettings(created.id as string)).toEqual({ adapterConfig: { ...extra, command: "other" } });
+    });
+
+    it("repeats no earlier settings in a move", async () => {
+      const existing = await task(personP, ordinaryAgentH);
+      await observed(await callH("PATCH", `/issues/${existing.id}`, settings(extra)), 200);
+      const before = await state();
+      await observed(await callH("PATCH", `/issues/${existing.id}`, { assigneeAgentId: mainAgentM, ...settings(extra) }), 403);
+      expect(await state()).toEqual(before);
+    });
+
+    it("applies the rule on settings to the holder at the time of the write", async () => {
+      const existing = await task(personP, ownerAgentK);
+      const gate = await hold(server.db, sql`update issues set assignee_agent_id = ${mainAgentM}
+        where company_id = ${companyId} and id = ${existing.id}`);
+      let answered = false;
+      const pending = callH("PATCH", `/issues/${existing.id}`, { title: "Edited", ...settings(extra) }).finally(() => { answered = true; });
+      try {
+        await waitForBlocker(server.db, gate.pid, 0, () => answered);
+      } finally {
+        await gate.release();
+      }
+      await observed(await pending, 403);
+      const [saved] = await server.db.select().from(issues).where(eq(issues.id, existing.id));
+      expect(saved).toMatchObject({ title: existing.title, assigneeAgentId: mainAgentM, assigneeAdapterOverrides: null });
+    });
+
+    it.each(["a move", "a comment that interrupts"])("leaves current work alone when it refuses settings: %s", async which => {
+      const holder = which === "a move" ? ownerAgentK : mainAgentM;
+      const existing = await task(personP, holder);
+      const id = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id, companyId, agentId: holder, status: "queued", responsibleUserId: personP,
+        runtimeMode: "legacy", invocationSource: "assignment", contextSnapshot: { issueId: existing.id } });
+      await server.db.update(issues).set({ executionRunId: id }).where(eq(issues.id, existing.id));
+      const work = () => server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+      const before = [await state(), await work()];
+      if (which === "a move") await observed(await callH("PATCH", `/issues/${existing.id}`, { assigneeAgentId: mainAgentM, ...settings(extra) }), 403);
+      else await observed(await humanCall(personP, "PATCH", `/issues/${existing.id}`, { comment: "Use this", interrupt: true, ...settings(extra) }), 403);
+      expect([await state(), await work()]).toEqual(before);
+    });
+
+    /** The activity that says so holds what stood on the task, without the model and the reasoning level that stay. */
+    async function expectEarlierSettingsOff(id: string, main = mainAgentM) {
+      expect(await savedSettings(id)).toEqual({ adapterConfig: chosen });
+      const entries = await server.db.select({ details: activityLog.details }).from(activityLog)
+        .where(and(eq(activityLog.entityId, id), eq(activityLog.action, "issue.earlier_settings_removed")));
+      expect(entries).toEqual([{ details: { message: "settings of an earlier agent were taken off", assigneeAgentId: main,
+        fields: [...Object.keys(extra).map((name) => `adapterConfig.${name}`), "useProjectWorkspace"].sort(),
+        settings: { adapterConfig: extra, useProjectWorkspace: true } } }]);
+    }
+
+    it.each([
+      "the worker moves it", "the owner moves it", "a review starts", "the main agent checks it out", "the owner assigns it",
+      "the owner hands it off", "the owner labels and moves it", "a channel's queue hands it out", "its person leaves",
+    ])("starts a main agent without the settings of an earlier agent: %s", async how => {
+      const existing = await task(personP, how === "the main agent checks it out" ? null : ordinaryAgentH);
+      const path = `/issues/${existing.id}`;
+      await observed(await callH("PATCH", path, settings({ ...chosen, ...extra }, { useProjectWorkspace: true })), 200);
+      if (how === "the worker moves it") await observed(await callH("PATCH", path, { assigneeAgentId: mainAgentM }), 200);
+      else if (how === "the owner moves it") await observed(await humanCall(personQ, "PATCH", path, { assigneeAgentId: mainAgentM }), 200);
+      else if (how === "a review starts") {
+        await observed(await humanCall(personP, "PATCH", path, { status: "in_progress",
+          executionPolicy: { stages: [{ type: "review", participants: [{ type: "agent", agentId: mainAgentM }] }] } }), 200);
+        expect(await observed(await callH("PATCH", path, { status: "done", comment: "Ready" }), 200)).toMatchObject({ status: "in_review" });
+      } else if (how === "the main agent checks it out") {
+        const runId = randomUUID();
+        await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: mainAgentM, status: "running",
+          responsibleUserId: personQ, runtimeMode: "native", invocationSource: "timer", contextSnapshot: {} });
+        const taken = await observed(await agentCall(mainAgentM, companyId, personQ, "POST", `${path}/checkout`,
+          { agentId: mainAgentM, expectedStatuses: ["todo"] }, runId), 200);
+        expect(taken.assigneeAdapterOverrides).toEqual({ adapterConfig: chosen });
+      } else if (how === "the owner assigns it") await observed(await humanCall(personQ, "POST", `${path}/assign`, { assigneeAgentId: mainAgentM }), 200);
+      else if (how === "the owner hands it off") await observed(await humanCall(personQ, "POST", `${path}/handoff`, { assignee: mainAgentM }), 200);
+      else if (how === "the owner labels and moves it") {
+        await observed(await humanCall(personQ, "PATCH", path, { assigneeAgentId: mainAgentM, labels: { area: "sample" } }), 200);
+      } else if (how === "a channel's queue hands it out") {
+        const [channel] = await server.db.insert(channels).values({ companyId, path: `queue-${randomUUID().slice(0, 8)}`,
+          queueConfig: { managedPool: { agentId: mainAgentM, maxConcurrency: 1 } } } as typeof channels.$inferInsert).returning();
+        await server.db.update(issues).set({ assigneeAgentId: null, channelId: channel!.id, scope: "channel" }).where(eq(issues.id, existing.id));
+        await dispatchManagedChannelPool(server.db, companyId, channel!.id, {});
+      } else {
+        const leaving = randomUUID(), now = new Date();
+        await server.db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: personQ, permissionKey: "users:manage_permissions" });
+        await server.db.insert(authUsers).values({ id: leaving, name: "Leaving member", email: `${leaving}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now });
+        const [member] = await server.db.insert(companyMemberships).values(
+          { companyId, principalType: "user", principalId: leaving, status: "active", membershipRole: "member" }).returning();
+        await server.db.update(issues).set({ assigneeAgentId: null, assigneeUserId: leaving }).where(eq(issues.id, existing.id));
+        await observed(await humanCall(personQ, "POST", `/companies/${companyId}/members/${member!.id}/archive`,
+          { reassignment: { assigneeAgentId: mainAgentM } }), 200);
+      }
+      expect(await observed(await callH("GET", path), 200)).toMatchObject({ assigneeAgentId: mainAgentM });
+      await expectEarlierSettingsOff(existing.id);
+    });
+
+    it("native reassign_task starts a main agent without the settings of an earlier agent", async () => {
+      const { f, company, main, reassign } = await nativeWorker(true);
+      const [row] = await server.db.insert(issues).values({ companyId: company, title: randomUUID(), status: "todo",
+        responsibleUserId: f.responsibleUserId, ...settings({ ...chosen, ...extra }, { useProjectWorkspace: true }) }).returning();
+      await reassign(row!);
+      expect((await server.db.select().from(issues).where(eq(issues.id, row!.id)))[0]).toMatchObject({ assigneeAgentId: main });
+      await expectEarlierSettingsOff(row!.id, main);
+    });
+
+    it("applies the rule on settings to a plugin's call", async () => {
+      const services = buildHostServices(server.db, "settings-test", "settings-test",
+        { forPlugin: () => ({ emit: () => undefined, subscribe: () => undefined, clear: () => undefined }) } as never);
+      const asRun = <T>(act: () => Promise<T>) => withPluginInteractionOrigin({ companyId, agentId: ordinaryAgentH, runId: runIds.get(ordinaryAgentH)! }, act);
+      const all = settings({ ...chosen, ...extra }, { useProjectWorkspace: true });
+      try {
+        const held = await task(personP, mainAgentM), moved = await task(personP, ownerAgentK);
+        const before = await state();
+        const edit = { companyId, issueId: held.id, patch: { title: "Edited", ...all } };
+        await expect(asRun(() => services.issues.update(edit as never))).rejects.toMatchObject({ status: 403, hostCallPolicyRefusal: "primary_agent_owner" });
+        await expect(services.issues.update({ ...edit, patch: { ...edit.patch, actorUserId: personP } } as never)).rejects.toMatchObject({ status: 403 });
+        expect(await state()).toEqual(before);
+        await asRun(() => services.issues.update({ ...edit, patch: settings(chosen) } as never));
+        expect(await savedSettings(held.id)).toEqual({ adapterConfig: chosen });
+        const owners = await services.issues.create({ companyId, title: randomUUID(), assigneeAgentId: mainAgentM, actorUserId: personQ, ...all } as never);
+        expect(await savedSettings(owners.id)).toEqual(all.assigneeAdapterOverrides);
+        await services.issues.update({ companyId, issueId: moved.id, patch: { ...all, actorUserId: personP } } as never);
+        await services.issues.update({ companyId, issueId: moved.id, patch: { assigneeAgentId: mainAgentM, actorUserId: personQ } } as never);
+        await expectEarlierSettingsOff(moved.id);
+      } finally { services.dispose(); }
+    });
+
+    it("applies the rule on settings to an imported task", async () => {
+      const include = { company: false, agents: false, projects: false, issues: true };
+      const source = await task(personQ, mainAgentM, "backlog");
+      await observed(await humanCall(personQ, "PATCH", `/issues/${source.id}`, settings({ ...chosen, instructionsFilePath: "sample.md" })), 200);
+      const exported = await observed(await humanCall(personQ, "POST", `/companies/${companyId}/export`,
+        { include: { ...include, agents: true }, agents: [mainAgentM], issues: [source.id] }), 200);
+      const send = (person: string) => humanCall(person, "POST", "/companies/import", {
+        source: { type: "inline", rootPath: exported.rootPath, files: exported.files }, include,
+        target: { mode: "existing_company", companyId }, collisionStrategy: "rename",
+      });
+      const before = await state();
+      expect((await observed(await send(personP), 403)).error).toContain("adapterConfig.instructionsFilePath");
+      expect(await state()).toEqual(before);
+      await observed(await send(personQ), 200);
+      const copies = await server.db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, source.title)));
+      expect(copies).toHaveLength(2);
+      for (const copy of copies) expect(copy).toMatchObject({ assigneeAgentId: mainAgentM, assigneeAdapterOverrides: { adapterConfig: { instructionsFilePath: "sample.md" } } });
+    });
+
+    it("runs a task with the settings its owner chose, or with the main agent's own", async () => {
+      const { db } = server, owner = randomUUID(), main = randomUUID(), now = new Date();
+      const folder = await mkdtemp(join(tmpdir(), "task-settings-")), output = join(folder, "output");
+      await db.insert(authUsers).values({ id: owner, name: "Third owner", email: `${owner}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, status: "active", membershipRole: "owner" });
+      await db.insert(agents).values({ id: main, companyId, name: "Main agent with a command", createdByUserId: owner, status: "idle", adapterType: "process",
+        adapterConfig: { command: process.execPath, cwd: folder, env: { SAMPLE: "the agent's own" },
+          args: ["-e", `require("fs").appendFileSync(${JSON.stringify(output)}, process.env.SAMPLE + "\\n")`] },
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+      await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: main, status: "active", membershipRole: "member" });
+      await db.insert(userCompanyPreferences).values({ companyId, userId: owner, primaryAgentId: main, primaryAgentInitialized: true });
+      const run = async (id: string) => {
+        await expect.poll(async () => (await wakesFor(id)).length, { timeout: 10_000 }).toBe(1);
+        process.env.PAPERCLIP_CROSS_PROCESS_WORK = "false";
+        try {
+          const heartbeat = heartbeatService(db);
+          await heartbeat.resumeQueuedRunsForAgent(companyId, main);
+          await heartbeat.drainActiveRunExecutions();
+        } finally { process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true"; }
+        return (await readFile(output, "utf8")).trim().split("\n").at(-1);
+      };
+      const own = await task(owner), handed = await task(personP, ordinaryAgentH);
+      await observed(await humanCall(owner, "PATCH", `/issues/${own.id}`, { assigneeAgentId: main, ...settings({ env: { SAMPLE: "the owner's" } }) }), 200);
+      expect(await run(own.id)).toBe("the owner's");
+      await observed(await callH("PATCH", `/issues/${handed.id}`, settings({ env: { SAMPLE: "the worker's" } })), 200);
+      await observed(await callH("PATCH", `/issues/${handed.id}`, { assigneeAgentId: main }), 200);
+      expect(await run(handed.id)).toBe("the agent's own");
+    });
+
+    it.each(["a new task", "a child", "a plan's second task"] as const)("starts a main agent when its task is open: %s", async road => {
+      const make = async (assigneeAgentId: string, status: string) => {
+        const result = await bodyOf(await (await roads[road]())({ assigneeAgentId, status,
+          ...(status === "blocked" ? { unblockDescriptor: { owner: { agentId: ordinaryAgentH }, action: "Wait for my word" } } : {}) }));
+        const id = (result.newlyCreatedChildIssueIds as string[] | undefined)?.[1] ?? result.id as string;
+        expect(id, JSON.stringify(result)).toEqual(expect.any(String));
+        return id;
+      };
+      const waiting = await make(mainAgentM, "blocked");
+      const others = [[mainAgentM, "todo"], [ownerAgentK, "blocked"], [ownerAgentK, "todo"]] as const;
+      // Wakes are written after the answer; the later ones show that they have arrived.
+      for (const [agentId, status] of others) {
+        const id = await make(agentId, status);
+        await expect.poll(() => wakesFor(id), { timeout: 10_000, message: `${agentId} ${status}` })
+          .toEqual([{ agentId, status: expect.any(String), reason: "issue_assigned" }]);
+      }
+      expect(await wakesFor(waiting)).toEqual([]);
+      const saved = await observed(await callH("GET", `/issues/${waiting}`), 200);
+      expect(saved).toMatchObject({ status: "blocked", assigneeAgentId: mainAgentM, unblockDescriptor: { action: "Wait for my word" } });
+      await observed(await humanCall(personP, "PATCH", `/issues/${waiting}`, { status: "todo" }), 200);
+      await expect.poll(() => wakesFor(waiting), { timeout: 10_000 }).toEqual([{ agentId: mainAgentM, status: "queued", reason: "issue_status_changed" }]);
+    });
+
+    async function member(name: string, role?: "owner") {
+      const id = randomUUID(), now = new Date();
+      await server.db.insert(authUsers).values({ id, name, email: `${id}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now });
+      if (role) await server.db.insert(instanceUserRoles).values({ userId: id, role: "instance_admin" });
+      await server.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active", membershipRole: role ?? "member" });
+      return id;
+    }
+
+    /** An ordinary agent that this person made. */
+    async function agentOf(createdByUserId: string) {
+      const id = randomUUID();
+      await server.db.insert(agents).values({ id, companyId, name: `Agent ${id}`, createdByUserId, status: "idle", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false } } });
+      await server.db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: id, status: "active", membershipRole: "member" });
+      return id;
+    }
+
+    it.each(["the person", "an admin", "an invite"])("gives a person a main agent whose tasks keep their model and reasoning level: %s", async who => {
+      const all = settings({ ...chosen, ...extra }, { useProjectWorkspace: true });
+      const admin = await member("Admin", "owner"), person = who === "an invite" ? randomUUID() : await member("New owner");
+      const chosenAgent = await agentOf(who === "the person" ? person : admin), other = await agentOf(admin);
+      const open = await task(personQ, chosenAgent), closed = await task(personP, chosenAgent, "done"), elsewhere = await task(personP, other);
+      for (const { id } of [open, closed, elsewhere]) await observed(await callH("PATCH", `/issues/${id}`, all), 200);
+      if (who === "the person") {
+        await observed(await humanCall(person, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: chosenAgent }), 200);
+      } else if (who === "an admin") {
+        await observed(await humanCall(admin, "PUT", `/companies/${companyId}/primary-agents/${person}`, { primaryAgentId: chosenAgent }), 200);
+      } else {
+        const now = new Date();
+        await server.db.insert(authUsers).values({ id: person, name: "Invited", email: `${person}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now });
+        const invite = await observed(await humanCall(admin, "POST", `/companies/${companyId}/invites`,
+          { allowedJoinTypes: "human", humanRole: "operator", primaryAgentId: chosenAgent }), 201);
+        const joined = await observed(await humanCall(person, "POST", `/invites/${invite.token}/accept`,
+          { requestType: "human", confirmPrimaryAgentId: chosenAgent }), 202);
+        expect(joined.primaryAgent).toMatchObject({ bound: true, agentId: chosenAgent });
+      }
+      for (const { id } of [open, closed]) await expectEarlierSettingsOff(id, chosenAgent);
+      expect(await savedSettings(elsewhere.id)).toEqual(all.assigneeAdapterOverrides);
+      // The line stands on the task for everyone who reads it, and names nobody who chose.
+      const lines = await server.db.select().from(activityLog).where(and(eq(activityLog.entityId, open.id), eq(activityLog.action, "issue.earlier_settings_removed")));
+      expect(lines).toMatchObject([{ actorType: "system" }]);
+      expect(JSON.stringify(lines)).not.toContain(person);
+    });
+
+    it.each(["a move", "a choice of a main agent"])("keeps what comes off a task readable in its activity: %s", async how => {
+      const secret = { type: "secret_ref", secretId: randomUUID(), version: "latest" };
+      const env = { SAMPLE: "1", SAMPLE_API_KEY: { type: "plain", value: "typed-in-sample" }, SAMPLE_TOKEN: secret };
+      const others = { command: "sample", args: ["--sample", "two words"], env };
+      const admin = await member("Admin", "owner"), person = await member("New owner"), agentId = await agentOf(admin);
+      const existing = await task(personP, how === "a move" ? ordinaryAgentH : agentId), path = `/issues/${existing.id}`;
+      await observed(await callH("PATCH", path, settings({ ...chosen, ...others }, { useProjectWorkspace: true })), 200);
+      if (how === "a move") await observed(await humanCall(personQ, "PATCH", path, { assigneeAgentId: mainAgentM }), 200);
+      else await observed(await humanCall(admin, "PUT", `/companies/${companyId}/primary-agents/${person}`, { primaryAgentId: agentId }), 200);
+      expect(await savedSettings(existing.id)).toEqual({ adapterConfig: chosen });
+      for (const read of [() => humanCall(personP, "GET", `${path}/activity`), () => callH("GET", `${path}/activity`)]) {
+        const lines = ((await observed(await read(), 200)) as unknown as Array<{ action: string; details: Record<string, unknown> }>)
+          .filter((line) => line.action === "issue.earlier_settings_removed");
+        expect(lines).toHaveLength(1);
+        expect(lines[0]!.details).toMatchObject({ fields: ["adapterConfig.args", "adapterConfig.command", "adapterConfig.env", "useProjectWorkspace"] });
+        // The log masks a typed-in value under a key's name; a reference to a stored secret shows none.
+        expect(lines[0]!.details.settings).toEqual({ useProjectWorkspace: true,
+          adapterConfig: { ...others, env: { ...env, SAMPLE_API_KEY: { type: "plain", value: "***REDACTED***" } } } });
+        expect(JSON.stringify(lines)).not.toContain("typed-in-sample");
+      }
+    });
+
+    it("leaves the owner's settings alone when the same main agent is chosen again", async () => {
+      const admin = await member("Admin", "owner"), agentId = await agentOf(admin);
+      const choose = () => humanCall(admin, "PUT", `/companies/${companyId}/primary-agents/${personP}`, { primaryAgentId: agentId });
+      const [before] = await server.db.select().from(userCompanyPreferences).where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, personP)));
+      try {
+        await observed(await choose(), 200);
+        const held = await task(personP, agentId), all = settings({ ...chosen, ...extra });
+        await observed(await humanCall(personP, "PATCH", `/issues/${held.id}`, all), 200);
+        await observed(await choose(), 200);
+        expect(await savedSettings(held.id)).toEqual(all.assigneeAdapterOverrides);
+      } finally {
+        await server.db.update(userCompanyPreferences).set({ primaryAgentId: before?.primaryAgentId ?? null })
+          .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, personP)));
+      }
+    });
+
+    /** An admin's request that makes the agent this new member's main agent. */
+    async function choice() {
+      const admin = await member("Admin", "owner"), person = await member("New owner"), agentId = await agentOf(admin);
+      await server.db.insert(userCompanyPreferences).values({ companyId, userId: person });
+      await server.humanSession(admin);
+      return { person, agentId, choose: () => humanCall(admin, "PUT", `/companies/${companyId}/primary-agents/${person}`, { primaryAgentId: agentId }) };
+    }
+
+    it.each(["a move", "a move with settings", "an edit", "a new task", "a child", "a plan's second task"] as const)(
+      "decides on settings after a choice of a main agent that is being saved: %s", async which => {
+        const { person, agentId, choose } = await choice();
+        const existing = await task(personP, which === "an edit" ? agentId : ordinaryAgentH);
+        const path = `/issues/${existing.id}`, all = settings({ ...chosen, ...extra }, { useProjectWorkspace: true });
+        if (which === "a move") await observed(await callH("PATCH", path, all), 200);
+        const send = which === "a move" ? () => humanCall(personP, "PATCH", path, { assigneeAgentId: agentId })
+          : which === "a move with settings" ? () => humanCall(personP, "PATCH", path, { assigneeAgentId: agentId, ...all })
+          : which === "an edit" ? () => humanCall(personP, "PATCH", path, all)
+          : await roads[which]().then((road) => () => road({ assigneeAgentId: agentId, ...all }));
+        // The choice holds the agent and waits for the person's own row.
+        const gate = await hold(server.db, sql`select user_id from user_company_preferences where company_id = ${companyId} and user_id = ${person} for update`);
+        let chosenAlready = false, answered = false;
+        const choosing = choose().finally(() => { chosenAlready = true; });
+        let sending: Promise<Response> | undefined;
+        try {
+          const chooser = await waitForBlocker(server.db, gate.pid, 0, () => chosenAlready);
+          sending = send().finally(() => { answered = true; });
+          await waitForBlocker(server.db, chooser, 0, () => answered);
+        } finally {
+          await gate.release();
+        }
+        await observed(await choosing, 200);
+        const response = await sending!;
+        expect(response.status, await response.clone().text()).toBe(which === "a move" ? 200 : 403);
+        if (which === "a move") await expectEarlierSettingsOff(existing.id, agentId);
+        const held = await server.db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId)));
+        for (const row of held) expect(row.assigneeAdapterOverrides).toEqual(which === "a move" ? { adapterConfig: chosen } : null);
+      });
+
+    it("waits with the choice of a main agent for an edit of its task that is being saved", async () => {
+      const { agentId, choose } = await choice();
+      const existing = await task(personP, agentId);
+      const [label] = await server.db.insert(labels).values({ companyId, name: `Label ${randomUUID()}`, color: "#123456" }).returning();
+      // The edit has saved the settings, holds them uncommitted and waits for its label.
+      const gate = await hold(server.db, sql`select id from labels where id = ${label!.id} for update`);
+      let edited = false, chosenAlready = false;
+      const editing = callH("PATCH", `/issues/${existing.id}`, { labelIds: [label!.id], ...settings({ ...chosen, ...extra }, { useProjectWorkspace: true }) })
+        .finally(() => { edited = true; });
+      let choosing: Promise<Response> | undefined;
+      try {
+        const editor = await waitForBlocker(server.db, gate.pid, 0, () => edited);
+        choosing = choose().finally(() => { chosenAlready = true; });
+        await waitForBlocker(server.db, editor, 0, () => chosenAlready);
+      } finally {
+        await gate.release();
+      }
+      await observed(await editing, 200);
+      await observed(await choosing!, 200);
+      await expectEarlierSettingsOff(existing.id, agentId);
+    });
   });
 });

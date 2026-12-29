@@ -81,6 +81,7 @@ import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
 import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess, maySetReservedRuns } from "./authz.js";
 import { assertMayControlPrimaryAgent, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
+import { taskSettingsRefusal } from "../services/main-agent-task-settings.fork.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
@@ -691,6 +692,12 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
           ...(importBody.collisionStrategy === "replace" && !primaryAgentRuleAlwaysAllows(req.actor) ? {
             assertMayReplaceAgents: async (companyId: string, agentIds: string[]) => {
               for (const agentId of agentIds) await assertMayControlPrimaryAgent(db, req, { companyId, agentId });
+            },
+          } : {}),
+          ...(importBody.include?.issues !== false ? {
+            assertMayChooseTaskSettings: async (companyId: string, agentId: string, settings: unknown, tx?: Db) => {
+              const refusal = await taskSettingsRefusal(tx ?? db, { actor: req.actor, companyId, agentId, settings });
+              if (refusal) throw refusal;
             },
           } : {}),
         });
