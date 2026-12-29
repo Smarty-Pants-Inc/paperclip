@@ -11,7 +11,7 @@ import type { AuthorizationActor } from "../authorization.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "../run-secret-redaction.js";
 import { NativeHarnessSessionExportError, verifiedPiSession } from "./native-harness-session-export.js";
-import { previousSession, previousSessionRefusal, type SessionCaller } from "./previous-session.js";
+import { countedBackupBytes, previousSession, previousSessionRefusal, type SessionCaller } from "./previous-session.js";
 import { companyScreenValues, readableRuns, unsafeField } from "./trace-search-tool.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
 
@@ -93,7 +93,7 @@ export async function readPreviousSession(db: Db, caller: SessionCaller & { stor
       eq(nativeHarnessBackups.issueId, issueId), inArray(nativeHarnessBackups.runId, prior.ids),
     ));
     if (!backup) return previousSessionRefusal("no_backup");
-    if (backup.reference.byteSize !== prior.byteSize) return previousSessionRefusal("verify_failed");
+    if (countedBackupBytes(backup.reference) !== prior.byteSize) return previousSessionRefusal("verify_failed");
     const session = await verifiedPiSession({ db, backup, agentId, expectedProvider: prior.providerId,
       storage: caller.storage ?? getStorageService(), cipher: createLocalEncryptedCipher("read", { readOnly: true }),
       signal: AbortSignal.timeout(60_000) });

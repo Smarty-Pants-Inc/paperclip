@@ -10,6 +10,11 @@ import { readableRuns } from "./trace-search-tool.js";
 export type SessionCaller = { companyId: string; agentId: string; issueId: string; runId: string };
 
 const MAX_BACKUP_BYTES = 256 * 1024 * 1024;
+/** The size that MAX_BACKUP_BYTES counts for a copy, from the copy's own row. The handoff and the reader both ask here. */
+export function countedBackupBytes(reference: Record<string, unknown>): unknown {
+  return reference.byteSize;
+}
+
 const reasons = {
   no_native: "there is no native session record",
   no_backup: "there is no sealed backup",
@@ -42,17 +47,16 @@ export async function previousSession(db: Db, caller: SessionCaller) {
   // The reader opens Pi sessions only. Another driver's valid backup is not a failed one.
   if (!prior.pi) return unavailable("unsupported_format");
   if (!prior.providerId) return unavailable("provider_unknown");
-  const [backup] = await db.select({
-    id: nativeHarnessBackups.id, byteSize: sql<unknown>`${nativeHarnessBackups.reference}->'byteSize'`,
-  }).from(nativeHarnessBackups).where(and(
+  const [backup] = await db.select({ id: nativeHarnessBackups.id, reference: nativeHarnessBackups.reference }).from(nativeHarnessBackups).where(and(
     eq(nativeHarnessBackups.companyId, caller.companyId), eq(nativeHarnessBackups.issueId, caller.issueId),
     inArray(nativeHarnessBackups.runId, prior.ids), inArray(nativeHarnessBackups.status, ["current", "superseded"]),
   )).orderBy(desc(nativeHarnessBackups.createdAt), desc(nativeHarnessBackups.id)).limit(1);
   if (!backup) return unavailable("no_backup");
-  if (typeof backup.byteSize !== "number" || !Number.isSafeInteger(backup.byteSize) || backup.byteSize <= 0) return unavailable("verify_failed");
-  if (backup.byteSize > MAX_BACKUP_BYTES) return unavailable("backup_too_large");
+  const byteSize = countedBackupBytes(backup.reference);
+  if (typeof byteSize !== "number" || !Number.isSafeInteger(byteSize) || byteSize <= 0) return unavailable("verify_failed");
+  if (byteSize > MAX_BACKUP_BYTES) return unavailable("backup_too_large");
   return { ids: prior.ids, nativeId: prior.nativeId, providerId: prior.providerId, backupId: backup.id,
-    byteSize: backup.byteSize, refusal: null };
+    byteSize, refusal: null };
 }
 
 /** The run, launch identity, steering history and starting messages must all agree. */
