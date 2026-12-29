@@ -2387,15 +2387,14 @@ function summarizeIssueReferenceActivityDetails(
     | undefined,
 ) {
   if (!input) return {};
+  // Fork: `currentReferencedIssues`, every task ever named on this one, stays out of the entry: nobody reads it there. The
+  // pages show what an entry added or removed.
   return {
     ...(input.addedReferencedIssues.length > 0
       ? { addedReferencedIssues: input.addedReferencedIssues }
       : {}),
     ...(input.removedReferencedIssues.length > 0
       ? { removedReferencedIssues: input.removedReferencedIssues }
-      : {}),
-    ...(input.currentReferencedIssues.length > 0
-      ? { currentReferencedIssues: input.currentReferencedIssues }
       : {}),
   };
 }
