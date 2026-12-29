@@ -13,6 +13,7 @@ import {
   activityColumns,
   buildMatchedRunsForIssuesSubquery,
   buildRankedActivityForIssuesSubquery,
+  commentFactColumns,
   MAX_ISSUE_ACTIVITY_ROWS,
   queryActivityEnvironmentLeasesForRuns,
   queryActivityInputFactsForIssues,
@@ -671,7 +672,7 @@ export function activityService(db: Db) {
       const commentId = sql<string>`case when ${activityLog.action} = 'issue.conversation_session_started'
         then ${activityLog.details}->>'boundaryCommentId'
         else ${activityLog.details}->>'commentId' end`;
-      return db.selectDistinctOn([commentId, activityLog.action], activityColumns)
+      return db.selectDistinctOn([commentId, activityLog.action], commentFactColumns)
         .from(activityLog)
         .where(and(
           eq(activityLog.companyId, companyId),
