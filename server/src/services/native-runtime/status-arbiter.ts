@@ -350,6 +350,8 @@ export function arbitrateNativeStatus(input: {
   agentBlockerRecoverable?: boolean;
   /** A chat request for this task and agent is waiting as a deferred wake behind this run. */
   hasQueuedChatRequest?: boolean;
+  /** Fork: a person's answer to a card of this agent waits for a turn of its own (`answersOnTheWay`). */
+  answerOnTheWay?: boolean;
   failureRetryCount?: number;
   /**
    * This run was itself the automatic continuation of an earlier failed turn.
@@ -679,7 +681,9 @@ export function arbitrateNativeStatus(input: {
     !["authorized", "revoked"].includes(input.externalChatResponseWaitAuthorization ?? "") &&
     input.assessment.reportedDisposition === "yielded" &&
     input.assessment.continuation?.kind === "response_wake" &&
-    input.assessment.hasBlockingRemainingWork;
+    input.assessment.hasBlockingRemainingWork &&
+    // Fork: the work left is that answer's, and its turn is coming.
+    !input.answerOnTheWay;
   const authorizedMonitorWait = input.assessment.reportedDisposition === "yielded" && input.assessment.continuation?.kind === "monitor" &&
     Boolean(input.monitorWaitAuthorized || input.monitorWaitDispatched || input.monitorWaitSuperseded || input.monitorWaitPreserved ||
       (input.monitorWaitCleared && !input.hasActivePauseHold));

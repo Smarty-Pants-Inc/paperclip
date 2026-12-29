@@ -16,6 +16,8 @@ import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
+import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { reconsiderQueuedCommentSteering, registerBoardQueuedCommentSteering } from "../modules/wake-queue/index.js";
 import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { startCrossProcessWork } from "../services/cross-process-work.js";
@@ -67,6 +69,9 @@ type Turn = {
   read(): Promise<string>;
   card(kind: string, title: string, extra?: Record<string, unknown>, made?: (card: { id: string; instruction?: string }) => unknown): Promise<{ id: string; instruction?: string }>;
   tool(name: string): Promise<void>;
+  /** The turn's report: it waits, with the work behind the card still left. Throws what the check of the report refuses. */
+  reportWaiting(left: string): Promise<void>;
+  reportDone(): Promise<void>;
 };
 class Stopped extends Error {}
 const KINDS: Record<string, string> = { questions: "ask_user_questions", confirmation: "request_confirmation", checkbox: "request_checkbox_confirmation", item_verdicts: "request_item_verdicts",
@@ -80,6 +85,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   let script: (turn: Turn) => Promise<void>;
   let turns: Array<{ runId: string; opening: string; read: string[]; steps: string[]; cancelled: boolean }>;
   let how: "a script" | "the card tool" = "a script";
+  /** Whether a message can be put into a running turn. Without it, what comes meanwhile waits for a turn of its own. */
+  let steers = true;
   /** Starts that are refused, as they are after the server that held the chat's session has died. */
   let refused = 0;
   const userId = "chat-person";
@@ -88,16 +95,17 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   const backend = (execution: Parameters<NonNullable<NonNullable<Parameters<typeof heartbeatService>[1]>["nativeSessionBackendFactory"]>>[0]) => {
     refuse();
     let identity: NativeRunIdentity, sourceInstanceId = "", active: string | null = null;
+    let report: Awaited<ReturnType<NativeSession["result"]>> = null;
     let started = Promise.withResolvers<{ turnId: string; text: string }>();
     let inbox: Array<{ id: string; text: string }> = [], arrived = Promise.withResolvers<void>();
     let stopped = Promise.withResolvers<never>(), cancelled = false;
     void stopped.promise.catch(() => undefined);
-    const capabilities = { resume: true, typedEvents: true, steering: true, interruption: true, structuredResult: true };
+    const capabilities = { resume: true, typedEvents: true, steering: steers, interruption: true, structuredResult: true };
     const session: NativeSession = {
       identity: () => identity, capabilities: async () => capabilities,
       attachRun: async input => { identity = input.identity; },
       startTurn: async input => {
-        active = randomUUID(); cancelled = false; inbox = [];
+        active = randomUUID(); cancelled = false; inbox = []; report = null;
         stopped = Promise.withResolvers<never>(); void stopped.promise.catch(() => undefined);
         started.resolve({ turnId: active, text: input.message.text });
         return { turnId: active };
@@ -146,6 +154,24 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
             return next.text;
           },
           tool: name => tool(`${turnId}:${name}`, async () => undefined),
+          reportWaiting: async left => {
+            const contract = execution.completionContract.contract;
+            const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded" as const, summary: "My own part is done.",
+              completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision, objectiveSatisfied: false,
+                criteria: contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "unknown" as const, evidenceRefs: [] })),
+                remainingWork: [{ description: left, blocksCompletion: true }] },
+              evidence: [], verification: [], attentionRequests: [],
+              continuation: { kind: "response_wake" as const, summary: "Wait for the answer.", idempotencyKey: `wait-${identity.runId}` } };
+            await nativeCompletionFeedback(db, identity.runId, result);
+            report = { result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" as const }, turnId };
+          },
+          reportDone: async () => {
+            const contract = execution.completionContract.contract;
+            const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
+              criteria: contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied" as const, evidenceRefs: ["event:2"] })) } };
+            await nativeCompletionFeedback(db, identity.runId, result);
+            report = { result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId };
+          },
           // A script of the agent raises the card through the API, or the agent calls the card tool.
           card: (kind, title, extra = {}, made) => tool(`${turnId}:card-${randomUUID().slice(0, 8)}`, async () => {
             const callId = `${turnId}:${record.steps.at(-1)!}`;
@@ -191,7 +217,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
         }
         await playing;
       },
-      result: async () => null,
+      result: async () => report,
       snapshot: async () => ({ backendKind: "mock", sessionId: identity.sessionId, identity, providerSessionId: `provider-${identity.sessionId}`, cursor: null,
         activeTurnId: active, pendingRuntimeRequests: [], lineage: [] }),
       close: async () => { stopped.reject(new Stopped()); },
@@ -210,7 +236,7 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
   beforeEach(async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_CHAT_PROSE_BESIDE_CARD", undefined);
-    turns = []; how = "a script"; refused = 0; sandboxes.asked = 0;
+    turns = []; how = "a script"; steers = true; refused = 0; sandboxes.asked = 0;
     const url = environment.current.temporary.connectionString;
     db = createDb(url, { maxConnections: 12 }) as typeof db;
     await provisionProcessWorkClaims(db);
@@ -847,6 +873,51 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       expect(told).toEqual(stop ? [false, false] : [false, true, false]);
     } finally { watching = false; await watch; }
   }, 150_000);
+
+  // The person says yes while a turn works and has written again: the turn for that message starts before the answer's own.
+  it.each(["task", "chat"] as const)("a yes that waits behind a turn (%s): a task's turn can end as waiting for it, and only a task is told to", async place => {
+    steers = false;
+    const f = await chat(place === "chat"), task = place === "task";
+    const working = Promise.withResolvers<void>(), accepted = Promise.withResolvers<void>();
+    let cardId = "";
+    const refusals: string[] = [], statusAfter: string[] = [];
+    // An agent whose report of a wait is refused reports done, as the refusal leaves it little else.
+    const report = async (turn: Turn) => turn.reportWaiting("Dig the north bed").catch(async error => { refusals.push((error as Error).message); await turn.reportDone(); });
+    script = async turn => {
+      if (turn.number === 1) { await turn.card("confirmation", "Dig the north bed?", {}, card => { cardId = card.id; }); return; }
+      // By the end of both turns for the messages the yes waits in line.
+      if (turn.number === 2) { working.resolve(); await accepted.promise; if (task) await report(turn); await turn.final("Beans go in the north bed."); return; }
+      if (turn.number === 3) { if (task) await report(turn); await turn.final("The peas go south."); return; }
+      statusAfter.push(await f.status());
+      // Nothing waits behind the answer's own turn, so the same report is refused there, as before.
+      if (task) await report(turn);
+      await turn.final("I have dug.");
+    };
+    // A task's comment goes through the page's own route: the turn that such a comment starts is the one whose answer is posted.
+    const write = async (body: string) => { if (!task) return void await f.send(body);
+      const written = await person().post(`/api/issues/${f.issueId}/comments`).send({ body }); expect(written.status, JSON.stringify(written.body)).toBe(201); };
+    await write("Can you dig the north bed?");
+    await f.settled();
+    await write("Where do the beans go?");
+    await working.promise;
+    await write("And the peas?");
+    const said = person().post(`/api/issues/${f.issueId}/interactions/${cardId}/accept`).send({}).then(response => response);
+    await waitForCondition("the yes to wait in line", async () => (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.agentId, f.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->>'interactionId' = ${cardId}`))).length > 0, 30_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await f.dump()}`); });
+    accepted.resolve();
+    const answered = await said;
+    expect(answered.status, JSON.stringify(answered.body)).toBe(200);
+    await f.reply("I have dug.");
+    await f.ended();
+    expect({ turns: turns.length, refused: refusals.length, statusAfter, replies: (await f.replies()).slice(-2).map(reply => reply.split("\n")[0]), waiting: await f.waiting() }).toEqual({
+      turns: 4, refused: task ? 1 : 0, statusAfter: ["in_progress"], replies: ["The peas go south.", "I have dug."], waiting: 0 });
+    if (task) expect(refusals[0]).toContain("without a pending wait condition");
+    // Each message has its answer.
+    expect((await f.replies()).map(reply => reply.split("\n")[0])).toEqual(expect.arrayContaining(["Beans go in the north bed.", "The peas go south."]));
+    expect(turns[2]!.opening).toContain("already answered this card");
+    expect(turns[2]!.opening.includes("Don't set the task to done before that turn")).toBe(task);
+  }, 120_000);
 
   it("on a task a question stops the turn at once as well", async () => {
     const f = await chat(false);

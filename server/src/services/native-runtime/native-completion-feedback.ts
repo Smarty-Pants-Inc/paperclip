@@ -13,6 +13,7 @@ import { resolveNativeBlockerOwner } from "./blocker-owner.js";
 import { assertNativeHumanBlockerRequest } from "./native-human-blocker-feedback.js";
 import { issueService } from "../issues.js";
 import { isConversation } from "../agent-conversations.js";
+import { answersOnTheWay } from "../answers-not-brought.fork.js";
 import { completionReviewStageEntry } from "../issue-execution-policy.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
@@ -482,7 +483,9 @@ export async function nativeCompletionFeedback(
     if (chatWait === "not_applicable") {
       const repository = await pendingTaskRepository(db, { companyId: run.companyId, issueId: issue.id, workspaceId: issue.executionWorkspaceId });
       if (repository) throw new Error(repositoryYieldCorrection);
-      throw new Error(PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL);
+      // Fork: the person's answer to a card of this agent waits behind this turn for a turn of its own. That is the pending wait.
+      if (!await answersOnTheWay(db, { companyId: run.companyId, issueId: issue.id, agentId: run.agentId }))
+        throw new Error(PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL);
     }
   }
   // An approval request can be a governed action card, so only a review
