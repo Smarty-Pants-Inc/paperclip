@@ -691,6 +691,8 @@ type NativeSessionStartup = {
   /** Restart recovery reattaches a provider that may already have worked. */
   providerWorkMayPrecede?: boolean;
   executionContext?: NativeExecutionContext;
+  /** Fork (pi_rpc): tells the Runner to end the provider start that is under way. False while there is none. */
+  endStart?: () => boolean;
   settled: Promise<void>;
   settle: () => void;
   /** Fork: the GitHub bridge this run uses now, and how the run ended for good, whatever its execution still waits for. */
@@ -14403,6 +14405,12 @@ async function performNativeCancellation(
     startup.stopRequested = true;
     startup.providerPackSourceAbort.abort(new NativeCancellationPendingRecoveryError());
     startup.executionContext?.abort(new Error("native_session_cancelled"));
+    // Fork: the start ends as one without an answer does, only at once. The start can still be on its way to the Runner, so this asks
+    // until there is one to end. One that reattaches a provider that may have worked is cancelled through its session, as before.
+    if (startup.providerWorkMayPrecede !== true && startup.endStart?.() !== true) {
+      const asking = setInterval(() => { if (startup.endStart?.()) clearInterval(asking); }, 100);
+      void startup.settled.finally(() => clearInterval(asking));
+    }
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
   const execution = retiredRunnerExit ? undefined : nativeSessionStartups.get(runId);
@@ -28370,6 +28378,8 @@ async function createRunnerdBackendWithinSessionClaim(
           },
           beforeConnect: async (_identity, authority) => {
             runnerControlPlane = authority;
+            const startup = nativeSessionStartups.get(input.execution.binding.runId);
+            if (startup && input.execution.provider.kind === "pi_rpc") startup.endStart = () => authority.endRunningStart(); // Fork
             await input.remoteWarmRecovery?.revalidate();
             if (stagedRecovery && authority.store.state.stagedRunAttachment) {
               const current = await verifyStagedAttachmentRestart(input, stagedRecovery, "connect_recheck");
