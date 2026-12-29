@@ -24,7 +24,7 @@ permissions:
 env:
   PAPERCLIP_CI_PROFILE_DIR: ${{ github.workspace }}/.ci-profile
   # Empty keeps the default of one Vitest retry (scripts/ci/vitest-retry.mjs).
-  PAPERCLIP_VITEST_RETRY: ${{ vars.CI_VITEST_RETRY }}
+  PAPERCLIP_VITEST_RETRY: ${{ vars.CI_VITEST_RETRY || '1' }}
 
 # A run in progress finishes: fix-line takes merges every few minutes, and cancelling the running suite on each
 # push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
