@@ -349,7 +349,8 @@ describe("a message with a file while the agent works, on the real server (fork)
     await t.say(sam, "A large one.", [large]);
     await t.say(sam, "A text after it.");
     await until("the text after it", () => t.steers("A text after it.").length, 30_000);
-    const queue = await t.queue();
+    // The model has the text a moment before its receipt takes it off the queue.
+    const queue = await until("only the large one to wait", async () => { const queue = await t.queue(); return queue.entries.length === 1 && queue; }, 30_000);
     console.log("QUEUE large", where, JSON.stringify({ wait: queue.executionWait, entries: queue.entries.map((entry: any) => [entry.comment.body, entry.automaticHold]) }));
     expect(t.steers("A large one.").length).toBe(0);
     expect(queue.entries.map((entry: any) => entry.comment.body)).toEqual(["A large one."]);
@@ -376,6 +377,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       const words = `Is ${SECRET} the key?`;
       await t.say(sam, words, files);
       const joined = await until("the message in the running turn", () => t.steers("the key?").length, 30_000).then(() => true, () => false);
+      await until("it to wait no longer", async () => !(await t.queue()).entries.length, 30_000);
       const first = t.mine().filter(entry => entry.event === "steer").map(entry => entry.text);
       const before = t.mine().length;
       await newServer(t.mine().at(-1)!.pid);
