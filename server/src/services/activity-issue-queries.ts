@@ -27,6 +27,12 @@ export const activityColumns = {
     then ${activityLog.details} - 'currentReferencedIssues' else ${activityLog.details} end`,
 };
 
+/** Fork: the same for entries found by a comment id in their details. Those are objects, and the check would unpack them twice. */
+export const commentFactColumns = {
+  ...getTableColumns(activityLog),
+  details: sql<Record<string, unknown> | null>`${activityLog.details} - 'currentReferencedIssues'`,
+};
+
 export async function queryActivityInputFactsForIssues(
   db: Db,
   companyId: string,
@@ -59,7 +65,7 @@ export async function queryActivityInputFactsForIssues(
     const singleIssueId = nonEmptyIssueIds[0]!;
     const floor = options.minCreatedAtByIssue?.get(singleIssueId) ?? options.minCreatedAt ?? null;
     rows = await db
-      .selectDistinctOn([activityLog.entityId, commentId, activityLog.action], activityColumns)
+      .selectDistinctOn([activityLog.entityId, commentId, activityLog.action], commentFactColumns)
       .from(activityLog)
       .where(
         and(
@@ -110,7 +116,7 @@ export async function queryActivityInputFactsForIssues(
       ) r
     ) as matched`;
     rows = await db
-      .select(activityColumns)
+      .select(commentFactColumns)
       .from(activityLog)
       .innerJoin(
         matchedSubquery,
