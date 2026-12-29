@@ -63,22 +63,19 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
 }
 
 /**
- * The run's own card that took the input up, an answered one first; null when none did. `covers`: the card is bound to the
- * input (its source message), so its answer retires it; any other input it holds goes to the answer's run, or comes back. The card's row is locked: every
+ * The run's own card that took the input up, an answered one first; null when none did. The card's row is locked: every
  * close of a card writes that row, so a close and the run's end that would hold input on the card are ordered. A close
  * that commits first leaves the card closed here (the input is released as before); a hold that commits first is seen by
  * the close, which gives the input back (restoreHeldOnClosedCards).
  */
 async function ownCardTakingUp(tx: Tx, companyId: string, runId: string, commentId: string, state: "pending" | "either" = "either") {
-  const rows = await tx.execute(sql`select card.id::text as id, card.status = 'pending' as pending,
-      coalesce(card.source_comment_id::text = ${commentId}::text, false) as covers,
-      card.payload, card.idempotency_key as "idempotencyKey", card.continuation_policy as "continuationPolicy"
+  const rows = await tx.execute(sql`select card.id::text as id, card.status = 'pending' as pending, card.payload, card.idempotency_key as "idempotencyKey", card.continuation_policy as "continuationPolicy"
     ${ownCardTakingUpSql({ companyId: sql`${companyId}::uuid`, runId: sql`${runId}::uuid`, commentId: sql`${commentId}::text`, state })}
     order by (card.status = 'pending'), card.created_at, card.id for update of card`);
   // Ours: an answered card whose answer starts no run brings nobody back to the input, so it takes nothing up.
-  const row = (rows as unknown as Array<{ id: string; pending: boolean; covers: boolean } & Parameters<typeof answerStartsNoRun>[0]>)
+  const row = (rows as unknown as Array<{ id: string; pending: boolean } & Parameters<typeof answerStartsNoRun>[0]>)
     .find(card => card.pending || !answerStartsNoRun(card));
-  return row ? { id: row.id, pending: row.pending === true, covers: row.covers === true } : null;
+  return row ? { id: row.id, pending: row.pending === true } : null;
 }
 
 /**
@@ -355,7 +352,7 @@ async function holdOnQuestionAskedAnew(tx: Tx, run: { id: string; companyId: str
     if (!holds.length) continue;
     for (const [commentId, value] of holds) {
       const { fromRunIds } = record(value);
-      moved[commentId] = { ...record(value), cardId: asked.id, covers: false, at: now.toISOString(), fromRunIds: [...(Array.isArray(fromRunIds) ? fromRunIds : []), runId] };
+      moved[commentId] = { ...record(value), cardId: asked.id, at: now.toISOString(), fromRunIds: [...(Array.isArray(fromRunIds) ? fromRunIds : []), runId] };
       settlements[commentId] = { movedTo: asked.id, cardId: record(value).cardId, at: now.toISOString() };
     }
     await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements }, updatedAt: now })
@@ -410,17 +407,16 @@ export async function saveReturnedCardClose(tx: Db, wake: { companyId: string; a
 }
 
 /**
- * The input a question's own turn held on it that the question was not bound to (`covers: false`), still owed: when the person
- * answers, the answer's run carries it (`carriedQuestionCommentIds`). The model read it in the same session, so it is input that run
- * received, not new input presented again.
+ * The input a question's own turn held on it, still owed: when the person answers, the answer's run carries it
+ * (`carriedQuestionCommentIds`), the message the question is bound to as well. The model read it in the same session, so it is input
+ * that run received, not new input presented again; a reply that leaves it out after a later message gives it one more turn.
  */
 export async function heldInputCarriedByAnswer(db: Pick<Db, "select">, input: { companyId: string; cardId: string; runId: string }) {
   const [run] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
   const settlements = record(record(run?.resultJson).cardHoldSettlements);
   const held = Object.entries(record(record(run?.resultJson).cardHolds)).map(([commentId, value]) => ({ commentId, hold: record(value) }))
-    .filter(({ commentId, hold }) => hold.cardId === input.cardId && !hold.settled && !settlements[commentId] && hold.covers === false
-      && typeof hold.issueId === "string");
+    .filter(({ commentId, hold }) => hold.cardId === input.cardId && !hold.settled && !settlements[commentId] && typeof hold.issueId === "string");
   if (held.length === 0) return [];
   return unansweredHandedInputs(db, input.companyId, String(held[0]!.hold.issueId), held.map(row => row.commentId));
 }
@@ -436,7 +432,7 @@ export async function cardHoldsUnsettledInput(db: Pick<Db, "select">, input: { c
 
 /**
  * Settles what a turn held on its own question once the answer is delivered, in the delivery's transaction. With the answer's wake
- * (`wakeKey`), the input the card is bound to is covered by it and the rest is carried on it (heldInputCarriedByAnswer). With no such
+ * (`wakeKey`), the input is carried on it (heldInputCarriedByAnswer). With no such
  * wake (the answer went to a live run, or could not be delivered), everything held comes back once. Returns the comment ids given back.
  */
 export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; cardId: string; runId: string; wakeKey: string | null; now?: Date }) {
@@ -454,7 +450,7 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
   for (const [commentId, value] of Object.entries(record(result.cardHolds))) {
     const hold = record(value);
     if (hold.cardId !== input.cardId || hold.settled || settlements[commentId]) continue;
-    const settled = hold.covers === false ? (carried.includes(commentId) ? { carried: input.wakeKey } : { skipped: "not_owed" }) : { covered: input.wakeKey };
+    const settled = carried.includes(commentId) ? { carried: input.wakeKey } : { skipped: "not_owed" };
     settlements[commentId] = { ...settled, cardId: input.cardId, at: now.toISOString() };
     changed = true;
   }
@@ -542,7 +538,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       if (released[commentId] || holds[commentId]) continue;
       const card = await ownCardTakingUp(tx, input.companyId, run.id, commentId, "pending");
       if (card) {
-        holds[commentId] = { cardId: card.id, covers: card.covers, issueId: opening!.issueId, generation, at: now.toISOString(),
+        holds[commentId] = { cardId: card.id, issueId: opening!.issueId, generation, at: now.toISOString(),
           opening: { userId: opening!.userId } };
         held = true;
       // Its card is answered, and the answer goes first. What that reply leaves open comes after it.
@@ -570,7 +566,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       const card = ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
       if (card && !card.pending && !answer) continue;
       if (card?.pending) {
-        holds[ack.commentId] = { cardId: card.id, covers: card.covers, issueId: message.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
+        holds[ack.commentId] = { cardId: card.id, issueId: message.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
         held = true;
         continue;
       }

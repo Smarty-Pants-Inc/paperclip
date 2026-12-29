@@ -467,7 +467,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card);
     const inChat = chatRuns(companyId, agentId, issueId);
     const answerRun = (await db.select().from(heartbeatRuns).where(and(inChat, eq(heartbeatRuns.status, "queued"))))[0];
-    expect(answerRun?.contextSnapshot).toMatchObject({ interactionId: card, sourceCommentId: kiwiId, carriedQuestionCommentIds: [alphaId] });
+    expect(answerRun?.contextSnapshot).toMatchObject({ interactionId: card, sourceCommentId: kiwiId, carriedQuestionCommentIds: [alphaId, kiwiId] });
     const [started] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
       .where(and(inChat, eq(heartbeatRuns.id, answerRun!.id))).returning();
     await prepareConversationTurn(db, started!);
