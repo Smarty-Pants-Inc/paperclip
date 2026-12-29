@@ -243,7 +243,7 @@ export async function hasQueuedChatRequest(
 
 /** Mask a file before it is rendered: its whole name first, so that no cut can leave a part of a secret. */
 export type QueuedFile = { id: string; name: string; type: string; byteSize: number; sha256: string };
-type QueuedMessage = { id: string; body: string; createdAt: Date };
+type QueuedMessage = { id: string; body: string; createdAt: Date; files?: QueuedFile[] };
 
 /** The providers whose agent works in the folder that download_artifact writes to. */
 const PROVIDERS_WITH_WORK_FOLDER = ["codex", "acpx", "opencode", "pi_rpc"];
@@ -325,6 +325,7 @@ export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): 
       `[Message ${index + 1} of ${messages.length} · comment ${message.id} · ${message.createdAt.toISOString()}]`,
       body,
       ...(truncated ? [`(Truncated here. Read comment ${message.id} on the task for the rest.)`] : []),
+      ...queuedFileLines(message.files),
     ].join("\n");
   });
   return [
@@ -335,9 +336,9 @@ export function renderFirstTurnQueuedInput(messages: readonly QueuedMessage[]): 
 
 /**
  * The one rule for which queued comment a first turn may take: a live, plain
- * comment written directly by the run's responsible user, with no files. The
- * prompt carries text only; a message with files keeps its own delivery, which
- * stages those files for the turn that reads it.
+ * comment written directly by the run's responsible user. The prompt carries
+ * text only; a message whose files the agent can't copy itself (queuedMessageFiles)
+ * keeps its own delivery, which stages those files for the turn that reads it.
  */
 function firstTurnEligibleComment(input: { companyId: string; issueId: string; responsibleUserId: string; chat: boolean }) {
   return and(
@@ -347,14 +348,12 @@ function firstTurnEligibleComment(input: { companyId: string; issueId: string; r
     // A chat saves Queue or Interrupt before planning. On a task the route can instead
     // promise this first turn, then record the Interrupt without cancelling the run.
     input.chat ? isNull(issueComments.chatDeliveryIntent) : undefined,
-    sql`btrim(${issueComments.body}) <> '/new'`,
-    sql`not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
-      and ${issueAttachments.issueCommentId} = ${issueComments.id})`);
+    sql`btrim(${issueComments.body}) <> '/new'`);
 }
 
 async function readQueuedMessages(
   tx: Db,
-  input: { companyId: string; issueId: string; agentId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean; chat: boolean },
+  input: { companyId: string; issueId: string; agentId: string; runId: string; responsibleUserId: string; commentIds: string[]; excludeDelivered: boolean; chat: boolean },
 ): Promise<QueuedMessage[]> {
   if (input.commentIds.length === 0) return [];
   const rows = await tx.select({
@@ -366,11 +365,13 @@ async function readQueuedMessages(
       commentIds: rows.map(row => row.id) })
     : new Set<string>();
   const byId = new Map(rows.map(row => [row.id, row]));
+  const files = await queuedMessageFiles(tx, input);
   return input.commentIds.flatMap((id) => {
     const row = byId.get(id);
-    if (!row || delivered.has(id) || (input.chat && isConversationReset(row.body))) return [];
+    // What the run already sealed is handed over again; only a message it hasn't taken yet can still wait.
+    if (!row || delivered.has(id) || (input.chat && isConversationReset(row.body)) || (input.excludeDelivered && files.get(id) === null)) return [];
     const safe = sanitizeQuarantinedCommentForHigherTrust({ ...row, sourceTrust: row.sourceTrust as SourceTrustMetadata | null });
-    return [{ id, body: safe.body, createdAt: row.createdAt }];
+    return [{ id, body: safe.body, createdAt: row.createdAt, files: files.get(id) ?? [] }];
   });
 }
 
@@ -588,7 +589,8 @@ export async function firstTurnQueuedCommentIds(
     inArray(issueComments.id, wakeIds),
     firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId,
       chat: Boolean(row.conversationAgentId) })));
-  const ids = new Set(eligible.filter(comment => !comment.body || !isConversationReset(comment.body)).map(comment => comment.id));
+  const files = await queuedMessageFiles(tx, { companyId: input.companyId, runId: input.runId, commentIds: wakeIds });
+  const ids = new Set(eligible.filter(comment => files.get(comment.id) !== null && (!comment.body || !isConversationReset(comment.body))).map(comment => comment.id));
   return wakeIds.filter(id => ids.has(id));
 }
 
@@ -604,7 +606,9 @@ export async function firstTurnTakesAllQueuedComments(
   if (input.commentIds.length === 0 || !input.responsibleUserId) return false;
   const rows = await tx.select({
     id: issueComments.id,
-    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId, chat: false })}), false)`,
+    eligible: sql<boolean>`coalesce((${firstTurnEligibleComment({ ...input, responsibleUserId: input.responsibleUserId, chat: false })})
+      and not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
+        and ${issueAttachments.issueCommentId} = ${issueComments.id}), false)`,
   }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
     inArray(issueComments.id, input.commentIds), isNull(issueComments.deletedAt)));
   return rows.length > 0 && rows.every(row => row.eligible === true);
