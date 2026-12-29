@@ -380,7 +380,7 @@ import {
 } from "./ai-connection-runtime.js";
 import { shouldPreserveLivePluginAiLease } from "./plugin-ai-lease-handover.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@paperclipai/shared";
-import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
+import { aiConnectionRouterService, AiConnectionPoolExhausted, AiConnectionPoolOnHold, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
 import {
   getExecutionBlocker,
 } from "./execution-blocker.js";
@@ -2251,7 +2251,7 @@ export function heartbeatService(
     return localDispatch ? execution.finally(localDispatch.settled) : execution;
   }
 
-  const { deferRunForProviderLimit } = createProviderLimitWait(db, {
+  const { deferRunForProviderLimit, waitForConnection } = createProviderLimitWait(db, {
     accountUndecided: (agent, run) => accountOpenUntilPrepared(db, run, agent), // Fork.
     setRunStatusIfRunning,
     setWakeupStatus,
@@ -3661,6 +3661,7 @@ export function heartbeatService(
           await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiRouterTaskKey: context.aiRouterTaskKey, aiRouterSelection: selection })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
           await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message: "Using task-pinned pool account", payload: { poolId: selection.poolId, memberId: selection.memberId, provider: aiBinding.provider, model: config.model, notes: selection.notes } });
         } catch (error) {
+          if (error instanceof AiConnectionPoolOnHold) return void await waitForConnection(run, agent, error.wait, error.message);
           if (error instanceof AiConnectionPoolExhausted && !routerHasPersistedInput) {
             const now = new Date();
             context.aiConnectionBusyDeferredWhileAssignee = issueContext?.assigneeAgentId === agent.id;

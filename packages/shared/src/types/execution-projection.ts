@@ -183,6 +183,7 @@ export interface TaskInterruptionPresentation {
   /**
    * Fork: the run got no computer, or its workspace could not be set up. `waiting`: Paperclip tries again by itself. `stopped`: it stopped trying,
    * and a person decides. `blocked`: a person blocked the task meanwhile. Plain-language copy only. `state` stays "failed", because nothing is scheduled at a set time.
+   * Work that waits for its AI account shows it too, with `state` "working": the run itself waits.
    */
   setupWait?: { state: "waiting" | "stopped" | "blocked"; title: string; message: string;
     /** The message for a person who cannot press Retry. */

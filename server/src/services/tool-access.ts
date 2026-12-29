@@ -1,6 +1,7 @@
 import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { accountChanged } from "./heartbeat/connection-wait.js";
 import { trackIdleWork } from "./task-admission.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { isGitHubAppConnection, resolveGitHubAppCredential } from "./github-app-credentials.js";
@@ -5945,8 +5946,8 @@ export function toolAccessService(
             status: input.status ?? existing.status,
             enabled: input.enabled ?? existing.enabled,
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-            config,
-            transportConfig,
+            // An AI connection's settings change in other places, also while this edit runs.
+            ...(existing.connectionPurpose === "ai" ? {} : { config, transportConfig }),
             credentialRefs: input.credentialRefs ?? existing.credentialRefs,
             credentialSecretRefs:
               input.credentialSecretRefs ?? existing.credentialSecretRefs,
@@ -5973,6 +5974,7 @@ export function toolAccessService(
             }
             if (existing.transport === "voice") await notifyVoiceChange(tx, { kind: "connection", id: existing.id });
             const rows = await write(tx);
+            if (existing.connectionPurpose === "ai" && (input.enabled !== undefined || input.status !== undefined)) await accountChanged(tx, existing.companyId, existing.id);
             await syncCredentialBindings(rows[0]!, [], tx);
             await createToolRuntimeSlots(tx, runtimeSupervisor).ensureRuntimeSlot(rows[0]!);
             return rows;

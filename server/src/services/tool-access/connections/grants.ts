@@ -23,6 +23,7 @@ import { vercelTokenRequest, type VercelConnectClient } from "../../vercel-conne
 
 import type { createConnectionCredentialValidation } from "./credential-validation.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
+import { accountChanged } from "../../heartbeat/connection-wait.js";
 import { publishActivity } from "../../activity-log.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 type GrantDependencies = {
@@ -658,6 +659,7 @@ replaceConnectionGrantMembers: async (
           publications: releasedWaitPublications,
           ...(binding.actorType && binding.actorId ? { actor: { actorType: binding.actorType, actorId: binding.actorId } } : {}),
         });
+        await accountChanged(tx as unknown as Db, connection.companyId, connection.id);
         return updated;
       });
       if (!grant) throw notFound("Connection grant not found");

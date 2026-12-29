@@ -1,3 +1,4 @@
+import { accountChanged, setWorkHold, workHold } from "./heartbeat/connection-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
@@ -157,6 +158,7 @@ export function aiConnectionService(db: Db) {
             // Off unless explicitly on, as the runtime runs it: a sign-in saved without a choice is off.
             ? { usePaidCredits: metadata.data.usePaidCredits === true }
             : {}),
+          workHold: workHold(connection.config),
           usageProbeSupported: accountUsageSupported(metadata.data, companyId),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
@@ -993,8 +995,7 @@ export function aiConnectionService(db: Db) {
             status: "active",
             healthStatus: "ok",
             healthMessage: null,
-            config: {
-              ...reconnect.connection.config,
+            config: sql`${toolConnections.config} || ${JSON.stringify({
               ...(refreshCatalog || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
                 ? {
                     ai: {
@@ -1007,7 +1008,7 @@ export function aiConnectionService(db: Db) {
                   }
                 : {}),
               aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
-            },
+            })}::jsonb`,
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
@@ -1103,6 +1104,7 @@ export function aiConnectionService(db: Db) {
         .from(toolConnections)
         .where(eq(toolConnections.id, id));
       await syncConnectionCredentialBindings(tx, savedConnection, refs);
+      if (reconnect) await accountChanged(tx as unknown as Db, companyId, id);
       if (input.ownership === "personal" && !routing) {
         await tx.insert(aiProviderDefaults).values({ companyId, userId, provider: input.provider, grantId }).onConflictDoNothing();
       }
@@ -1332,6 +1334,7 @@ export function aiConnectionService(db: Db) {
           .where(eq(connectionGrants.id, grant.id));
         await tx.update(toolConnections).set({ healthStatus: "error", healthMessage: "Sign in again to restore this AI connection.", updatedAt: new Date() })
           .where(eq(toolConnections.id, connection.id));
+        await accountChanged(tx as unknown as Db, input.companyId, connection.id);
         await logActivity(tx as unknown as Db, {
           companyId: input.companyId, actorType: "system", actorId: input.runId ? "heartbeat" : "adapter_test",
           agentId: input.agentId, runId: input.runId, action: "ai_connection.authentication_failed",
@@ -1464,9 +1467,9 @@ export function aiConnectionService(db: Db) {
     companyId: string,
     userId: string,
     connectionId: string,
-    input: { usePaidCredits: boolean },
-    options: { canManageShared: boolean },
-  ): Promise<{ connectionId: string; usePaidCredits: boolean; grantIds: string[] }> {
+    input: { usePaidCredits?: boolean; onHold?: boolean },
+    options: { canManageShared: boolean; agentId?: string | null },
+  ): Promise<{ connectionId: string; usePaidCredits?: boolean; grantIds: string[] }> {
     const [connection] = await db
       .select()
       .from(toolConnections)
@@ -1482,11 +1485,11 @@ export function aiConnectionService(db: Db) {
     const metadata = aiConnectionMetadataSchema.safeParse(connection.config?.ai);
     if (
       !metadata.success ||
-      metadata.data.provider !== "google" ||
-      metadata.data.method !== "subscription" ||
-      metadata.data.routing
+      (input.onHold === undefined && (metadata.data.provider !== "google" ||
+        metadata.data.method !== "subscription" || metadata.data.routing))
     ) {
-      throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
+      throw unprocessable(input.onHold !== undefined ? "Only an AI account can be put on hold"
+        : "Paid credit settings are only available for Google Antigravity sign-in connections");
     }
     if (input.usePaidCredits) {
       if (metadata.data.agyOsUser) throw unprocessable("Paid credits must stay off for agy-managed sign-in.");
@@ -1511,19 +1514,16 @@ export function aiConnectionService(db: Db) {
     } else if (!options.canManageShared) {
       throw forbidden("Missing connections:configure permission");
     }
+    if (input.onHold !== undefined) {
+      await setWorkHold(db, companyId, connectionId, input.onHold, userId, options.agentId ?? undefined);
+      return { connectionId, grantIds: [] };
+    }
     const now = new Date();
-    const { aiPaidCreditsEnabledAt: _previousEnabledAt, ...restConfig } = connection.config;
     await db
       .update(toolConnections)
       .set({
-        config: {
-          ...restConfig,
-          ai: {
-            ...metadata.data,
-            usePaidCredits: input.usePaidCredits,
-          },
-          ...(input.usePaidCredits ? { aiPaidCreditsEnabledAt: now.toISOString() } : {}),
-        },
+        config: sql`jsonb_set(${toolConnections.config} - 'aiPaidCreditsEnabledAt', '{ai,usePaidCredits}',
+          to_jsonb(${input.usePaidCredits}::boolean)) || ${JSON.stringify(input.usePaidCredits ? { aiPaidCreditsEnabledAt: now.toISOString() } : {})}::jsonb`,
         updatedAt: now,
       })
       .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId)));

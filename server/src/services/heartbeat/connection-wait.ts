@@ -1,0 +1,145 @@
+import { and, asc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
+import { agents, aiConnectionPools, aiProviderDefaults, authUsers, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
+import { aiRuntimeConnectionBindingSchema, type AiConnectionBinding } from "@paperclipai/shared";
+import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
+
+export const connectionPacing = { perMinute: 10 } as const;
+export type WorkHold = { since: string; by: string };
+/** What a waiting run waits for: its agent's account, or for a task of a pool the first of several connections. `pool` is there
+ * when the task isn't tied to one of them: an edit of the pool can give it another account. */
+export type ConnectionWait = { connectionIds: string[]; grantId?: string; pool?: { id: string; revision: number } };
+/** A waiting run that somebody or a change of account made due: from here on no lift or hold moves it. */
+export const connectionWaitOver = { error: null, errorCode: null, resultJson: sql`${heartbeatRuns.resultJson} - 'connectionWait'` };
+
+export function workHold(config: Record<string, unknown>): WorkHold | null {
+  const hold = config.aiWorkHold as Partial<WorkHold> | undefined;
+  if (!hold) return null;
+  if (typeof hold.since !== "string" || typeof hold.by !== "string") throw new Error("Invalid work hold");
+  return { since: hold.since, by: hold.by };
+}
+
+export function holdMessage(hold: WorkHold) {
+  return `New work on this AI account is on hold, set by ${hold.by}. This work continues once the hold is lifted. Replies wait too.`;
+}
+
+/** The settings of these AI connections. A removed one is left out: nobody can lift its hold, so it holds nothing new. */
+export async function readConnections(db: Db, companyId: string, connectionIds: string[]) {
+  const rows = connectionIds.length === 0 ? [] : await db.select({ id: toolConnections.id, config: toolConnections.config }).from(toolConnections)
+    .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.connectionPurpose, "ai"),
+      inArray(toolConnections.id, connectionIds), ne(toolConnections.status, "archived")));
+  return new Map(rows.map(row => [row.id, row.config]));
+}
+
+/** The account that a run with this binding uses today. It only looks up ids: a missing account is for the run's own setup to report. */
+export async function boundAccount(db: Db, companyId: string, userId: string | null, binding: AiConnectionBinding) {
+  if (binding.mode !== "responsible_user") return { connectionId: binding.connectionId, grantId: binding.grantId };
+  const [own] = userId ? await db.select({ connectionId: connectionGrants.connectionId, grantId: connectionGrants.id })
+    .from(aiProviderDefaults).innerJoin(connectionGrants, and(eq(connectionGrants.companyId, aiProviderDefaults.companyId),
+      eq(connectionGrants.id, aiProviderDefaults.grantId)))
+    .where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId),
+      eq(aiProviderDefaults.provider, binding.provider))) : [];
+  return own ?? null;
+}
+
+/** The account that this agent's next run would use now. Null for a pool, which decides when the run starts. */
+export async function currentAccount(db: Db, companyId: string, agentId: string, userId: string | null) {
+  const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
+    .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+  const binding = aiRuntimeConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data;
+  return binding && binding.mode !== "router" ? boundAccount(db, companyId, userId, binding) : null;
+}
+
+export async function currentHold(db: Db, companyId: string, agentId: string, userId: string | null) {
+  const account = await currentAccount(db, companyId, agentId, userId);
+  const config = account && (await readConnections(db, companyId, [account.connectionId])).get(account.connectionId);
+  return config ? workHold(config) : null;
+}
+
+/** Orders a hold or a lift against the runs that begin to wait: whoever comes second sees what the first one wrote. */
+export async function lockConnections(tx: Db, companyId: string, connectionIds: string[]) {
+  return tx.select({ id: toolConnections.id, config: toolConnections.config }).from(toolConnections)
+    .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.connectionPurpose, "ai"), inArray(toolConnections.id, connectionIds)))
+    .orderBy(asc(toolConnections.id)).for("no key update");
+}
+
+const waitsFor = (companyId: string, connectionId: string) => sql`r.company_id = ${companyId} and r.status = 'scheduled_retry'
+  and (r.result_json #> '{connectionWait,connectionIds}' ? ${connectionId} or r.result_json #>> '{connectionWait,pool,id}' = ${connectionId})`;
+
+export const ACCOUNT_GONE_MESSAGE = "The AI connection was removed or disconnected. This work continues when its agent uses another one.";
+const activeAccount = (companyId: SQL, grantId: SQL) => sql`exists (select 1 from connection_grants g
+  join tool_connections c on c.company_id = g.company_id and c.id = g.connection_id
+  where g.company_id = ${companyId} and g.id::text = ${grantId} and g.status = 'active' and c.status = 'active' and c.enabled)`;
+/** Whether the account that a run waits for is still there. A pool has several and chooses when the run starts. */
+const accountThere = sql`(r.result_json #>> '{connectionWait,grantId}' is null or ${activeAccount(sql`r.company_id`, sql`r.result_json #>> '{connectionWait,grantId}'`)})`;
+
+/** Whether runs can use this account: it wasn't removed, disconnected or switched off. */
+export async function accountActive(db: Db, companyId: string, grantId: string) {
+  const [row] = await db.execute(sql`select ${activeAccount(sql`${companyId}`, sql`${grantId}`)} as active`);
+  return row?.active === true;
+}
+
+// Publish the earliest new deadline through the same transaction, never a local timer.
+export async function releaseConnectionWork(tx: Db, companyId: string, connectionId: string) {
+  await notifyScheduledRetryDispatch(tx, { companyId });
+  await tx.execute(sql`
+    with waiting as (
+      select r.id, row_number() over (order by (i.scope = 'chat') desc nulls last, r.created_at, r.id) - 1 as ordinal
+      from heartbeat_runs r left join issues i on i.company_id = r.company_id and i.id = r.issue_id
+      where ${waitsFor(companyId, connectionId)} and r.scheduled_retry_at is null and ${accountThere}
+    ), releases as (
+      select id, now() + (ordinal / ${connectionPacing.perMinute}) * interval '1 minute' as due from waiting
+    )
+    update heartbeat_runs r set scheduled_retry_at = releases.due, updated_at = now(),
+      context_snapshot = coalesce(r.context_snapshot, '{}'::jsonb) || jsonb_build_object('scheduledRetryAt', releases.due),
+      error = null, error_code = null
+    from releases where r.company_id = ${companyId} and r.id = releases.id and r.status = 'scheduled_retry'
+      and r.scheduled_retry_at is null
+  `);
+}
+
+/** Every run that waits for this connection, or only this one: it says why it waits now, and goes on when it doesn't have to. */
+export async function settleConnectionWork(tx: Db, companyId: string, connection: { id: string; config: Record<string, unknown> }, runId?: string) {
+  const waiting = sql`${waitsFor(companyId, connection.id)} ${runId ? sql`and r.id = ${runId}` : sql``}`;
+  // Groups that have been let go but haven't started yet wait again, too.
+  const wait = (error: string) => sql`update heartbeat_runs r set scheduled_retry_at = null, error_code = 'connection_on_hold', error = ${error}, updated_at = now()`;
+  // The work of an account that is gone keeps waiting for another one, because starting it now would only fail.
+  await tx.execute(sql`${wait(ACCOUNT_GONE_MESSAGE)} where ${waiting} and not ${accountThere}`);
+  const hold = workHold(connection.config);
+  // A task that isn't tied to one account of its pool looks at them again when it starts.
+  if (hold) return void await tx.execute(sql`${wait(holdMessage(hold))} where ${waiting} and ${accountThere}
+    and (r.scheduled_retry_at is null or r.result_json #> '{connectionWait,pool}' is null)`);
+  await releaseConnectionWork(tx, companyId, connection.id);
+}
+
+/** After an account was removed, disconnected or switched off, and after it came back. */
+export async function accountChanged(tx: Db, companyId: string, connectionId: string) {
+  const [connection] = await lockConnections(tx, companyId, [connectionId]);
+  if (!connection) return;
+  await settleConnectionWork(tx, companyId, connection);
+}
+
+/** Whether somebody has edited the pool since this run looked at its accounts. */
+export async function poolChanged(tx: Db, companyId: string, pool: NonNullable<ConnectionWait["pool"]>) {
+  const [saved] = await tx.select({ revision: aiConnectionPools.revision, config: aiConnectionPools.config }).from(aiConnectionPools)
+    .where(and(eq(aiConnectionPools.companyId, companyId), eq(aiConnectionPools.id, pool.id)));
+  return Boolean(saved?.config.enabled) && saved!.revision !== pool.revision;
+}
+
+export async function setWorkHold(db: Db, companyId: string, connectionId: string, enabled: boolean,
+  userId: string, agentId?: string) {
+  const [actor] = agentId
+    ? await db.select({ name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)))
+    : await db.select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, userId));
+  const hold = { since: new Date().toISOString(), by: actor?.name || (agentId ? "an agent" : "an operator") };
+  await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [row] = await lockConnections(tx, companyId, [connectionId]);
+    if (!row || Boolean(row.config.aiWorkHold) === enabled) return;
+    await tx.update(toolConnections).set({
+      config: enabled ? sql`${toolConnections.config} || ${JSON.stringify({ aiWorkHold: hold })}::jsonb`
+        : sql`${toolConnections.config} - 'aiWorkHold'`,
+      updatedAt: new Date(),
+    }).where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, connectionId)));
+    await settleConnectionWork(tx, companyId, { id: connectionId, config: enabled ? { aiWorkHold: hold } : {} });
+  });
+}

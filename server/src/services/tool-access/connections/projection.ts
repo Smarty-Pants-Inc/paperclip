@@ -5,6 +5,12 @@ import { connectionGrants, toolConnectionInstalls, toolConnections } from "@pape
 import type { ToolConnection, ToolConnectionInstall } from "@paperclipai/shared";
 import { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 
+/** Who may see this reads it in the connection's account settings. */
+function withoutWaits(config: Record<string, unknown> | null) {
+  const { aiWorkHold: _hold, ...shown } = config ?? {};
+  return shown;
+}
+
 export function toConnection(row: typeof toolConnections.$inferSelect): ToolConnection {
   connectionPurposeTransportSchema.parse(row);
   const retired = isRetiredComposioConnection(row);
@@ -26,8 +32,8 @@ export function toConnection(row: typeof toolConnections.$inferSelect): ToolConn
     enabled: row.enabled && !retired,
     ...(connectionContentDeletionDisabled() ? { contentDeletionDisabled: true } : {}),
     agentInstructions: row.agentInstructions ?? null,
-    config: row.config ?? {},
-    transportConfig: row.transportConfig ?? {},
+    config: withoutWaits(row.config),
+    transportConfig: withoutWaits(row.transportConfig),
     credentialRefs: row.credentialRefs ?? [],
     credentialSecretRefs: row.credentialSecretRefs ?? [],
     healthStatus: retired ? "error" : row.healthStatus,

@@ -7,6 +7,7 @@ import { isCodexLocalKnownModel, codexLocalReasoningEffortsForModel } from "@pap
 import { models as claudeModels, claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
 import { models as grokModels, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
 import { aiConnectionService } from "./ai-connections.js";
+import { holdMessage, readConnections, releaseConnectionWork, workHold, type ConnectionWait } from "./heartbeat/connection-wait.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { logActivity } from "./activity-log.js";
 import { forbidden, notFound, conflict, unprocessable } from "../errors.js";
@@ -22,6 +23,11 @@ export function applyAiConnectionRouterTaskSettings(config: Record<string, unkno
 export class AiConnectionPoolExhausted extends Error {
   readonly code = "ai_connection_pool_exhausted";
   constructor(readonly retryAt: string, readonly poolId: string) { super("All eligible pool accounts are over their usage limit. Waiting for usage to reset."); }
+}
+
+/** Every account that this task could use is on hold. */
+export class AiConnectionPoolOnHold extends Error {
+  constructor(readonly wait: ConnectionWait, message: string) { super(message); }
 }
 
 /** Routing can override provider/model only, never environment, permissions, or instructions. */
@@ -159,6 +165,8 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
         if (input.expectedRevision !== row.revision) throw conflict("Pool changed; reload before saving");
         await tx.update(aiConnectionPools).set({ config, revision: row.revision + 1, updatedAt: new Date() }).where(eq(aiConnectionPools.id, id));
         await tx.update(toolConnections).set({ name: config.name, enabled: config.enabled, updatedAt: new Date() }).where(and(eq(toolConnections.id, id), eq(toolConnections.companyId, input.companyId)));
+        // Work that found every account of the pool on hold looks at them again.
+        if (config.enabled) await releaseConnectionWork(tx as unknown as Db, input.companyId, id);
       } else {
         const key = `plugin:${pluginKey}:ai-router`;
         await tx.insert(toolApplications).values({ companyId: input.companyId, applicationKey: key, name: plugin.manifestJson.aiConnectionRouter?.name ?? plugin.manifestJson.displayName, metadata: { sourceTemplateKey: aiConnectionRouterSlug(pluginKey) }, type: "paperclip_plugin", pluginId: plugin.id }).onConflictDoNothing();
@@ -268,6 +276,13 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
         if (!existing && !input.mayStartAnew) throw unprocessable("Reset this task session before adopting the connection pool");
         if (existing) candidates.splice(0, candidates.length, existing);
       }
+      // The pool passes over an account on hold. A task that is tied to one waits, and so does one that finds no other.
+      const connections = await readConnections(db, input.companyId, candidates.map(({ member }) => member.binding.connectionId));
+      const holdOn = ({ member }: (typeof candidates)[number]) => workHold(connections.get(member.binding.connectionId) ?? {});
+      const free = candidates.filter(candidate => !holdOn(candidate));
+      if (candidates.length > 0 && free.length === 0) throw new AiConnectionPoolOnHold({ connectionIds: [...connections.keys()],
+        ...(pin || input.requireExisting ? {} : { pool: { id: row.id, revision: row.revision } }) }, holdMessage(holdOn(candidates[0]!)!));
+      candidates.splice(0, candidates.length, ...free);
       if (pool.mode === "usage_aware" && input.userId) {
         // At most four provider calls at once; the shared deadline bounds the whole pool.
         for (let i = 0; i < candidates.length && Date.now() < deadline; i += 4) await Promise.all(candidates.slice(i, i + 4).map(async (candidate) => { candidate.usage = await probe(candidate.member, input.companyId, input.userId!, deadline); }));

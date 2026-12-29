@@ -1,3 +1,4 @@
+import { accountChanged } from "./heartbeat/connection-wait.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { endPrimaryAgentLinksFor, onPrimaryAgentLinkMembershipChanged } from "./primary-agent-links.js";
@@ -334,6 +335,7 @@ export function accessService(db: Db) {
         .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, endedConnectionIds)));
       for (const connection of ended) {
         await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "member_removed");
+        await accountChanged(tx as unknown as Db, companyId, connection.id);
       }
     }
     if (ownedSecretIds.length > 0) {

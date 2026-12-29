@@ -15,6 +15,7 @@ import { YOUCOM_API_ORIGIN, aiConnectionCatalogSlug, type ToolConnection, type A
 import { aiConnectionProviderName, aiMethodLabel } from "./model";
 import { queryKeys } from "@/lib/queryKeys";
 import { retryTransientOnly } from "@/lib/query-client";
+import { formatDateTime } from "@/lib/utils";
 import { useAccountSessionQuery } from "@/api/companies-query";
 import { useAiConnectionDefaults } from "./useAiConnectionDefaults";
 import { AiDefaultError } from "./AiConnectionDefault";
@@ -50,6 +51,33 @@ export function ManagedAiConnectionRow({
     </p>
   );
 }
+/** For the people who can hold this account's work. Nobody else is told whether it is on hold. */
+export function ConnectionWorkControl({ workHold, active, countError, pending, onChange }: {
+  workHold?: { since: string; by: string } | null;
+  active?: number;
+  countError: boolean;
+  pending: boolean;
+  onChange: (onHold: boolean) => void;
+}) {
+  return (
+    <section className="flex flex-col items-start gap-3 rounded-lg border border-border p-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="min-w-0 flex-1 space-y-1 text-sm">
+        <h3 className="font-medium">{workHold ? "On hold" : "Not on hold"}</h3>
+        <p className="break-words text-muted-foreground">
+          {workHold
+            ? `Set by ${workHold.by} on ${formatDateTime(workHold.since)}. When you lift the hold, waiting work starts again in groups.`
+            : "A hold makes new work, replies and retries wait until you lift it. Active runs can finish."}
+        </p>
+        <p role="status">{active !== undefined ? `Active runs: ${active}`
+          : countError ? "Could not load active runs." : "Counting active runs…"}</p>
+      </div>
+      <Button variant="outline" size="sm" disabled={pending} onClick={() => onChange(!workHold)}>
+        {workHold ? "Lift hold" : "Hold work"}
+      </Button>
+    </section>
+  );
+}
+
 export function ManagedAiConnectionDetails({
   connection,
 }: {
@@ -92,6 +120,11 @@ export function ManagedAiConnectionDetails({
     mutationFn: (id: string) => heartbeatsApi.cancel(id),
     onSuccess: refresh,
   });
+  const hold = useMutation({
+    mutationFn: (onHold: boolean) =>
+      aiConnectionsApi.updateSettings(connection.companyId, connection.id, { onHold }),
+    onSuccess: refresh,
+  });
   const updatePaidCredits = useMutation({
     mutationFn: (usePaidCredits: boolean) =>
       aiConnectionsApi.updateSettings(connection.companyId, connection.id, { usePaidCredits }),
@@ -105,7 +138,7 @@ export function ManagedAiConnectionDetails({
     ?? candidates.find(ownPersonal) ?? candidates[0];
   const grant = grants.data?.grants.find((g) => g.id === account?.grantId);
   const loadError = [sessionView, accountsView, grantsView].find((view) => view.kind === "error")?.error;
-  const error = stop.error ?? updatePaidCredits.error;
+  const error = hold.error ?? stop.error ?? updatePaidCredits.error;
   const loadFailure = loadError ? (
     <div role="alert" className="space-y-2">
       <p className="text-sm text-destructive">{describeError(loadError).body}</p>
@@ -163,6 +196,10 @@ export function ManagedAiConnectionDetails({
             <dd>{account.routing.models.map(m => m.label ?? m.id).join(", ") || "Enter a model ID on the agent"}</dd>
           </dl>
         </details>
+      )}
+      {(account.ownership === "personal" ? ownPersonal(account) : accounts.data?.canManageConnections) && (
+        <ConnectionWorkControl workHold={account.workHold} active={runs.data?.filter(run => run.status === "running").length}
+          countError={runs.isError} pending={hold.isPending} onChange={onHold => hold.mutate(onHold)} />
       )}
       <AiConnectionAccountControls
         account={account}

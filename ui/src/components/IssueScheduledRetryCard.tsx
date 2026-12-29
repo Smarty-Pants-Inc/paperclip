@@ -51,6 +51,9 @@ export function IssueScheduledRetryCard({
   if (!scheduledRetry || !issueId) return null;
   if (scheduledRetry.status !== "scheduled_retry") return null;
 
+  if (scheduledRetry.errorCode === "connection_on_hold") {
+    return <p role="status" className="break-words text-sm text-muted-foreground">{scheduledRetry.error}</p>;
+  }
   const reasonCode = scheduledRetry.scheduledRetryReason ?? "";
   if (ALWAYS_QUIET_RESOURCE_WAIT_REASONS.has(reasonCode)) {
     return null;

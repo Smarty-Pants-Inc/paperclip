@@ -232,6 +232,7 @@ export interface AiManagedConnectionSummary {
   unavailableReason?: string;
   usageProbeSupported?: boolean;
   usePaidCredits?: boolean;
+  workHold?: { since: string; by: string } | null;
 }
 /** Safe provider account details for one authorized saved credential. */
 export interface AiConnectionAccountIdentity {
@@ -253,9 +254,11 @@ export interface AiConnectionList {
 }
 export const updateAiConnectionSettingsSchema = z
   .object({
-    usePaidCredits: z.boolean(),
+    usePaidCredits: z.boolean().optional(),
+    onHold: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .refine(v => (v.onHold === undefined) !== (v.usePaidCredits === undefined), "Change one setting at a time");
 export type UpdateAiConnectionSettings = z.infer<typeof updateAiConnectionSettingsSchema>;
 
 export const createAiConnectionSchema = z

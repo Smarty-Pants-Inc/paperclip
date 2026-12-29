@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, or } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import {
   companies,
   connectionGrantMembers,
@@ -289,8 +289,7 @@ export function aiProviderPluginService(
             await tx
               .update(toolConnections)
               .set({
-                config: {
-                  ...currentConfig,
+                config: sql`${toolConnections.config} || ${JSON.stringify({
                   sourceTemplateKey: slug,
                   ai: {
                     ...(currentAi.success ? currentAi.data : {}),
@@ -298,7 +297,7 @@ export function aiProviderPluginService(
                     method: "api_key",
                     routing,
                   },
-                },
+                })}::jsonb`,
                 updatedAt: new Date(),
               })
               .where(eq(toolConnections.id, connection.id));

@@ -13,6 +13,6 @@ export const aiConnectionsApi = {
   list: (companyId: string, agentId?: string, options?: RequestOptions) => api.get<AiConnectionList>(`/companies/${companyId}/ai-connections${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ""}`, { timeoutMs: 15_000, ...options }),
   create: (companyId: string, input: CreateAiConnection) => api.post<{ connectionId: string; grantId: string }>(`/companies/${companyId}/ai-connections`, input),
   setDefault: (companyId: string, grantId: string) => api.put(`/companies/${companyId}/ai-connections/default`, { grantId }),
-  updateSettings: (companyId: string, connectionId: string, input: UpdateAiConnectionSettings) => api.patch<{ ok: boolean; usePaidCredits: boolean }>(`/companies/${companyId}/ai-connections/${connectionId}/settings`, input),
+  updateSettings: (companyId: string, connectionId: string, input: UpdateAiConnectionSettings) => api.patch<{ ok: boolean; usePaidCredits?: boolean; onHold?: boolean }>(`/companies/${companyId}/ai-connections/${connectionId}/settings`, input),
   loginResult: (companyId: string, sessionId: string) => api.get<{ connectionId: string; grantId: string }>(`/companies/${companyId}/ai-connections/login/${encodeURIComponent(sessionId)}`),
 };

@@ -597,6 +597,19 @@ reported reset is unknown, each task’s linked retry attempts share one card.
 Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
 retry state and distinguishes a scheduled recheck from a reported reset.
+In AI connection settings, **Hold work** keeps new turns, replies and retries waiting
+without interrupting runs at work. The settings show who set it and how many runs are
+active, to people who can change the connection. A waiting task or chat says what it
+waits for. Its work starts without a lift when its agent, or the person's default, moves
+to an account that isn't on hold. If that account is on hold too, the work waits for the
+new account and no longer for the old one. When an account is removed, disconnected or
+switched off, its waiting work keeps waiting, also after a lift, until the agent has
+another account or this one is connected again. A connection pool passes over an account
+on hold; a task that is tied to it waits. Other tasks of a pool look at its accounts again
+when somebody edits it.
+**Lift hold** needs no running agent; it schedules waiting chats first, then tasks, in
+groups of ten per minute.
+
 For ordinary usage waits, the first three retries follow the provider clock,
 then retries wait at least 15 minutes and, after six missed resets, an hour.
 Daily checks before a reported reset and work held before dispatch do not

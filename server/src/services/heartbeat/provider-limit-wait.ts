@@ -7,6 +7,7 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiConnectionMetadataSchema, aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure,
   supportsAiConnectionUsage, type AiConnectionBinding, type AiConnectionUsage } from "@paperclipai/shared";
+import { ACCOUNT_GONE_MESSAGE, accountActive, boundAccount, connectionWaitOver, currentAccount, holdMessage, readConnections, workHold, type ConnectionWait } from "./connection-wait.js";
 import { taskProviderReset } from "./provider-reset.js";
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
@@ -42,7 +43,7 @@ export interface ProviderLimitWaitDependencies {
   }) => Promise<unknown>;
   scheduleBoundedRetryForRun: (run: HeartbeatRun, agent: Agent, opts: {
     now: Date; retryReason: string; wakeReason: string; maxAttempts: number; delayMs: number;
-  }) => Promise<{ outcome: string }>;
+  }) => Promise<{ outcome: string; run?: { id: string } }>;
   releaseIssueExecutionAndPromote: (run: HeartbeatRun, options?: { suppressImmediateRecovery: boolean }) => Promise<unknown>;
   finalizeAgentStatus: (agentId: string, outcome: "cancelled") => Promise<unknown>;
   /**
@@ -146,7 +147,11 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       accountKnown?: boolean;
     },
   ): Promise<boolean> {
-    if (options.resumingAdmittedRun || options.conversation) return false;
+    if (options.resumingAdmittedRun) return false;
+    // A hold is a person's decision and not quota evidence: it counts for a chat and a manual run too, and a failed read starts nothing.
+    const held = await connectionHold(run, agent, options);
+    if (held) return waitForConnection(run, agent, held.wait, held.message, !options.accountKnown);
+    if (options.conversation) return false;
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
     if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
     const now = new Date();
@@ -299,7 +304,62 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     return true;
   }
 
-  return { deferRunForProviderLimit };
+  async function connectionHold(run: HeartbeatRun, agent: Agent, options: Parameters<typeof deferRunForProviderLimit>[2]) {
+    const binding = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).data;
+    // A pool chooses its account later, and passes over one that is on hold. An agent that has left its pool is on its own account,
+    // whatever its run still carries. Only a run that is taken up again with its saved input keeps the pool's choice.
+    const poolsChoice = run.contextSnapshot?.aiRouterSelection && Object.keys(parseObject(run.runnerProfileJson?.nativeExecutionInput)).length > 0;
+    if (!binding || binding.mode === "router" || poolsChoice) return null;
+    const account = await boundAccount(db, run.companyId, run.responsibleUserId, binding);
+    const config = account && (await readConnections(db, run.companyId, [account.connectionId])).get(account.connectionId);
+    const hold = config && workHold(config);
+    // What has waited for an account that is gone by now goes on waiting, because starting it would only fail.
+    const gone = !hold && account !== null && Boolean(run.resultJson?.connectionWait) && !await accountActive(db, run.companyId, account.grantId);
+    if ((!hold && !gone) || (!options.accountKnown && await deps.accountUndecided?.(agent, run))) return null;
+    // A harness that signs in on its own host doesn't use the connection.
+    const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication : await deps.sshAuthentication?.(agent, run);
+    if (ssh === "host" || (ssh !== "managed" && agent.adapterType === "paperclip_runner" && agent.adapterConfig?.homeMode === "preconfigured")) return null;
+    return { wait: { connectionIds: [account!.connectionId], grantId: account!.grantId }, message: hold ? holdMessage(hold) : ACCOUNT_GONE_MESSAGE };
+  }
+
+  /** Puts a run that hasn't started back in line, without a deadline: a lift, another account or a person makes it due. */
+  async function waitForConnection(run: HeartbeatRun, agent: Agent, wait: ConnectionWait, message: string, agentsOwn = false) {
+    const now = new Date();
+    const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+      error: message, errorCode: "provider_limit_wait", finishedAt: now,
+      resultJson: {
+        executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
+        providerLimitWait: { category: "connection_hold", grantId: wait.grantId, episodeRunId: run.id, parked: true, connectionWait: wait },
+        cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
+          reason: message, recordedAt: now.toISOString() },
+      },
+    });
+    if (!cancelled.updated) return true;
+    const deferred = cancelled.run ?? run;
+    let scheduled = false;
+    try {
+      const retry = await scheduleBoundedRetryForRun(deferred, agent, {
+        now, retryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry", maxAttempts: 1, delayMs: 1000,
+      });
+      scheduled = retry.outcome === "parked" || retry.outcome === "scheduled";
+      // The agent can have moved to another account just before its wait was saved.
+      if (agentsOwn && retry.run && (await currentAccount(db, run.companyId, agent.id, run.responsibleUserId))?.grantId !== wait.grantId) {
+        await releaseProviderLimitWaits(db, { companyId: run.companyId, runId: retry.run.id, reason: "ai_connection_changed" });
+      }
+      await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: message });
+      await appendRunEvent(deferred, { eventType: "lifecycle", stream: "system", level: "info", message,
+        payload: { retryScheduled: scheduled } });
+    } finally {
+      try {
+        if (!scheduled) await releaseIssueExecutionAndPromote(deferred);
+      } finally {
+        await finalizeAgentStatus(agent.id, "cancelled");
+      }
+    }
+    return true;
+  }
+
+  return { deferRunForProviderLimit, waitForConnection };
 }
 
 /**
@@ -345,6 +405,7 @@ export type ProviderLimitWaitRelease =
  * through the normal dispatch path. The recheck reads only saved evidence and
  * holds the run again, with no provider work, when the same account is still
  * out of allowance. A user reply also rechecks a connection pool wait.
+ * Work on hold stays only while it waits for the connection that its agent uses today.
  */
 export async function releaseProviderLimitWaits(db: Db, input: {
   companyId: string;
@@ -370,6 +431,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       issueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
       limitGrantId: sql<string | null>`${waitRun.resultJson} #>> '{providerLimitWait,grantId}'`,
       sourceRunId: sql<string | null>`${waitRun.resultJson} #>> '{providerLimitWait,sourceRunId}'`,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      connectionWait: sql<ConnectionWait | null>`${heartbeatRuns.resultJson} -> 'connectionWait'`,
     })
     .from(heartbeatRuns)
     .innerJoin(waitRun, and(eq(waitRun.id, heartbeatRuns.retryOfRunId), eq(waitRun.companyId, heartbeatRuns.companyId)))
@@ -401,6 +464,23 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       return Boolean(grantId && input.grantIds!.includes(grantId));
     });
   }
+  // The account that each agent uses today, when that one is on hold.
+  const held = new Map<string, Awaited<ReturnType<typeof currentAccount>>>();
+  for (const { agentId, responsibleUserId } of released.filter(row => row.connectionWait)) {
+    const key = `${agentId}:${responsibleUserId}`;
+    if (held.has(key)) continue;
+    const account = await currentAccount(db, input.companyId, agentId, responsibleUserId);
+    const config = account && (await readConnections(db, input.companyId, [account.connectionId])).get(account.connectionId);
+    held.set(key, config && workHold(config) ? account : null);
+  }
+  released = released.filter(({ connectionWait: wait, agentId, responsibleUserId }) => {
+    if (!wait) return true;
+    // A revoked account gives its agents nothing else to run on, so their work waits until they have another one.
+    if (input.reason === "ai_connection_revoked") return false;
+    // Work that waits for another account than today's checks again, and then waits for the one whose lift frees it.
+    const account = held.get(`${agentId}:${responsibleUserId}`);
+    return !account || !wait.connectionIds.includes(account.connectionId) || (wait.grantId ?? account.grantId) !== account.grantId;
+  });
   if (released.length === 0) return [];
   const recheck = { reason: input.reason, requestedAt: now.toISOString() };
   // Inside a caller's transaction its publications commit with it; otherwise
@@ -414,6 +494,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       .set({
         scheduledRetryAt: now,
         contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ scheduledRetryAt: now.toISOString(), providerLimitRecheck: recheck })}::jsonb`,
+        ...connectionWaitOver,
         updatedAt: now,
       })
       .where(and(

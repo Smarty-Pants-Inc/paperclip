@@ -31,6 +31,7 @@ import type { ToolConnectionRemovalResult, ToolConnectionRemovalSummary } from "
 import { notFound } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
+import { accountChanged } from "../../heartbeat/connection-wait.js";
 import { forgetMcpHttpSessions } from "../../mcp-http.js";
 import { secretService } from "../../secrets.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
@@ -306,6 +307,7 @@ async function removeConnection(
         publications: releasedWaitPublications,
         ...(binding.actorType && binding.actorId ? { actor: { actorType: binding.actorType, actorId: binding.actorId } } : {}),
       });
+      await accountChanged(tx as unknown as Db, connection.companyId, connection.id);
     });
     releasedWaitPublications.forEach(publishActivity);
     let externalCredentialCleanup: ToolConnectionRemovalSummary["externalCredentialCleanup"] =

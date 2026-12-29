@@ -334,8 +334,10 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         canManagePromise,
       ]);
     });
-    const connections = accounts.map(account => ({
+    const connections = accounts.map(({ workHold, ...account }) => ({
       ...account,
+      // Only who can lift a hold sees it here.
+      ...(canManageConnections || account.ownership === "personal" ? { workHold } : {}),
       ...(personalDefaultCapability === undefined ? {} : {
         canSetDefault: personalDefaultCapability && account.ownership === "personal" && account.ownerUserId === currentUserId && !account.routing,
       }),
@@ -558,14 +560,14 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       }
       const input = updateAiConnectionSettingsSchema.parse(req.body);
       const canManageShared = await canManageAiConnections(db, req, companyId);
-      const updated = await service.updateSettings(companyId, userId, connectionId, input, { canManageShared });
+      const updated = await service.updateSettings(companyId, userId, connectionId, input, { canManageShared, agentId: req.actor.type === "agent" ? req.actor.agentId : undefined });
       await logActivity(db, {
         companyId,
         ...connectionRequestActor(req),
         action: "ai_connection.settings_updated",
         entityType: "tool_connection",
         entityId: connectionId,
-        details: { usePaidCredits: updated.usePaidCredits },
+        details: { ...input },
       });
       if (updated.usePaidCredits && updated.grantIds.length > 0) {
         await releaseProviderLimitWaits(db, {
@@ -575,7 +577,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
           actor: { actorType: "user", actorId: userId },
         }).catch((err: unknown) => logger.warn({ err, companyId, connectionId }, "failed to release usage waits after enabling paid credits"));
       }
-      res.json({ ok: true, usePaidCredits: updated.usePaidCredits });
+      res.json({ ok: true, ...input });
     },
   );
   router.get("/companies/:companyId/ai-connections/login/:sessionId/setup", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/login/:sessionId/setup", { personal: true }), async (req, res) => {

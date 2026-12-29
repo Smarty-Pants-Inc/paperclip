@@ -14,6 +14,7 @@ import { notifyIssueAttentionRetentionWork } from "../retention-work-notificatio
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { answerCustody } from "../question-response-delivery.js";
+import { connectionWaitOver, currentHold, holdMessage, lockConnections, poolChanged, settleConnectionWork, workHold, type ConnectionWait } from "./connection-wait.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
@@ -678,6 +679,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const quotaWait = retryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON && run.errorCode === "provider_limit_wait"
       ? parseObject(run.resultJson?.providerLimitWait) : null;
     const parkQuota = quotaWait?.parked === true;
+    const connectionWait = quotaWait?.connectionWait as ConnectionWait | undefined;
     const nextAttempt = quotaWait?.episodeRunId ? 1 : consumedAttempts + 1;
     // An interrupted preparation never spends failures, but it never revives
     // a chain whose real failures already spent the failure budget either.
@@ -1407,6 +1409,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
+        // A lift that wins this lock cannot miss a late receipt. A lift
+        // that loses it sees the committed receipt in the batch.
+        // So does an edit of the pool that this run could take another account from.
+        const pool = connectionWait?.pool;
+        const connections = connectionWait ? await lockConnections(tx as unknown as Db, run.companyId, [...connectionWait.connectionIds, ...(pool ? [pool.id] : [])]) : [];
         const scheduledRun = await tx
           .insert(heartbeatRuns)
           .values({
@@ -1423,7 +1430,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             // Keep the receipt through a reply, even after a first reply has
             // made it due. Incoming wake context cannot mint this marker.
             ...(quotaWait?.episodeRunId
-              ? { resultJson: { quotaInputHeld: true } }
+              ? { resultJson: { quotaInputHeld: true, ...(connectionWait ? { connectionWait } : {}) },
+                  ...(connectionWait ? { error: run.error, errorCode: "connection_on_hold" } : {}) }
               : hasConversationContinuationPolicy(run.resultJson)
                 ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
             responsibleUserId,
@@ -1441,6 +1449,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .then((rows) => rows[0]);
 
         if (issueId) await answerCustody.inherit(tx, { companyId: run.companyId, issueId, agentId: run.agentId, runId: scheduledRun.id }, run.id);
+        const accounts = connections.filter(({ id }) => id !== pool?.id);
+        const waited = pool && await poolChanged(tx as unknown as Db, run.companyId, pool) ? connections.find(({ id }) => id === pool.id)
+          : accounts.find(({ config }) => !workHold(config)) ?? accounts[0];
+        if (waited) await settleConnectionWork(tx as unknown as Db, run.companyId, waited, scheduledRun.id);
         await tx
           .update(agentWakeupRequests)
           .set({
@@ -2122,6 +2134,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
+    if (scheduled.run.errorCode === "connection_on_hold") {
+      const hold = await currentHold(db, issue.companyId, scheduled.run.agentId, scheduled.run.responsibleUserId);
+      if (hold) return { outcome: "waiting" as const, message: holdMessage(hold), scheduledRetry: summarizeIssueScheduledRetryRun(scheduled) };
+    }
     const contextSnapshot = {
       ...parseObject(scheduled.run.contextSnapshot),
       scheduledRetryAt: now.toISOString(),
@@ -2137,6 +2153,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .set({
           scheduledRetryAt: now,
           contextSnapshot: runContextWithRedactionHistory(contextSnapshot),
+          ...(scheduled.run.resultJson?.connectionWait ? connectionWaitOver : {}),
           updatedAt: now,
         })
         .where(
