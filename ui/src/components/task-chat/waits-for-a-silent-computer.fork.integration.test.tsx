@@ -15,7 +15,7 @@ import { TaskChatRunnerTurn } from "./TaskChatRunnerTurn";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-const SILENT = "The agent’s computer isn’t responding. Waiting up to 10 minutes for it to come back, then your agent continues on a new one.";
+const SILENT = "Your messages are saved. Waiting up to 10 minutes for the agent’s computer, then your agent continues by itself on a new one.";
 
 let page: HTMLElement, root: ReturnType<typeof createRoot>, client: QueryClient;
 beforeEach(() => {

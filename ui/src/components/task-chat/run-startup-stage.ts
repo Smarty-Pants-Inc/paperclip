@@ -7,7 +7,7 @@ export const RUN_STARTUP_STAGE_LABELS: Readonly<Record<RunStartupStage, string>>
   starting_environment: "Waking up",
   preparing_workspace: "Preparing workspace",
   saving_last_turn: "Waiting until your last turn is saved…", // Fork: the words of native-run-events.ts for the same wait
-  computer_not_responding: "The agent’s computer isn’t responding. Waiting up to 10 minutes for it to come back, then your agent continues on a new one.", // Fork: likewise
+  computer_not_responding: "Your messages are saved. Waiting up to 10 minutes for the agent’s computer, then your agent continues by itself on a new one.", // Fork: likewise
   restoring_session: "Restoring session",
   connecting_tools: "Connecting tools",
   starting_agent: "Starting agent",
