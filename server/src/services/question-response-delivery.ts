@@ -1643,7 +1643,17 @@ export function questionResponseDeliveryService(
       ]);
     const adapter = agent?.adapterType ?? "unknown";
     // Ours: the agent has finished its task while its question was open, or while this answer was on its way.
-    const issue = savedIssue?.status === "done" ? await reopenForAnswer(db, { companyId: interaction.companyId, issueId: interaction.issueId, interactionId: interaction.id }) ?? savedIssue : savedIssue;
+    let issue = savedIssue;
+    if (savedIssue?.status === "done") try {
+      issue = await reopenForAnswer(db, { companyId: interaction.companyId, issueId: interaction.issueId, interactionId: interaction.id }) ?? savedIssue;
+    } catch (error) {
+      // The task can't be opened again, for example because nobody can give its agent work any more. As for a wake that fails: this answer is tried
+      // again a few times and is then over, and the answers behind it in the same sweep go on.
+      const errorCode = (error instanceof Error && compactLine(error.message)?.slice(0, 160)) || "question_response_reopen_failed";
+      const exhausted = await releaseForRetry(claimed, errorCode);
+      logger.warn({ err: error, deliveryId: claimed.id, interactionId, errorCount: claimed.errorCount + 1, exhausted }, "question response could not open its finished task again");
+      return exhausted ? recordTerminal({ delivery: claimed, interaction, status: "failed", mode: null, targetRunId: null, adapter, errorCode }) : null;
+    }
     if (
       !issue ||
       !issue.assigneeAgentId ||

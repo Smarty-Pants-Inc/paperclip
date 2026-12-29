@@ -89,9 +89,10 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
   /** The person writes after the question. Then it holds nothing any more, so the agent's report finishes the task while the question is open. */
   const finishedWithOpenQuestion = async () => {
     const f = await t.chat(false), written = Promise.withResolvers<void>();
-    let wentOn = false;
+    let wentOn = false, begun = false;
     t.play(async turn => {
-      if (turn.number > 1) return later(turn, false);
+      if (begun) return later(turn, false);
+      begun = true;
       await turn.card("questions", QUESTION);
       wentOn = true; await written.promise;
       await turn.read();
@@ -198,6 +199,26 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     expect(await onThePage(f)).toEqual(["pending"]);
     await issueService(t.db()).update(f.issueId, { assigneeAgentId: await colleague(f), actorUserId: f.userId });
     await settledWithTheTask(f);
+  }, 180_000);
+
+  it.each(["the agent", "the agent's manager"] as const)("%s is retired between the person's answer and its delivery, so the task can't be opened again: the delivery ends as failed, and an answer behind it is heard", async who => {
+    const f = await finishedWithOpenQuestion(), next = await finishedWithOpenQuestion(), manager = who === "the agent" ? null : await colleague(f);
+    if (manager) await t.db().update(agents).set({ reportsTo: manager }).where(eq(agents.id, f.agentId));
+    for (const one of [f, next]) {
+      const [task] = await t.db().select().from(issues).where(eq(issues.id, one.issueId));
+      await issueThreadInteractionService(t.db()).answerQuestions(task!, (await card(one)).id, { answers: [{ questionId: "q1", optionIds: ["blue"] }] }, { userId: one.userId });
+    }
+    const retired = await t.person().post(`/api/agents/${manager ?? f.agentId}/terminate`).send({});
+    expect(retired.status, JSON.stringify(retired.body)).toBe(200);
+    const sweep = () => questionResponseDeliveryService(t.db(), { heartbeat: t.heartbeat() }).sweepPending();
+    await sweep();
+    await until("the answer behind it to be brought", async () => (await given(next)).length > 0, next);
+    // As the server's worker goes on: it tries again until the delivery is over.
+    for (let tries = 1; tries < 5; tries++) await sweep();
+    await next.ended();
+    const [delivery] = await t.db().select({ status: issueQuestionResponseDeliveries.status }).from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, (await card(f)).id));
+    expect({ delivery, status: await f.status(), given: (await given(f)).length, next: (await given(next)).length, left: await questionResponseDeliveryService(t.db(), { heartbeat: t.heartbeat() }).hasPending() }, await f.dump())
+      .toEqual({ delivery: { status: "failed" }, status: "done", given: 0, next: 1, left: false });
   }, 180_000);
 
   it.each(["with its last words only", "with a report that waits for the answer", "with a report that says done"] as const)(
