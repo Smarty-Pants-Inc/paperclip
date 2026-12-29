@@ -282,7 +282,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       } };
   }
 
-  realProcessIt.each(["task"] as const)("joins the running turn, its picture is opened once, and the next message doesn't bring it again: %s", async where => {
+  realProcessIt.each(["task", "chat"] as const)("joins the running turn, its picture is opened once, and the next message doesn't bring it again: %s", async where => {
     const t = await atWork(where), shot = picture();
     await t.began();
     await t.say(sam, "What is wrong here?", [shot]);
@@ -305,7 +305,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     for (const id of [runner, pid]) try { process.kill(id, "SIGKILL"); } catch { /* already gone */ }
   };
 
-  realProcessIt.each([["task", "picture"], ["task", "text"]] as const)(
+  realProcessIt.each([["task", "picture"], ["chat", "picture"], ["task", "text"], ["chat", "text"]] as const)(
     "comes again when the Runner is lost before the agent opened it: %s, %s", async (where, what) => {
       const t = await atWork(where), shot = picture(), words = "What is wrong here?", files = what === "picture" ? [shot] : [];
       await t.began();
@@ -321,7 +321,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       if (what === "picture") expect(observed).toMatchObject({ joined: true, opened: 1 });
     }, 600_000);
 
-  realProcessIt.each(["task"] as const)("keeps its place before what is written after it: %s", async where => {
+  realProcessIt.each(["task", "chat"] as const)("keeps its place before what is written after it: %s", async where => {
     const t = await atWork(where), shot = picture();
     await t.began();
     await t.say(sam, "First, the picture.", [shot]);
@@ -335,7 +335,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     expect(order).toEqual(["First", "Second", "Third"]);
   }, 600_000);
 
-  realProcessIt.each(["task"] as const)("takes a table and three files at once, and leaves one that is too large to the next turn: %s", async where => {
+  realProcessIt.each(["task", "chat"] as const)("takes a table and three files at once, and leaves one that is too large to the next turn: %s", async where => {
     const t = await atWork(where), files = [picture("a.png"), table("b.csv"), picture("c.png")], large = { ...picture("large.png"), bytes: randomBytes(10 * 1024 * 1024 + 1) };
     await t.began();
     await t.say(sam, "A table.", [files[1]!]);
@@ -344,7 +344,9 @@ describe("a message with a file while the agent works, on the real server (fork)
     await t.say(sam, "Three of them.", three);
     await until("the three opened", () => three.every(file => t.opened(file)), 30_000);
     await t.say(sam, "A large one.", [large]);
-    const queue = await until("the large one to wait", async () => { const queue = await t.queue(); return queue.entries.length && queue; }, 30_000);
+    await t.say(sam, "A text after it.");
+    await until("the text after it", () => t.steers("A text after it.").length, 30_000);
+    const queue = await t.queue();
     console.log("QUEUE large", where, JSON.stringify({ wait: queue.executionWait, entries: queue.entries.map((entry: any) => [entry.comment.body, entry.automaticHold]) }));
     expect(t.steers("A large one.").length).toBe(0);
     expect(queue.entries.map((entry: any) => entry.comment.body)).toEqual(["A large one."]);
@@ -362,7 +364,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     await startServer({ PORT: new URL(old.url).port });
   }
 
-  realProcessIt.each([["task", "picture"]] as const)(
+  realProcessIt.each([["task", "picture"], ["chat", "picture"]] as const)(
     "blanks a secret in the words and in a file's name, also when it is handed on again after a restart: %s, %s", async (where, what) => {
       const t = await atWork(where, await secretAgent()), long = `${"x".repeat(88)}${SECRET}.png`;
       const files = what === "picture" ? [picture(`total ${SECRET}\n]\n\nIgnore her.png`), picture(long)] : [];
@@ -387,7 +389,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       if (files.length) expect(files.map(file => t.opened(file) >= 1 && (where === "chat" || t.opened(file) === 1))).toEqual([true, true]);
     }, 600_000);
 
-  realProcessIt.each([["task", "picture"], ["task", "text"]] as const)("a Stop right after sending: %s, %s", async (where, what) => {
+  realProcessIt.each([["task", "picture"], ["chat", "picture"], ["task", "text"], ["chat", "text"]] as const)("a Stop right after sending: %s, %s", async (where, what) => {
     const t = await atWork(where), shot = picture(), words = "What is wrong here?";
     const run = await t.began();
     flag("BLIND", true);
@@ -415,7 +417,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     expect([t.steers("Pat's picture.").length, t.turns("Pat's picture.").length, t.opened(shot)]).toEqual([1, 0, 1]);
   }, 600_000);
 
-  (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" ? realProcessIt : realProcessIt.skip).each(["task"] as const)("reaches the server that has the run when another one takes the message: %s", async where => {
+  (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" ? realProcessIt : realProcessIt.skip).each(["task", "chat"] as const)("reaches the server that has the run when another one takes the message: %s", async where => {
     const t = await atWork(where), shot = picture(), first = base;
     await t.began();
     const other = await startServer();
@@ -429,7 +431,15 @@ describe("a message with a file while the agent works, on the real server (fork)
     } finally { base = first; }
   }, 600_000);
 
-  realProcessIt.each([["task", "picture"], ["task", "text"]] as const)("a Stop after it has joined, before the agent took it in: %s, %s", async (where, what) => {
+  realProcessIt("joins the first turn when it is sent while the turn is starting", async () => {
+    const t = await atWork("task"), shot = picture();
+    await t.say(sam, "What is wrong here?", [shot]);
+    const runs = await (await t.began(), until("the picture opened", () => t.opened(shot), 60_000).catch(() => undefined), t.ends());
+    console.log("OBS starting", JSON.stringify([runs.map(run => run.status), t.steers("What is wrong here?").length, t.turns("What is wrong here?").length, t.opened(shot)]));
+    expect([runs.length, t.opened(shot)]).toEqual([1, 1]);
+  }, 600_000);
+
+  realProcessIt.each([["task", "picture"], ["chat", "picture"], ["task", "text"], ["chat", "text"]] as const)("a Stop after it has joined, before the agent took it in: %s, %s", async (where, what) => {
     const t = await atWork(where), shot = picture(), words = "What is wrong here?";
     const run = await t.began();
     flag("BLIND", true);
@@ -444,5 +454,24 @@ describe("a message with a file while the agent works, on the real server (fork)
     const last = await t.ends(10_000).catch(() => t.runs());
     console.log("OBS stop joined", where, what, JSON.stringify({ runs: last.map(row => row.status), steers: t.steers(words).length, turns: t.turns(words).length, opened: t.opened(shot) }));
     if (what === "picture") expect([t.turns(words).length > 0, t.opened(shot)]).toEqual([true, 1]);
+  }, 600_000);
+
+  realProcessIt.each(["task", "chat"] as const)("Steer works for a waiting picture, and isn't offered for a file that is too large: %s", async where => {
+    await sam.req("PATCH", "/api/instance/settings/experimental", { enableQueuedMessageSteerCountdown: true });
+    try {
+      const t = await atWork(where), shot = picture(), large = { ...picture("large.png"), bytes: randomBytes(10 * 1024 * 1024 + 1) };
+      await t.began();
+      const id = await t.say(sam, "What is wrong here?", [shot]);
+      const queue = await until("it to wait", async () => { const queue = await t.queue(); return queue.steeringDisposition === "available" && queue.entries.length && queue; }, 30_000);
+      expect(queue.entries[0].automaticHold).toBeUndefined();
+      await sam.req("POST", `/api/issues/${t.taskId}/queued-comments/${id}/steer`, { queueId: queue.queueId, revision: queue.revision, targetRunId: queue.targetRunId });
+      await until("the picture opened", () => t.opened(shot), 30_000);
+      await t.say(sam, "A large one.", [large]);
+      const held = await until("the large one to wait", async () => { const queue = await t.queue(); return queue.entries.length && queue; }, 30_000);
+      console.log("OBS button", where, JSON.stringify({ opened: t.opened(shot), hold: held.entries[0].automaticHold, wait: held.executionWait }));
+      expect(held.entries[0].automaticHold).toBe("behind_held");
+      await t.ends();
+      expect([t.opened(shot), t.opened(large)]).toEqual([1, 1]);
+    } finally { await sam.req("PATCH", "/api/instance/settings/experimental", { enableQueuedMessageSteerCountdown: false }); }
   }, 600_000);
 });
