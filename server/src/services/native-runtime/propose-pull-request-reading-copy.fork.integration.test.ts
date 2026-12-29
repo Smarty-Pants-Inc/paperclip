@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { queuedFileLines } from "./first-turn-queued-input.js";
 import { createRemoteGitPatchExtractor, extractLocalWorkspaceGitPatch } from "./propose-pull-request-extractors.js";
+import { validateProposedPullRequestPatch } from "./propose-pull-request-safety.js";
 
 const run = promisify(execFile);
 const folders: string[] = [];
@@ -93,6 +94,13 @@ describe.each(Object.entries(ways))("a proposed pull request, %s (fork)", (_name
     await repo.put(letter, "name,amount\n");
     await repo.put("src/new.ts", "export const extra = true;\n");
     expect((await files(repo.folder)).files).toEqual([".gitignore", "src/new.ts"]);
+  });
+
+  it("is refused with the name of a picture that is in the way", async () => {
+    const repo = await repository();
+    await repo.put("chart.png", "\u0000\u0001picture");
+    const { files, patch } = await propose(repo.folder);
+    expect(validateProposedPullRequestPatch({ files, patch })).toMatchObject({ ok: false, code: "binary_file", reason: expect.stringContaining("(chart.png)") });
   });
 
   it("takes a file of the repository's own whose name only looks alike", async () => {
