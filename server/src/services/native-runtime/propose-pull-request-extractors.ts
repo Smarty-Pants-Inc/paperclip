@@ -15,6 +15,13 @@ export const GIT_READ_TIMEOUT_MS = 30_000;
 export const MAX_PATCH_CAPTURE_BYTES = MAX_PROPOSED_PR_DIFF_BYTES + 64 * 1024;
 export const SANDBOX_SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/**
+ * Fork: everything but the untracked copies of a person's files that lie in the agent's folder only to be read: those it fetched itself
+ * (`queuedFileLines` names them so) and those the server laid there for the turn (native-runner-file-handoff.ts). One that the agent put
+ * into Git itself is in the copied index already, and stays in the patch.
+ */
+const ADD_ALL_BUT_READING_COPIES = [":/", `:(exclude,top,glob)message-file-${"[0-9a-f]".repeat(8)}*`, ":(exclude,top,glob).paperclip-inbound/**"];
+
 export const SAFE_READONLY_GIT_ARGS = [
   "-c",
   "core.fsmonitor=false",
@@ -212,7 +219,7 @@ export async function extractLocalWorkspaceGitPatch(input: {
       indexCopied = false;
     }
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
-    await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
+    await runReadOnlyGit(repoDir, ["add", "-A", "--", ...ADD_ALL_BUT_READING_COPIES], indexEnv);
     // Only the workspace's index tells a deleted file from one that was renamed to an ignored path or is hidden on purpose.
     if (!indexCopied && await runReadOnlyGit(
       repoDir,
@@ -285,7 +292,7 @@ const REMOTE_EXTRACT_SHELL = [
   'IDX=$(run_git rev-parse --git-path index 2>/dev/null || true)',
   'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp -p "$IDX" "$TMPD/index"; fi',
   'export GIT_INDEX_FILE="$TMPD/index"',
-  "run_git add -A",
+  `run_git add -A -- ${ADD_ALL_BUT_READING_COPIES.map(path => `'${path}'`).join(" ")}`,
   'run_git diff --cached --no-ext-diff --no-textconv --numstat -z "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/numstat"',
   'run_git diff --cached --no-ext-diff --no-textconv --raw -z "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/raw"',
   'run_git diff --cached --no-ext-diff --no-textconv --full-index "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/patch"',
