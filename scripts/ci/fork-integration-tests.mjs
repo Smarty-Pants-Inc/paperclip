@@ -110,6 +110,9 @@ function views(src) {
     }
     if (
       c === "/" &&
+      // A JSX closing tag (including </>) or a self-close after a prop, as in <Icon size={12} />.
+      !(src[i - 1] === "<" && /^\/[\w$.:-]*\s*>/.test(src.slice(i))) &&
+      !(last === "}" && d === ">") &&
       (last === "" ||
         "(,=:[!&|?{};+-*%<>~^".includes(last) ||
         /^(?:return|typeof|case|in|of|do|else|await|void|delete|throw|new|yield)$/.test(word))
@@ -394,6 +397,7 @@ const counts = {
   "needs-runner-but-unlisted": 0,
   "runner-list-unread": 0,
   "nothing-real": 0,
+  link: 0,
   named: 0,
   reported: 0,
   refused: 0,
@@ -403,6 +407,8 @@ for (const path of added) {
   let fault = false;
   if (fromUpstream(path)) {
     reasons.push("upstream");
+  } else if (git("ls-tree", head, "--", path).startsWith("120000 ")) {
+    reasons.push("link");
   } else {
     const source = views(git("show", head + ":" + path));
     const calls = mocks(source, path);
@@ -442,6 +448,7 @@ if (counts["runner-list-unread"])
       [FORK_LIST, STABLE_LIST.name + " in " + STABLE_LIST.file].filter((_, i) => !lists[i].whole).join(", ") +
       ". Check by hand that these tests get the Runner.",
   );
+if (counts.link) console.log("A test that is a link isn't read. Look at the file it points to.");
 if (reportOnly) console.log("Report only on fix-line until " + FIX_STRICT_FROM);
 console.log(
   "RESULT " +

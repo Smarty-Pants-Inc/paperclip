@@ -1,7 +1,7 @@
 // Exercise the CLI against committed trees, not the working copy.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, dirname } from "node:path";
 import test from "node:test";
@@ -76,7 +76,7 @@ function repository() {
     assert.equal(run.stderr, "");
     assert.equal(run.status, 2);
   }
-  return { git, commit, check, stops };
+  return { cwd, git, commit, check, stops };
 }
 
 test("only additions count; fix-line reports until the cutoff, other lines refuse immediately", () => {
@@ -121,7 +121,7 @@ test("only additions count; fix-line reports until the cutoff, other lines refus
       });
       assert.equal(
         result.summary,
-        "RESULT added=10 upstream=0 ok=5 replaces-own-module=3 partial=0 needs-runner-but-unlisted=1 runner-list-unread=0 nothing-real=2 named=1 " +
+        "RESULT added=10 upstream=0 ok=5 replaces-own-module=3 partial=0 needs-runner-but-unlisted=1 runner-list-unread=0 nothing-real=2 link=0 named=1 " +
           (report ? "reported=4 refused=0" : "reported=0 refused=4"),
       );
     }
@@ -178,6 +178,50 @@ test("a part counts only when the factory starts from the module it replaces", (
   for (const name of Object.keys(refused)) expected[file(name)] = "REFUSED replaces-own-module";
   for (const name of Object.keys(named)) expected[file(name)] = "NAMED partial";
   assert.deepEqual(check(head, "future-line", before).files, expected);
+});
+
+test("JSX closing tags leave calls visible, but regular expressions still hide their contents", () => {
+  const { commit, check } = repository();
+  const fetch = 'await fetch("http://127.0.0.1");';
+  const tabs = (child) => `${fetch}
+vi.mock("@/lib/router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/router")>();
+  const Tabs = ({ items }: { items: string[] }) => <div>${child}{items.map((i) => <button key={i}>{i}</button>)}</div>;
+  return { ...actual, Tabs };
+});`;
+  const head = commit("pages", {
+    "nested.integration.test.tsx": tabs("<span>Tabs</span>"),
+    "icon.integration.test.tsx": tabs("<Icon size={12} />"),
+    "whole.integration.test.tsx": `${fetch} const A = <p>x</p>; vi.mock("@/lib/router", () => ({})); const B = <p>y</p>;`,
+    "pattern.integration.test.tsx":
+      real + `const badge = <span>{/boxSupported["'()/*]/.test(label)}</span>; vi.mock("@/lib/router", { spy: true });`,
+  });
+  const result = check(head, "future-line", before);
+  assert.deepEqual(result.files, {
+    "nested.integration.test.tsx": "NAMED partial",
+    "icon.integration.test.tsx": "NAMED partial",
+    "whole.integration.test.tsx": "REFUSED replaces-own-module",
+    "pattern.integration.test.tsx": "NAMED partial",
+  });
+  assert.equal(result.status, 1);
+});
+
+test("local test links are named without judging their targets; upstream links pass", () => {
+  const { cwd, commit, check } = repository();
+  symlinkSync("./helper-whole.ts", join(cwd, "upstream.integration.test.ts"));
+  const upstream = commit("upstream link", { "helper-whole.ts": replace, "createServer-whole.ts": replace });
+  symlinkSync("./helper-whole.ts", join(cwd, "helper.integration.test.ts"));
+  symlinkSync("./createServer-whole.ts", join(cwd, "server.integration.test.ts"));
+  const head = commit("local links", {});
+  const result = check(head, "future-line", before, "--upstream-ref", upstream);
+  assert.deepEqual(result.files, {
+    "upstream.integration.test.ts": "PASS upstream",
+    "helper.integration.test.ts": "NAMED link",
+    "server.integration.test.ts": "NAMED link",
+  });
+  assert.equal(result.status, 0);
+  assert.ok(result.output.includes("\nA test that is a link isn't read. Look at the file it points to.\n"));
+  assert.match(result.summary, / link=2 /);
 });
 
 test("only the two Runner lists count, and a list that can't be read is said", () => {
@@ -278,7 +322,7 @@ exec git "$@"
     log: ["log --diff-filter=A", "log -1"],
     "merge-base": ["merge-base --is-ancestor"],
     "rev-parse": ["rev-parse " + head],
-    "ls-tree": [nativeList, stableList, "package.json"].map((file) => `ls-tree ${head} -- ${file}`),
+    "ls-tree": [path, nativeList, stableList, "package.json"].map((file) => `ls-tree ${head} -- ${file}`),
     show: [path, nativeList, stableList, "package.json"].map((file) => `show ${head}:${file}`),
   };
   for (const [command, places] of Object.entries(questions))
