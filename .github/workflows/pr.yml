@@ -68,3 +68,4 @@ jobs:
           gh api graphql \
             -f query='mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { pullRequest { isDraft } } }' \
             -f id="$PR_NODE_ID"
+# Try of a queue rule, closed again.
