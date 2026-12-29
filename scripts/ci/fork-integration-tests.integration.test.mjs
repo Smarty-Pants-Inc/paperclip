@@ -1,9 +1,9 @@
 // Exercise the CLI against committed trees, not the working copy.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { delimiter, join, dirname } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -14,6 +14,7 @@ const nativeList = "scripts/run-vitest-stable-fork-native-suites.json";
 const stableList = "scripts/run-vitest-stable.mjs";
 const replace = 'vi.mock("./store.js", () => ({}));\n';
 const real = 'await fetch("https://example.test");\n';
+const marked = "MARKED_LINE_OF_THE_TEST";
 
 function repository() {
   const cwd = mkdtempSync(join(tmpdir(), "fork-integration-tests-"));
@@ -46,12 +47,16 @@ function repository() {
     [nativeList]: "[]",
     [stableList]: "const nativeRunnerSuites = [];",
   });
-  function check(head, line, now, ...options) {
-    const run = spawnSync(process.execPath, [rule, "--base", base, "--head", head, "--now", now, ...options], {
+  function start(head, line, now, options, env = {}) {
+    return spawnSync(process.execPath, [rule, "--base", base, "--head", head, "--now", now, ...options], {
       cwd,
       encoding: "utf8",
-      env: { ...process.env, GITHUB_BASE_REF: line },
+      maxBuffer: 256 * 1024 * 1024,
+      env: { ...process.env, GITHUB_BASE_REF: line, ...env },
     });
+  }
+  function check(head, line, now, ...options) {
+    const run = start(head, line, now, options);
     assert.equal(run.stderr, "");
     const lines = run.stdout.trimEnd().split("\n");
     const files = {};
@@ -61,7 +66,17 @@ function repository() {
     }
     return { status: run.status, files, summary: lines.at(-1), output: run.stdout };
   }
-  return { git, commit, check };
+  // A check that can't finish says so in its last line, and shows nothing of the test it was reading.
+  function stops(head, why, options = [], env = {}) {
+    const run = start(head, "fix-line", before, options, env);
+    const output = run.stdout + run.stderr;
+    assert.ok(!output.includes(marked), why + ": the output shows a line of the test");
+    assert.ok(!output.includes("RESULT"), why + ": the output has a result");
+    assert.equal(run.stdout.trimEnd().split("\n").at(-1), "Stopped: " + why);
+    assert.equal(run.stderr, "");
+    assert.equal(run.status, 2);
+  }
+  return { git, commit, check, stops };
 }
 
 test("only additions count; fix-line reports until the cutoff, other lines refuse immediately", () => {
@@ -217,6 +232,73 @@ test("partial replacements can be named for review or refused", () => {
     assert.match(result.summary, / partial=3 /);
   }
   assert.equal(check(head, "fix-line", before, "--partial", "refuse").status, 0);
+});
+
+test("a test that is too large to read stops the check, and none of it is shown", () => {
+  const { commit, stops } = repository();
+  const line = `const secret = "${marked}";\n`;
+  const head = commit("large", {
+    "large.integration.test.ts": real + line.repeat(Math.ceil((64 * 1024 * 1024) / line.length)),
+  });
+  stops(head, "git show failed (ENOBUFS)");
+});
+
+test("a git that fails after it has printed stops the check, whatever it was asked", () => {
+  const { git, commit, stops } = repository();
+  git("branch", "upstream");
+  const path = "src/needs.integration.test.ts";
+  const head = commit("change", {
+    "package.json": '{ "name": "root" }',
+    // Reads a package's name and both Runner lists.
+    [path]:
+      `if (boxSupported) spawn("${marked}");\n` +
+      'vi.mock("@paperclipai/db", async () => ({ ...await vi.importActual("./store.js") }));',
+  });
+  // The real git answers first. Then the stand-in adds a marked line on both outputs and fails.
+  const bin = mkdtempSync(join(tmpdir(), "fork-integration-tests-git-"));
+  writeFileSync(
+    join(bin, "git"),
+    `#!/bin/sh
+PATH=$REAL_PATH
+case "$*" in
+*"$FAIL_AT"*)
+  git "$@"
+  echo ${marked}
+  echo ${marked} >&2
+  if [ "$FAIL_WITH" = SIGKILL ]; then kill -9 $$; fi
+  exit 3
+  ;;
+esac
+exec git "$@"
+`,
+  );
+  chmodSync(join(bin, "git"), 0o755);
+  const questions = {
+    diff: ["diff --diff-filter=A"],
+    log: ["log --diff-filter=A", "log -1"],
+    "merge-base": ["merge-base --is-ancestor"],
+    "rev-parse": ["rev-parse " + head],
+    "ls-tree": [nativeList, stableList, "package.json"].map((file) => `ls-tree ${head} -- ${file}`),
+    show: [path, nativeList, stableList, "package.json"].map((file) => `show ${head}:${file}`),
+  };
+  for (const [command, places] of Object.entries(questions))
+    for (const FAIL_AT of places)
+      for (const FAIL_WITH of ["exit 3", "SIGKILL"])
+        stops(head, `git ${command} failed (${FAIL_WITH})`, ["--upstream-ref", "upstream"], {
+          PATH: bin + delimiter + process.env.PATH,
+          REAL_PATH: process.env.PATH,
+          FAIL_AT,
+          FAIL_WITH,
+        });
+});
+
+test("an error that quotes the test is not shown either", () => {
+  const { commit, stops } = repository();
+  // Node quotes an argument with a null byte, and a pattern that is too large.
+  const nul = `vi.mock("@paperclipai/db", async () => ({ ...await vi.importActual("./${marked}\0") }));`;
+  stops(commit("null byte", { "a.integration.test.ts": nul }), "the check failed (ERR_INVALID_ARG_VALUE)");
+  const long = `vi.mock("./x", (${marked}${"x".repeat(2_000_000)}) => ({}));`;
+  stops(commit("long name", { "a.integration.test.ts": long }), "the check failed (SyntaxError)");
 });
 
 test("upstream additions and exact copies at the same path pass, including historical versions", () => {

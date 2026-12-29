@@ -2,9 +2,17 @@
 // Inspect only newly added JS/TS integration tests. Run from a checkout with full history.
 // node fork-integration-tests.mjs --base <merge-base> --head <sha> [--upstream-ref <ref>]
 // The workflow uses the base tip's copy, including these settings. --now and --partial exercise them locally.
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { posix } from "node:path";
 import { parseArgs } from "node:util";
+
+// The log is public, and an error can quote the file it came from: git's output, an argument, a pattern.
+// So print an error's code or kind, never the error. On standard output, because the step summary takes only that.
+function stop(what, why) {
+  console.log("Stopped: " + what + " failed (" + why + ")");
+  process.exit(2);
+}
+process.on("uncaughtException", (error) => stop("the check", error?.code ?? error?.name));
 
 const FIX_STRICT_FROM = "2027-01-08T12:00:00Z";
 const PARTIAL = "name"; // "refuse" to treat partial replacements like whole ones.
@@ -196,8 +204,9 @@ const packages = new Map();
 function packageOf(dir) {
   if (!packages.has(dir)) {
     const file = posix.join(dir, "package.json");
-    const run = spawnSync("git", ["show", head + ":" + file], { encoding: "utf8" });
-    const name = run.status === 0 ? /"name"\s*:\s*"([^"]+)"/.exec(run.stdout)?.[1] : undefined;
+    // A path can lead out of the repository. Git has no answer there, only an error.
+    const source = file.startsWith("../") ? "" : show(file);
+    const name = /"name"\s*:\s*"([^"]+)"/.exec(source)?.[1];
     const up = posix.dirname(dir);
     packages.set(dir, name ?? (up === dir ? undefined : packageOf(up)));
   }
@@ -297,8 +306,18 @@ if (!base || !head || !Number.isFinite(time) || !["name", "refuse"].includes(par
   process.exit(2);
 }
 const reportOnly = process.env.GITHUB_BASE_REF === "fix-line" && time < Date.parse(FIX_STRICT_FROM);
-const git = (...args) =>
-  execFileSync("git", ["--literal-pathspecs", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+// `answers` are the exit codes that answer the question. Anything else ends the check, and git's own words stay unsaid.
+function runGit(args, answers = [0]) {
+  const run = spawnSync("git", ["--literal-pathspecs", ...args], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (run.error || !answers.includes(run.status))
+    stop("git " + args[0], run.error?.code ?? run.signal ?? "exit " + run.status);
+  return run;
+}
+const git = (...args) => runGit(args).stdout;
 
 function fromUpstream(path) {
   if (!upstream) return false;
@@ -307,11 +326,7 @@ function fromUpstream(path) {
     .trim()
     .split("\n")
     .at(-1);
-  if (first) {
-    const result = spawnSync("git", ["merge-base", "--is-ancestor", first, upstream]);
-    if (result.status === 0) return true;
-    if (result.status !== 1) throw new Error("Could not check upstream ancestry: " + result.stderr);
-  }
+  if (first && runGit(["merge-base", "--is-ancestor", first, upstream], [0, 1]).status === 0) return true;
   // A local commit may copy an earlier upstream version. Require identical bytes at this exact path.
   const blob = git("rev-parse", head + ":" + path).trim();
   return Boolean(
@@ -333,8 +348,9 @@ function fromUpstream(path) {
 const show = (file) => (git("ls-tree", head, "--", file) ? git("show", head + ":" + file) : "");
 
 function forkList() {
+  const source = show(FORK_LIST);
   try {
-    const paths = JSON.parse(show(FORK_LIST));
+    const paths = JSON.parse(source);
     if (Array.isArray(paths)) return { paths, whole: true };
   } catch {
     // Missing or broken: said below, like a list that was renamed.
