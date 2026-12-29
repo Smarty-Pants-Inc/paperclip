@@ -27,6 +27,9 @@ import { questionResponseDeliveryService } from "../services/question-response-d
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { issueService } from "../services/issues.js";
+import { agentService } from "../services/agents.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
 import { parkConfigurationSupersession, requeueConfigurationSupersession } from "../services/heartbeat/configuration-supersession.js";
 import { requestInterruptedNativeTurnRetry } from "../services/heartbeat/restart-interrupted-turn.js";
@@ -1418,6 +1421,76 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         expect.soft(cards).toHaveLength(0);
         expect(await task()).toMatchObject({ status: "in_progress", unblockDescriptor: null, monitorNextCheckAt: expect.any(Date) });
       }
+    }, 180_000);
+
+  it.each(["wake on demand off", "manager terminated", "task paused", "waiting for another task"])(
+    "a refused start after another run set the timer restores the original ask: %s", async reason => {
+      // PostgreSQL dates the queued run at the start of its transaction. It waits behind the capped run
+      // but predates the planned continuation, so recovery will still see the continuation last.
+      const { task, other } = await db.transaction(async tx => {
+        const task = await pendingCap(reason);
+        const { worker, issueId } = task;
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+        const queue = createFreshIssueRunStore(tx, companyId);
+        const wakeReason = "issue_blockers_resolved";
+        const wake = await queue.saveReceipt({ kind: "insert", seed: { agentId: worker, source: "automation", triggerDetail: "system",
+          reason: wakeReason, payload: { issueId }, requestedByActorType: "system", requestedByActorId: null, idempotencyKey: null } });
+        const other = await queue.insertQueuedRun({ agentId: worker, scopeKind: "issue", issueId, invocationSource: "automation",
+          triggerDetail: "system", responsibleUserId: userId, wakeupRequestId: wake!.id, retryOfRunId: null, sessionIdBefore: null,
+          continuationAttempt: 0, contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason } });
+        await queue.bindReceipts({ wakeId: wake!.id, runId: other.id });
+        return { task, other };
+      });
+      const { worker, issueId, runId, cap, due, runs, routes } = task;
+      expect(other.createdAt.getTime()).toBeLessThan(cap.createdAt.getTime());
+      await release(runId);
+      await finishWithTimer(issueId, worker, other.id, async () => {});
+      const tasks = issueService(db);
+      expect(await tasks.getById(issueId)).toMatchObject({ status: "in_progress", monitorNextCheckAt: expect.any(Date) });
+      expect((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "scheduled_retry" });
+
+      const refuseStart = async () => {
+        const roster = agentService(db);
+        if (reason === "wake on demand off") {
+          const setWake = (wakeOnDemand: boolean) => roster.update(worker, { runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand } } });
+          await setWake(false);
+          return () => setWake(true);
+        }
+        if (reason === "manager terminated") {
+          await roster.update(worker, { reportsTo: agentId });
+          // The termination route would itself withdraw the scheduled run before the gate sees it.
+          const setManager = (status: string) => db.update(agents).set({ status }).where(eq(agents.id, agentId));
+          await setManager("terminated");
+          return () => setManager("active");
+        }
+        if (reason === "task paused") {
+          const tree = issueTreeControlService(db), actor = { actorType: "user" as const, actorId: userId };
+          const { hold } = await tree.createHold(companyId, issueId, { mode: "pause", actor });
+          return () => tree.releaseHold(companyId, issueId, hold.id, { actor });
+        }
+        const prerequisite = await tasks.create(companyId, { title: "Check the release notes", status: "in_progress",
+          assigneeUserId: userId, createdByUserId: userId });
+        await tasks.update(issueId, { blockedByIssueIds: [prerequisite.id], actorUserId: userId });
+        return () => tasks.update(issueId, { blockedByIssueIds: [], actorUserId: userId });
+      };
+      const lift = await refuseStart();
+      const recover = () => routes.heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+      try {
+        expect(await due()).toMatchObject({ outcome: "gate_suppressed" });
+        await recover();
+      } finally {
+        await lift();
+      }
+      await recover();
+
+      expect.soft((await runs()).find(r => r.id === cap.id)).toMatchObject({
+        status: "cancelled", startedAt: null, errorCode: "pi_tool_call_limit_start_refused" });
+      expect.soft(await tasks.getById(issueId)).toMatchObject({ status: "blocked",
+        unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
+      expect.soft(await getExecutionBlocker(db, companyId, issueId, { recoveryHoldOnly: true })).toBeNull();
+      const feed = await attentionService(db).list(companyId, { userId, view: "mine" });
+      expect(feed.items.filter(item => item.subject.id === issueId && item.dedupKey.startsWith("blocked-owner:")))
+        .toMatchObject([{ whyNow: externalBlocker.unblockAction }]);
     }, 180_000);
 
   /** A native run that takes the task, sets the task's timer and ends waiting for it. */

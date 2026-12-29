@@ -187,7 +187,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       cancellation: requestedRunCancellation({}, CAP_START_MESSAGE), errorCode: CAP_START_REFUSED, preserveCancellation: true,
     }) }).where(eq(heartbeatRuns.id, run.id));
   }
-  if (!ownsTask || await laterRunLeftTimer(tx, run.companyId, issueId, source, prior.appliedAt)) return "superseded";
+  if (!ownsTask || (cause !== "refusal" && await laterRunLeftTimer(tx, run.companyId, issueId, source, prior.appliedAt))) return "superseded";
   // The waiting or arriving input's own run is the continuation (stoppedTurnNote). The task stays in progress for it.
   if (waiting === "input" || (waiting === null && cause === "input")) return "handed_over";
   const reported = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
