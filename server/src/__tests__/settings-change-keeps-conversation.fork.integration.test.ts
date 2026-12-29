@@ -21,6 +21,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
 import { writeSaveWait } from "../services/native-runtime/owner-wait-line.fork.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { readPreviousSession } from "../services/native-runtime/previous-session-tool.js";
 import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { ENV_KEY, settingsChangeFixture, support, toldAbout, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
@@ -443,15 +444,18 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     return { row, turn: turns[0]! };
   };
   const NOT_SAVED = "the last turn of the one before could not be saved", NOT_CONTINUED = "the saved one could not be continued";
+  /** Only an agent on an AI connection is told of its earlier session: that one names the account on each run. */
+  const connect = async (t: Seeded) => {
+    const { connectionId, grantId } = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared",
+      name: "Company account", agentIds: [], allAgents: true, routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } } as never, "fixture-key");
+    await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } } }).where(eq(agents.id, t.agentId));
+  };
   /** The message "One." finds the turn before it unsaved, and fails. */
   const refusedSave = async (ordinary = false) => {
     const t = await seed({ warm: true });
     if (ordinary) {
       await t.db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, t.issueId));
-      // Only an agent on an AI connection is told of its earlier session: that one names the account on each run.
-      const { connectionId, grantId } = await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared",
-        name: "Company account", agentIds: [], allAgents: true, routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } } as never, "fixture-key");
-      await t.db.update(agents).set({ runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } } }).where(eq(agents.id, t.agentId));
+      await connect(t);
     }
     const first = await t.run();
     expectStarted(first, t.first);
@@ -469,6 +473,24 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(row.contextSnapshot, "the copy did reach this run").toHaveProperty("copiedMark");
     expect(row.contextSnapshot).not.toHaveProperty("aiConnection");
   }, 120_000);
+
+  // A connection can answer the name of one provider's model with another provider's. The provider reports which one it was.
+  it.each([["another provider's model", "claude-sample", "not_yours"], ["a model of the same provider", "gpt-sample-dated", "no_backup"]])(
+    "after a turn that %s answered, a new conversation is told of the earlier one only if that was the same provider's", async (_, answer, code) => {
+      const t = await seed({ model: "gateway/gpt-sample" });
+      await connect(t);
+      t.gate.answers = () => answer;
+      const first = await t.run();
+      expectStarted(first, t.first);
+      expect((await t.runs())[0]!.runnerProfileJson).toMatchObject({ providerResponseModel: { name: answer } });
+      await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      const next = await t.run(), caller = { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: next.row.id };
+      expectNewConversation(first, next, t.first);
+      // This provider seals no copy. So the reader's answer tells whether the session counts as the agent's own, and the opening says the same.
+      const read = await readPreviousSession(t.db, caller, {}, async () => ({ type: "agent" }) as never);
+      expect(read).toMatchObject({ outcome: "failed", code });
+      expect(next.turn!.message.includes("No previous session is available to this run."), "told that there is none").toBe(code === "not_yours");
+    }, 120_000);
 
   it("a conversation lost only when the program starts: the message is answered in a new one, and nobody is told that a turn was not saved", async () => {
     const t = await seed({ warm: true });
