@@ -203,6 +203,11 @@ function formatRetryIn(nextRetryAt: string | null | undefined) {
 }
 
 const retryAlternative = "Or press Retry to try again now.";
+// Fork: a saved conversation that was refused. A message is answered in every such stop and Retry is not, and the answer
+// may come in a new conversation.
+const REFUSED_CONVERSATION_TEXT = "Your agent couldn’t open this conversation again. Your message is saved. To get an answer, "
+  + "send a short new message, for example “Go on”; it can take a few minutes. Your agent may start fresh and no longer "
+  + "remember what’s above. If something there still matters, remind it.";
 const RECOVERING_SAVED_WORK = "Recovering saved work…";
 const sandboxStopUnconfirmedText = "This reply failed. Paperclip can’t confirm that the agent’s sandbox stopped, so it has not continued the work. It keeps checking.";
 const hasRetryInstruction = (text: string) => /\bretry\s+to\b|\b(?:press|click|choose|select)\s+retry\b/i.test(text);
@@ -445,7 +450,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const goesOnByItself = presentation?.state === "retry_scheduled" || Boolean(presentation?.nextRetryAt);
   const refusalLine = refusal && `${refusal}${savedPersonInput}${goesOnByItself ? "" : ` ${WRITE_AGAIN}`}`;
   const refusalIsTheLine = Boolean(refusalLine) && (hourlyBackoff || !blocker?.nextAction?.trim());
-  const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
+  // Fork: said where nothing but the conversation is in the way: no hold names a next step, or its files are recovered.
+  const conversationRefused = presentation?.state === "failed" && presentation.failure?.code === "native_checkpoint_resume_refused"
+    && (!blocker?.nextAction?.trim() || repairStatus === "recovered");
+  const recoveryFailure = conversationRefused ? REFUSED_CONVERSATION_TEXT
+    : blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
     : refusalLine ? refusalLine
     : messageStartsTurn
@@ -469,7 +478,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       && !blocker?.nextAction?.trim() && !heldMessageCount && !queuedMessageWait) return null;
     // Keep this branch and all of its existing continuation facts. A named
     // server fact adds detail; it must never replace nextAction or saved input.
-    const specificReason = [presentation.retryWait?.message, refusal ? refusalIsTheLine ? undefined : refusal : presentation.providerFailure
+    const specificReason = [presentation.retryWait?.message, conversationRefused ? undefined
+      : refusal ? refusalIsTheLine ? undefined : refusal : presentation.providerFailure
       ? `${providerFailureTitle(presentation.providerFailure)}. ${localizeResetTime(presentation.providerFailure)}` : undefined,
       !presentation.retryWait && queuedMessageWait && ["saved_work_recovery_failed", "saved_work_recovery_refused", "retry_authority_denied", "remote_cleanup", "process_identity_missing"].includes(queuedMessageWait.reason)
         ? queuedMessageWait.message : undefined].filter(Boolean).join(" ");
