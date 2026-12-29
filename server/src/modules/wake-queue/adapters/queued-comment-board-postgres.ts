@@ -412,20 +412,27 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   const conversationAgentId = issue.conversationAgentId !== undefined ? issue.conversationAgentId
     : await executor.select({ conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
+  if (!conversationAgentId) {
+    // On a task only a message's files decide. Never read the run's large snapshot for them: the page polls this.
+    if (queue.steeringDisposition !== "available") return;
+    const files = await waitingFileCommentIds(executor, issue, activeRunId, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
+    for (const entry of queue.entries) if (files.has(entry.comment.id)) entry.automaticHold = "behind_held";
+    return;
+  }
   const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
     createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId)));
   if (!run || run.status !== "running") return;
   // Behind a carried opening nothing more is steered (findAutomaticSteeringHead holds it and a person's Steer is refused):
   // the queue shows the next message held for its own turn and offers no Steer.
-  const separate = Boolean(conversationAgentId) && waitsForCarriedOpening(run, wake);
+  const separate = waitsForCarriedOpening(run, wake);
   if (separate) queue.steeringDisposition = "unsupported";
   // The boundary is the run's creation (or Infinity behind a carried opening): a message saved before it is the pre-creation backlog, and the loop below marks it, as the head search holds it. It must
   // not return here: the boundary equals the creation time, so an early return on "boundary <= creation" skipped the marking for every chat run.
-  const boundary = separate ? Infinity : !conversationAgentId ? 0 : await chatSteeringBoundary(executor, issue, run);
+  const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
   // While the turn is starting, or can't be steered at all, no Steer is offered that would have to be taken away.
   const steers = queue.steeringDisposition === "available";
-  const files = !conversationAgentId && !steers ? new Set<string>() : await waitingFileCommentIds(executor, issue, run.id, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
+  const files = await waitingFileCommentIds(executor, issue, run.id, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
   // A message whose files this turn can't take, or one from before this run, waits for its own turn, without holding later texts.
   for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
     if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")
