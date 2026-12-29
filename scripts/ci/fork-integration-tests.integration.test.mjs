@@ -8,8 +8,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const rule = fileURLToPath(new URL("./fork-integration-tests.mjs", import.meta.url));
-const before = "2027-01-04T11:59:59Z",
-  cutoff = "2027-01-04T12:00:00Z";
+const before = "2027-01-08T11:59:59Z",
+  cutoff = "2027-01-08T12:00:00Z";
 const nativeList = "scripts/run-vitest-stable-fork-native-suites.json";
 const stableList = "scripts/run-vitest-stable.mjs";
 const replace = 'vi.mock("./store.js", () => ({}));\n';

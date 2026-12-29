@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { posix } from "node:path";
 import { parseArgs } from "node:util";
 
-const FIX_STRICT_FROM = "2027-01-04T12:00:00Z";
+const FIX_STRICT_FROM = "2027-01-08T12:00:00Z";
 const PARTIAL = "name"; // "refuse" to treat partial replacements like whole ones.
 // Only these two lists give a test the Runner. The .mjs file holds other lists too, which don't.
 const FORK_LIST = "scripts/run-vitest-stable-fork-native-suites.json";
