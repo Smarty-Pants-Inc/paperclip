@@ -278,6 +278,34 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect(await reasons(t, second)).toEqual([]);
   }, 120_000);
 
+  // The server has the short turn ready, because it still counts on the conversation. Then the conversation cannot be opened,
+  // and a new one takes its place in the same run. That one holds nothing, so it needs all that a first turn says.
+  it.each(["a message", "edited instructions", "a long description", "a task given back after a recovery"] as const)(
+    "the short turn is ready, but the conversation is gone: the new one gets the whole task (%s)", async form => {
+    const brief = `${"Count every box in the hall and write its number down. ".repeat(form === "a long description" ? 260 : 1)}Report on Friday.`;
+    const { t, first } = await started({ instructions: form === "edited instructions" },
+      t => t.db.update(issues).set({ description: brief }).where(eq(issues.id, t.issueId)));
+    if (form === "edited instructions") await t.editInstructions();
+    if (form === "a task given back after a recovery") await stillOpen(t);
+    t.gate.losesSession = true;
+    const second = form === "a task given back after a recovery"
+      ? await wake(t, "issue_recovery_action_restored", { source: "issue.recovery_action_resolution" }) : await say(t, "Now the red ones.");
+    const saved = (await t.runs()).find(run => run.id === second.row.id)!.runnerProfileJson as { nativeExecutionInput?: { continuationPrompt?: unknown } };
+    expect(typeof saved.nativeExecutionInput?.continuationPrompt, "the short turn was ready").toBe("string");
+    expect(second.turn!.how).toBe("opened");
+    expect(second.turn!.message).not.toContain("paperclip.native-continuation.v1");
+    for (const part of ["Deploy", brief, "Count the green boxes."]) expect(second.turn!.message).toContain(part);
+    if (form !== "a task given back after a recovery") expect(second.turn!.message).toContain("Now the red ones.");
+    expect(await reasons(t, second)).toEqual([]);
+    // From here on the new conversation is the kept one.
+    t.gate.losesSession = false;
+    const third = await say(t, "And the blue ones.");
+    expectSameConversation(second, third);
+    await expectShort(t, third);
+    expect(said(third)).toContain("And the blue ones.");
+    expect(third.turn!.message).not.toContain("Count the green boxes.");
+  }, 120_000);
+
   // The opening of a long task leaves most of its history out, says so, and records it (opening-history-receipt.ts). Neither
   // a change that the short turn carries nor a long turn between two short ones brings that history back.
   it("a long task's old messages stay told across these changes, and after a long turn", async () => {
