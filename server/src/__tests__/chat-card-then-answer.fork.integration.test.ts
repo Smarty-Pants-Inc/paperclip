@@ -31,7 +31,10 @@ import { returnQueuedStopInput } from "../services/person-stop-before-turn.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
+import { stand } from "./helpers/chat-stand-in.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, waitForCondition } from "./helpers/native-restart.js";
+
+vi.mock("../services/heartbeat.js", async load => (await import("./helpers/chat-stand-in.fork.js")).withStandIn(await load<typeof import("../services/heartbeat.js")>()));
 
 // What another server does between the look at a task and the start that rests on it.
 const between = vi.hoisted(() => ({ look: null as null | ((db: unknown) => Promise<void>) }));
@@ -226,7 +229,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     const starts = createRunStartHandover({ db, coordinator, crossProcessWork: true, canDispatch: () => true });
     registerRunStartHandover(starts);
     await starts.ready; await starts.begin();
-    heartbeat = heartbeatService(db, { nativeSessionBackendFactory: backend as never });
+    stand.backend = backend as never;
+    heartbeat = heartbeatService(db);
     // As index.ts does it: saved requests first, then the queued runs.
     const receipts = heartbeat.registerDeferredReceiptWork(coordinator, () => true);
     await receipts.ready;

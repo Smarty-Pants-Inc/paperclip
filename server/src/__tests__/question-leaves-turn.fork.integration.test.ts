@@ -3,7 +3,7 @@
 // Real PostgreSQL, heartbeat service, executor, card and answer routes and run end; only the provider session is a stand-in (see the helper).
 import { randomUUID } from "node:crypto";
 import { and, eq, like, sql } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatConversations, chatEndpoints, chatMessageLinks, chatPublications, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, issueThreadInteractions, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { enqueueChatRunLifecycleMilestones } from "../services/chat-run-publications.js";
 import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issue-interaction-sweep.js";
@@ -16,6 +16,8 @@ import { returnQueuedStopInput } from "../services/person-stop-before-turn.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { chatCardTurns, type Turn } from "./helpers/chat-card-turns.fork.js";
 import { describeEmbeddedPostgres, waitForCondition } from "./helpers/native-restart.js";
+
+vi.mock("../services/heartbeat.js", async load => (await import("./helpers/chat-stand-in.fork.js")).withStandIn(await load<typeof import("../services/heartbeat.js")>()));
 
 const QUESTION = "Which colour?", ORDER = "Ask me for the colour, then tell the gardener.", LATER = "Is there anything else?", DONE = "The gardener knows.";
 const PLACES = [["a chat", true], ["a task", false]] as const;
@@ -487,6 +489,31 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     expect({ decided, saved, turns: t.turns().length, cards: await f.cards() }, await f.dump()).toEqual({ decided: [{ why: "governed_gate_pending" }], saved: [], turns: 1, cards: [{ kind: "ask_user_questions", status: "pending" }] });
     await f.answer((await card(f)).id);
     await heardOnce(f);
+  }, 180_000);
+
+  it.each(PLACES.flatMap(([where, conversation]) => [[where, "a second question", conversation], [where, "an approval", conversation]] as const))("in %s, %s is open beside the question, and the question is answered first: the other one stays open, and its answer starts a turn of its own", async (_where, other, conversation) => {
+    const f = await t.chat(conversation);
+    t.play(async turn => {
+      if (turn.number > 1) return later(turn, conversation);
+      await turn.card("questions", QUESTION);
+      if (other === "an approval") await turn.approval("Buy the paint"); else await turn.card("questions", "Which bed?");
+      await turn.final(DONE); await turn.finish(DONE);
+    });
+    const open = async () => ({ cards: (await f.cards()).filter(one => one.status === "pending").length,
+      approvals: ((await t.person().get(`/api/issues/${f.issueId}/approvals`)).body as Array<{ id: string; status: string }>).filter(one => one.status === "pending").map(one => one.id) });
+    await f.send(ORDER);
+    await f.ended();
+    const cards = await t.db().select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId)), colour = cards.find(one => JSON.stringify(one.payload).includes(QUESTION))!, bed = cards.find(one => one !== colour);
+    await f.answer(colour.id);
+    await until("the question's answer to be brought", async () => t.turns().length > 1, f);
+    await f.ended();
+    const left = await open();
+    expect({ cards: left.cards, approvals: left.approvals.length, turns: t.turns().length, runs: await bad(f) }, await f.dump()).toEqual({ cards: bed ? 1 : 0, approvals: other === "an approval" ? 1 : 0, turns: 2, runs: [] });
+    expect(left.cards + left.approvals.length).toBe(1);
+    if (bed) await f.answer(bed.id); else expect((await t.person().post(`/api/approvals/${left.approvals[0]}/approve`).send({})).status).toBe(200);
+    await until("the other one's turn", async () => t.turns().length > 2, f);
+    await f.ended();
+    expect({ open: await open(), turns: t.turns().length, runs: await bad(f) }, await f.dump()).toEqual({ open: { cards: 0, approvals: [] }, turns: 3, runs: [] });
   }, 180_000);
 
   it.each(PLACES)("in %s, a card that asks for permission still ends the turn at once", async (_where, conversation) => {

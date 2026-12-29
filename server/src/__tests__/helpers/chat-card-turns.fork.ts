@@ -14,6 +14,7 @@ import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent }
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { approvalRoutes } from "../../routes/approvals.js";
 import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
@@ -33,6 +34,7 @@ import { closeIdleWarmNativeSessionsForRestart, getNativeSessionSteeringState } 
 import { PaperclipRunnerToolAuthority } from "../../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resetProcessRunAdmissionForTests } from "../../services/heartbeat/run-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "../../services/run-start-handover.js";
+import { stand } from "./chat-stand-in.fork.js";
 import { nativeRestartFixture, waitForCondition } from "./native-restart.js";
 
 export type Turn = {
@@ -44,6 +46,8 @@ export type Turn = {
   read(): Promise<string>;
   card(kind: string, title: string, extra?: Record<string, unknown>, made?: (card: { id: string; instruction?: string }) => void): Promise<{ id: string; instruction?: string }>;
   tool(name: string): Promise<void>;
+  /** Asks for an approval on the task through the API. */
+  approval(title: string): Promise<void>;
   /** A question of the model's own program runs out of its live time: the server takes it over as a card, and the program's turn is interrupted. */
   liveQuestionTakenOver(title: string): Promise<void>;
   /** Hands in a report that waits for the answer to this card of its own. */
@@ -124,7 +128,7 @@ export function chatCardTurns({ alone = false } = {}) {
             (req as unknown as { actor: unknown }).actor = { type: "agent", agentId: identity.agentId, companyId: identity.companyId, runId: identity.runId, source: "agent_jwt" };
             next();
           });
-          app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), errorHandler);
+          app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), approvalRoutes(db), errorHandler);
           return request(app);
         };
         const turn: Turn = {
@@ -142,6 +146,10 @@ export function chatCardTurns({ alone = false } = {}) {
             return next.text;
           },
           tool: name => tool(`${turnId}:${name}`, async () => undefined),
+          approval: title => tool(`${turnId}:approval`, async () => {
+            const response = await api().post(`/api/companies/${identity.companyId}/approvals`).send({ type: "request_board_approval", payload: { title, summary: title }, issueIds: [identity.issueId] });
+            if (response.status !== 201) throw new Error(`HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+          }),
           liveQuestionTakenOver: async title => {
             const requestId = `live-${randomUUID().slice(0, 8)}`, itemId = `${turnId}:${requestId}`;
             emit("runtime_request.expired", { reason: "durable_handoff", replayAllowed: false, requestKind: "runtime", requestType: "input", requestId, adapter: "stand-in",
@@ -244,6 +252,7 @@ export function chatCardTurns({ alone = false } = {}) {
     const starts = createRunStartHandover({ db, coordinator, crossProcessWork: !alone, canDispatch: () => true });
     registerRunStartHandover(starts);
     await starts.ready; await starts.begin();
+    stand.backend = backend as never;
     heartbeat = heartbeatService(db, { nativeSessionBackendFactory: backend as never });
     // As app.ts does it: a start that asks for the connected apps fails without it.
     registerAssignedMcpGateway(db, createToolGatewayService(db));
@@ -269,7 +278,7 @@ export function chatCardTurns({ alone = false } = {}) {
       (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [environment.current.companyId], source: as, isInstanceAdmin: true, ...(as === "session" ? { sessionId: "signed-in" } : {}) };
       next();
     });
-    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), headlessQueuesEventsRoutes(db, { deploymentMode: "local_trusted" } as never), agentRoutes(db), errorHandler);
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), headlessQueuesEventsRoutes(db, { deploymentMode: "local_trusted" } as never), agentRoutes(db), approvalRoutes(db), errorHandler);
     return request(app);
   };
 

@@ -3,10 +3,12 @@
 // words were written before the look or after it, and without another message from the person. A server may also end the turn at the question; then
 // the answer comes after it, and the same holds.
 import { and, eq, sql } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { heartbeatRuns, issueThreadInteractions } from "@paperclipai/db";
 import { chatCardTurns } from "./helpers/chat-card-turns.fork.js";
 import { describeEmbeddedPostgres, waitForCondition } from "./helpers/native-restart.js";
+
+vi.mock("../services/heartbeat.js", async load => (await import("./helpers/chat-stand-in.fork.js")).withStandIn(await load<typeof import("../services/heartbeat.js")>()));
 
 const QUESTION = "Which colour?", LAST_WORDS = "The beds are on the plan. That is all for today.", LATER = "Is there anything else?";
 
