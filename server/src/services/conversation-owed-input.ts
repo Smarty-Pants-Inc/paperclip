@@ -48,6 +48,12 @@ const namesInput = (id: ReturnType<typeof sql> | null) => (value: ReturnType<typ
   ? sql`(case when jsonb_typeof(${value}) = 'array' then ${value} ? ${id} else false end)`
   : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
 
+/** Whether the server itself cancelled the run with this result, and no person stopped it: what that run had in hand is still owed. */
+export function cutByTheSystem(result: ReturnType<typeof sql>) {
+  return sql<boolean>`coalesce(${result}#>>'{cancellation,source}' = 'control_plane' and ${result}#>>'{cancellation,initiator,type}' = 'system'
+    and not coalesce(${result} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false), false)`;
+}
+
 /** Whether the comment `id` opened `run`: its wake or carried messages, or a first-turn claim. With null, whether anything did. */
 export function runOpenedWith(id: ReturnType<typeof sql> | null, run = sql`answer_run`) {
   const names = namesInput(id), context = sql`${run}.context_snapshot`;

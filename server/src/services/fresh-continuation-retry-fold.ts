@@ -6,7 +6,7 @@ import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-tur
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { cancelledCrashStart, cancelledStartDecisionCurrent } from "./native-runtime/cancelled-crash-start.fork.js";
 import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
-import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
+import { cutByTheSystem, inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 
@@ -39,9 +39,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     // stop) also owes input; a person's Stop or cancel and a turn-only pause settle their own. Every cancel
     // records startupCancellation, so for a cancelled run only its own cancellation record decides.
     input.unstopped ? sql`(${heartbeatRuns.status} = 'failed' and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)
-      or ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'
-        and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system'
-        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))` : undefined,
+      or ${heartbeatRuns.status} = 'cancelled' and ${cutByTheSystem(sql`${heartbeatRuns.resultJson}`)})` : undefined,
   )).limit(1);
   if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return null;
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");

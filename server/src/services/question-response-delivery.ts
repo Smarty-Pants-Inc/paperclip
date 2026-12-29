@@ -35,7 +35,7 @@ import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
-import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
+import { heldInputCarriedByAnswer, ownCardTookUpSteer, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -1314,12 +1314,10 @@ export function questionResponseDeliveryService(
         }
         return null;
       }
-      // What the card's own turn held on it: carried by the answer's wake, or, with no such wake, given back once.
-      if (input.interaction.sourceRunId) {
-        await settleHeldOnAnswer(tx as unknown as Db, { companyId: input.interaction.companyId, cardId: input.interaction.id,
-          runId: input.interaction.sourceRunId, now: at,
-          wakeKey: input.status !== "failed" && (input.mode === "wake_fallback" || input.mode === "coalesced")
-            ? `question-response:${input.interaction.id}` : null });
+      // What the card's own turn held on it goes into the answer's turn when that starts (carryHeldInput). With no such turn, it comes back once.
+      if (input.interaction.sourceRunId && !(input.status !== "failed" && (input.mode === "wake_fallback" || input.mode === "coalesced"))) {
+        await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: input.interaction.companyId, cardId: input.interaction.id,
+          now: at, answeredWithoutSuccessor: true });
       }
       // A local request.resolve may commit its event before queueCommand
       // returns. Check the same evidence under the delivery fence on that side
@@ -2004,7 +2002,7 @@ export function questionResponseDeliveryService(
       ? "steering_external_chat_context_incompatible" : null;
 
     const actor = actorForInteraction(interaction);
-    // Input the card's own turn held on it that the card was not bound to: the answer's run carries it (received, not presented again).
+    // Input the card's own turn held on it so far: the answer's run carries it (received, not presented again).
     const carriedHeld = interaction.sourceRunId
       ? await heldInputCarriedByAnswer(db, { companyId: interaction.companyId, cardId: interaction.id, runId: interaction.sourceRunId })
       : [];

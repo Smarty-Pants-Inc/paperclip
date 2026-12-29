@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
-import { unansweredHandedInputs } from "./conversation-owed-input.js";
+import { cutByTheSystem, unansweredHandedInputs } from "./conversation-owed-input.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 
 /**
@@ -12,7 +12,7 @@ import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-ou
  * was started by. Only runs since the last turn that worked count, and no card from before the conversation was started anew.
  */
 export async function answersNotBrought(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string }): Promise<{ cardIds: string[]; messageIds: string[] }> {
-  const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, code: heartbeatRuns.errorCode, cardId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'interactionId'`,
+  const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, code: heartbeatRuns.errorCode, bySystem: cutByTheSystem(sql`${heartbeatRuns.resultJson}`), cardId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'interactionId'`,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'carried', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds')` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
@@ -23,8 +23,9 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
     if (run.id === input.runId) continue;
     if (!["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) break;
     if (await readProviderAttemptOutcome(db, { companyId: input.companyId, runId: run.id, sinceSeq: 0 }) !== "provider_not_started") break;
-    // A run that did not start because the person had parked the task counts as well: their answer goes on when the task does.
-    if (!run.cardId || (run.status === "cancelled" && run.code !== "issue_not_in_progress")) continue;
+    // A run that did not start because the person had parked the task counts as well: their answer goes on when the task does. So does one
+    // that the server itself cancelled.
+    if (!run.cardId || (run.status === "cancelled" && run.code !== "issue_not_in_progress" && !run.bySystem)) continue;
     failed.add(run.cardId);
     // What the card held was read in the turn that asked. It stays that turn's input, which the next reply answers.
     for (const id of [...queuedCommentIdsFromRunContext(run.context), ...queuedCommentIdsFromRunContext({ wakeCommentIds: run.context.carried })]) messages.add(id);

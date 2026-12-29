@@ -1106,9 +1106,8 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(answered.freshIds).not.toContain(settled.steerId);
     expect(await wakesFor(settled, settled.openingId!)).toBe(0);
     expect((await conversationOwedInputs(db, settled.companyId, [settled.issueId], undefined, settled.openingId!)).has(settled.issueId)).toBe(true);
-    const settlements = await settlementsOf(settled);
-    expect(settlements[settled.openingId!]?.carried).toBe(`question-response:${settled.cardId}`);
-    expect(settlements[settled.steerId!]?.carried).toBe(`question-response:${settled.cardId}`);
+    // Held input is settled only when the answer's turn starts, so a request cancelled before that leaves it open.
+    expect(await settlementsOf(settled)).toEqual({});
   }, 60_000);
 
   // The run's result as it was when the run ended is its record: a later close or answer adds its own record and changes no entry.
@@ -1126,7 +1125,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       else expect(now[key]).toEqual(value);
     }
     expect(now.cardHolds).toEqual(before.cardHolds);
-    expect(Object.keys(await settlementsOf(settled)).sort()).toEqual([settled.openingId, settled.steerId].sort());
+    expect(Object.keys(await settlementsOf(settled)).sort()).toEqual(how === "answer" ? [] : [settled.openingId, settled.steerId].sort());
   }, 60_000);
 
   /** The person answers the waiting card through the headless API's one-line answer (POST /issues/:id/approve), as the CLI and the SDK do. */
@@ -1160,7 +1159,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     const payload = waiting[0]!.payload as Record<string, unknown>;
     expect(payload.carriedQuestionCommentIds).toEqual([settled.openingId, settled.steerId]);
     expect(queuedCommentIdsFromWakePayload(payload)).toEqual([]);
-    expect(Object.keys(await settlementsOf(settled)).sort()).toEqual([settled.openingId, settled.steerId].sort());
+    expect(await settlementsOf(settled)).toEqual({});
   }, 60_000);
 
   /**
