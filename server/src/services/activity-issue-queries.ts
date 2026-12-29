@@ -12,6 +12,21 @@ import {
 import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { preparedStatement } from "./prepared-statements.js";
 
+/**
+ * Fork: the most entries of one task's history in one answer, the newest ones. The history itself has no end.
+ */
+export const MAX_ISSUE_ACTIVITY_ROWS = 5000;
+
+/**
+ * Fork: an activity entry as the server reads it. Older entries still hold the list of every task ever named on theirs,
+ * which nobody reads, so the database leaves it out. Only details that are an object can have it.
+ */
+export const activityColumns = {
+  ...getTableColumns(activityLog),
+  details: sql<Record<string, unknown> | null>`case when jsonb_typeof(${activityLog.details}) = 'object'
+    then ${activityLog.details} - 'currentReferencedIssues' else ${activityLog.details} end`,
+};
+
 export async function queryActivityInputFactsForIssues(
   db: Db,
   companyId: string,
@@ -44,7 +59,7 @@ export async function queryActivityInputFactsForIssues(
     const singleIssueId = nonEmptyIssueIds[0]!;
     const floor = options.minCreatedAtByIssue?.get(singleIssueId) ?? options.minCreatedAt ?? null;
     rows = await db
-      .selectDistinctOn([activityLog.entityId, commentId, activityLog.action], getTableColumns(activityLog))
+      .selectDistinctOn([activityLog.entityId, commentId, activityLog.action], activityColumns)
       .from(activityLog)
       .where(
         and(
@@ -95,7 +110,7 @@ export async function queryActivityInputFactsForIssues(
       ) r
     ) as matched`;
     rows = await db
-      .select(getTableColumns(activityLog))
+      .select(activityColumns)
       .from(activityLog)
       .innerJoin(
         matchedSubquery,
