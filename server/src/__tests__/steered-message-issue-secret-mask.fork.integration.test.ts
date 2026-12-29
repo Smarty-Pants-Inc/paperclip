@@ -171,8 +171,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const [asset] = await db.select({ id: assets.id }).from(assets).where(eq(assets.companyId, f.companyId));
     expect(sent).toHaveLength(1);
     expect({ unmasked: sent[0]!.includes(SECRET), keepsTheRest: sent[0]!.startsWith("the log says token="),
-      tool: sent[0]!.includes("download_artifact"), file: sent[0]!.includes(`artifactId: ${asset!.id}, byteSize: 3,`) })
-      .toEqual({ unmasked: false, keepsTheRest: true, tool: true, file: true });
+      tool: sent[0]!.includes("download_artifact"), notForACommit: sent[0]!.includes("don't commit it, and take it out of the folder before you commit or propose a pull request"), file: sent[0]!.includes(`artifactId: ${asset!.id}, byteSize: 3,`) })
+      .toEqual({ unmasked: false, keepsTheRest: true, tool: true, notForACommit: true, file: true });
     expect(await stored()).toEqual(before);
   });
 
