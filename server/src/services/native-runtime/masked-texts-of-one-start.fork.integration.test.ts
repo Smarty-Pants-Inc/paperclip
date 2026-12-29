@@ -6,7 +6,8 @@ import { issueComments, issueThreadInteractions } from "@paperclipai/db";
 import { longTaskConversation } from "../../__tests__/helpers/long-task-conversation.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { logger } from "../../middleware/logger.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { aiConnectionService } from "../ai-connections.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 
 // Fork suite. A start masks its task's history for the wake, the context, every save and every prompt it builds. It works
 // through each text once for one set of values. Real heartbeat, Runner and database; the provider is a proxy around the
@@ -93,6 +94,27 @@ describeEmbeddedPostgres("a start masks each text of its task once (fork)", () =
       }
       const { messages } = (run.contextSnapshot as { executionContinuation: { messages: Array<{ id: string; body: string }> } }).executionContinuation;
       expect(messages.find(message => message.id === t.old[9])?.body).toBe("which-***REDACTED***");
+    }
+  }, 300_000);
+
+  // A run registers the address of its AI connection beside the key. A word of the address's host name is a card author's own
+  // word, so an answer named with it reaches the run. A piece of the path is refused like any other value, and the address
+  // itself is masked in text.
+  realProcessIt.each([["a word of the host name reaches the run", "harborlight", true], ["a word of the path is left out", "lanterndesk", false]] as const)(
+    "an answer named with a piece of the AI connection's address: %s", async (_what, id, given) => {
+    const t = await task(), address = "https://gateway.harborlight.example/lanterndesk/api", key = `key-${randomUUID()}`;
+    await aiConnectionService(t.db).save(t.companyId, t.person, { provider: "openai", method: "api_key", name: `Gateway ${randomUUID()}`, ownership: "shared",
+      allAgents: true, agentIds: [], routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: address, models: [] } }, key);
+    await createRunOutputSecretStore(t.db).registerAll(t.companyId, t.earlierRuns[0]!, [address, key]);
+    await t.db.update(issueComments).set({ body: `Entry 9: it hangs at ${address}.` }).where(eq(issueComments.id, t.old[9]!));
+    await t.db.update(issueThreadInteractions).set({
+      payload: { version: 1, questions: [{ id: "which", prompt: "Which?", selectionMode: "single", required: true, options: [{ id, label: "The first" }] }] },
+      result: { version: 1, answers: [{ questionId: "which", optionIds: [id] }] } }).where(eq(issueThreadInteractions.id, t.card.id));
+    const { run, turn } = await t.send("Please check April.");
+    expect(turn.text).toContain("Entry 9: it hangs at ***REDACTED***.");
+    for (const text of [turn.text, JSON.stringify(run.contextSnapshot), JSON.stringify(run.runnerProfileJson)]) {
+      expect([text.includes(id), text.includes("An answer was withheld"), text.includes(address), text.includes(key)], "the id, the marker, the address, the key")
+        .toEqual([given, !given, false, false]);
     }
   }, 300_000);
 
