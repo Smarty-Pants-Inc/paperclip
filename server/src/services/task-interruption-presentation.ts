@@ -797,6 +797,7 @@ async function loadInterruptionWave2(params: {
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    answeredCardId: string | null;
     executionWaitReason: string | null;
   }>;
   retryIssueIds: readonly string[];
@@ -1077,6 +1078,8 @@ export async function taskInterruptionPresentations(
     observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
       requestedByActorId: agentWakeupRequests.requestedByActorId,
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
+      answeredCardId: canonicalExecutionUuid(sql`case when ${agentWakeupRequests.payload}->>'mutation' = 'interaction'
+        and coalesce(${agentWakeupRequests.payload}->>'externalChatContinuation', '') <> 'true' then ${agentWakeupRequests.payload}->>'interactionId' end`),
       executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
       preparationStatus: chatActions.status, preparationRetryAt: chatActionDeadline("failed_run_retry"),
