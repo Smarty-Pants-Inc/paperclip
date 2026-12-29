@@ -922,6 +922,9 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||
     startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
     startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
+    // Fresh request-comment run batches are keyed by the exact cold-open id
+    // set; a new message produces a new batch key and still reads.
+    (queryKey[0] === "issues" && queryKey[1] === "runs" && queryKey[3] === "request-window") ||
     startsWithQueryKey(queryKey, ["issues", "decision-receipts"]) ||
     startsWithQueryKey(queryKey, ["issues", "chat-handoffs"]) ||
     startsWithQueryKey(queryKey, ["issues", "pending-questions"]) ||

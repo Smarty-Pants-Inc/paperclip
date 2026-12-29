@@ -341,7 +341,8 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
     // A frozen page may retain its socket but miss delivery. Re-read on wake.
     epoch: state.epoch + resumeEpoch,
-  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch };
+    wakes: resumeEpoch,
+  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch, wakes: resumeEpoch };
 }
 
 function shortId(value: string) {
