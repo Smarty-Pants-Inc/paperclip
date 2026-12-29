@@ -102,6 +102,7 @@ import {
   touchChannelsLastActivity,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { refuseShellErrorText } from "../services/shell-error-text.fork.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
@@ -674,6 +675,7 @@ export function headlessChannelsSchemasRoutes(
           });
         }
       }
+      if (req.actor.type === "agent") refuseShellErrorText(bodyText);
 
       const afterCursor =
         typeof b.afterCommentId === "string"

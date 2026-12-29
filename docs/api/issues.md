@@ -341,7 +341,7 @@ POST /api/issues/{issueId}/comments
 
 Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserved) and `schemaBlocks` (combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `body`, validated against registered schemas) are stored on the created comment.
 
-When an agent sends a text that is only one line of a shell error, such as `cat: report.md: No such file or directory`, the server answers `422` with `code: "text_is_shell_error"`. It saves nothing and wakes no agent. The same holds for an agent's `comment` in `PATCH /api/issues/{issueId}`, the `description` of a new task and the `body` of a task document. The line with a sentence beside it is saved, and a person's text is never refused.
+When an agent sends a text that is only one line of a shell error, such as `cat: report.md: No such file or directory`, the server answers `422` with `code: "text_is_shell_error"`. It saves nothing and wakes no agent. The same holds for an agent's `comment` in `PATCH /api/issues/{issueId}`, for the `description` of a new task from `POST /api/companies/{companyId}/issues` or `POST /api/issues/{issueId}/children`, and for the `body` in `PUT /api/issues/{issueId}/documents/{key}`. Other texts are not checked. The line with a sentence beside it is saved, and a person's text is never refused.
 
 `GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
 

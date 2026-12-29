@@ -80,7 +80,7 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
   let work: string, base: string, companyId: string;
   let child: ChildProcess | undefined, exited: Promise<void>;
   let own: Json, other: Json, answers: Record<string, string>, bodies: string[], runs: Json[];
-  let explained: Json, trailing: Json, beforeTrailing: Json;
+  let explained: Json, trailing: Json, beforeTrailing: Json, channelled: Json;
   const explanation = "Note: The report is missing.";
 
   async function api(method: string, url: string, body?: unknown): Promise<any> {
@@ -150,6 +150,9 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     other = await readerTask("Read the report");
     explained = await readerTask("Read the explanation");
     beforeTrailing = await readerState(trailing.id);
+    await api("POST", `/companies/${companyId}/channels`, { path: "build" });
+    channelled = await api("POST", `/companies/${companyId}/issues`, { title: "In a channel", status: "backlog", channel: "build" });
+    expect(channelled.channelId).toBeTruthy();
     own = await api("POST", `/companies/${companyId}/issues`, { title: "Send the report", status: "backlog", assigneeAgentId: writer });
     const comment = { operationId: "POST /api/issues/{id}/comments", pathParams: { id: other.id } };
     const change = (id: string) => ({ operationId: "PATCH /api/issues/{id}", pathParams: { id } });
@@ -158,6 +161,10 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
       { name: "report", tool: "report_progress", arguments: { body: gone("report"), idempotencyKey: "report" } },
       { name: "tool", tool: "comment_on_task", arguments: { taskId: other.id, body: `\n${gone("tool")}\n`, resume: true } },
       { name: "route", tool: "call_api", arguments: { ...comment, body: { body: "bash: line 1: ./report.sh: Permission denied", resume: true } } },
+      // Without a field such as resume, a comment on a task in a channel takes a route of its own. So does a retry key or `text`.
+      { name: "channel-tool", tool: "comment_on_task", arguments: { taskId: channelled.id, body: gone("channel-tool") } },
+      { name: "keyed-route", tool: "call_api", arguments: { ...comment, body: { body: gone("keyed-route"), idempotencyKey: "keyed" } } },
+      { name: "text-route", tool: "call_api", arguments: { ...comment, body: { text: `${gone("text-route")}\\n` } } },
       { name: "change", tool: "call_api", arguments: { ...change(other.id), body: { comment: gone("change"), priority: "high" } } },
       { name: "explained", tool: "call_api", arguments: { ...change(explained.id),
         body: { comment: `${explanation}\\n${gone("explained")}`, priority: "high", resume: true } } },
@@ -172,16 +179,20 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
       // The same retry key, now with a sentence of the agent's own.
       { name: "report-again", tool: "report_progress", arguments: { body: besides("report"), idempotencyKey: "report" } },
       { name: "one-line", tool: "report_progress", arguments: { body: `I got this: ${gone("one-line")}`, idempotencyKey: "one-line" } },
+      { name: "written-break", tool: "report_progress", arguments: { body: `note: The file is missing.\\n${gone("written-break")}`, idempotencyKey: "written-break" } },
+      { name: "sentence", tool: "report_progress", arguments: { body: "Blocked: the server answers: Permission denied", idempotencyKey: "sentence" } },
+      { name: "channel-again", tool: "comment_on_task", arguments: { taskId: channelled.id, body: besides("channel-again") } },
+      { name: "keyed-again", tool: "call_api", arguments: { ...comment, body: { body: besides("keyed-again"), idempotencyKey: "keyed" } } },
       { name: "tool-again", tool: "comment_on_task", arguments: { taskId: other.id, body: besides("tool-again"), resume: true } },
     ]));
     await api("PATCH", `/issues/${own.id}`, { status: "todo" });
-    await until("the last answer", async () => lines("answers.log").length === 14);
+    await until("the last answer", async () => lines("answers.log").length === 21);
     runs = await settled(own.id);
     // The reader's task is done, and each comment asks to resume it. The one that is saved starts the reader. A refused one
     // before it would be in that turn or an earlier one.
     await until("the reader's turn", async () => lines("turns.log").some(turn => turn.includes("tool-again.md")));
     answers = Object.fromEntries(lines("answers.log").map(line => JSON.parse(line)).map(({ name, answer }) => [name, JSON.stringify(answer)]));
-    bodies = [...await comments(own.id), ...await comments(other.id)];
+    bodies = [...await comments(own.id), ...await comments(other.id), ...await comments(channelled.id)];
   }, 900_000);
 
   afterAll(async () => {
@@ -194,7 +205,7 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
     rmSync(work, { recursive: true, force: true });
   }, 120_000);
 
-  it.each(["report", "tool", "route", "change", "task", "task-route", "child-route", "document", "document-route"])("is refused, and the run is told: %s", (name) => {
+  it.each(["report", "tool", "route", "channel-tool", "keyed-route", "text-route", "change", "task", "task-route", "child-route", "document", "document-route"])("is refused, and the run is told: %s", (name) => {
     expect(answers[name]).toContain("Nothing was saved. This text is only a shell error");
   });
 
@@ -223,7 +234,8 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
   });
 
   it("goes through with a sentence beside it", () => {
-    expect(bodies).toEqual(expect.arrayContaining([besides("report"), `I got this: ${gone("one-line")}`, besides("tool-again")]));
+    expect(bodies).toEqual(expect.arrayContaining([besides("report"), `I got this: ${gone("one-line")}`, besides("tool-again"),
+      `note: The file is missing.\\n${gone("written-break")}`, "Blocked: the server answers: Permission denied", besides("channel-again"), besides("keyed-again")]));
   });
 
   it("does not keep a run from ending when it is the run's last answer", () => {
@@ -233,7 +245,8 @@ describe.skipIf(!runnerd)("a text that is only a shell error", () => {
   it("goes through from a person", async () => {
     await api("POST", `/issues/${other.id}/comments`, { body: gone("person") });
     await api("PATCH", `/issues/${other.id}`, { comment: gone("person-change") });
-    expect(await comments(other.id)).toEqual(expect.arrayContaining([gone("person"), gone("person-change")]));
+    await api("POST", `/issues/${other.id}/comments`, { body: gone("person-keyed"), idempotencyKey: "person" });
+    expect(await comments(other.id)).toEqual(expect.arrayContaining([gone("person"), gone("person-change"), gone("person-keyed")]));
     expect(await api("POST", `/companies/${companyId}/issues`, { title: "By a person", description: gone("person-task"), status: "backlog" })).toMatchObject({ description: gone("person-task") });
   });
 });

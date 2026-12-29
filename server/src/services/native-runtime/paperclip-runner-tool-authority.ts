@@ -790,8 +790,6 @@ export class PaperclipRunnerToolAuthority {
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
-      if (call.tool === "report_progress" || call.tool === "write_document") refuseShellErrorText(record(call.arguments).body);
-      if (call.tool === "create_task") refuseShellErrorText(record(call.arguments).description);
       const variantError = toolInputVariantError(call.tool, call.arguments);
       if (variantError) throw unprocessable(variantError);
     }
@@ -2419,6 +2417,7 @@ export class PaperclipRunnerToolAuthority {
       idempotencyKey,
       input,
       async (tx, context) => {
+        refuseShellErrorText(body);
         const validatedBlocks = await collectAndValidateProgressSchemaBlocks(
           tx,
           this.binding.companyId,
@@ -2480,6 +2479,7 @@ export class PaperclipRunnerToolAuthority {
     const idempotencyKey = requiredString(input.idempotencyKey);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("write_document", idempotencyKey, input, async (tx, context) => {
+      refuseShellErrorText(input.body);
       // execute() checks the work mode before dispatch. A recovered write
       // applies later, so it checks the mode it locked; a saved receipt
       // still replays without this check because its effect already applied.
@@ -2693,6 +2693,7 @@ export class PaperclipRunnerToolAuthority {
     };
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("create_task", idempotencyKey, input, async (tx, context) => {
+      refuseShellErrorText(input.description);
       const {
         projectId,
         trust,
