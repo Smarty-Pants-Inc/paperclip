@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { approvals, issueApprovals, issueRecoveryActions, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import {
   EXECUTION_RECONCILIATION_CAUSES,
@@ -7,9 +7,10 @@ import {
   type IssueActionRequired,
   type IssueDisplayStatus,
 } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, recoveryActionAttentionCondition } from "./attention-source-eligibility.js";
 import { openChildBlockerCondition } from "./issue-blocker-attention-probe.js";
-import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { activeIssueInteractionCondition, listedForPersonCondition } from "./issue-question-context.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 
 /** A linked approval in one of these states still waits for its decision. */
@@ -38,7 +39,7 @@ const humanReview = sql`(${issues.status} = 'in_review' AND ${issues.reviewPolic
  * stops or admits work. A read that selects it must pass its rows through
  * `settleActionRequired`.
  *
- * Collection reads name their company so the signal sets are built once per request.
+ * Broad reads build signal sets once per company. For links and small pages, probe just the selected tasks.
  */
 export function issueActionRequiredSql(companyId?: string): SQL<ProjectedActionRequired | null> {
   const issueId = sql`"issues"."id"`;
@@ -60,7 +61,8 @@ export function issueActionRequiredSql(companyId?: string): SQL<ProjectedActionR
     WHERE r.company_id = "issues"."company_id" AND r.related_issue_id = ${issueId} AND r.type = 'blocks' AND ${where})`;
   const hasCard = (which: SQL) => has(sql`${card}`,
     sql`"issue_thread_interactions"."issue_id"`, sql`"issue_thread_interactions"."company_id"`,
-    sql`${card.status} = 'pending' AND (${which}) AND ${activeIssueInteractionCondition()}`);
+    sql`${card.status} = 'pending' AND (${which})`);
+  // This flag only schedules cardActions, which checks the Inbox predicate once for these candidates.
   const checkCards = sql`${hasCard(sql`(${card.addresseeAgentId} IS NOT NULL AND NOT ${forPerson})
       OR (${card.kind} = 'request_confirmation' AND ${forPerson})`)}
     OR (${humanReview} AND ${hasCard(sql`${card.kind} = 'request_confirmation'`)})`;
@@ -78,13 +80,15 @@ export function issueActionRequiredSql(companyId?: string): SQL<ProjectedActionR
   return sql<ProjectedActionRequired | null>`CASE
     WHEN ${issues.status} IN ('done', 'cancelled') THEN NULL
     WHEN ${issues.status} = 'blocked' AND ${descriptor} -> 'owner' ->> 'userId' IS NOT NULL THEN ${described}
-    WHEN ${hasCard(sql`${card.kind} = 'ask_user_questions' AND (${card.addresseeAgentId} IS NULL OR ${forPerson})`)}
+    WHEN ${hasCard(sql`${card.kind} = 'ask_user_questions' AND (${card.addresseeAgentId} IS NULL OR ${forPerson})
+      AND ${listedForPersonCondition()}`)}
       THEN ${action("Answer question")}
     ELSE nullif(
       CASE WHEN ${checkCards} THEN jsonb_build_object('cards', true, 'action', '') ELSE '{}'::jsonb END ||
       CASE WHEN ${hasPendingApproval} OR (${issues.status} = 'in_review' AND ${issues.assigneeUserId} IS NOT NULL)
-          OR ${hasCard(sql`${card.kind} NOT IN ('ask_user_questions', 'request_confirmation') AND ${forPerson}`)}
-          OR (${humanReview} AND ${hasCard(sql`${card.kind} = 'request_checkbox_confirmation'`)})
+          OR ${hasCard(sql`${card.kind} NOT IN ('ask_user_questions', 'request_confirmation') AND ${forPerson}
+             AND ${activeIssueInteractionCondition()}`)}
+          OR (${humanReview} AND ${hasCard(sql`${card.kind} = 'request_checkbox_confirmation' AND ${activeIssueInteractionCondition()}`)})
           THEN ${action("Decide approval")}
         WHEN ${issues.status} = 'blocked' AND ${descriptor} ->> 'owner' = 'board' AND NOT ${hasChild} AND NOT ${hasLiveRun}
           AND NOT ${hasBlocker(openChildBlockerCondition("child"))}
@@ -102,19 +106,19 @@ async function cardActions(db: Db, companyId: string, ids: string[]) {
   const { id, issueId, kind, createdAt, addresseeAgentId, addresseeUserId } = card;
   const rows = await db.select({
     id, issueId, kind, createdAt, addresseeAgentId, addresseeUserId, payload: interactionSummaryPayload(),
-    active: activeIssueInteractionCondition(),
+    active: listedForPersonCondition(),
     human: sql<boolean>`${forPerson} OR (${humanReview} AND ${kind} = 'request_confirmation')`,
   }).from(card).innerJoin(issues, eq(issues.id, issueId)).where(and(
-    eq(issues.companyId, companyId), eq(card.companyId, companyId), inArray(issueId, ids), eq(card.status, "pending"),
+    eq(issues.companyId, companyId), eq(card.companyId, companyId), inUuidArray(issueId, ids), eq(card.status, "pending"),
     sql`(${addresseeAgentId} IS NOT NULL OR ${kind} = 'request_confirmation')`));
   const confirmations = rows.filter(row => row.kind === "request_confirmation").map(row => row.issueId);
   const [awaitingAgent, settled] = await Promise.all([
-    cardsAwaitingAgent(db, companyId, rows.filter(row => row.active && !row.human)),
+    cardsAwaitingAgent(db, companyId, rows.filter(row => !row.human)),
     loadNewestSettledConfirmationAt(db, companyId, confirmations),
   ]);
-  // As in Inbox, collapse before filtering out a dismissed replacement.
-  for (const row of collapsePendingConfirmationsToNewest(rows, settled)) {
-    if (!row.active || (!row.human && (!row.addresseeAgentId || awaitingAgent.has(row.id)))) continue;
+  const boardRows = rows.filter(row => !awaitingAgent.has(row.id));
+  for (const row of collapsePendingConfirmationsToNewest(boardRows, settled)) {
+    if (!row.active || (!row.human && !row.addresseeAgentId)) continue;
     const question = row.kind === "ask_user_questions";
     if (question || !actions.has(row.issueId)) actions.set(row.issueId, question ? "Answer question" : "Decide approval");
   }
@@ -130,6 +134,12 @@ export async function settleActionRequired<T extends { actionRequired?: Projecte
 ): Promise<void> {
   const pending = rows.filter(({ actionRequired: a }) => a?.cards || a?.board || a?.recovery);
   if (!pending.length) return;
+  // The downstream setup-wait and provider probes still bind individual task/run IDs.
+  const batch = 10_000;
+  if (pending.length > batch) {
+    for (let i = 0; i < pending.length; i += batch) await settleActionRequired(db, companyId, pending.slice(i, i + batch), taskId);
+    return;
+  }
   const cards = await cardActions(db, companyId, pending.filter(row => row.actionRequired?.cards).map(taskId));
   const boards = pending.filter(row => row.actionRequired?.board && !cards.has(taskId(row))).map(taskId);
   const waiting = boards.length
@@ -152,7 +162,7 @@ export async function settleActionRequired<T extends { actionRequired?: Projecte
   const holds = await db.select({
     issueId: issueRecoveryActions.sourceIssueId, cause: issueRecoveryActions.cause, evidence: issueRecoveryActions.evidence,
   }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
-    inArray(issueRecoveryActions.sourceIssueId, ids), recoveryActionAttentionCondition()));
+    inUuidArray(issueRecoveryActions.sourceIssueId, ids), recoveryActionAttentionCondition()));
   const limitRunIds = holds.flatMap(hold => {
     const runId = hold.cause === PROVIDER_LIMIT_CAUSE ? String(hold.evidence?.runId) : "";
     return isUuidLike(runId) ? [runId] : [];
@@ -184,7 +194,7 @@ export async function readActionRequired(
 ): Promise<Map<string, IssueActionRequired | null>> {
   if (ids.length === 0) return new Map();
   const rows = await db.select({ id: issues.id, actionRequired: issueActionRequiredSql(companyId) }).from(issues)
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, [...ids])));
+    .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, ids)));
   await settleActionRequired(db, companyId, rows, row => row.id);
   return new Map(rows.map(row => [row.id, row.actionRequired]));
 }

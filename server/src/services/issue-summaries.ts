@@ -28,7 +28,7 @@ export async function listIssueSummaries(
     title: issues.title,
     identifier: issues.identifier,
     status: issues.status,
-    ...issueStatusProjectionFields(companyId),
+    ...issueStatusProjectionFields(),
     // Request-local hint only. The blocker reader checks the actual owner and resume state.
     hasOpenRecovery: sql<boolean>`case when ${issues.status} = 'blocked' then
       ${hasOpenRecovery(sql`"issues"."company_id"`, sql`"issues"."id"`)} else false end`,
