@@ -1,5 +1,5 @@
-import { and, eq, inArray } from "drizzle-orm";
-import { nativeHarnessBackups, type Db } from "@paperclipai/db";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
@@ -12,7 +12,8 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "../run-secret-redaction.js";
 import { NativeHarnessSessionExportError, verifiedPiSession } from "./native-harness-session-export.js";
 import { countedBackupBytes, LAST_TURN_NOT_IN_COPY, newestTurnIsMissing, previousSession, previousSessionRefusal, type SessionCaller } from "./previous-session.js";
-import { companyScreenValues, readableRuns, unsafeField } from "./trace-search-tool.js";
+import { encodedValueForms } from "./trace-search-encoded-forms.js";
+import { readableRuns, unsafeField } from "./trace-search-tool.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
 
 export const READ_PREVIOUS_SESSION = "read_previous_session";
@@ -47,10 +48,18 @@ function* messages(session: Buffer) {
   }
 }
 
-async function page(db: Db, companyId: string, ids: string[], session: Buffer, offset: number, limit: number) {
-  const screen = await companyScreenValues(db, companyId, true);
+async function page(db: Db, { companyId, issueId, runId }: SessionCaller, ids: string[], session: Buffer, offset: number, limit: number) {
+  // The values registered for every run of this task, whoever's it was, and for the run that asks. The runs are chosen as for a person's input on
+  // its way to a provider (provider-input-redaction.ts). Read once for each page, from both registries: one that cannot be read refuses the page.
+  const taskRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
+      sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`)));
+  const registered = await registeredSecretValuesForRuns(db, companyId, [runId, ...ids, ...taskRuns.map(run => run.id)]);
+  const screenValues = [...new Set([...registered.values()].flat())].sort((left, right) => right.length - left.length);
+  const screen = { values: screenValues, encoded: encodedValueForms(screenValues) };
   // Pi history is cumulative and does not label each message with a run.
-  const values = [...new Set([...(await registeredSecretValuesForRuns(db, companyId, ids)).values()].flat())];
+  const values = [...new Set(ids.flatMap(id => registered.get(id) ?? []))];
   const currentUser = { enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs };
   const entries: { role: string; text: string }[] = [];
   let position = 0, remaining = 32_000;
@@ -100,7 +109,7 @@ export async function readPreviousSession(db: Db, caller: SessionCaller & { stor
       signal: AbortSignal.timeout(60_000) });
     const missing = await newestTurnIsMissing(db, { companyId, ids: prior.ids, savedRunId: backup.runId });
     const result = { ...(missing ? { note: LAST_TURN_NOT_IN_COPY } : {}),
-      ...await page(db, companyId, prior.ids, session, parsed.data.offset, parsed.data.limit) };
+      ...await page(db, caller, prior.ids, session, parsed.data.offset, parsed.data.limit) };
     const current = await previousSession(db, caller);
     if (!current || current.refusal || current.backupId !== prior.backupId || current.nativeId !== prior.nativeId || current.providerId !== prior.providerId || current.ids.join() !== prior.ids.join()
       || (await readableRuns(db, await authorize(), companyId, current.ids)).size !== current.ids.length) return previousSessionRefusal("not_yours");

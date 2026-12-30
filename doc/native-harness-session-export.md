@@ -51,7 +51,9 @@ text is put together. No argument selects a run, agent, company or task.
 The tool checks the same encrypted object, manifest and Pi member as export.
 It verifies the ciphertext again block by block on a second read instead of
 staging a file. It returns only redacted user and assistant text. It excludes
-tool data, thinking and messages containing registered company values.
+tool data and thinking. Values registered for the runs of the same task are
+withheld, with the message that holds them. If a run's list of such values
+cannot be read, the tool returns no text.
 It records the read in the activity log, without the text.
 
 Start with `{}`. For the next page pass `nextOffset` as `offset` until it is

@@ -1196,6 +1196,90 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     } finally { await api("PATCH", "/instance/settings/general", { censorUsernameInLogs: false }); }
   }, CASE_MS);
 
+  /** Another person's run on the task comes first, in a conversation of its own. Then the first person's agent says these things in another one. */
+  async function afterAnotherPersonsRun(c: Company, more: string[] = []) {
+    await c.comment("Inspect the pier.", secondUser);
+    const other = await c.ended(c.issueId, 1);
+    await c.reset();
+    await writeFile(join(root, "says"), JSON.stringify(["first-" + randomUUID(), "second-" + randomUUID(), ...more]));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const own = await c.ended(c.issueId, 2);
+    expect(own.nativeSessionId).not.toBe(other.nativeSessionId);
+    await c.reset();
+    return { other, own };
+  }
+
+  it("withholds a value that only another run of the task has on record, plain, encoded and short", async () => {
+    // Words, so that nothing but a record tells that they are to be kept back. The second one is too short for any filter by form.
+    const long = "seven grey herons at pier " + (1_000 + randomBytes(2).readUInt16BE()), short = "Zq" + randomBytes(1).toString("hex"), encoded = Buffer.from(long).toString("base64");
+    const c = await company(), { other, own } = await afterAnotherPersonsRun(c, ["Look for " + long + ".", "It is written " + encoded + ".", "The mark is " + short + "."]), ask = await gate("ask-0");
+    await c.comment("Check the second span.");
+    await ask.reached;
+    // Each start puts the values of the task's earlier runs on its own record too. So these come onto the other run only now, one in each list, by the server's own registries.
+    await inServer(`const store = createRunOutputSecretStore(db), registry = createRunSecretRedactionRegistry(db);
+await store.registerAll(input.companyId, input.runId, [input.long]);
+await registry.registerToolValues(input.companyId, input.runId, [input.short]);
+return true;`, { companyId: c.companyId, runId: other.id, long, short });
+    await ask.remove();
+    const next = await c.ended(c.issueId, 3), runs = await c.runs(c.issueId), kept = await conversation((await records(next.id)).opens[0]!.threadId!);
+    for (const value of [long, short]) expect(runs.map(run => JSON.stringify(run.contextSnapshot).includes(createHash("sha256").update(value).digest("hex")))).toEqual([true, false, false]);
+    await verifyPages(c, own.id, next.id);
+    for (const value of [long, encoded, short]) expect(kept.includes(value)).toBe(false);
+  }, CASE_MS);
+
+  it.each(["paperclipSecretRedactions", "paperclipOutputSecretRedactions"])("gives no text while another run of the task has a list of values that cannot be read: %s", async key => {
+    const c = await company(), { other } = await afterAnotherPersonsRun(c), ask = await gate("ask-0"), got = await gate("got-0");
+    await c.comment("Check the second span.");
+    await ask.reached;
+    const list = (value: object) => db.update(heartbeatRuns).set({ contextSnapshot: sql`(${heartbeatRuns.contextSnapshot} - ${key}::text) || ${JSON.stringify(value)}::jsonb` }).where(eq(heartbeatRuns.id, other.id));
+    const before = other.contextSnapshot?.[key];
+    await list({ [key]: [{ fingerprintSha256: "without its material" }] });
+    try {
+      await ask.remove();
+      await got.reached;
+    } finally { await list(before === undefined ? {} : { [key]: before }); }
+    await got.remove();
+    const next = await c.ended(c.issueId, 3), { reads } = await records(next.id);
+    const unavailable = { outcome: "failed", code: "read_unavailable", message: "The server cannot check this now; call this tool again in a minute." };
+    expect(reads.map(row => row.result)).toEqual([unavailable, unavailable]);
+    expect(await c.audits(next.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("opens no saved record of another task's runs for a page", async () => {
+    const c = await company();
+    await c.firstTurn();
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    await kill(); // From here on only the reader opens saved records. The next case gets a new server.
+    const blocks = async () => Number((await db.execute<{ blocks: string }>(sql`select toast_blks_hit + toast_blks_read as blocks from pg_statio_all_tables where relname = 'heartbeat_runs'`))[0]!.blocks);
+    /** How much of the runs' saved records this opens, in blocks. A connection reports its reads when it ends. */
+    const opened = async (read: () => Promise<unknown>) => {
+      await db.execute(sql`select pg_stat_force_next_flush()`);
+      const before = await blocks();
+      await read();
+      let now = await blocks(), last = -1;
+      await waitForCondition("the reads to be counted", async () => { last = now; now = await blocks(); return now === last && now > before; }, STEP_MS);
+      return now - before;
+    };
+    const page = async () => expect(await callReader(c, next)).toMatchObject({ entries: [{ role: "user" }, { role: "assistant" }, { role: "assistant" }, { role: "assistant" }] });
+    const alone = await opened(page);
+    // Six hundred runs of other tasks, with text that does not compress away.
+    await db.execute(sql`with pad as materialized (select string_agg(md5(n::text), '') as text from generate_series(1, 4000) n)
+      insert into heartbeat_runs (company_id, agent_id, status, invocation_source, created_at, context_snapshot)
+      select ${c.companyId}::uuid, ${c.agentId}::uuid, 'succeeded', 'automation', now() - make_interval(mins => n), jsonb_build_object('issueId', md5((n % 20)::text), 'saved', pad.text)
+      from generate_series(1, 600) n, pad`);
+    // Now, or the database does it by itself while the case measures, and that counts as well.
+    await db.execute(sql`vacuum (analyze) heartbeat_runs`);
+    const all = await opened(() => db.transaction(async tx => {
+      await tx.execute(sql`select count(context_snapshot->>'none') from heartbeat_runs where company_id = ${c.companyId}::uuid`);
+      await tx.execute(sql`select pg_stat_force_next_flush()`);
+    }));
+    const among = await opened(page);
+    console.info("blocks of saved records", { alone, all, among });
+    expect(all, "the measure sees each of them").toBeGreaterThan(600 * 10);
+    expect(among).toBeLessThan(alone + all / 20);
+  }, CASE_MS);
+
   it("ends a page before it gets too large, and cuts a message that is too large for a page of its own", async () => {
     const c = await company(), long = (words: number) => randomUUID() + " spans".repeat(words), says = [long(1), long(1), long(3_000), long(3_000), long(8_000)];
     await writeFile(join(root, "says"), JSON.stringify(says));
@@ -1234,28 +1318,30 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(await c.audits(current.id)).toHaveLength(0);
   }, CASE_MS);
 
-  /** The server's reader itself, called for this run in a process with the server's own settings, database, store and key. Without an offer no
-   * agent gets that far, so this shows what the reader alone refuses. */
-  async function callReader(c: Company, run: Run) {
-    const program = join(root, "call-reader.mts"), at = (path: string) => JSON.stringify(join(serverRoot, path));
+  /** Runs this in a process with the server's own settings, database, store and key, and gives back what it returns. */
+  async function inServer<T>(body: string, input: object): Promise<T> {
+    const program = join(root, "in-server-" + randomUUID() + ".mts"), at = (path: string) => JSON.stringify(join(serverRoot, path));
     await writeFile(program, `import { createDb } from ${at("../packages/db/src/index.ts")};
 import { readPreviousSession } from ${at("src/services/native-runtime/previous-session-tool.ts")};
-const caller = JSON.parse(process.argv[2]!), db = createDb(process.env.DATABASE_URL!);
-const result = await readPreviousSession(db, caller, {}, async () => ({ type: "agent", source: "agent_jwt", companyId: caller.companyId, agentId: caller.agentId,
-  runId: caller.runId, keyScope: { kind: "standard" }, onBehalfOfUserId: caller.person }) as never);
-process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => process.exit(0));
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from ${at("src/services/run-secret-redaction.ts")};
+const input = JSON.parse(process.argv[2]!), db = createDb(process.env.DATABASE_URL!);
+const result = await (async () => { ${body} })();
+process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => process.exit(0));
 `);
-    const caller = { companyId: c.companyId, agentId: c.agentId, issueId: c.issueId, runId: run.id, person: run.responsibleUserId };
     // Not a blocking call: the object store is served by this process.
-    const child = spawn(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"), program, JSON.stringify(caller)],
+    const child = spawn(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"), program, JSON.stringify(input)],
       { cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"], env: { ...env, PAPERCLIP_SECRETS_MASTER_KEY_FILE: join(root, "master.key") } });
     const said = { stdout: "", stderr: "" };
     for (const name of ["stdout", "stderr"] as const) child[name]!.setEncoding("utf8").on("data", (text: string) => { said[name] += text; });
     await new Promise<void>(resolve => { child.once("close", () => resolve()).once("error", () => resolve()); });
-    const line = said.stdout.split("\n").find(line => line.startsWith("READER "));
+    const line = said.stdout.split("\n").find(line => line.startsWith("RESULT "));
     expect(line, said.stderr.slice(-2000)).toBeTruthy();
-    return JSON.parse(line!.slice("READER ".length)) as Record<string, unknown>;
+    return JSON.parse(line!.slice("RESULT ".length)) as T;
   }
+  /** The server's reader itself, called for this run. Without an offer no agent gets that far, so this shows what the reader alone refuses. */
+  const callReader = (c: Company, run: Run) => inServer<Record<string, unknown>>(`return await readPreviousSession(db, input, {}, async () => ({ type: "agent", source: "agent_jwt",
+  companyId: input.companyId, agentId: input.agentId, runId: input.runId, keyScope: { kind: "standard" }, onBehalfOfUserId: input.person }) as never);`,
+    { companyId: c.companyId, agentId: c.agentId, issueId: c.issueId, runId: run.id, person: run.responsibleUserId });
   const notYours = { outcome: "failed", code: "not_yours", message: refusal };
 
   it.each([
