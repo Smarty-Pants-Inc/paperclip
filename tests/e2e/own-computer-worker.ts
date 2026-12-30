@@ -12,6 +12,8 @@ export class OwnComputerWorker {
   /** Whether the person allowed paid extra usage, as each offer said it. */
   readonly paidUsage: unknown[] = [];
   readonly errors: string[] = [];
+  /** What it does in the middle of a piece of work, after it took it and before it finishes it. */
+  during: ((assignmentId: string, offer: any) => Promise<void>) | undefined;
   #cursor = 0;
   #stopped = false;
   #loop: Promise<void> | undefined;
@@ -31,10 +33,13 @@ export class OwnComputerWorker {
     return JSON.parse(text);
   }
 
+  /** A command as it is, without waiting for what becomes of it. */
+  command(body: Record<string, unknown>) { return this.#call("commands", { method: "POST", body: { version: 1, requestId: randomUUID(), ...body } }); }
+
   query(body: Record<string, unknown>) { return this.#call("queries", { method: "POST", body: { version: 1, ...body } }); }
 
   /** A command and its durable receipt. The same request id is asked for until the server has decided. */
-  async #settle(assignmentId: string, body: Record<string, unknown>) {
+  async settle(assignmentId: string, body: Record<string, unknown>) {
     const requestId = randomUUID();
     let result = await this.#call("commands", { method: "POST", body: { version: 1, requestId, assignmentId, ...body } });
     while (!this.#stopped && ["pending", "reserved", "dispatched", "admitted"].includes(result?.status)) {
@@ -49,16 +54,17 @@ export class OwnComputerWorker {
     this.offered.add(offer.binding.runId);
     this.facts.push({ taskId: offer.taskId, startedByUserId: offer.startedByUserId, messagesLeftOut: offer.messagesLeftOut });
     this.paidUsage.push(offer.paidUsageAllowed);
-    if ((await this.#settle(assignmentId, { command: "accept" }))?.status !== "accepted") return;
+    if ((await this.settle(assignmentId, { command: "accept" }))?.status !== "accepted") return;
+    await this.during?.(assignmentId, offer);
     const contract = offer.completionContract ?? {};
     const criteria: string[] = contract.criterionIds ?? ["objective"];
-    const finish = await this.#settle(assignmentId, { command: "tool", name: "paperclip_finish", arguments: {
+    const finish = await this.settle(assignmentId, { command: "tool", name: "paperclip_finish", arguments: {
       reportedWorkDisposition: "completed", summary: "Done on the owner's computer.",
       completionClaim: { contractRevision: String(contract.revision ?? "1"), objectiveSatisfied: true, remainingWork: [],
         criteria: criteria.map(criterionId => ({ criterionId, status: "passed", evidenceRefs: [] })) },
       evidence: [], verification: [{ commandOrCheck: "worker", status: "pass" }],
     } });
-    await this.#settle(assignmentId, { command: "finish", result: finish.result.completionReport });
+    await this.settle(assignmentId, { command: "finish", result: finish.result.completionReport });
   }
 
   start() {
