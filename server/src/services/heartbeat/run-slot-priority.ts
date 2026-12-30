@@ -1,0 +1,136 @@
+import { agents, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, eq, gte, or, sql } from "drizzle-orm";
+import { logger } from "../../middleware/logger.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
+import { askedByPersonSql } from "./queued-run-line.js";
+import { reservedRunSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { maxConcurrentRunsSql } from "./timer-policy.js";
+
+/** How long the line waits for the answer of a run it gave a place to. */
+export const RUN_SLOT_ANSWER_MS = 2_000;
+
+let wrongValue: string | undefined;
+/** PAPERCLIP_RUN_SLOTS_BY_PRIORITY: every how many places one goes to the run that has waited longest. Null, and places go
+ * as they do without the setting, for anything but a whole number from 1. */
+export function runSlotsByPriority(): number | null {
+  const value = process.env.PAPERCLIP_RUN_SLOTS_BY_PRIORITY?.trim() ?? "";
+  if (/^[1-9]\d{0,5}$/.test(value)) return Number(value);
+  if (!["", "off", wrongValue].includes(value)) {
+    wrongValue = value;
+    logger.warn("PAPERCLIP_RUN_SLOTS_BY_PRIORITY is not a whole number from 1; free run slots do not go by priority");
+  }
+  return null;
+}
+
+/** The same in a process that starts runs; null, too, while nothing limits its places. */
+export function runSlotShare(): number | null {
+  const share = runSlotsByPriority();
+  const limited = serverRunLimit() !== null
+    || (crossProcessWorkEnabled() && process.env.PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS !== undefined);
+  return limited ? share : null;
+}
+
+/** Who asks for a look at the line: an agent whose turn ended or that got a new run, or everybody (`all`); `among`: only for
+ * runs of these agents. */
+export type RunSlotAsks = { agentIds: ReadonlySet<string>; all: boolean; among?: ReadonlySet<string>; attachSetupRequest: boolean; retryRefused: boolean };
+const both = (a: ReadonlySet<string>, b: ReadonlySet<string>) => new Set([...a, ...b]);
+export const joinAsks = (a: RunSlotAsks, b: RunSlotAsks): RunSlotAsks => ({ agentIds: both(a.agentIds, b.agentIds), all: a.all || b.all,
+  among: a.among && b.among && both(a.among, b.among), attachSetupRequest: a.attachSetupRequest || b.attachSetupRequest, retryRefused: a.retryRefused || b.retryRefused });
+
+/** What one process remembers: the look at the line that is at work and the one that comes after it; the runs it gave places
+ * to since the longest wait had its turn; the agents whose start is not answered yet (`open`) and those that kept the line
+ * waiting (`slow`); whether the last look passed over somebody who was only held; and the runs that rest. */
+type RunSlotMemory = { looking: Promise<unknown>; next?: { asks: RunSlotAsks; done: Promise<void> }; again?: NodeJS.Timeout; given: Set<string>;
+  open: Set<string>; slow: Set<string>; missed: boolean; resting: Map<string, { issueId: string | null; times: number; until: number }> };
+const memories = new WeakMap<Db, RunSlotMemory>();
+export function runSlotMemory(db: Db): RunSlotMemory {
+  let memory = memories.get(db);
+  if (!memory) memories.set(db, memory = { looking: Promise.resolve(), given: new Set(), open: new Set(), slow: new Set(), missed: false, resting: new Map() });
+  return memory;
+}
+
+/** How many starts may be without an answer while the line goes on: each holds a connection that the pages need, too. */
+export const RUN_SLOT_OPEN_STARTS = 4;
+
+const itsTask = () => and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.id, sql`coalesce(${heartbeatRuns.issueId},
+  ${heartbeatRuns.nativeIssueId}, ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)})`));
+
+/** Whether a claim of this run would get an answer now: "gone" when it no longer waits for a place (another look at the line
+ * has just started it, or has filled its agent with another run), "held" while another transaction holds the run, its task,
+ * its requests or its agent's admission. A claim would hang behind that, on every server that tries, and take a place on
+ * each. */
+export async function readRunForSlot(db: Db, runId: string): Promise<"free" | "held" | "gone"> {
+  const r = heartbeatRuns, ofRun = sql`${r.id} = ${runId} and ${r.status} = 'queued'`;
+  const task = sql`select issues.id from ${r} join ${issues} on ${itsTask()} where ${ofRun}`;
+  const requests = sql`select wake.id from ${r} join agent_wakeup_requests wake on wake.company_id = ${r.companyId} and wake.run_id = ${r.id} where ${ofRun}`;
+  const [row] = await db.execute<{ state: "free" | "held" | "gone" }>(sql`with
+    free_run as materialized (select ${r.id} from ${r} where ${ofRun} for update skip locked),
+    free_task as materialized (${task} for update of issues skip locked),
+    free_requests as materialized (${requests} for update of wake skip locked)
+    select case when not exists (select 1 from ${r} join ${agents} on ${agents.id} = ${r.agentId} where ${ofRun} and ${maxConcurrentRunsSql()} >
+        (select count(*) from heartbeat_runs busy where busy.agent_id = ${r.agentId} and busy.status = 'running')) then 'gone' when (select count(*) from free_run) = 0
+      or (select count(*) from free_task) < (select count(*) from (${task}) every_task)
+      or (select count(*) from free_requests) < (select count(*) from (${requests}) every_request)
+      -- The lock of modules/external-agents/admission.ts, shared, so that two servers that ask do not hold each other up.
+      or not (select pg_try_advisory_xact_lock_shared(hashtextextended('paperclip:external-admission:' || ${r.companyId}::text || ':' || ${r.agentId}::text, 0))
+        from ${r} where ${ofRun}) then 'held' else 'free' end as state`);
+  return row!.state;
+}
+
+/** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
+ * back, and only with `reserved`. */
+export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
+  const r = heartbeatRuns, i = issues, limit = serverRunLimit();
+  // What each agent has at work, counted once an agent, not anew for every run of it that waits.
+  const work = db.select({ agentId: r.agentId, runs: sql<number>`count(*)`.as("runs") }).from(r).where(sql`${r.status} = 'running'`).groupBy(r.agentId).as("work");
+  return db.select({
+    id: r.id, companyId: r.companyId, agentId: r.agentId, issueId: i.id, projectId: i.projectId, priority: i.priority,
+    reserved: reservedRunSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
+    // How many more runs its agent can take now; none while the agent may not work.
+    agentRoom: sql<number>`(case when ${agents.lifecycleState} = 'ready'
+        and ${agents.status} not in ('paused', 'terminated', 'pending_approval') then ${maxConcurrentRunsSql()}
+      - coalesce(${work.runs}, 0) else 0 end)::int`,
+  }).from(r)
+    .innerJoin(companies, eq(companies.id, r.companyId))
+    .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
+    .leftJoin(i, itsTask())
+    .leftJoin(work, eq(work.agentId, r.agentId))
+    .where(and(sql`${r.status} = 'queued'`, eq(companies.status, "active"), cutoff ? gte(r.createdAt, cutoff) : undefined,
+      limit === null ? undefined : or(serverRunHasRoomSql(limit), reserved ? reservedRunSql() : undefined)))
+    .orderBy(r.createdAt, r.id);
+}
+type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[number];
+
+const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
+
+/** The line at a free place: what a person asked for, then by the task's priority, and in each the longest wait. But an
+ * agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile. `waiting` comes
+ * longest wait first. */
+export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlySet<string>) {
+  return waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : priorityRank(run.priority) }))
+    .sort((a, b) => a.rank - b.rank || (a.person ? Number(agentIds.has(b.agentId)) - Number(agentIds.has(a.agentId)) : 0) || a.age - b.age);
+}
+type SlotLine = ReturnType<typeof lineUpForSlots>;
+
+/** Takes the next run out of the line. Every `share`th place given goes to the longest wait, whoever took the others. */
+export function takeNextForSlot(line: SlotLine, memory: RunSlotMemory, share: number) {
+  const longestWait = memory.given.size >= share - 1;
+  const next = longestWait ? line.reduce((oldest, run) => run.age < oldest.age ? run : oldest) : line[0]!;
+  line.splice(line.indexOf(next), 1);
+  return { ...next, longestWait };
+}
+
+export function gaveSlot(memory: RunSlotMemory, run: ReturnType<typeof takeNextForSlot>) {
+  memory.resting.delete(run.id);
+  if (run.longestWait) memory.given.clear();
+  else memory.given.add(run.id);
+}
+
+/** A run that could not start rests for 5 seconds, then 10, up to 60. What a person asked for never rests. */
+export function passOver(memory: RunSlotMemory, run: RunWaitingForSlot) {
+  if (run.person) return;
+  const now = Date.now(), times = (memory.resting.get(run.id)?.times ?? 0) + 1;
+  for (const [id, { until }] of memory.resting) if (until < now - 120_000) memory.resting.delete(id);
+  memory.resting.set(run.id, { issueId: run.issueId, times, until: now + Math.min(5_000 * 2 ** (times - 1), 60_000) });
+}
