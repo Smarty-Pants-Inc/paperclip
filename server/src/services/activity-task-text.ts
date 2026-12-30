@@ -1,6 +1,7 @@
-import { sql, type SQL } from "drizzle-orm";
-import { decisions, executionWorkspaces, issueApprovals, issueComments, issueDocuments, issues, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { decisions, executionWorkspaces, issueApprovals, issueComments, issueDocuments, issues, projects, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { issueReadSqlCondition, projectReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 
 /**
  * Ours. An entry of the activity log can hold words of a task that its reader may not open: the title of a task that another
@@ -101,4 +102,23 @@ export async function withoutClosedTaskWords<T extends Entry>(db: Pick<Db, "exec
     return left === details ? entry : { ...entry, details: left };
   });
   return shown.some((entry, index) => entry !== entries[index]) ? shown : entries;
+}
+
+/** Whether these details hold anything but ids. */
+const saysMore = (details: Entry["details"]) => Object.values(details ?? {}).some(value => value !== null && !(typeof value === "string" && isUuidLike(value)));
+
+/** An entry about a project that the reader may not open, or that is gone, says that it took place, and nothing of the project. */
+async function withoutClosedProjectWords<T extends Entry>(db: Db, actor: AuthorizationActor, companyId: string, entries: T[]): Promise<T[]> {
+  const isAsked = (entry: Entry) => entry.entityType === "project" && saysMore(entry.details);
+  const ids = [...new Set(entries.filter(isAsked).map(entry => entry.entityId).filter(isUuidLike))];
+  if (!entries.some(isAsked)) return entries;
+  const open = new Set(ids.length === 0 ? [] : (await db.select({ id: projects.id }).from(projects)
+    .where(and(eq(projects.companyId, companyId), inArray(projects.id, ids), await projectReadSqlCondition(db, actor)))).map(row => row.id));
+  const shown = entries.map(entry => isAsked(entry) && !open.has(entry.entityId.toLowerCase()) ? { ...entry, details: null } : entry);
+  return shown.some((entry, index) => entry !== entries[index]) ? shown : entries;
+}
+
+/** Both questions at once: what this reader gets of the words of tasks and projects in these entries. */
+export async function withoutClosedWords<T extends Entry>(db: Db, actor: AuthorizationActor, companyId: string, entries: T[]): Promise<T[]> {
+  return withoutClosedProjectWords(db, actor, companyId, await withoutClosedTaskWords(db, companyId, () => issueReadSqlCondition(db, actor), entries));
 }

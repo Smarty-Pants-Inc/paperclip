@@ -11,9 +11,11 @@ import { boundRunIssueIdSql } from "../services/run-task-binding.js";
 import { hasCompanyAccess, issueNotFoundBody } from "./authz.js";
 import { gatedConversationColumns } from "./primary-agent-gates.js";
 
-/** The tasks this request's actor may read, by the rule the task lists use. An assistant connection is never an instance admin, as in access.decide. */
-export const readableTasks = (db: Db, req: Request) => issueReadSqlCondition(db,
-  req.actor.source === "mcp_oauth" ? { ...req.actor, isInstanceAdmin: false, ignoreInstanceAdmin: true } : req.actor);
+/** Who asks, for a question about tasks or projects. An assistant connection is never an instance admin, as in access.decide. */
+export const taskReader = ({ actor }: Request) => actor.source === "mcp_oauth" ? { ...actor, isInstanceAdmin: false, ignoreInstanceAdmin: true } : actor;
+
+/** The tasks this request's actor may read, by the rule the task lists use. */
+export const readableTasks = (db: Db, req: Request) => issueReadSqlCondition(db, taskReader(req));
 
 const gatedColumns = { ...gatedConversationColumns, originKind: issues.originKind, visibility: issues.visibility, privacyParentIssueId: issues.privacyParentIssueId,
   responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId, project: projects.visibility, channel: channels.visibility };

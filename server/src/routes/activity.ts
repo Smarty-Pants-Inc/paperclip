@@ -7,7 +7,7 @@ import { activityService, normalizeActivityLimit } from "../services/activity.js
 import { MAX_ISSUE_ACTIVITY_ROWS } from "../services/activity-issue-queries.js";
 import { ISSUE_RUN_PREVIEW_LIMIT } from "../services/heartbeat/run-work-preview.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { readableTasks } from "./task-reader-gate.fork.js";
+import { taskReader } from "./task-reader-gate.fork.js";
 import {
   accessService,
   heartbeatService,
@@ -17,7 +17,7 @@ import { redactUnauthorizedRecordActivityRows } from "../services/records/activi
 import { withoutHiddenDraftConnectionActivity } from "../services/tool-access/connections/draft-connection-activity.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
-import { withoutClosedTaskWords } from "../services/activity-task-text.js";
+import { withoutClosedWords } from "../services/activity-task-text.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 import { logActivity } from "../services/activity-log.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
@@ -168,7 +168,7 @@ export function activityRoutes(db: Db) {
     // The all-actors list and its export name connections as the company feed does: same rule for hidden drafts.
     const named = await withoutHiddenDraftConnectionActivity(db, req.actor, query.companyId, redacted);
     // Ours: an entry about a task that the reader may not open keeps its number and loses its words, in the list and in its export.
-    const items = await withoutClosedTaskWords(db, query.companyId, () => readableTasks(db, req), named);
+    const items = await withoutClosedWords(db, taskReader(req), query.companyId, named);
     return { ...page, items };
   }
 
@@ -298,7 +298,9 @@ export function activityRoutes(db: Db) {
       res.json([]);
       return;
     }
-    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
+    // Ours: a task that an entry names keeps its number here, and its words go unless the reader may open it. So on the task's own page below.
+    const shown = await withoutClosedWords(db, taskReader(req), companyId, listed);
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, shown);
     const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
     res.json(await withoutHiddenDraftConnectionActivity(db, req.actor, companyId, sanitized));
   });
@@ -437,10 +439,10 @@ export function activityRoutes(db: Db) {
         typeof req.query.commentIds === "string" && req.query.commentIds ? req.query.commentIds.split(",") : [],
       );
       if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
-      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
+      res.json(await withoutClosedWords(db, taskReader(req), issue.companyId, await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data)));
       return;
     }
-    const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
+    const rows = await withoutClosedWords(db, taskReader(req), issue.companyId, await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId)));
     // Fork: the list can end before the task's first entry; the header says so.
     if (rows.length >= MAX_ISSUE_ACTIVITY_ROWS) res.setHeader("x-activity-truncated", String(MAX_ISSUE_ACTIVITY_ROWS));
     if (rows.length === 0) {
