@@ -1,0 +1,181 @@
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { companies, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
+import { environmentService } from "./environments.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
+import { getSandboxProvider } from "./sandbox-provider-runtime.js";
+import { keptSandboxRunning, notedAndNotStopped, prepareUnconfirmedSourceSandboxStop, sandboxOfItsHolder, sendHoldersStopForHim,
+  STOPPED_FOR_HOLDER_KEY } from "./sandbox-stop-and-retain.js";
+
+/**
+ * Fork: the sandboxes of a company on Emergency STOP. The server that holds an agent ends its turn and stops its sandbox
+ * itself, or closes its idle session. The press leaves the lease alone: once it had moved a lease, nobody could write the
+ * note "stop only, keep the files" on it any more, and nobody stopped that sandbox. Other servers leave it alone too: they
+ * would take it from under a program that is still ending. What still runs after EMERGENCY_STOP_HOLDER_MS gets the note
+ * from the worker below, on any server, also when the holder is gone. The stop itself can take another 20 s.
+ */
+export const EMERGENCY_STOP_HOLDER_MS = 20_000;
+
+export function emergencyStopped() {
+  return and(eq(companies.status, "paused"), eq(companies.pauseReason, "emergency_stop"));
+}
+
+const due = sql<string | null>`(extract(epoch from greatest(${companies.stoppedAt}, ${environmentLeases.acquiredAt})) * 1000 + ${EMERGENCY_STOP_HOLDER_MS})`;
+const ofStoppedCompany = eq(companies.id, environmentLeases.companyId);
+const stillRunning = () => or(keptSandboxRunning(), notedAndNotStopped());
+
+async function nextEmergencySandboxStopAt(db: Db): Promise<number | null> {
+  const [row] = await db.select({ next: sql<string | null>`min(${due})` }).from(environmentLeases)
+    .innerJoin(companies, ofStoppedCompany).where(and(emergencyStopped(), stillRunning()));
+  return row?.next == null ? null : Number(row.next);
+}
+
+/** As the lease is now, under its lock: the note is only written on the row that was read. */
+async function runningSandboxOfStoppedCompany(tx: Db, leaseId: string) {
+  const [row] = await tx.select({ lease: environmentLeases }).from(environmentLeases).innerJoin(companies, ofStoppedCompany)
+    .where(and(eq(environmentLeases.id, leaseId), emergencyStopped(), stillRunning())).for("update", { of: environmentLeases });
+  return row?.lease;
+}
+
+/** The holder's own note, when somebody has written on the lease since the holder read it. During a STOP other servers do. */
+export async function prepareHoldersEmergencyStop(db: Db, leaseId: string) {
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db, lease = await runningSandboxOfStoppedCompany(tx, leaseId);
+    return lease && lease.status !== "pending_cleanup" && heldHere(lease.metadata) ? prepareUnconfirmedSourceSandboxStop(tx, lease) : null;
+  });
+}
+
+const heldHere = (metadata: unknown) => readEnvironmentLeaseController(metadata)?.bootId === currentControllerBootId();
+
+/** Writes the notes. The sweep of pending cleanups sends the stops. Returns whether there is a new one. */
+async function stopSandboxesOfStoppedCompanies(db: Db): Promise<boolean> {
+  const rows = await db.select({ id: environmentLeases.id }).from(environmentLeases).innerJoin(companies, ofStoppedCompany)
+    .where(and(emergencyStopped(), stillRunning(), sql`${due} <= ${Date.now()}`)).orderBy(asc(environmentLeases.acquiredAt));
+  let handed = false;
+  for (const { id } of rows) await db.transaction(async transaction => {
+    const tx = transaction as unknown as Db, lease = await runningSandboxOfStoppedCompany(tx, id);
+    if (!lease) return;
+    const moved = lease.status === "pending_cleanup" ? await sendHoldersStopForHim(tx, lease) : stopUnsupported(db, lease)
+      ? await environmentService(tx).releaseLease(id, "pending_cleanup", { failureReason: "company_emergency_stop", cleanupStatus: "pending" })
+      : await prepareUnconfirmedSourceSandboxStop(tx, lease, { [STOPPED_FOR_HOLDER_KEY]: { leaseId: id } });
+    if (moved) handed = true;
+  });
+  return handed;
+}
+
+/** The agent's program can still be in this sandbox, and goes on when it wakes: nobody has seen it end. */
+export function stoppedForHolder(lease: { id: string; metadata: unknown }): boolean {
+  return ((lease.metadata as Record<string, unknown> | null)?.[STOPPED_FOR_HOLDER_KEY] as { leaseId?: unknown } | undefined)?.leaseId === lease.id;
+}
+
+/** Whether this run's sandbox still belongs to another server, or to nobody, during a STOP. It does until it is down. */
+export async function leftToHolderOnEmergencyStop(db: Db, runId: string): Promise<boolean> {
+  const [held] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).innerJoin(companies, ofStoppedCompany)
+    .where(and(eq(environmentLeases.heartbeatRunId, runId), emergencyStopped(), sandboxOfItsHolder())).limit(1);
+  return held !== undefined && !heldHere(held.metadata);
+}
+
+/** Whether a stop of this run's sandbox has to wait for the worker below. The holder sends it only when he has seen the agent's
+ * program end: a sandbox that goes down with the program in it needs the mark that says so. */
+export async function stopWaitsOnEmergencyStop(db: Db, runId: string): Promise<boolean> {
+  const [held] = await db.select({ companyId: environmentLeases.companyId, metadata: environmentLeases.metadata,
+    endSeen: sql<boolean>`coalesce(${nativeRunFinalizations.failureDetail}#>>'{warmSessionClosed,controllerBootId}' = ${nativeRunFinalizations.controllerBootId}::text, false)`,
+    native: sql<boolean>`${nativeRunFinalizations.controllerBootId} is not null` }).from(environmentLeases).innerJoin(companies, ofStoppedCompany)
+    .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, environmentLeases.heartbeatRunId))
+    .where(and(eq(environmentLeases.heartbeatRunId, runId), emergencyStopped(), sandboxOfItsHolder())).limit(1);
+  if (!held) return false;
+  return !heldHere(held.metadata) || held.native && !held.endSeen && !await nativeRunNeverLaunchedRunner(db, runId, held.companyId);
+}
+
+/** Turns that the STOP cut on a server that is gone. Another one could only cancel the run, so nothing has recorded that its files
+ * are to be saved, and nobody else would get the folder for up to an hour. That is recorded once the sandbox is down and the
+ * server's claim on the turn has run out: a server that was only slow does it itself. Whichever server closed the run wrote its
+ * own reason on it, so this asks when: a run that somebody had stopped before the STOP is not of it. */
+function turnsLeftByTheirServer(db: Db) {
+  return db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, ownedUntil: nativeRunFinalizations.leaseExpiresAt, down: sql<boolean>`${environmentLeases.status} = 'released'` })
+    .from(nativeRunFinalizations).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
+    .innerJoin(environmentLeases, eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))
+    .where(and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId), eq(heartbeatRuns.status, "cancelled"),
+      sql`${heartbeatRuns.finishedAt} > now() - interval '1 day'`,
+      sql`${heartbeatRuns.finishedAt} >= (${environmentLeases.metadata}#>>'{stoppedForHolder,stoppedAt}')::timestamptz - interval '1 second'`,
+      inArray(environmentLeases.status, ["pending_cleanup", "released"]), sql`${environmentLeases.metadata}->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = ${environmentLeases.id}::text`));
+}
+
+/** On every server that runs agents, so that it depends on none of them. It looks at a STOP, at a Resume and when a sandbox is due. */
+export function registerEmergencySandboxStops(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean,
+  sweepPendingCleanups: () => Promise<unknown>, releaseRun: (run: { runId: string; companyId: string; agentId: string; status: string }) => Promise<unknown>) {
+  const spacingMs = 5_000;
+  let looked = false, next: number | null = null;
+  return coordinator.register(DELIVERY_QUEUES.emergencyStop, {
+    retryMs: spacingMs,
+    onSettled: () => { looked = false; },
+    async run() {
+      if (!canRun()) return;
+      looked = true;
+      if (await stopSandboxesOfStoppedCompanies(db)) await sweepPendingCleanups();
+      const due = await nextEmergencySandboxStopAt(db);
+      next = due === null ? null : Math.max(due, Date.now() + spacingMs);
+      for (const { ownedUntil, down, ...run } of await turnsLeftByTheirServer(db)) {
+        const waitMs = (ownedUntil?.getTime() ?? 0) - Date.now();
+        if (down && waitMs <= 0) {
+          // The server that closed it can have said only that its agent is paused. The check of assigned work never continues
+          // such a run: it would put the task to a person as soon as the agent is ready again.
+          await db.update(heartbeatRuns).set({ errorCode: "company_emergency_stop" })
+            .where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.errorCode, "agent_not_invokable")));
+          await releaseRun({ ...run, status: "cancelled" });
+        }
+        next = Math.min(next ?? Infinity, Date.now() + Math.max(waitMs, 30_000));
+      }
+    },
+    hasPending: async () => !looked,
+    nextRunAt: () => next,
+  });
+}
+
+/** Only a provider that runs here can say that it has no stop. */
+function stopUnsupported(db: Db, lease: typeof environmentLeases.$inferSelect): boolean {
+  if (!lease.metadata?.sandboxProviderPlugin) return !getSandboxProvider(lease.provider!)?.stopLease;
+  const pluginId = String(lease.metadata.pluginId), manager = getRegisteredPluginWorkerManager(db);
+  return manager?.isRunning(pluginId) === true && !manager.getWorker(pluginId)?.supportedMethods.includes("environmentStopLease");
+}
+
+/** A save of the files stops a running sandbox first, also one that has its note: until it is down it is its holder's. And it
+ * wakes a stopped one: where the agent's program was still in it, the turn would go on, so that save waits for Resume. */
+export function saveWaitsOnEmergencyStop() {
+  return sql`exists (select 1 from environment_leases held join companies company on company.id = held.company_id
+    where held.heartbeat_run_id = ${heartbeatRuns.id} and company.status = 'paused' and company.pause_reason = 'emergency_stop'
+      and (held.status in ('active', 'pending_cleanup') or held.metadata->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = held.id::text))`;
+}
+
+const stoppedCompanies = new WeakMap<object, { ids: Promise<Set<string>> | null; readAt: number }>();
+
+/** The holder may still be at work when its sandbox is stopped for it, and its next command would wake the sandbox. Every
+ * command asks here, so the database is only read for a stopped company, after a STOP or a Resume was heard, and every 5 s:
+ * a server that hung through the STOP sends its first command before it hears of it. */
+export async function refuseAfterEmergencyStop(db: Db, lease: { companyId: string; provider: string | null; providerLeaseId: string | null }) {
+  const scope = databaseWorkScopeKey(db);
+  if (scope === db || !lease.provider || !lease.providerLeaseId) return;
+  const known = stoppedCompanies.get(scope) ?? { ids: null, readAt: 0 };
+  if (!stoppedCompanies.has(scope)) {
+    stoppedCompanies.set(scope, known);
+    subscribeDatabaseWork(db, DELIVERY_QUEUES.emergencyStop, event => { if (event === "settled") known.ids = null; });
+  }
+  if (performance.now() - known.readAt > 5_000) known.ids = null;
+  if (!known.ids) known.readAt = performance.now();
+  const read = known.ids ??= db.select({ id: companies.id }).from(companies).where(emergencyStopped())
+    .then(rows => new Set(rows.map(row => row.id)));
+  const stopped = await read.catch(() => { if (known.ids === read) known.ids = null; return null; });
+  if (!stopped?.has(lease.companyId)) return;
+  const [row] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata })
+    .from(environmentLeases).where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId)))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.createdAt)).limit(1);
+  if (row && row.status !== "active" && row.status !== "retained" && stoppedForHolder(row)) {
+    throw new Error("Emergency STOP: this sandbox is stopped.");
+  }
+}

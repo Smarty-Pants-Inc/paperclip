@@ -25,6 +25,7 @@ import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-workspace-finalization-state.js";
 import { pinFailedObservedWorkspace } from "./native-observed-workspace-preservation.js";
+import { leftToHolderOnEmergencyStop } from "../own-sandbox-stop.fork.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
@@ -125,6 +126,8 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       eq(nativeRunFinalizations.issueId, issueId),
     )).for("update");
     if (options.requireCancelledStop && coordinator?.phase !== "terminal_failure") return;
+    // Fork: during an Emergency STOP the server that holds the agent is still ending him, also when his run is closed.
+    if (await leftToHolderOnEmergencyStop(tx as unknown as Db, selected.id)) throw new NativeWorkspaceFinalizationBusyError();
     const claim = options.restartRecovery;
     const reference = workspaceRecoveryReference(selected.runnerProfileJson)!;
     const ownsClaim = Boolean(options.allowPreterminal && coordinator?.phase === "observed" && claim
@@ -595,6 +598,7 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
     }
     if (!canRun() || signal?.aborted) throw new Error("Cancelled workspace preservation stopped");
     if (await handOffInterruptedSshStop(db, run)) return null;
+    if (await leftToHolderOnEmergencyStop(db, run.id)) return { ...entry, dueAt: Date.now() + 5_000 };
     const controllerDeadline = run.controllerLeaseExpiresAt?.getTime();
     if (controllerDeadline && controllerDeadline > Date.now()) return { ...entry, dueAt: controllerDeadline };
     const [finalization] = await db.select().from(nativeRunFinalizations).where(and(
