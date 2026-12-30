@@ -58,24 +58,31 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
     }
   });
 
-  it("asks for the missed comment from a list whose times have nanoseconds, also when two entries share a millisecond", async () => {
+  // The list gives the time as `.123456789`. The delivery read alone may give the same time with other places.
+  it.each([
+    ["the same places", ".123456789Z", 1],
+    ["fewer places", ".123Z", 1],
+    ["no places", "Z", 1],
+    ["another time", ".124Z", 0],
+  ])("reads a list with nanoseconds, two entries in one millisecond, and a single delivery with %s", async (_form, places, requested) => {
     const context = await githubPreIngressRecoveryFixture();
     try {
-      const at = (secondsAgo: number, rest: string) => new Date(Date.now() - secondsAgo * 1000).toISOString().replace("Z", `${rest}Z`);
-      const shared = at(20, "");
-      const missed = { ...context.original, delivered_at: at(30, "456789") };
+      const at = (secondsAgo: number, rest: string) => new Date(Date.now() - secondsAgo * 1000).toISOString().replace(/\.\d{3}Z$/, rest);
+      const missedAt = at(30, "");
       const other = (id: number, delivered_at: string) => ({
         ...context.original, id, guid: randomUUID(), event: "check_run", action: "completed", delivered_at,
       });
+      const newer = at(20, "");
       answerWith(context, [
-        other(91003, shared.replace("Z", "900001Z")),
-        other(91002, shared.replace("Z", "10000Z")),
-        missed,
+        other(91003, `${newer}.456900001Z`),
+        other(91002, `${newer}.45610001Z`),
+        { ...context.original, delivered_at: `${missedAt}.123456789Z` },
       ]);
-      Object.assign(context.original, { delivered_at: missed.delivered_at });
+      // What GitHub answers for the delivery alone.
+      Object.assign(context.original, { delivered_at: `${missedAt}${places}` });
 
-      expect(await scan(context)).toMatchObject({ outcome: "scanned", requested: 1 });
-      expect(context.posts).toEqual([`/app/hook/deliveries/${context.deliveryId}/attempts`]);
+      expect(await scan(context)).toMatchObject({ outcome: "scanned", requested });
+      expect(context.posts).toEqual(requested ? [`/app/hook/deliveries/${context.deliveryId}/attempts`] : []);
     } finally {
       await context.service.shutdown();
     }
