@@ -18,7 +18,7 @@ import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wai
 import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { CONTINUE_FROM_SAVED_STATE_TEXT, gitStateSaveRest, gitStateSaveRestCauseText, readSystemRecovery,
-  savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
+  savedFilesUnrecoverable, spentProviderSave, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { GIT_STATE_RESTORED_KEY } from "./git-state-restore.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -940,10 +940,14 @@ export async function admitExplicitNativeContinuation(input: {
     failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "explicit_user_continuation" })}::jsonb`,
     updatedAt: new Date(),
   }).where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, nativeSources.map(run => run.id))));
-  const unrecoverableSource = actions.find(action => freshSources.has(String(action.evidence.runId))
-    && unrecoverableSavedFilesFailure(readSystemRecovery(action.evidence)) !== null);
-  const unrecoverable = unrecoverableSource
-    ? unrecoverableSavedFilesFailure(readSystemRecovery(unrecoverableSource.evidence)) : null;
+  // Fork: a spent save of an answered turn leaves its files behind too, and the person reads that.
+  const filesLeftBehind = (action: (typeof actions)[number]) => {
+    const state = readSystemRecovery(action.evidence);
+    return unrecoverableSavedFilesFailure(state) ?? (action.cause === "native_workspace_sync_out_retry_exhausted"
+      && spentProviderSave(state) ? state?.failure ?? null : null);
+  };
+  const unrecoverableSource = actions.find(action => freshSources.has(String(action.evidence.runId)) && filesLeftBehind(action) !== null);
+  const unrecoverable = unrecoverableSource ? filesLeftBehind(unrecoverableSource) : null;
   if (actions.length) await db.transaction(async tx => {
     await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
   for (const action of actions) {

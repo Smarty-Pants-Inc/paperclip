@@ -70,7 +70,9 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
     attempt: next.attempts, attemptLimit: 6, retryable: true, retryAt: next.nextAttemptAt ?? undefined,
     ...(handoff ? { message: handoff } : {}),
   };
-  return writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+  // Fork: saved input can wait on this save alone. Its end wakes the pass that lets the input go on without the files.
+  return writeExecutionControl(db, exhausted ? [DELIVERY_QUEUES.workspaceRecovery, DELIVERY_QUEUES.executionDisposition]
+    : DELIVERY_QUEUES.workspaceRecovery, async tx => {
     const [updated] = await tx.update(issueRecoveryActions).set({
       ownerType: exhausted && !stopProofRearmPending(next, evidence) ? "board" : "system", ownerAgentId: null, ownerUserId: null,
       ...(handoff ? { nextAction: handoff } : {}),
