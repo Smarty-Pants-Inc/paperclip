@@ -5,16 +5,18 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
+import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 
 // Pi gives no answer while it opens the saved conversation, and the start fails. It has already moved the last good
 // Runner state aside in the computer and left its own there. What a person asks for next goes on in that conversation.
@@ -49,9 +51,10 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
   });
 
   type Task = Awaited<ReturnType<typeof open>>;
-  async function failedStart(chat = false, during?: (t: Task, runId: string) => Promise<unknown>) {
+  async function failedStart(scenario?: "chat" | "workspace", during?: (t: Task, runId: string) => Promise<unknown>,
+    source: "user" | "agent" | "system" = "user") {
     diskMs = 0;
-    const t = await open(chat ? "chat" : undefined, !chat), { db, companyId, agentId, issueId, owner } = t;
+    const t = await open(scenario, scenario !== "chat"), { db, companyId, agentId, issueId, owner } = t;
     const say = async (body: string, who = owner, context = {}) => {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: who, body }).returning();
       await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
@@ -61,7 +64,17 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
     const fall = async (body: string, whileItHangs?: typeof during) => {
       const opened = (await t.opens()).length;
       await writeFile(t.mode, "timeout");
-      await say(body);
+      if (source === "user") await say(body);
+      else {
+        const [writer] = source === "agent" ? await db.insert(agents).values({ companyId, name: "Reviewer", role: "engineer",
+          adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {} }).returning() : [];
+        const [comment] = await db.insert(issueComments).values({ companyId, issueId, body,
+          ...(writer ? { authorType: "agent", authorAgentId: writer.id } : { authorType: "user", authorUserId: owner }) }).returning();
+        const reason = writer ? "issue_commented" : "issue_continuation_needed";
+        await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason, requestedByActorType: source,
+          requestedByActorId: writer?.id, payload: { issueId, commentId: comment!.id }, contextSnapshot: { issueId, taskId: issueId,
+            wakeCommentId: comment!.id, wakeReason: reason, source: writer ? "issue.comment" : "issue.assigned_work_invariant" } });
+      }
       const ended = t.drain();
       await waitForCondition("the start waits for Pi", async () => (await t.opens()).length > opened, 60_000);
       await writeFile(t.mode, "ok");
@@ -100,12 +113,51 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
       await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     } },
   ])("goes on once in the saved conversation: $asks", async ({ act, chat, next = true }) => {
-    const t = await failedStart(chat);
+    const t = await failedStart(chat ? "chat" : undefined);
     await act(t);
     const runs = await t.drain();
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
     expect(runs.map(run => run.status), runs[2]?.error ?? "the next run").toEqual(["succeeded", "failed", "succeeded"]);
     expect(await t.heard()).toEqual({ first: true, next });
+  }, 180_000);
+
+  async function anotherPerson(t: Failed) {
+    const who = randomUUID();
+    await t.db.insert(authUsers).values({ id: who, name: "Colleague", email: `${who}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: who, principalType: "user", status: "active", membershipRole: "owner" });
+    return who;
+  }
+
+  realProcessIt.each(["same person", "agent", "system", "another person", "/new"] as const)("one reply to a message while the computer is saving files: %s", async scenario => {
+    const t = await failedStart("workspace", undefined, scenario === "agent" || scenario === "system" ? scenario : "user");
+    const { db, companyId, agentId, failed, heartbeat } = t;
+    const author = scenario === "another person" ? await anotherPerson(t) : t.owner;
+    // As on a remote computer, the failed run's lease stays occupied through file recovery.
+    const [environment] = await db.insert(environments).values({ name: `sandbox-${failed.id}`, driver: "sandbox" }).returning();
+    const [lease] = await db.update(environmentLeases).set({ provider: "sandbox", providerLeaseId: randomUUID(),
+      environmentId: environment!.id, status: "active", releasedAt: null, cleanupStatus: "pending" })
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, failed.id))).returning();
+    expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: failed.id }, async () => {
+      await t.say("Check the orange ledger", author, scenario === "/new" ? { forceFreshSession: true } : {});
+      expect(await t.runs()).toHaveLength(2);
+      const waiting = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      expect(waiting).toMatchObject([{ runId: null, requestedByActorId: author, payload: { executionWait: { reason: "remote_cleanup" } } }]);
+    })).toMatchObject({ acquired: true });
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
+      metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease!, { providerLeaseId: lease!.providerLeaseId, state: "stopped" }) } })
+      .where(eq(environmentLeases.id, lease!.id));
+    await heartbeat.resumeRemoteStopComments(failed);
+    await t.drain();
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const runs = await t.drain();
+    expect(runs[2]?.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: failed.id });
+    const same = author === t.owner && scenario !== "/new";
+    expect.soft(runs[2]?.contextSnapshot?.forceFreshSession === true).toBe(!same);
+    expect.soft(await t.opens()).toEqual(["thread/start:-", t.resume, same ? t.resume : "thread/start:-"]);
+    expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "succeeded"]);
+    expect(await readFile(join(t.root, "edited"), "utf8")).toBe("0\n1\n");
   }, 180_000);
 
   const stop = (t: Task, runId: string) => t.heartbeat.cancelRun(runId, "Stopped from the board",
@@ -115,12 +167,7 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
     await issueService(t.db).update(t.issueId, { blockedByIssueIds: [other!.id], status: "blocked", actorUserId: t.owner });
   };
   realProcessIt.each([
-    { but: "another person writes", act: async (t: Failed) => {
-      const who = randomUUID();
-      await t.db.insert(authUsers).values({ id: who, name: "Colleague", email: `${who}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
-      await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: who, principalType: "user", status: "active", membershipRole: "owner" });
-      await t.say("Check the orange ledger", who);
-    } },
+    { but: "another person writes", act: async (t: Failed) => t.say("Check the orange ledger", await anotherPerson(t)) },
     { but: "a new conversation is asked for", act: (t: Failed) => t.say("Check the orange ledger", t.owner, { forceFreshSession: true }) },
     { but: "the start was stopped", during: stop, act: say },
     { but: "the task waits for another one", during: waitForAnother, act: say },
@@ -132,9 +179,13 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
     } },
     { but: "the next start fails as well", opened: 2, act: async (t: Failed) => { await t.fall("Check the orange ledger"); await say(t); } },
   ])("does not open the saved conversation once more when $but", async ({ act, during, opened = 1 }) => {
-    const t = await failedStart(false, during);
+    const t = await failedStart(undefined, during);
     await act(t);
-    await t.drain();
+    const runs = await t.drain();
     expect((await t.opens()).filter(call => call === t.resume)).toHaveLength(opened);
+    if (opened === 2) {
+      expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "failed", "succeeded"]);
+      expect((await t.opens()).at(-1)).toBe("thread/start:-");
+    }
   }, 240_000);
 });
