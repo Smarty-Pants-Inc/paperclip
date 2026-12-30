@@ -15,6 +15,8 @@ import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coor
 import { DELIVERY_QUEUES } from "../../services/delivery-work-notifications.js";
 import { registerEnvironmentCleanupWork } from "../../services/environment-cleanup-work.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
+import { executionControlSchedule, registerExecutionControlWork } from "../../services/execution-control-work.js";
+import { deliverReconciledExecutions } from "../../services/execution-recovery-resolution.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { registerNativeCancellationDelivery } from "../../services/native-runtime/native-cancellation-delivery.js";
 import { registerNativeCommandTopics } from "../../services/native-runtime/native-command-delivery.js";
@@ -47,7 +49,10 @@ export async function startServerWorkers({ db, heartbeat, pluginWorkerManager }:
     heartbeat.registerNativeResultCommitWork(work, run), heartbeat.registerUnsafeWorkspaceExportWork(work, run),
     heartbeat.registerCancelledWorkspacePreservationWork(work, run), heartbeat.registerRetainedNativeSessionCleanupWork(work, run),
     heartbeat.registerNativeRunProjectionWork(work, run), heartbeat.registerNativeRecoveryNoticeWork(work, run),
-    heartbeat.registerActiveRunSilenceWork(work, run), heartbeat.registerNativePendingEffectWork(work, run)].map(pass => pass.ready));
+    heartbeat.registerActiveRunSilenceWork(work, run), heartbeat.registerNativePendingEffectWork(work, run),
+    // It starts the turn that the check of assigned work has only recorded.
+    registerExecutionControlWork(work, [{ queue: DELIVERY_QUEUES.executionContinuation, run: () => deliverReconciledExecutions(db, heartbeat.wakeup),
+      next: executionControlSchedule(db).continuation }], run)].map(pass => pass.ready));
   return async () => { await lifecycle.stop(); await work.stop(); };
 }
 

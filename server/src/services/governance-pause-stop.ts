@@ -44,10 +44,12 @@ export function isRunCutByPause(run: { status: string; errorCode?: string | null
     && (isGovernancePauseStop(run) || run.errorCode === "company_emergency_stop");
 }
 
-/** The company's STOP ended this run, whichever server carried it out. */
+/** The company's STOP ended this run, whichever server carried it out. Its agent's own stop job leaves a stamp that says for what
+ * the run was stopped. Without one, because the run ended before that job came, the reason that the press wrote says it. */
 export function isCompanyEmergencyStop(run: { status: string; errorCode?: string | null; resultJson?: Record<string, unknown> | null }): boolean {
-  return run.status === "cancelled" && (run.errorCode === "company_emergency_stop"
-    || isGovernancePauseStop(run) && record(run.resultJson?.pauseStop).companyPauseReason === "emergency_stop");
+  return run.status === "cancelled" && (run.errorCode === "company_emergency_stop" || isGovernancePauseStop(run)
+    && (run.resultJson?.pauseStop ? record(run.resultJson.pauseStop).companyPauseReason === "emergency_stop"
+      : String(record(run.resultJson?.cancellation).reason).startsWith(EMERGENCY_STOP_REASON)));
 }
 
 /** A person's manual pause, and no other hold: the pause route's own stop, or the lifecycle stop
