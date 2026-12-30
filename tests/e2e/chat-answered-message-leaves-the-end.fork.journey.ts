@@ -10,6 +10,7 @@ import { json, setup } from "./agent-chat.shared";
 // message must not stay at the end of the chat, below everything that came after it, because the first reply never read it.
 const FIRST = "Where do the beans go?", LATER = ["And the peas?", "And the leeks?"], ANSWERS = ["Peas go by the fence.", "Leeks go in the long bed."];
 const MORNING = "Good morning, how is the gate?", MORNING_ANSWER = "The gate is painted.";
+const PROGRESS = "Checking the planting map.";
 const CHAT = [FIRST, ...LATER, ...ANSWERS, MORNING, MORNING_ANSWER];
 
 /** The chat as the server saves it after that evening and the next morning, in the throwaway instance's own database. */
@@ -35,12 +36,14 @@ async function seedChat(companyId: string, agentId: string, chat: { id: string; 
       values (${id}, ${companyId}, ${agentId}, ${chat.id}, ${chat.id}, 'native', 'succeeded', ${from}, ${from}, ${to}, ${to},
         ${sql.json({ issueId: chat.id, conversationSessionGeneration: chat.conversationSessionGeneration, wakeCommentId: opening, wakeCommentIds: [opening] })})`;
     const reported = [
-      { itemId: `${turnId}:input:opening`, payload: { kind: "userMessage", text: "" } },
-      ...handed.map(commentId => ({ itemId: `${turnId}:steer:${commentId}`, payload: { kind: "steering_acknowledgement", text: "Steering acknowledged for the active turn.", status: "acknowledged" } })),
-      ...(answer ? [{ itemId: `${turnId}:answer`, payload: { kind: "agentMessage", text: answer, answers: [], channel: "final", providerPhase: "final_answer" } }] : []),
+      { when: new Date(+from + 500), itemId: `${turnId}:input:opening`, payload: { kind: "userMessage", text: "" } },
+      ...handed.map((commentId, index) => ({ when: at(5.5 + index * 2), itemId: `${turnId}:steer:${commentId}`,
+        payload: { kind: "steering_acknowledgement", text: "Steering acknowledged for the active turn.", status: "acknowledged" } })),
+      answer
+        ? { when: new Date(+from + 1_000), itemId: `${turnId}:answer`, payload: { kind: "agentMessage", text: answer, answers: [], channel: "final", providerPhase: "final_answer" } }
+        : { when: at(8), itemId: `${turnId}:progress`, payload: { kind: "agentMessage", text: PROGRESS, channel: "progress", providerPhase: "commentary" } },
     ];
-    for (const [index, event] of reported.entries()) {
-      const when = new Date(+from + 500 + index * 500);
+    for (const [index, { when, ...event }] of reported.entries()) {
       await sql`insert into heartbeat_run_events (company_id, agent_id, run_id, seq, event_type, created_at, payload)
         values (${companyId}, ${agentId}, ${id}, ${index + 1}, 'item.completed', ${when}, ${sql.json({ prpEvent: {
           schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId: id, turnId, emittedAt: when.toISOString(), ...event } })})`;
@@ -55,8 +58,10 @@ async function seedChat(companyId: string, agentId: string, chat: { id: string; 
     const first = await reply(opening, at(1), at(9), { handed: later });
     for (const [index, commentId] of later.entries()) await sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
       values (${companyId}, 'system', 'queue', 'issue.queued_comment_steered', 'issue', ${chat.id}, ${sql.json({ commentId, targetRunId: first })}, ${at(5 + index * 2)})`;
-    for (const [index, commentId] of later.entries()) await reply(commentId, at(10 + index * 6), at(15 + index * 6), { answer: ANSWERS[index] });
-    await reply(await ask(MORNING, at(36_000)), at(36_001), at(36_009), { answer: MORNING_ANSWER });
+    const runs = [first];
+    for (const [index, commentId] of later.entries()) runs.push(await reply(commentId, at(10 + index * 6), at(15 + index * 6), { answer: ANSWERS[index] }));
+    runs.push(await reply(await ask(MORNING, at(36_000)), at(36_001), at(36_009), { answer: MORNING_ANSWER }));
+    return runs;
   } finally { await sql.end(); }
 }
 
@@ -68,15 +73,22 @@ for (const [size, viewport] of [["desktop", { width: 1280, height: 900 }], ["pho
     const f = await setup(request);
     try {
       const chat = await json(await request.post(`/api/companies/${f.company.id}/chats/${f.agent.id}`, { data: {} }));
-      await seedChat(f.company.id, f.agent.id, chat);
+      const runs = await seedChat(f.company.id, f.agent.id, chat);
       for (const look of ["opened", "reloaded"]) {
+        const replies = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname === `/api/issues/${chat.id}/runs` && url.searchParams.has("requestCommentIds");
+        });
         if (look === "opened") await page.goto(f.route);
         else await page.reload();
         await expect(page.getByText(MORNING_ANSWER, { exact: true })).toBeVisible({ timeout: 30_000 });
-        // The page places the messages once more when it has read what each reply reported.
-        await page.waitForLoadState("networkidle");
-        await expect.poll(() => drawn(page), { message: `the chat from the top, ${look}` }).toEqual(CHAT);
-        await expect(page.locator('[data-delivery-state="unheard"]')).toHaveCount(0);
+        const records = await (await replies).json();
+        expect(records.map((run: { runId: string }) => run.runId)).toEqual(expect.arrayContaining(runs));
+        // Only the first reply has no saved answer. Open its work: this line comes only from its events, after both steers.
+        await page.getByRole("button", { name: /^Activity / }).click();
+        await expect(page.getByText(PROGRESS, { exact: true })).toBeVisible();
+        expect(await drawn(page), `the chat from the top, ${look}`).toEqual(CHAT);
+        expect(await page.locator('[data-delivery-state="unheard"]').count()).toBe(0);
       }
       await page.screenshot({ path: info.outputPath("chat.png") });
     } finally {

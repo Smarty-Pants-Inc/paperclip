@@ -1,3 +1,6 @@
+// This case uses a stand-in, not the real plug-in. It shows that the page gives a plug-in the place at the top left, that its
+// menu lists organizations on other servers, and that a click goes there. It does not show that the real plug-in works, or that
+// a person's list of organizations is right.
 import fs from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
@@ -5,9 +8,7 @@ import { json, setup } from "./agent-chat.shared";
 
 test.setTimeout(150_000);
 
-// Ours. A person belongs to organizations on several of our servers. The menu at the top left lists them all, and a click opens
-// the other server. The page has a place for a plug-in that draws this menu; the plug-in itself is not in this repository, so a
-// small stand-in fills the place here. Installing it changes every page of the instance: this file runs in the serial project.
+// Installing the menu changes every page of the instance, so this file runs in the serial project.
 const ELSEWHERE = [
   { name: "Harbor Bakery", url: "https://harbor.example.test/" },
   { name: "Night Ferry", url: "https://ferry.example.test/" },
@@ -38,18 +39,21 @@ function writePlugin(folder: string) {
     export function Menu({ organizationSwitcher: host }) {
       const here = host.currentCompany?.name ?? "";
       return h("div", null,
-        h("button", { type: "button", "aria-label": "Open " + here + " organization switcher", onClick: () => host.onOpenChange(!host.open) }, here),
+        h("button", { type: "button", "aria-label": "Open " + here + " organization switcher", onClick: () => host.onOpenChange(!host.open) },
+          host.renderIcon(here, host.currentCompany?.logoUrl ?? null, false), here),
         host.open && h("ul", { "aria-label": "Organizations", style: { position: "fixed", top: 56, left: 12, zIndex: 100, background: "white" } }, h("li", { key: "here" }, here),
-          ${JSON.stringify(ELSEWHERE)}.map(o => h("li", { key: o.url }, h("a", { href: o.url, onClick: host.onNavigate }, o.name)))));
+          ${JSON.stringify(ELSEWHERE)}.map(o => h("li", { key: o.url }, h("a", { href: o.url, onClick: event => {
+            event.preventDefault();
+            host.onNavigate();
+            location.assign(o.url);
+          } }, o.name)))));
     }`);
 }
 
 for (const [size, viewport] of [["desktop", { width: 1280, height: 800 }], ["phone", { width: 393, height: 852 }]] as const) {
-  test(`the menu at the top left lists the person's organizations on other servers (${size})`, async ({ page, browser, request }, info) => {
+  test(`the menu at the top left lists the person's organizations on other servers, with a stand-in plug-in (${size})`, async ({ page, browser, request }, info) => {
     await page.setViewportSize(viewport);
     const f = await setup(request);
-    const folder = info.outputPath("organization-menu");
-    writePlugin(folder);
     let plugin: string | undefined;
     const openMenu = async (tab: Page) => {
       const menu = tab.getByRole("button", { name: `Open ${f.company.name} organization switcher` }).first();
@@ -57,6 +61,8 @@ for (const [size, viewport] of [["desktop", { width: 1280, height: 800 }], ["pho
       await menu.click({ timeout: 30_000 });
     };
     try {
+      const folder = info.outputPath("organization-menu");
+      writePlugin(folder);
       await page.goto(`/${f.company.issuePrefix}/issues`);
       // What the person met: the menu knows only this server.
       await openMenu(page);
@@ -64,6 +70,7 @@ for (const [size, viewport] of [["desktop", { width: 1280, height: 800 }], ["pho
       for (const { name } of ELSEWHERE) await expect(page.getByText(name)).toHaveCount(0);
 
       plugin = (await json(await request.post("/api/plugins/install", { data: { packageName: folder, isLocalPath: true } }))).id;
+      expect(plugin).toEqual(expect.any(String));
       // A browser that has not asked for the plug-ins yet: one that has keeps its answer for five minutes, over a reload too.
       const after = await browser.newPage({ viewport });
       await after.goto(new URL(`/${f.company.issuePrefix}/issues`, page.url()).href);
@@ -76,8 +83,15 @@ for (const [size, viewport] of [["desktop", { width: 1280, height: 800 }], ["pho
       await expect(after).toHaveURL(ELSEWHERE[1]!.url);
       await after.close();
     } finally {
-      if (plugin) await request.delete(`/api/plugins/${plugin}?purge=true`);
-      await f.restore();
+      try {
+        if (plugin) {
+          const removed = await json(await request.delete(`/api/plugins/${plugin}?purge=true`));
+          expect(removed.id).toBe(plugin);
+          expect((await request.get(`/api/plugins/${plugin}`)).status()).toBe(404);
+        }
+      } finally {
+        await f.restore();
+      }
     }
   });
 }

@@ -70,14 +70,15 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
     await editor.press("Enter");
   };
   const conversation = () => page.request.get(`/api/companies/${company.id}/chats/${agent.id}`).then(json);
-  const expectSteered = async () => {
+  const expectSteered = async (runId?: string) => {
     const chat = await conversation();
     await expect.poll(async () => {
       const comments = await json(await page.request.get(`/api/issues/${chat.id}/comments`));
       const message = comments.find((entry: { body: string }) => entry.body === text);
       const events = await json(await page.request.get(`/api/issues/${chat.id}/activity`));
-      return events.some((event: { action: string; details: { commentId: string } }) =>
-        event.action === "issue.queued_comment_steered" && message && event.details.commentId === message.id);
+      return events.some((event: { action: string; details: { commentId: string; targetRunId: string } }) =>
+        event.action === "issue.queued_comment_steered" && message && event.details.commentId === message.id &&
+        (runId === undefined || event.details.targetRunId === runId));
     }, { timeout: 30_000 }).toBe(true);
     await expect(page.getByTestId("task-chat-history-content").getByText(text, { exact: true }).first()).toBeVisible();
   };
@@ -199,10 +200,14 @@ for (const order of orders) {
 // wait behind it: it joins the reply, and stands in the chat from the first frame.
 test("a text sent after a card was answered joins the running reply", async ({ page }) => {
   const chat = await openChat(page, { text });
+  const question = "Please review the plan.";
   try {
-    await chat.send("Please review the plan.");
+    writeFileSync(join(chat.dir, "texts.json"), JSON.stringify([question, text]));
+    await chat.send(question);
     await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
     const { id } = await chat.conversation();
+    const runs = await json(await page.request.get(`/api/issues/${id}/live-runs`));
+    expect(runs).toMatchObject([{ id: expect.any(String) }]);
     await json(await page.request.post(`/api/issues/${id}/interactions`, { data: {
       kind: "ask_user_questions", title: "Lunch", continuationPolicy: "wake_assignee",
       payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
@@ -215,9 +220,12 @@ test("a text sent after a card was answered joins the running reply", async ({ p
     const waiting = async () => (await json(await page.request.get(`/api/issues/${id}/queued-comments`))).entries;
     await expect.poll(async () => (await waiting())[0]?.source?.kind, { timeout: 15_000 }).toBe("interaction");
     await chat.send(text);
-    await chat.expectSteered();
+    await chat.expectSteered(runs[0].id);
+    // The server names the original run; the provider saw these words on the start and the steer, respectively.
+    const brought = readFileSync(join(chat.dir, "provider.log"), "utf8").split("\n")
+      .filter(line => line.includes(" brought: ")).map(line => line.replace(/^\d+ /, ""));
+    expect(brought).toEqual([`turn/start brought: ${question}`, `turn/steer brought: ${text}`]);
     expect(await placements(page)).toEqual({ text: ["feed"] });
-    // One reply took both the question and the text.
     await expect(page.getByTestId("task-chat-history-content").getByText("Checking the plan now.")).toHaveCount(1);
   } finally {
     await chat.stop();
