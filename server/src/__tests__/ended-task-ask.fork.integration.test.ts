@@ -66,4 +66,47 @@ describe("a peer asking for a second read", () => {
       }
     }
   }, 30_000);
+
+  // "told" = the answer says that nobody was woken; "woken" = the owner is woken once; "silent" = neither.
+  it.each([
+    ["done", "other", "told", {}], ["cancelled", "other", "told", {}], ["done", "other", "told", { priority: "high" }],
+    ["done", "handed over", "told", {}], ["done", "nobody", "told", {}],
+    ["done", "other", "woken", { resume: true }], ["in_review", "other", "woken", {}], ["done", "own", "silent", {}],
+    ["done", "person", "woken", {}], ["cancelled", "person", "silent", {}],
+    // Setting it to done can wake the chat that asked for the task, which this route doesn't see.
+    ["cancelled", "other", "silent", { status: "done" }],
+  ] as const)("a comment sent with a change of a task: %s, %s, %s %j", async (status, whose, expected, change) => {
+    const { db } = server;
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    const peer = randomUUID(), taskId = randomUUID();
+    await db.insert(agents).values({ id: peer, companyId: f.companyId, name: "Reviewer", status: "active",
+      adapterType: "process", adapterConfig: { command: "/usr/bin/true" } });
+    await db.insert(issues).values({ id: taskId, companyId: f.companyId, title: "Check plan", status, priority: "low",
+      assigneeAgentId: whose === "nobody" ? null : whose === "own" || whose === "handed over" ? f.agentId : peer,
+      completedAt: status === "done" ? new Date() : null, cancelledAt: status === "cancelled" ? new Date() : null });
+    const body = { comment: "Can you check the revised plan and reply?", ...change, ...(whose === "handed over" ? { assigneeAgentId: peer } : {}) };
+    const send = async () => {
+      if (whose !== "person") return f.authority.execute({ tool: "call_api", callId: randomUUID(),
+        arguments: { operationId: "PATCH /api/issues/{id}", pathParams: { id: taskId }, body } });
+      const res = await fetch(`${server.apiUrl}/api/issues/${taskId}`, { method: "PATCH", body: JSON.stringify(body),
+        headers: { cookie: await server.humanSession(f.userId!), origin: server.apiUrl, "content-type": "application/json" } });
+      return { ok: res.ok, status: res.status, data: await res.json() };
+    };
+    const result = await send();
+    const [saved] = await db.select().from(issueComments).where(eq(issueComments.issueId, taskId));
+    expect(result).toMatchObject({ ok: true, status: 200, data: { id: taskId, ...("priority" in change ? { priority: change.priority } : {}), comment: { id: saved!.id } } });
+    const wakes = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(w => w.payload?.issueId === taskId && (expected !== "woken" || w.payload?.commentId === saved!.id)).length;
+    if (expected === "woken") await expect.poll(wakes, { timeout: 5_000 }).toBe(1);
+    await heartbeatService(db).drainActiveRunExecutions();
+    expect(await wakes()).toBe(expected === "woken" ? 1 : 0);
+    if (expected !== "told") return expect(result).not.toHaveProperty("data.delivery");
+    const [after] = await db.select().from(issues).where(eq(issues.id, taskId));
+    expect(after?.status).toBe(status);
+    expect(result).toMatchObject({ data: { delivery: { woken: false, reason: `issue_${status}`, message: expect.stringMatching(/nobody was woken/) } } });
+    // Resume is advised only where it would be accepted.
+    const advice = expect.stringMatching(/resume/i), advised = expect(result);
+    if (status === "done" && whose !== "nobody") advised.toHaveProperty("data.delivery.message", advice);
+    else advised.not.toHaveProperty("data.delivery.message", advice);
+  }, 30_000);
 });
