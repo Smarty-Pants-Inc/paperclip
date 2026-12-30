@@ -4,7 +4,7 @@ import { requeueNativePreDispatchInput } from "../native-runtime/native-predispa
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
-import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { unnamedExecutionWait, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -1375,7 +1375,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (!comment?.body.trim()) continue;
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
-        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+        let wait = unnamedExecutionWait((await getExecutionBlocker(db, run.companyId, issueId))?.recoveryActionId);
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
