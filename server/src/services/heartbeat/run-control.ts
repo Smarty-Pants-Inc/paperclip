@@ -797,7 +797,7 @@ export async function steerRunViaPeer(
 
 export type CancelRunOptions = {
     /** Cancel only the run in the state the caller authorized. */
-    expectedStatus?: "scheduled_retry" | "running";
+    expectedStatus?: "queued" | "scheduled_retry" | "running";
     budgetEnforcement?: BudgetEnforcementScope;
     /** Optional board request identity, atomically reserved for native Stop. */
     cancellationRequestId?: string;

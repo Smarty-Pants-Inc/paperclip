@@ -1229,6 +1229,8 @@ export function heartbeatService(
     settleLostRunProcess: scope => recoverActiveExecutions(scope),
     startSavedWorkRecovery: source => startOverdueWorkspaceRecovery(db, environmentRuntime, resumeRemoteStopComments, source),
     cancelStalledQueuedRun: createStalledQueuedRunCancel({ setRunStatusFromLive, setWakeupStatus, appendRunEvent, releaseIssueExecutionAndPromote }),
+    withdrawRun: (runId, expectedStatus) => cancelRunInternal(runId, "Cancelled because the task changed hands before this run started",
+      { expectedStatus, errorCode: "issue_reassigned", suppressImmediateRecovery: true }),
     settleExplicitContinuationRetry: releaseIssueExecutionAndPromote,
     scheduleRecoveryRetry: async (runId, outcome, workspaceWait) => {
       const [run] = await db

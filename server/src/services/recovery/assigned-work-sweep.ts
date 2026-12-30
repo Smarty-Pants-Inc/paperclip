@@ -50,7 +50,7 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
-import { refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
+import { followRefusalRelay, REFUSAL_RECHECK_MS, refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
@@ -185,6 +185,7 @@ export type AssignedWorkDeps = {
   startSavedWorkRecovery?: (source: { companyId: string; issueId: string; runId: string; actionId: string }) =>
     Promise<"started" | "in_flight" | "busy" | "not_eligible">;
   cancelStalledQueuedRun?: (scope: { companyId: string; runId: string; version: string; attachedWakes: number }) => Promise<boolean>;
+  withdrawRun?: Parameters<typeof followRefusalRelay>[2];
   /** Shared owner proof, injectable for tests. */
   proveOwner?: (stamp: LocalOwnerStamp) => Promise<OwnerProof>;
   now?: () => Date;
@@ -971,8 +972,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const at = now();
     const verdict = evaluateAssignedWork(facts, at);
     const check = await act(issue, facts, verdict, at, goneOwners);
+    // Its last relay can have lost its reader since. While nobody has heard, don't wait out the refusal's own back-off.
+    const unheard = ["enqueue_refused", "waiting_unchanged", "deferred_cap", "deferred_rate_limit"].includes(check.outcome)
+      && await followRefusalRelay(db, issue, deps.withdrawRun);
+    if (unheard) check.retryAt = new Date(Math.min(check.retryAt?.getTime() ?? Infinity, at.getTime() + REFUSAL_RECHECK_MS));
     if (check.retryAt) scope.onDeferredDeadline?.(check.retryAt.getTime(), {
-      unchanged: check.outcome === "waiting_unchanged" || check.outcome === "enqueue_refused",
+      unchanged: unheard || check.outcome === "waiting_unchanged" || check.outcome === "enqueue_refused",
     });
     passLog.record(check);
     return check;
