@@ -1988,7 +1988,7 @@ describe("two stopped answers of one run with one Stop between them", () => {
 });
 
 describe("an answer to the live source run's own question", () => {
-  it("stays reserved while its native input request is only queued, never delivered and never a wake", async () => {
+  it("stays reserved while its native input request is only queued, never a wake, until the program's receipt delivers it", async () => {
     const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
     const { parseSavedQuestionInteractionAnswers } = await import("../services/question-interaction-answers.js");
     const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id();
@@ -2001,9 +2001,11 @@ describe("an answer to the live source run's own question", () => {
     // The live run's own input request, in the Runner's question-set contract, saved as the task's card.
     const questionSet: PaperclipQuestionSet = { schema: "paperclip.question_set.v1",
       questions: [{ id: "word", prompt: "Which word?", required: true, answerMode: "text" }] };
+    const requestId = id();
     const cards = issueThreadInteractionService(db);
     const card = await cards.create({ id: issueId, companyId }, { kind: "ask_user_questions", continuationPolicy: "wake_assignee",
-      sourceRunId: runId, payload: { ...questionSetToAskUserQuestionsPayload(questionSet), questionSet, runtimeRequestId: id() } },
+      idempotencyKey: `paperclip-runner-question:${runId}:${requestId}`,
+      sourceRunId: runId, payload: { ...questionSetToAskUserQuestionsPayload(questionSet), questionSet, runtimeRequestId: requestId } },
     { agentId, runId });
     const answered = await cards.answerQuestions({ id: issueId, companyId, status: "in_progress" }, card.id,
       { answers: [{ questionId: "word", optionIds: [], otherText: "QUINCE" }] }, { userId });
@@ -2023,6 +2025,17 @@ describe("an answer to the live source run's own question", () => {
     expect(outcome).toMatchObject({ status: "reserved", mode: "steered", targetRunId: runId });
     expect((await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0])
       .toMatchObject({ status: "reserved", deliveryMode: "steered", targetRunId: runId });
+    expect(await db.select().from(wakes).where(eq(wakes.companyId, companyId))).toEqual([]);
+    // The program's own receipt settles it. One that closed the question without an answer gave the program nothing.
+    const turnId = id();
+    const receipt = async (sourceSeq: number, action: "cancel" | "submit") => {
+      const prpEvent = { turnId, payload: { requestId, action } };
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "runtime_request.resolved", payload: { prpEvent },
+        nativeSource: { sourceInstanceId: runId, sourceEventId: id(), sourceSeq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+      return (await db.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0];
+    };
+    expect(await receipt(1, "cancel")).toMatchObject({ status: "reserved", acknowledgedAt: null });
+    expect(await receipt(2, "submit")).toMatchObject({ status: "delivered", deliveryMode: "steered", targetRunId: runId, targetTurnId: turnId });
     expect(await db.select().from(wakes).where(eq(wakes.companyId, companyId))).toEqual([]);
   });
 });
