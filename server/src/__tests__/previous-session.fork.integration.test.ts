@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, approvals, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts, toolActionRequests, toolInvocations } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { waitForCondition } from "./helpers/native-restart.js";
@@ -127,6 +127,7 @@ async function turn(input) {
     const [first, second, ...more] = left('says') ?? ['first-' + randomUUID(), 'second-' + randomUUID()];
     record({ kind: 'markers', first, second });
     for (const text of [first, second, ...more]) said('assistant', text);
+    await gate('review');
     replies.push('Span inspected.');
   } else if (raw.includes('HOLD-TURN') && existsSync(root + '/turn')) {
     // Work that no sealed copy has: this turn ends with its Runner.
@@ -145,6 +146,7 @@ async function turn(input) {
     ...(waits ? { continuation: { kind: 'response_wake', summary: 'The answer decides what comes next.', idempotencyKey: 'wait-' + randomUUID() } } : {}),
     completionClaim: { contractRevision: contract.revision, objectiveSatisfied: !waits, remainingWork: waits ? [{ description: 'Go on after the answer.', blocksCompletion: true }] : [],
       criteria: contract.criterionIds.map(criterionId => ({ criterionId, status: waits ? 'not_satisfied' : 'satisfied', evidenceRefs: [] })) } }) });
+  await gate('ending');
   for (const reply of replies) {
     said('assistant', reply);
     send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'answer-' + randomUUID(), type: 'agentMessage', text: reply } } });
@@ -184,8 +186,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
       turns: [...(last && last.id !== turnId ? [last] : []), ...(turnId ? [{ id: turnId, status: 'inProgress' }] : [])] } } });
   } else if (method === 'turn/steer') {
     record({ kind: 'steer', threadId, raw: JSON.stringify(params) });
+    // As the Pi driver says it when a turn is about to end.
+    if (existsSync(root + '/unwilling')) send({ id, error: { code: -32000, message: 'pi_steer_not_delivered: the turn is ending' } });
     // The message is in the turn, and nobody hears of that.
-    if (!existsSync(root + '/unheard')) send({ id, result: { turnId } });
+    else if (!existsSync(root + '/unheard')) send({ id, result: { turnId } });
   } else if (method === 'turn/start') {
     turnId = randomUUID();
     writeFileSync(saved('turn'), JSON.stringify({ id: turnId, status: 'inProgress', items: [] }));
@@ -414,9 +418,9 @@ describe("previous session on a fresh native turn", () => {
     targetObject = undefined;
     versioned = false;
     for (const name of ["silent", "full"]) await rm(join(root, "boxes", name), { force: true });
-    for (const name of ["refuses", "raises", "says", "unheard"]) await rm(join(root, name), { force: true });
+    for (const name of ["refuses", "raises", "says", "unheard", "unwilling"]) await rm(join(root, name), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
-    for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
+    for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn", "review", "ending"]) {
       const path = join(root, name);
       if (!existsSync(path)) continue;
       const waiting = await open(path, constants.O_RDWR | constants.O_NONBLOCK);
@@ -1423,6 +1427,156 @@ process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => proces
     expect(next.responsibleUserId).toBe(firstUser.id);
     await verifyRefused(c, next, [first]);
     expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
+  /** What a run may see of the first turn: nothing if another person had a part in it, and all of it if nobody had. */
+  async function verifySeen(c: Company, next: Run, earlier: Run[], person: Person) {
+    expect(next.responsibleUserId, "the turn works for the first person").toBe(firstUser.id);
+    const { opens, reads } = await records(next.id), { markers } = await records(earlier[0]!.id);
+    if (person === firstUser) {
+      expect(opens.map(open => open.offered)).toEqual([true]);
+      return expect(reads[0]!.result).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }] });
+    }
+    await verifyRefused(c, next, earlier);
+    expect(await callReader(c, next)).toEqual(notYours);
+  }
+  /** The second turn is stopped before it opens anything, so only the first one can hold what came in between. */
+  async function stopSecondTurn(c: Company, acquire: Awaited<ReturnType<typeof gate>>) {
+    await acquire.reached;
+    const second = (await c.runs(c.issueId))[1]!;
+    await api("POST", "/heartbeat-runs/" + second.id + "/cancel", {});
+    await acquire.remove();
+    await waitForCondition("the stop to settle", async () => (await c.runs(c.issueId))[1]?.status === "cancelled", STEP_MS);
+    expect((await records(second.id)).processes).toHaveLength(0);
+  }
+  /** Who asked for the wakes that went into this run. */
+  const askedBy = async (run: Run) => [...new Set((await db.select({ id: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+    eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.requestedByActorType, "user")))).map(row => row.id))];
+  const each: [string, () => Person][] = [["another person", () => secondUser], ["the first person herself", () => firstUser]];
+
+  it.each(each)("an approval that the first turn asked for, given by %s", async (_, who) => {
+    const c = await company();
+    await writeFile(join(root, "raises"), JSON.stringify({ name: "call_api", waits: true, args: { operationId: "POST /api/companies/{companyId}/approvals", pathParams: { companyId: c.companyId },
+      body: { type: "request_board_approval", payload: { title: "The north span", summary: "Inspect the north span next." }, issueIds: [c.issueId] } } } satisfies Card));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    const [approval] = await db.select().from(approvals).where(eq(approvals.companyId, c.companyId));
+    expect(approval, JSON.stringify((await records(first.id)).raised)).toMatchObject({ status: "pending", requestedByAgentId: c.agentId });
+    await c.reset();
+    await api("POST", "/approvals/" + approval!.id + "/approve", { decisionNote: "North, please." }, who());
+    const next = await c.ended(c.issueId, 2);
+    expect(next.contextSnapshot).toMatchObject({ approvalId: approval!.id });
+    expect(await askedBy(next)).toEqual([who().id]);
+    await verifySeen(c, next, [first], who());
+  }, CASE_MS);
+
+  it.each(each)("a question mark on a remark in a document, set by %s", async (_, who) => {
+    const c = await company(), text = "The bridge has three spans.", quote = "three spans", start = text.indexOf(quote), end = start + quote.length;
+    await api("PUT", "/issues/" + c.issueId + "/documents/spans", { title: "Spans", format: "markdown", body: text });
+    const first = await c.firstTurn();
+    await api("PATCH", "/issues/" + c.issueId, { status: "in_review" }); // A closed task takes no question.
+    const { latestRevisionId, latestRevisionNumber } = await api<{ latestRevisionId: string; latestRevisionNumber: number }>("GET", "/issues/" + c.issueId + "/documents/spans");
+    const thread = await api<{ id: string; comments: { id: string }[] }>("POST", "/issues/" + c.issueId + "/documents/spans/annotations", {
+      baseRevisionId: latestRevisionId, baseRevisionNumber: latestRevisionNumber, body: "Two of them are new.", selector: { quote: { exact: quote, prefix: text.slice(0, start), suffix: text.slice(end) },
+        position: { normalizedStart: start, normalizedEnd: end, markdownStart: start, markdownEnd: end } } });
+    await api("PUT", "/issues/" + c.issueId + "/documents/spans/annotations/" + thread.id + "/comments/" + thread.comments[0]!.id + "/reactions/question", undefined, who());
+    const next = await c.ended(c.issueId, 2);
+    expect(next.contextSnapshot).toMatchObject({ annotationReactionUserId: who().id });
+    expect(await askedBy(next)).toEqual([who().id]);
+    await verifySeen(c, next, [first], who());
+  }, CASE_MS);
+
+  // Stricter than it has to be: whoever only moves the task on has said nothing that is in the turn.
+  it.each(each)("a turn that %s only set going, without a word", async (_, who) => {
+    const c = await company(), first = await c.firstTurn();
+    await api("PATCH", "/issues/" + c.issueId, { status: "todo" }, who());
+    const next = await c.ended(c.issueId, 2);
+    expect(await askedBy(next)).toEqual([who().id]);
+    await verifySeen(c, next, [first], who());
+  }, CASE_MS);
+
+  it.each(each)("two tool calls whose reviews come back together, one of them decided by %s", async (_, who) => {
+    const c = await company(), turn = await gate("review"), ending = await gate("ending");
+    await writeFile(join(root, "raises"), JSON.stringify({ waits: true }));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    await turn.reached;
+    const [live] = await c.runs(c.issueId), cards: string[] = [];
+    // No app is connected here, so the case itself writes the two calls that wait for a review. The server's own route takes each decision.
+    for (const span of ["north", "south"]) {
+      const [invocationId, actionRequestId, id] = [randomUUID(), randomUUID(), randomUUID()], canonicalArgumentsHash = createHash("sha256").update(span).digest("hex");
+      await db.insert(toolInvocations).values({ id: invocationId, companyId: c.companyId, actorType: "agent", actorId: c.agentId, agentId: c.agentId, issueId: c.issueId, runId: live!.id,
+        toolName: "close_span", argumentsHash: canonicalArgumentsHash, approvalState: "pending", status: "pending" });
+      await db.insert(issueThreadInteractions).values({ id, companyId: c.companyId, issueId: c.issueId, kind: "request_confirmation", createdByAgentId: c.agentId, sourceRunId: live!.id, title: "Close the " + span + " span",
+        requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", payload: { version: 1, prompt: "Close the " + span + " span?", toolAction: { version: 1, actionRequestId, invocationId,
+          toolName: "close_span", toolDisplayName: "Close span", connectionId: null, applicationId: null, appDisplayName: null, risk: "write", previewMarkdown: "Close the " + span + " span.",
+          argumentsSummaryJson: "{}", argumentsHash: canonicalArgumentsHash, expiresAt: null } } });
+      await db.insert(toolActionRequests).values({ id: actionRequestId, companyId: c.companyId, invocationId, issueId: c.issueId, interactionId: id, canonicalArgumentsHash,
+        canonicalArgumentsSummary: { summary: "{}" }, requestedByAgentId: c.agentId });
+      cards.push(id);
+    }
+    // The turn ends in the wait for both. Until the run has ended, nothing brings back a single decision.
+    await turn.remove();
+    await ending.reached;
+    await act("reject")(c, cards[0]!, firstUser);
+    await act("reject")(c, cards[1]!, who());
+    await ending.remove();
+    const first = await c.ended(c.issueId, 1), next = await c.ended(c.issueId, 2);
+    expect(next.contextSnapshot).toMatchObject({ interactionId: cards[0], interactionIds: cards });
+    expect(await askedBy(next), "only the first decision asked for the turn").toEqual([firstUser.id]);
+    expect(next.nativeSessionId).toBe(first.nativeSessionId);
+    await c.reset();
+    await c.comment("Check the third span.");
+    await verifySeen(c, await c.ended(c.issueId, 3), [first, next], who());
+  }, CASE_MS);
+
+  it.each(each)("a message that the provider did not take into the turn, written by %s", async (_, who) => {
+    const c = await company(), turn = await gate("review");
+    await writeFile(join(root, "unwilling"), "");
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    await turn.reached;
+    const live = (await c.runs(c.issueId))[0]!;
+    await c.comment("Here is the inspection sheet.", who());
+    const places = () => db.select({ person: runIdentityContexts.responsibleUserId, status: runIdentityContexts.status }).from(runIdentityContexts)
+      .where(and(eq(runIdentityContexts.runId, live.id), eq(runIdentityContexts.cause, "steering")));
+    await waitForCondition("the refused message", async () => (await places())[0]?.status === "rejected", STEP_MS);
+    const acquire = await gate("acquire");
+    await turn.remove();
+    const first = await c.ended(c.issueId, 1);
+    expect(await places()).toEqual([{ person: who().id, status: "rejected" }]);
+    await stopSecondTurn(c, acquire); // The message comes again in a turn of its own.
+    await c.reset();
+    await c.comment("Check the second span.");
+    await verifySeen(c, await c.ended(c.issueId, 3), [first], who());
+  }, CASE_MS);
+
+  it.each(each)("a question of the turn itself, dismissed by %s before the turn has ended", async (_, who) => {
+    const c = await company(), ending = await gate("ending");
+    await writeFile(join(root, "raises"), JSON.stringify(question));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    await ending.reached;
+    await act("dismiss")(c, (await cardOf(c))!.id, who());
+    await ending.remove();
+    const first = await c.ended(c.issueId, 1);
+    expect(await cardOf(c)).toMatchObject({ dismissedByUserId: who().id, resolvedAt: null });
+    await c.reset();
+    await c.comment("Check the second span.");
+    await verifySeen(c, await c.ended(c.issueId, 2), [first], who());
+  }, CASE_MS);
+
+  it.each(each)("one verdict of two on a list of the turn itself, given by %s before the turn has ended", async (_, who) => {
+    const c = await company(), ending = await gate("ending");
+    await writeFile(join(root, "raises"), JSON.stringify(asks("item_verdicts", { items: span.options })));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    await ending.reached;
+    await act("verdicts", { verdicts: [{ id: "north", verdict: "approve" }] })(c, (await cardOf(c))!.id, who());
+    const acquire = await gate("acquire");
+    await ending.remove();
+    const first = await c.ended(c.issueId, 1);
+    expect(await cardOf(c)).toMatchObject({ status: "pending", resolvedByUserId: null, resolvedAt: null });
+    await stopSecondTurn(c, acquire); // The verdict also asks for a turn of its own.
+    await c.reset();
+    await c.comment("Check the second span.");
+    await verifySeen(c, await c.ended(c.issueId, 3), [first], who());
   }, CASE_MS);
 
   it("a person's own answer to a card reads the earlier session", async () => {

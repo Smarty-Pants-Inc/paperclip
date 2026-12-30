@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
-import { nativeHarnessBackups, heartbeatRuns, issues, issueComments, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, nativeHarnessBackups, heartbeatRuns, issues, issueComments, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { conversationIdentityPredicate } from "../heartbeat/conversation-keep-rule.fork.js";
 import { answeredByAskedProvider, sameModelProvider } from "../heartbeat/model-route.fork.js";
@@ -78,13 +78,15 @@ export async function newestTurnIsMissing(db: Db, { companyId, ids, savedRunId }
   return later !== undefined;
 }
 
-/** The run, launch identity, steering history, starting messages and answered cards must all agree. */
+/** The run, launch identity, steering history, starting messages, answered cards and whoever asked for a wake must all agree. */
 function onlyParticipant(person: SQL) {
   const starts = sql`jsonb_build_array(r.context_snapshot->>'commentId', r.context_snapshot->>'wakeCommentId')
     || case when jsonb_typeof(r.context_snapshot->'wakeCommentIds') = 'array'
             then r.context_snapshot->'wakeCommentIds' else '[]'::jsonb end`;
-  // The card whose answer, skip or dismissal started the run, and every card whose answer its first input brought.
+  // The cards whose answer, skip or dismissal started the run, and every card whose answer its first input brought.
   const cards = sql`jsonb_build_array(r.context_snapshot->>'interactionId', r.context_snapshot->>'dismissedInteractionId')
+    || case when jsonb_typeof(r.context_snapshot->'interactionIds') = 'array'
+            then r.context_snapshot->'interactionIds' else '[]'::jsonb end
     || coalesce(jsonb_path_query_array(r.runner_profile_json, '$.nativeExecutionInput.interactionResponses[*].interactionId'), '[]'::jsonb)`;
   return sql`not exists (
     select 1 from (
@@ -95,8 +97,8 @@ function onlyParticipant(person: SQL) {
       union all
       select context.responsible_user_id from ${runIdentityContexts} context
         where context.company_id = r.company_id and context.run_id = r.id
-          -- A message that was sent into the turn and never confirmed can be in it.
-          and (${conversationIdentityPredicate(sql`r.active_identity_context_id`)} or (context.cause = 'steering' and context.status = 'pending'))
+          -- A message that was sent into the turn can be in it, also when nobody confirmed it or the place that it had was given up.
+          and (${conversationIdentityPredicate(sql`r.active_identity_context_id`)} or context.cause = 'steering')
       union all
       select message.author_user_id
       from jsonb_array_elements_text(${starts}) wake(id)
@@ -104,14 +106,21 @@ function onlyParticipant(person: SQL) {
         and message.id = ${textAsUuid(sql`lower(wake.id)`)}
       where message.author_agent_id is null and message.author_user_id is not null
       union all
+      -- An approval, a mark on a remark in a document, or a button: whatever it was, somebody asked for this turn.
+      select asked.requested_by_actor_id from ${agentWakeupRequests} asked
+      where asked.company_id = r.company_id and asked.run_id = r.id
+        and asked.requested_by_actor_type = 'user' and asked.requested_by_actor_id is not null
+      union all
       select answer.person from ${issueThreadInteractions} card
       -- A list of verdicts names a person for each item, also while other items are open.
-      cross join lateral (select card.resolved_by_user_id union all select card.dismissed_by_user_id
-        union all select jsonb_path_query(card.result, '$.items[*].resolvedByUserId') #>> '{}') answer(person)
-      where card.company_id = r.company_id and card.issue_id = r.issue_id and answer.person is not null
+      cross join lateral (select card.resolved_by_user_id, card.resolved_at union all select card.dismissed_by_user_id, card.dismissed_at
+        union all select item->>'resolvedByUserId', case when item->>'resolvedAt' ~ '^\\d{4}(-\\d\\d){2}T\\d\\d(:\\d\\d){2}(\\.\\d+)?Z$'
+          then (item->>'resolvedAt')::timestamptz end from jsonb_path_query(card.result, '$.items[*]') item) answer(person, at)
+      where card.company_id = r.company_id and answer.person is not null
         and (card.id = any(array(select ${textAsUuid(sql`lower(brought.id)`)} from jsonb_array_elements_text(${cards}) brought(id)))
-          -- A turn at work can also get the answer to its own card. That leaves nothing on the run.
-          or (card.source_run_id = r.id and card.resolved_at < coalesce(r.finished_at, 'infinity'::timestamptz)))
+          -- A turn at work can also get the answer to its own card. That leaves nothing on the run. An answer without a time counts as such.
+          or (card.issue_id = r.issue_id and card.source_run_id = r.id
+            and coalesce(answer.at, '-infinity'::timestamptz) < coalesce(r.finished_at, 'infinity'::timestamptz)))
     ) participant(person)
     where participant.person is distinct from ${person}
   )`;
