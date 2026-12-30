@@ -86,6 +86,8 @@ export interface UpdateAgentOptions {
   recordRevision?: RevisionMetadata;
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
+  /** Fork: an admin of the server saves this, so the runtimeConfig may bring another number of reserved places. */
+  maySetReservedRuns?: boolean;
   /** Instruction writer already classified bytes; managed-path adoption is not new input. */
   instructionEntryBindingOnly?: boolean;
   claudeLogin?: ClaudeLoginContext;
@@ -95,7 +97,7 @@ export type CreateAgentData = Omit<typeof agents.$inferInsert, "companyId" | "li
 export type AgentConfigurationRecord = typeof agents.$inferSelect;
 export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions"] as const;
 export type AgentConfigurationPatch = Partial<Pick<typeof agents.$inferInsert, typeof AGENT_CONFIGURATION_FIELDS[number]>>;
-export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "permissions" | "metadata" | "status">;
+export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig" | "permissions" | "metadata" | "status">;
 
 export interface CreateAgentOptions {
   createdByAgentId?: string | null;
@@ -112,6 +114,8 @@ export interface CreateAgentOptions {
   createdByUserId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
   allowBuiltInAgentMetadata?: boolean;
+  /** Fork: as in UpdateAgentOptions, for finishing a setup draft. */
+  maySetReservedRuns?: boolean;
   claudeLogin?: ClaudeLoginContext;
 }
 
@@ -244,6 +248,18 @@ function parseFiniteNumberLike(value: unknown): number | null {
   if (typeof value !== "string") return null;
   const parsed = Number(value.trim());
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Fork: `next` with the reserved places (`heartbeat.reservedRuns`) of `saved`, for every write that no admin of the server
+ * makes. It neither brings a number nor removes one. `saved` is the row that the write has locked.
+ */
+export function withSavedReservedRuns(next: Record<string, unknown>, saved?: unknown): Record<string, unknown> {
+  const heartbeatOf = (config: unknown) => isPlainRecord(config) && isPlainRecord(config.heartbeat) ? config.heartbeat : {};
+  const { reservedRuns: _ignored, ...heartbeat } = heartbeatOf(next);
+  const { reservedRuns } = heartbeatOf(saved);
+  if (reservedRuns === undefined && !isPlainRecord(next.heartbeat)) return next;
+  return { ...next, heartbeat: { ...heartbeat, ...(reservedRuns === undefined ? {} : { reservedRuns }) } };
 }
 
 export function normalizeRuntimeConfigForNewAgent(runtimeConfig: unknown, defaultMaxConcurrentRuns = AGENT_DEFAULT_MAX_CONCURRENT_RUNS): Record<string, unknown> {

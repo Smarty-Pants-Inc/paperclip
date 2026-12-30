@@ -42,6 +42,11 @@ export async function lockHeldReview(tx: Db, scope: Scope, observed?: HeldReview
   return selected ? { id: selected.id, siblings: batch.siblings.map(wake => wake.id) } : null;
 }
 
+/** Not every comment on the review's request has a separate receipt of its own. Trying again does not change that. */
+export class ReviewCommentsInseparable extends Error {
+  constructor() { super("Cannot separate the saved review inputs"); }
+}
+
 // A board message may have joined the deferred review. Its separate coalesced
 // receipt carries its own author, time and original context. Restore that exact
 // receipt, never another user's comment under the GitHub principal.
@@ -65,7 +70,7 @@ export async function separateReviewComments(tx: Db, scope: { companyId: string;
       .for("update", { of: agentWakeupRequests });
     if (typeof own !== "string" || riders.length !== others.length ||
         !others.every(id => riders.some(({ receipt }) => receipt.payload?.commentId === id))) {
-      throw new Error("Cannot separate the saved review inputs");
+      throw new ReviewCommentsInseparable();
     }
     for (const { receipt } of riders) {
       const { coalescedIntoWakeupRequestId: _parent, ...payload } = receipt.payload!;

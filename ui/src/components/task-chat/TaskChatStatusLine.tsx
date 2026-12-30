@@ -117,11 +117,13 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName, waitAction }: {
+export function TaskChatStatusLine({ state, clockKey, clockScope = "run", clockAfterMs = 0, startedAtMs, finishedAtMs, agent, agentName, waitAction }: {
   state: TaskChatLineState;
   waitAction?: ReactNode;
   clockKey: string;
-  clockScope?: "run" | "turn" | "provider wait";
+  clockScope?: "run" | "turn" | "wait" | "provider wait";
+  /** Fork: a short wait shows no clock. It appears once the wait has lasted this long, and counts from its start. */
+  clockAfterMs?: number;
   startedAtMs: number | null;
   finishedAtMs?: number | null;
   /** Same running-agent identity supplied to the reply header, not draft recipient. */
@@ -131,14 +133,17 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
   const runId = useTaskChatStatusLine();
   useSecondTick(startedAtMs != null && finishedAtMs == null);
   // A running clock trails the browser so it never shows more than the saved "Worked for" that replaces it.
-  const duration = formatAnswerDuration(finishedAtMs == null ? taskChatLiveElapsed(startedAtMs)
-    : taskChatAnswerElapsed({ startedAtMs, finishedAtMs }));
+  // No saved number replaces the clock of a wait, so that one doesn't trail.
+  const elapsedMs = finishedAtMs == null && clockScope !== "wait" ? taskChatLiveElapsed(startedAtMs)
+    : taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null });
+  const duration = elapsedMs != null && elapsedMs < clockAfterMs ? null : formatAnswerDuration(elapsedMs);
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className={waitAction ? "shrink-0 whitespace-nowrap" : "min-w-0 truncate"} title={state.label}>
-      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
+    <span role="status" aria-live="polite" aria-atomic="true" className={waitAction ? "shrink-0 whitespace-nowrap" : "@container min-w-0 flex-1 truncate"} title={state.label}>
+      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}{state.working
+        ? <span aria-hidden="true" className="task-chat-status-band"><span data-label={state.label} /></span> : null}</span>
     </span>
     {waitAction}
     {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 tabular-nums"

@@ -94,6 +94,14 @@ function sendingCommentIds(result: unknown) {
     .filter((id): id is string => typeof id === "string");
 }
 
+/** Ours: the request of a person's answer to a card is an answer, not a message that waits. It names the message its card was about, which an
+ * earlier turn had: a Stop gives neither back. Other messages that ride on it do go back; the answer stays and starts its turn. */
+function waitingInput(payload: unknown) {
+  const wake = asRecord(payload), ids = queuedCommentIdsFromWakePayload(payload);
+  const answer = wake?.mutation === "interaction" && typeof wake.interactionId === "string" && ["answered", "accepted", "rejected"].includes(String(wake.interactionStatus));
+  return { answer, ids: answer ? ids.filter(id => id !== wake.sourceCommentId) : ids };
+}
+
 /** Seam 0247: the person's messages still QUEUED behind a stopped turn (never delivered) go back with the Stop, beside 0237's.
  * Issue -> run -> wake input, inside the caller's transaction. A routed Stop (lockedWakeIds) has already
  * locked issue, its queued wakes and the run in that order; it works on those wakes only. */
@@ -122,21 +130,21 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   // An answer's receipt names the delivered comment that prompted its question: that comment is not queued input,
   // and handing it back must never cancel the answer. A wake that gave held messages back with their card's close still
   // carries those messages.
-  const messageWakes = wakes.filter(wake => asRecord(wake.payload)?.mutation !== "interaction" || returnedWakeCardClose(wake.payload));
+  const messageWakes = wakes.filter(wake => asRecord(wake.payload)?.mutation !== "interaction" || waitingInput(wake.payload).answer || returnedWakeCardClose(wake.payload));
   // Keep UUID lock order; the stable sort retains it for equal request times.
   const orderedWakes = [...messageWakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
-  const ids = orderedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));
+  const ids = orderedWakes.flatMap(wake => waitingInput(wake.payload).ids).filter(id => !received.includes(id));
   const eligible = new Set(ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
     .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), typedInPaperclip(), isNull(issueComments.deletedAt),
       // A routed press with its own record keeps its own cutoff; otherwise the run's first press's.
       sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : []);
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   if (!mine.length) return;
-  for (const wake of messageWakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
+  for (const wake of messageWakes) { const waiting = waitingInput(wake.payload); if (!waiting.ids.some(id => mine.includes(id))) continue;
     const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
     // The wake that gave the person's held messages back carries their card's close, which is not one of the messages: it gets its own wake.
     if (!left.length) await saveReturnedCardClose(tx as unknown as Db, wake, "issue.person_stop");
-    await tx.update(agentWakeupRequests).set(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
+    await tx.update(agentWakeupRequests).set(left.length || waiting.answer ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
       : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
   await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
     (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine)}), ${heartbeatRuns.resultJson})` }).where(eq(heartbeatRuns.id, runId));
@@ -499,10 +507,13 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   const received = Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {})
     .concat(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []);
   // Keep UUID lock order; the stable sort retains it for equal request times.
-  // As in returnQueuedStopInput, never hand back or prune an answer's source comment.
-  const orderedWakes = wakes.filter(wake => wake.payload?.mutation !== "interaction" || returnedWakeCardClose(wake.payload))
+  // As in returnQueuedStopInput, never hand back or prune an answer's source comment. Other messages that ride on an answer
+  // which still waits for its own turn do go back; the stopped run's own answer is left to its custody.
+  const waitingAnswerWake = (wake: typeof wakes[number]) => !wake.runId && wake.id !== run.wakeupRequestId && waitingInput(wake.payload).answer;
+  const returnable = (wake: typeof wakes[number]) => waitingAnswerWake(wake) ? waitingInput(wake.payload).ids : wakeIds(wake.payload);
+  const orderedWakes = wakes.filter(wake => wake.payload?.mutation !== "interaction" || waitingAnswerWake(wake) || returnedWakeCardClose(wake.payload))
     .sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
-  const ids = [...new Set([...contextIds(context), ...orderedWakes.flatMap(wake => wakeIds(wake.payload))])].filter(id => !received.includes(id));
+  const ids = [...new Set([...contextIds(context), ...orderedWakes.flatMap(returnable)])].filter(id => !received.includes(id));
   const eligible = new Set(ids.length ? (await target.select({ id: issueComments.id }).from(issueComments).where(and(
     inArray(issueComments.id, ids), eq(issueComments.companyId, run.companyId),
     ...(typeof issueId === "string" ? [eq(issueComments.issueId, issueId)] : []), eq(issueComments.authorUserId, userId),
@@ -511,12 +522,14 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   for (const wake of orderedWakes) {
     const original = wakeIds(wake.payload);
-    if (!original.some(id => mine.includes(id))) continue;
+    if (!returnable(wake).some(id => mine.includes(id))) continue;
     const left = original.filter(id => !mine.includes(id)), now = new Date();
-    // A waiting wake that gave the person's held messages back: its card's close gets its own wake, as in returnQueuedStopInput.
+    // As in returnQueuedStopInput, a waiting answer still needs its turn after its last message goes back.
+    // A cancelled card's close gets its own wake. Never keep the stopped run's own wake for an answer.
+    const waitingAnswer = waitingAnswerWake(wake);
     if (!left.length && !wake.runId) await saveReturnedCardClose(target, wake, "issue.person_stop");
     await target.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake.payload, left),
-      ...(left.length ? {} : { status: "cancelled", finishedAt: now }), updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id));
+      ...(left.length || waitingAnswer ? {} : { status: "cancelled", finishedAt: now }), updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id));
   }
   if (mine.length || run.status === "running" || (settleWakeInput && run.resultJson?.personStop)) await target.update(heartbeatRuns).set({ resultJson:
     sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',

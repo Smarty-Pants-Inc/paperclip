@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { agentWakeupRequests, issueComments, issues, nativeRunResults } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -42,13 +42,10 @@ describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
       contextSnapshot: { wakeReason: "retry_failed_run", requireSameSession: true } });
     expect(next.contextSnapshot?.forceFreshSession === true).toBe(carrier === "/new");
     if (carrier === "move_forward") {
-      // Retry on this projectless task selects an isolated workspace. With the implicit reset
-      // cleared, the workspace check still refuses the rebind; it must not start a fresh thread.
-      expect(next.contextSnapshot?.taskRetryRequestId).toBeTruthy();
-      expect(next.errorCode).toBe("native_checkpoint_resume_refused");
-      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
-      expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
-      return;
+      // It goes with the server's own start. As a start of its own it chose an isolated workspace, and the saved conversation was refused.
+      expect(next.contextSnapshot?.taskRetryRequestId).toBeUndefined();
+      expect((await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId), eq(agentWakeupRequests.reason, "task_retry"))))
+        .map(wake => [wake.status, wake.runId])).toEqual([["coalesced", next.id]]);
     }
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, carrier === "/new" ? "thread/start:-" : t.resume]);
     expect(next.status, next.error ?? "reply").toBe("succeeded");

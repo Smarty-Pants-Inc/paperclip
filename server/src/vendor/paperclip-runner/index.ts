@@ -150,6 +150,7 @@ export const readLinuxProcessStartedAt = runner.readLinuxProcessStartedAt;
 export const NativeRunnerClosedBeforeAttachmentError = runner.NativeRunnerClosedBeforeAttachmentError;
 export const NativeSessionCloseUnrecoverableError =
   runner.NativeSessionCloseUnrecoverableError;
+export const ProviderStartStoppedError = runner.ProviderStartStoppedError;
 export const NativeSessionCleanupQuarantinedError =
   runner.NativeSessionCleanupQuarantinedError;
 export const NativeSessionProtocolIntegrityError =
@@ -201,6 +202,7 @@ export const defaultCapabilityRunnerdBinaryAsync =
 export const runnerBinaryTarget = runner.runnerBinaryTarget;
 export const coldAdmissionTimeoutMs = runner.coldAdmissionTimeoutMs;
 export const releasedResumeAdmissionTimeoutMs = runner.releasedResumeAdmissionTimeoutMs;
+export const savedProviderIsStopped = runner.savedProviderIsStopped;
 export const unreadSteeredMessageIds = runner.unreadSteeredMessageIds;
 export const executeNativeSession = runner.executeNativeSession;
 export const applyNativeSessionGoalControl =
@@ -241,6 +243,7 @@ export const KIMI_DISTRIBUTION_CLOSURE_SHA256 = runner.KIMI_DISTRIBUTION_CLOSURE
 export const COPILOT_CLOSURE_SHA256 = runner.COPILOT_CLOSURE_SHA256;
 export const SANDBOX_DISK_FULL_FAILURE_CODE = runner.SANDBOX_DISK_FULL_FAILURE_CODE;
 export const isSandboxDiskFullFailure = runner.isSandboxDiskFullFailure;
+export const SANDBOX_TAKEN_BY_NEWER_START = runner.SANDBOX_TAKEN_BY_NEWER_START;
 export const resolveSourceCodexHome = runner.resolveSourceCodexHome;
 export const resolveCodexCommand = runner.resolveCodexCommand;
 export const resolvePinnedCodexCommand = runner.resolvePinnedCodexCommand;

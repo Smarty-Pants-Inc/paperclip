@@ -14,7 +14,9 @@ export const UNCHANGED_BASELINE_KEY = "remoteWorkspaceUnchangedBaseline";
 export const UNCHANGED_BASELINE_SCHEMA = "paperclip.remote-workspace-unchanged-baseline.v1";
 
 export type UnchangedBaseline = {
-  schema: typeof UNCHANGED_BASELINE_SCHEMA; epoch: number; runId: string; snapshotId: string;
+  schema: typeof UNCHANGED_BASELINE_SCHEMA; epoch: number; runId: string;
+  /** Fork: null for a folder whose save was missing, before its own first save: it holds only what any start fetches again. */
+  snapshotId: string | null;
   /** Set once the writer was released without a new save. */
   releasedAt?: string;
 };
@@ -23,7 +25,7 @@ export type UnchangedBaseline = {
 export function readUnchangedBaseline(metadata: Record<string, unknown> | null | undefined): UnchangedBaseline | null {
   const value = object(metadata?.[UNCHANGED_BASELINE_KEY]);
   if (value.schema !== UNCHANGED_BASELINE_SCHEMA || !Number.isSafeInteger(value.epoch) || (value.epoch as number) < 1
-    || typeof value.runId !== "string" || !value.runId || typeof value.snapshotId !== "string" || !value.snapshotId
+    || typeof value.runId !== "string" || !value.runId || value.snapshotId !== null && (typeof value.snapshotId !== "string" || !value.snapshotId)
     || (value.releasedAt !== undefined && typeof value.releasedAt !== "string")) return null;
   return value as UnchangedBaseline;
 }

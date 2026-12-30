@@ -211,6 +211,10 @@ export async function stageProviderPackLayers(input: {
   manifest?: Pick<ProviderPackIdentity, "payload">;
   /** When true, add only the required `provider-assets/<name>` subtrees into an existing verified pack. */
   supplementAssetsOnly?: boolean;
+  /** Fork: how long the unpacking may take in this sandbox. */
+  replacementLimitMs?: number;
+  /** Fork: how long the look for tar and zstd may take in this sandbox. */
+  probeLimitMs?: number;
 }): Promise<boolean> {
   const { archive, runner } = input;
   if (!runner.syncIn) throw Error("runner_remote_provider_archive_transport_unavailable");
@@ -230,7 +234,7 @@ export async function stageProviderPackLayers(input: {
   if (spec === null) return false;
   const capability = await measure("provider_pack.archive.probe", () => runner.execute({
     command: "sh", args: ["-c", `${providerPackExtractionProbe} && node -e 'process.exit(Number(process.versions.node.split(".")[0])>=18?0:1)'`],
-    bypassSession: true, timeoutMs: 10_000,
+    bypassSession: true, timeoutMs: input.probeLimitMs ?? 10_000,
   }));
   if (capability.exitCode !== 0 || capability.timedOut) return false;
   const scratch = `${input.targetPath}.upload-${randomUUID()}`;
@@ -304,7 +308,7 @@ export async function stageProviderPackLayers(input: {
         `test ! -L ${quote(remoteArchive)}; test "$(sha256sum -- ${quote(remoteArchive)} | cut -d ' ' -f 1)" = ${quote(sha256)};`,
         `tar --zstd --ignore-zeros${excludeFlags ? ` ${excludeFlags}` : ""} -xf ${quote(remoteArchive)} --no-same-owner --same-permissions --delay-directory-restore -C ${quote(stageDir)};`,
         ...installCommands,
-      ].join(" ")], bypassSession: true, timeoutMs: 120_000,
+      ].join(" ")], bypassSession: true, timeoutMs: input.replacementLimitMs ?? 120_000,
     }));
     if (result.exitCode !== 0 || result.timedOut) throw providerPackExtractionFailed(result); // Fork: with the command's own answer
     return true;
