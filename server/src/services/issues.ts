@@ -326,7 +326,7 @@ import {
   readIssueCommentRunLogText,
   redactIssueComment,
 } from "./issue-comment-enrichment.js";
-import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
+import { answerToKeep, conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 export { deriveIssueCommentRunLogAttribution, readIssueCommentRunLogText };
 import {
   DEFAULT_INSERT_CHUNK_ROWS,
@@ -11666,7 +11666,10 @@ export function issueService(db: Db) {
       };
     },
 
-    createChild: async (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
+    createChild: async (parentIssueId: string, data: IssueChildCreateInput) => {
+      // Fork: asked before the transaction. Inside it, as many sub-tasks at once as the pool has connections wait for good.
+      const isolatedWorkspacesEnabled = (await instanceSettings.getExperimental()).enableIsolatedWorkspaces;
+      return db.transaction(async childTx => {
       const childDb = childTx as unknown as Db;
       const parent = await childDb
         .select()
@@ -11757,9 +11760,6 @@ export function issueService(db: Db) {
       // boundary; create() then resolves the target project's own workspaces.
       const childProjectId = issueData.projectId ?? parent.projectId;
       const childInheritsParentProject = childProjectId === parent.projectId;
-      const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
-      ).enableIsolatedWorkspaces;
       const inheritedProjectWorkspaceId =
         issueData.projectWorkspaceId === undefined && childInheritsParentProject
           ? (parent.projectWorkspaceId ?? null)
@@ -11913,7 +11913,8 @@ export function issueService(db: Db) {
         issue: child,
         parentBlockerAdded: Boolean(blockParentUntilDone),
       };
-    }),
+      });
+    },
 
     decomposeAcceptedPlan: async (
       sourceIssueId: string,
@@ -15948,7 +15949,7 @@ export function issueService(db: Db) {
           and(isNull(issueComments.authorType), isNotNull(issueComments.authorUserId)),
         )!,
       );
-      const [recent, human, firstInstruction] = await Promise.all([
+      const [recent, human, agent, firstInstruction] = await Promise.all([
         db
           .select(commentReadFields)
           .from(issueComments)
@@ -15959,6 +15960,12 @@ export function issueService(db: Db) {
           .select(commentReadFields)
           .from(issueComments)
           .where(humanCondition)
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(1),
+        db
+          .select(commentReadFields)
+          .from(issueComments)
+          .where(and(baseCondition, isNotNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)))
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           .limit(1),
         issue.description?.trim()
@@ -15972,7 +15979,7 @@ export function issueService(db: Db) {
       ]);
       const dedupedRaw = [
         ...new Map(
-          [...firstInstruction, ...human, ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
+          [...firstInstruction, ...human, ...answerToKeep(human[0], agent[0]), ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
       const comments = await enrichIssueComments(dedupedRaw);

@@ -146,7 +146,7 @@ describe("RouteErrorBoundary", () => {
       expect(reloadMock).toHaveBeenCalledTimes(1);
 
       act(() => { vi.advanceTimersByTime(RELOAD_ABANDONED_MS - 1); });
-      expect(container.querySelector('[role="status"]')?.textContent).toContain("Loading");
+      expect(container.querySelector('[role="status"]')?.textContent).toContain("This page opens again by itself");
       expect(captureBrowserExceptionMock).not.toHaveBeenCalled();
       act(() => { vi.advanceTimersByTime(1); });
       expect(container.textContent).toContain("This page hit an error");
