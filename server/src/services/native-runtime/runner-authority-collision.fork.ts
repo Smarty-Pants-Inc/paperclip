@@ -6,7 +6,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
-import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, personsPiCrash, readKeptPiCrash } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -23,7 +23,7 @@ type Run = { db: Db; execution: NativeExecutionInput };
  * attach and settled maintenance commands, on the same Runner, lease and session as A. */
 async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
   if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId) return null;
-  const kept = await readKeptPiCrash(db, execution.binding);
+  const kept = await readKeptPiCrash(db, execution.binding) ?? await personsPiCrash(db, execution.binding, live.runId);
   if (!kept || kept.nativeSessionId !== prior.normalizedSessionId || kept.sourceRunId === prior.runId ||
       kept.sourceRunId === kept.runId || live.runId !== kept.sourceRunId) return null;
   const { companyId, issueId, agentId, sourceRunId: runId } = kept;
@@ -157,15 +157,19 @@ check(!fs.lstatSync(live, { throwIfNoEntry: false }));
 process.stdout.write('archived:' + liveHash + ':' + archiveHash);
 `;
 
+/** How long each command of the move may take: as long as Pi may take to open the conversation. A slow disk is not a
+ * refusal, and a cut move loses the conversation. A second try instead could meet the first one still at work. */
+export const AUTHORITY_MOVE_LIMIT_MS = 48_000;
+
 export async function resolveRunnerAuthorityCollision(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; sourcePath: string; archivedStatePath: string;
-  archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run;
+  archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run; limitMs?: number;
 }): Promise<Record<string, unknown> | null> {
   const { runner, priorIdentity: prior, sourcePath, archivedStatePath } = input;
   if (keyOf(prior) !== input.archiveKey) return null;
   const execute = async (script: string, ...args: string[]) => {
     const result = await runner.execute({ command: "node", args: ["-e", script, sourcePath, archivedStatePath, ...args],
-      bypassSession: true, timeoutMs: 10_000 });
+      bypassSession: true, timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS });
     if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_authority_archive_failed");
     return result.stdout;
   };
