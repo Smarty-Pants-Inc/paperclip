@@ -57,6 +57,8 @@ export interface ExternalObjectDetector {
     companyId: string;
     urls: ExternalObjectCanonicalUrl[];
     sourceContext: ExternalObjectSourceContext;
+    /** The transaction that saves what is found; a detector that reads the database reads it here. */
+    connection?: Db;
   }): Promise<ExternalObjectDetection[]> | ExternalObjectDetection[];
 }
 
@@ -325,6 +327,7 @@ export function createExternalObjectDetectorRegistry(detectors: ExternalObjectDe
     companyId: string;
     urls: ExternalObjectCanonicalUrl[];
     sourceContext: ExternalObjectSourceContext;
+    connection?: Db;
   }) {
     const claimed = new Set<string>();
     const detections: ExternalObjectDetection[] = [];
@@ -395,7 +398,7 @@ function objectSnapshot(object: ExternalObjectRecord): PluginExternalObjectRecor
   };
 }
 
-async function readyObjectReferencePlugins(db: Db, companyId?: string) {
+async function readyObjectReferencePlugins(db: Pick<Db, "select">, companyId?: string) {
   return db
     .select({
       id: plugins.id,
@@ -422,7 +425,11 @@ function createPluginProviderDetector(
   return {
     key: "plugin-object-reference-providers",
     async detect(input) {
-      const providers = await readyObjectReferencePlugins(db, input.companyId);
+      // The registry catches detector errors and continues with ordinary links.
+      // Roll back a failed lookup before those detectors use the same transaction.
+      const providers = input.connection
+        ? await input.connection.transaction(tx => readyObjectReferencePlugins(tx, input.companyId))
+        : await readyObjectReferencePlugins(db, input.companyId);
       const detections: ExternalObjectDetection[] = [];
 
       for (const provider of providers) {
@@ -521,7 +528,8 @@ export function externalObjectService(
     resolvers?: ExternalObjectResolver[];
     pluginWorkerManager?: PluginWorkerManager;
     github?: GitHubExternalObjectProviderOptions | false;
-    enabled?: boolean | (() => boolean | Promise<boolean>);
+    /** Asked on the given connection. Inside a transaction that is the transaction's own; a second one could wait for good. */
+    enabled?: boolean | ((connection: Db) => boolean | Promise<boolean>);
   } = {},
 ) {
   const githubProvider = opts.github === false ? null : createGitHubExternalObjectProvider(db, opts.github);
@@ -573,8 +581,8 @@ export function externalObjectService(
     )!;
   }
 
-  async function isEnabled() {
-    if (typeof opts.enabled === "function") return await opts.enabled();
+  async function isEnabled(connection: Db = db) {
+    if (typeof opts.enabled === "function") return await opts.enabled(connection);
     return opts.enabled ?? true;
   }
 
@@ -656,6 +664,7 @@ export function externalObjectService(
       companyId: input.companyId,
       urls,
       sourceContext: input,
+      connection: dbOrTx,
     });
     if (detections.length === 0) return;
 
@@ -692,7 +701,7 @@ export function externalObjectService(
   }
 
   async function syncIssue(issueId: string, dbOrTx: any = db) {
-    if (!(await isEnabled())) return;
+    if (!(await isEnabled(dbOrTx))) return;
     const runSync = async (tx: any) => {
       const issue = await issueById(issueId, tx);
       if (!issue) throw notFound("Issue not found");
@@ -727,8 +736,10 @@ export function externalObjectService(
   }
 
   async function syncComment(commentId: string, dbOrTx: any = db) {
+    // A cached off switch needs no transaction. Recheck on the connection after waiting for it.
+    if (dbOrTx === db && !(await isEnabled())) return;
     const runSync = async (tx: any) => {
-      if (!(await isEnabled())) return;
+      if (!(await isEnabled(tx))) return;
       const comment = await tx
         .select({
           id: issueComments.id,
@@ -753,12 +764,15 @@ export function externalObjectService(
         text: comment.body,
       }, tx);
     };
-    return dbOrTx === db ? db.transaction(runSync) : runSync(dbOrTx);
+    // On the caller's transaction this is a savepoint. Even a failed switch
+    // read must roll back before safeSync catches it and the edit continues.
+    return dbOrTx.transaction(runSync);
   }
 
   async function syncDocument(documentId: string, dbOrTx: any = db) {
+    if (dbOrTx === db && !(await isEnabled())) return;
     const runSync = async (tx: any) => {
-      if (!(await isEnabled())) return;
+      if (!(await isEnabled(tx))) return;
       const document = await tx
         .select({
           documentId: documents.id,

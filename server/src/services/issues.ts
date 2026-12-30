@@ -11666,7 +11666,7 @@ export function issueService(db: Db) {
       };
     },
 
-    createChild: async (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
+    createChild: (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
       const childDb = childTx as unknown as Db;
       const parent = await childDb
         .select()
@@ -11757,13 +11757,13 @@ export function issueService(db: Db) {
       // boundary; create() then resolves the target project's own workspaces.
       const childProjectId = issueData.projectId ?? parent.projectId;
       const childInheritsParentProject = childProjectId === parent.projectId;
-      const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
-      ).enableIsolatedWorkspaces;
       const inheritedProjectWorkspaceId =
         issueData.projectWorkspaceId === undefined && childInheritsParentProject
           ? (parent.projectWorkspaceId ?? null)
           : null;
+      const isolatedWorkspacesEnabled = (
+        await instanceSettings.getExperimental({ db: childDb })
+      ).enableIsolatedWorkspaces;
       const hasExplicitStorageWorkspaceOverride =
         issueData.workspaceSelection !== undefined ||
         issueData.projectWorkspaceId != null ||

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, externalObjectMentions, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { automaticSteeringInput } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
 import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
@@ -181,6 +183,69 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(parkedBoard.entries.find(entry => entry.comment.id === parked.kiwiId)?.automaticHold).toBeUndefined();
     expect(await findAutomaticSteeringHead(db, parked.issue, parked.run, false)).toMatchObject({ commentId: parked.kiwiId });
   }, 60_000);
+
+  it.each([
+    { action: "edit", lock: "plugins" },
+    { action: "edit", lock: "instance_settings" },
+    { action: "discard", lock: "instance_settings" },
+    { action: "edit", lock: null },
+  ] as const)("commits a queued $action with a full pool (locked table: $lock)", async ({ action, lock }) => {
+    const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
+    const width = lock ? 1 : 2;
+    const fixtures = await Promise.all(Array.from({ length: width }, async () => {
+      const f = await seed({ kiwiAfterMs: 70_000 });
+      const read = () => readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
+      const board = await read();
+      return { read, input: { issue: f.issue, actor, commentId: f.kiwiId, queueId: board.queueId!, revision: board.revision,
+        body: `reply with PEAR https://example.org/${f.kiwiId}`, now: new Date() } };
+    }));
+    await instanceSettingsService(db).updateExperimental({ enableExternalObjects: action === "edit" });
+    const pool = createDb(temporary.connectionString, { maxConnections: width });
+    const settings = instanceSettingsService(pool);
+    const pluginWorkerManager = createPluginWorkerManager();
+    const references = issueReferenceService(pool);
+    const queues = createQueuedCommentQueue(pool, {
+      syncCommentReferences: references.syncComment,
+      deleteCommentReferenceSource: references.deleteCommentSource,
+      syncCommentExternalObjectsSafely: async (id, tx) => {
+        // Block only the optional read. The activity log also needs settings,
+        // and inserting even an ordinary link can lock the referenced plugins table.
+        await db.transaction(async blocker => {
+          if (lock) {
+            await tx.execute(sql`set local lock_timeout = '100ms'`);
+            await blocker.execute(sql`savepoint before_lock`);
+            await blocker.execute(sql`lock table ${sql.identifier(lock)} in access exclusive mode`);
+          }
+          await externalObjectService(pool, {
+            pluginWorkerManager,
+            enabled: async connection => (await settings.getExperimental({ db: connection })).enableExternalObjects === true,
+            detectors: lock === "plugins" ? [{ key: "release-after-plugin-lookup", async detect() {
+              await blocker.execute(sql`rollback to before_lock`);
+              return [];
+            } }] : [],
+          }).syncCommentSafely(id, tx);
+        });
+      },
+    });
+    try {
+      await Promise.all(fixtures.map(async ({ input, read }) => {
+        if (action === "discard") {
+          await queues.discardQueuedComment({ ...input, logActivity: true });
+          expect((await read()).entries).toEqual([]);
+          expect(await db.select().from(issueComments).where(eq(issueComments.id, input.commentId))).toHaveLength(0);
+          return;
+        }
+        const { queue } = await queues.editQueuedComment(input);
+        for (const snapshot of [queue, await read()]) {
+          expect(snapshot.entries).toMatchObject([{ comment: { id: input.commentId, body: input.body } }]);
+        }
+        const mentions = await db.select().from(externalObjectMentions).where(eq(externalObjectMentions.sourceRecordId, input.commentId));
+        expect(mentions.map(row => row.providerKey)).toEqual(lock === "instance_settings" ? [] : ["url"]);
+      }));
+    } finally {
+      await pool.$client.end({ timeout: 0 });
+    }
+  });
 
   // The edit response and the board read must agree.
   it("carries no hold on the queue an edit returns", async () => {

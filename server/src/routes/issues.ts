@@ -4329,8 +4329,8 @@ export function issueRoutes(
     }) ?? noopTaskWatchdogService();
   const externalObjectsSvc = externalObjectService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
-    enabled: async () =>
-      (await instanceSettings.getExperimental()).enableExternalObjects === true,
+    enabled: async (connection) =>
+      (await instanceSettings.getExperimental({ db: connection })).enableExternalObjects === true,
   });
   const queuedCommentQueue = createQueuedCommentQueue(db, {
     syncCommentReferences: (commentId, tx) => issueReferencesSvc.syncComment(commentId, tx),
@@ -22313,14 +22313,11 @@ export function issueRoutes(
               },
               tx,
             );
-          await Promise.all(
-            annotationCleanup.deletedCommentIds.map((annotationCommentId) =>
-              Promise.all([
-                issueReferencesSvc.deleteCommentSource(annotationCommentId, tx),
-                externalObjectsSvc.syncCommentSafely(annotationCommentId, tx),
-              ]),
-            ),
-          );
+          // Keep required deletes and sibling savepoints out of each optional sync's rollback.
+          for (const annotationCommentId of annotationCleanup.deletedCommentIds) {
+            await issueReferencesSvc.deleteCommentSource(annotationCommentId, tx);
+            await externalObjectsSvc.syncCommentSafely(annotationCommentId, tx);
+          }
           await decisionTrainingSvc.scrubDeletedComments(
             {
               companyId: issue.companyId,
