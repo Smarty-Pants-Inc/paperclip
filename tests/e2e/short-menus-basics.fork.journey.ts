@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { expect, test, type APIRequestContext, type Locator, type Page } from "@playwright/test";
-import { restartableApp } from "./short-menus-server";
+import { claimServer, firstPerson, restartableApp } from "./short-menus-server";
 
 // Throwaway authenticated server, one signed-in person, a fresh company per
 // journey. Never record request bodies, cookies or webhook setup material.
-const person = { email: `${randomUUID()}@example.test`, password: randomUUID() };
+const person = { email: firstPerson.email, password: firstPerson.password };
 function api(request: APIRequestContext, origin: string) {
   return async (route: string, method = "GET", data?: object) => {
     const response = await request.fetch(`${origin}/api/${route}`, { headers: { Origin: origin }, method, data });
@@ -16,8 +16,7 @@ function api(request: APIRequestContext, origin: string) {
 
 test.beforeAll(async ({ request, baseURL }) => {
   const call = api(request, baseURL!);
-  await call("auth/sign-up/email", "POST", { ...person, name: "Jo Reed" });
-  await call("bootstrap/claim", "POST", {});
+  await claimServer(request, baseURL!);
   await call("instance/settings/experimental", "PATCH", { enableAgentChat: true, enableClassicTaskInterface: false });
 });
 

@@ -1,9 +1,31 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
 import path from "node:path";
-import { expect } from "@playwright/test";
+import { expect, type APIRequestContext } from "@playwright/test";
 import config from "./playwright-short-menus.config";
+
+// The first account claims the server, once for every journey file that runs on it:
+// whichever file comes first makes the account, the others sign in to it.
+export const firstPerson = {
+  email: "first@example.test",
+  name: "Jo Reed",
+  // The same for every file of one run, new in each run.
+  password: createHash("sha256").update(process.env.PAPERCLIP_E2E_SERVER_CONFIG ?? "").digest("hex"),
+};
+
+export async function claimServer(request: APIRequestContext, origin: string) {
+  const post = (route: string, data: object) => request.post(`${origin}/api/${route}`, { data, headers: { Origin: origin } });
+  const created = await post("auth/sign-up/email", firstPerson);
+  if (!created.ok()) {
+    const signedIn = await post("auth/sign-in/email", firstPerson);
+    expect(signedIn.ok(), `first account: sign-up ${created.status()}, sign-in ${signedIn.status()}`).toBe(true);
+    return;
+  }
+  const claimed = await post("bootstrap/claim", {});
+  expect(claimed.ok(), `claim the server: ${claimed.status()}`).toBe(true);
+}
 
 // The ordinary Playwright server owns the throwaway database. Restart a second
 // real app against that database so the browser can keep its origin, signed-in
