@@ -70,8 +70,9 @@ const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transc
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
+const endless = existsSync(shared + "/hold-reply"); if (endless) renameSync(shared + "/hold-reply", shared + "/reply-held");
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
-  "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+  ...(endless ? ["--hold-turn"] : ["--terminal-result-file", shared + "/result.json"]), "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
 let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
@@ -486,6 +487,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    /** The next program's reply has no end but a Stop. */ holdReply: () => writeFile(join(shared, "hold-reply"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
