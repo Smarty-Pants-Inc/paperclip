@@ -1,3 +1,4 @@
+import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
 import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
@@ -100,7 +101,7 @@ import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execut
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -624,6 +625,13 @@ function reuseExistingReplyInsteadOfStopMarker(decision: RunPresentationDecision
   return { ...decision, chosenSource: "existing_issue_comment", sourceEventId: null, commentAction: "reuse", commentId };
 }
 
+/** Fork: the run's stored result decides over this one wherever it changed since it was read. */
+function keepStoredSinceRead(read: Run["resultJson"] | undefined, result: SQL) {
+  return sql`coalesce(nullif(${result}, 'null'::jsonb), '{}'::jsonb) || coalesce((select jsonb_object_agg(stored.key, stored.value)
+    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else '{}'::jsonb end) stored
+    where stored.value is distinct from ${JSON.stringify(read ?? {})}::jsonb -> stored.key), '{}'::jsonb)`;
+}
+
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
   const {
     getRun,
@@ -1045,9 +1053,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .update(heartbeatRuns)
           .set({
             ...finalRunPatch,
-            resultJson: preserveWorkspaceRestoreRecoveryMetadataSql(
+            // Fork: this result was built from a read of the run before another path closed it. What was stored since then stays, such as the
+            // receipts that say which messages the turn's replies answered.
+            resultJson: keepStoredSinceRead(latestRun?.resultJson, preserveWorkspaceRestoreRecoveryMetadataSql(
               cancellationResultJson(terminalRun, status, finalRunPatch.resultJson, runErrorCode, runErrorMessage) ?? null,
-            ),
+            )),
             usageJson: preserveAcceptedRunUsageProjectionSql(lateUsage),
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
@@ -2752,6 +2762,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,
         environmentName: resolvedEnvironmentProviderUnavailable.environmentName,
         ...(environmentProviderUnavailable?.unavailableUntil ? { unavailableUntil: environmentProviderUnavailable.unavailableUntil } : {}) } } : {}),
+      // Fork: a refused resume that can pass by itself names its environment too, so that the wait for the provider covers it.
+      ...(setupFailureErrorCode === reusableSandboxResumeFailure?.code && reusableSandboxResumeFailure.passing
+        && outerErr instanceof EnvironmentRunError && outerErr.environmentId
+        ? { environmentProvider: { environmentId: outerErr.environmentId, environmentName: outerErr.environmentName ?? null } } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),
@@ -2768,7 +2782,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(!providerDispatchStarted && !signal.aborted
         ? await nativePreDispatchFailureResult(runId, nativeDispatchMayHaveStarted) : null),
     };
-    const setupFailureWrite = await setRunStatusIfRunning(runId, "failed", {
+    const setupFailureWrite = await writeSetupFailure(runId, () => setRunStatusIfRunning(runId, "failed", {
       error: message,
       errorCode: setupFailureErrorCode,
       finishedAt: new Date(),
@@ -2797,11 +2811,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
     }, { setupFailure: true, deferLiveStatusBroadcast: true,
-      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }).catch(() => ({ run: null, updated: false as const }));
+      ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {
-    if (!setupFailureWrite.updated) {
+    if ("unwritten" in setupFailureWrite) {
+      // Fork: said above, by name. The run has not left its state.
+    } else if (!setupFailureWrite.updated) {
       logger.info(
         {
           runId,
