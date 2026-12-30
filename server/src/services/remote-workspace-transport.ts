@@ -379,7 +379,8 @@ function remoteWorkspaceTreeSizeLimit() {
  * modification and change times (ns), device, inode, link count and link target; for a folder its path and
  * mode, which is all the archive keeps of it. Whether the tree changed while the capture ran is decided with
  * the folders' times as well: a folder moved away and back leaves its files as they were, but the capture
- * may have missed them. The fingerprint covers more than the capture reads (Git internals,
+ * may have missed them. No record is written while a process has a file of the workspace mapped for shared
+ * writing: its next change need not move the file's times. The fingerprint covers more than the capture reads (Git internals,
  * dependency trees), so it can only call a tree changed that the capture would call unchanged, never the
  * reverse. The record is kept only when no entry changed in the 2 s before the walk (as Git treats racily
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
@@ -413,6 +414,10 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
   if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');
   const now=(await fs.lstat(mark,{bigint:true})).ctimeNs;return {digest:hash.digest('hex'),whole:whole.digest('hex'),entries,settled:newest<now-2000000000n};};
+// A process that has a file of the workspace mapped shared and writable can go on changing it without a new time on the file.
+const mappedForWriting=async root=>{const real=await fs.realpath(root);for(const pid of await fs.readdir('/proc').catch(()=>[])){if(!/^\d+$/.test(pid))continue;
+  const maps=await fs.readFile('/proc/'+pid+'/maps','utf8').catch(()=>'');
+  for(const line of maps.split('\n')){const m=/^\S+ .w.s \S+ \S+ \d+ +(\/.*)$/.exec(line);if(m&&m[1].startsWith(real+'/')&&!m[1].startsWith(real+'/.paperclip-runtime/'))return true;}}return false;};
 const readCaptureCache=async root=>{const dir=captureCacheDir(root),record=path.join(dir,'record.json'),manifest=path.join(dir,'manifest.pcws');
   const st=await fs.lstat(dir).catch(()=>null);if(!st||st.isSymbolicLink()||!st.isDirectory())return null;
   const r=await fs.lstat(record).catch(()=>null),m=await fs.lstat(manifest).catch(()=>null);
@@ -1099,7 +1104,7 @@ async function captureSandboxWorkspaceArchive(input: {
     result=await readPair(canonical,'captured',true);if(!result)throw Error('capture_missing');
     // Keep this receipt for a later save of the same, unchanged tree. Failing to keep it costs nothing.
     if(before?.settled){const after=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);
-     if(after?.whole===before.whole)await writeCaptureCache(root,before,result,path.join(canonical,'workspace.pcws')).catch(()=>{});}
+     if(after?.whole===before.whole&&!await mappedForWriting(root).catch(()=>true))await writeCaptureCache(root,before,result,path.join(canonical,'workspace.pcws')).catch(()=>{});}
    }
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
