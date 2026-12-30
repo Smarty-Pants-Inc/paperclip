@@ -13,9 +13,12 @@ import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 
 /** How a try ends. "worked" and "nothing": what it got done before Pi's program ends in the middle of its turn, with exit code 1 and not
- * a word on stderr. "rejected": as "worked", but before the program ends the provider says that it can't take the request as it is.
- * "refused": after some words the provider refuses the text, and the program goes on. */
-type Cut = "worked" | "nothing" | "refused" | "rejected";
+ * a word on stderr. "killed": as "worked", but a signal ends the program. "named" and "rejected": as "worked", but before the program
+ * ends the provider says why the turn failed: it is overloaded, or can't take the request as it is. "refused": after some words the
+ * provider refuses the text, and the program goes on. */
+type Cut = "worked" | "nothing" | "killed" | "named" | "refused" | "rejected";
+
+const ENDED = (how: string) => `The agent's program ended in the middle of the turn${how} and wrote no error message. The turn did not finish, so its work may be incomplete.`;
 
 describeEmbeddedPostgres("a person's Retry after the server's own second try failed", () => {
   const open = piConversationFixture();
@@ -62,14 +65,14 @@ createInterface({ input: child.stdout }).on('line', line => {
       provider: 'pi_rpc', phase: 'turn', category: 'invalid_request', providerCode: code, retryability: 'requires_action', message } } } } });
   }
   leaving = true;
+  const said = { named: ['overloaded', 'transient', 'The provider is overloaded.'], rejected: ['invalid_request', 'requires_action', 'This request exceeds the maximum input length.'] }[how];
   writeFileSync(${JSON.stringify(lost)}, turn.id);
-  const message = 'This request exceeds the maximum input length.';
   const frames = [frame, ...(how !== 'nothing' ? ['item/started', 'item/completed'].map((method, at) => ({ method, params: { threadId, turnId: turn.id,
     item: { type: 'dynamicToolCall', id: turn.id + '-call', tool: 'paperclip_get_task', status: at ? 'completed' : 'inProgress', arguments: {} } } })) : []),
-    ...(how === 'rejected' ? [{ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'failed', error: { code: 'pi_provider_error', message,
-      providerFailure: { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'turn', category: 'invalid_request', retryability: 'requires_action', message } } } } }] : [])];
+    ...(said ? [{ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'failed', error: { code: 'pi_provider_error', message: said[2],
+      providerFailure: { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'turn', category: said[0], retryability: said[1], message: said[2] } } } } }] : [])];
   try { process.kill(-child.pid, 'SIGKILL'); } catch {}
-  process.stdout.write(frames.map(entry => JSON.stringify(entry) + '\\n').join(''), () => process.exit(1));
+  process.stdout.write(frames.map(entry => JSON.stringify(entry) + '\\n').join(''), () => how === 'killed' ? process.kill(process.pid, 'SIGKILL') : process.exit(1));
 });
 child.on('exit', code => { if (!leaving) process.exit(code ?? 0); });
 `, { mode: 0o700 });
@@ -111,9 +114,9 @@ child.on('exit', code => { if (!leaving) process.exit(code ?? 0); });
   realProcessIt.each([["task", false], ["chat", true]] as const)("goes on in the same conversation when the agent had worked in it: %s", async (_name, chat) => {
     const t = await task(chat);
     const [first, second] = await t.cutTries(() => t.wake(), ["worked", "worked"]);
-    // The case as it was recorded: the second try is the server's own, in the same conversation, and its error is empty.
+    // The case as it was recorded: the second try is the server's own, in the same conversation. Its error was empty, and now names the end.
     expect(second!.contextSnapshot).toMatchObject({ nativeStatusRetry: { cause: "native_run_failed", sourceRunId: first!.id } });
-    expect(second).toMatchObject({ errorCode: "adapter_failed", error: "Native session failed", nativeSessionId: t.first.nativeSessionId });
+    expect(second).toMatchObject({ errorCode: "adapter_failed", error: ENDED(" with exit code 1"), nativeSessionId: t.first.nativeSessionId });
     const seen = await t.events(second!.id, ["harness.diagnostic", "turn.failed"]);
     expect(seen.map(event => (event.payload as any)?.prpEvent?.payload).filter(Boolean)).toEqual(expect.arrayContaining([
       expect.objectContaining({ code: "provider_process_exited", exitCode: 1, signal: null }),
@@ -124,6 +127,15 @@ child.on('exit', code => { if (!leaving) process.exit(code ?? 0); });
     expect(run.contextSnapshot?.forceFreshSession).toBeUndefined();
     expect((await t.opens()).at(-1)).toBe(t.resume);
     expect((await t.opens()).filter(call => call.startsWith("thread/start"))).toHaveLength(1);
+  }, 240_000);
+
+  realProcessIt("the run says that the agent's program ended, on which signal, and gives way to a cause that is known", async () => {
+    const t = await task();
+    const [killed, named] = await t.cutTries(() => t.wake(), ["killed", "named"]);
+    expect(killed).toMatchObject({ errorCode: "adapter_failed", error: ENDED(" on signal 9"), resultJson: { agentProgramEnded: { exitCode: null, signal: 9 } } });
+    expect(named).toMatchObject({ errorCode: "adapter_failed", resultJson: { providerFailure: { category: "overloaded" } } });
+    expect(named!.error).not.toContain("ended in the middle of the turn");
+    expect(named!.resultJson).not.toHaveProperty("agentProgramEnded");
   }, 240_000);
 
   realProcessIt("one try that got nothing done doesn't end the conversation, two in a row do", async () => {
