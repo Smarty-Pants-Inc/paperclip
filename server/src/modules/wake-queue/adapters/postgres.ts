@@ -2072,7 +2072,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
                 : [];
               const verifiedReset = Boolean(resetComment && isConversationReset(resetComment.body));
               const preserveWorkspace = userComment && issue?.executionWorkspaceId;
-              if (preserveWorkspace) await preserveTaskRemoteWorkspaceWriter(tx as unknown as Db, companyId, issueId);
+              if (preserveWorkspace) await preserveTaskRemoteWorkspaceWriter(tx as unknown as Db, companyId, issueId, userComment);
               if (!preserveWorkspace && issue?.conversationAgentId === null) {
                 const [recovery] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
                   .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId))).limit(1);
