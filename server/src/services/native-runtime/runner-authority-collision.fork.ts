@@ -7,6 +7,7 @@ import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type N
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
+import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -18,10 +19,32 @@ const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdenti
 
 type Run = { db: Db; execution: NativeExecutionInput };
 
+/** Every state a Runner writes for itself. */
+const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
+/** The orders that end a Runner, in the order the controller gives them. */
+const ENDING_ORDERS = ["runner.drain", "runner.suspend"];
+/** What a Runner says of itself and of the provider's launch. Every other event can be a provider's work. */
+const saidByRunner = (eventType: unknown) => typeof eventType === "string" && (eventType === "harness.diagnostic" || eventType.startsWith("runner."));
+
+/** Fork: whether this run's Runner has ended. Its marker must be there and no process may carry its id. A computer that was just
+ * woken can hide files or give no answer. That is asked again within the bound, and is never read as an end. */
+async function runnerGone(runner: Pick<CommandManagedRuntimeRunner, "execute">, stateDirectory: string, runId: string, runnerInstanceId: string) {
+  for (const deadline = Date.now() + 10_000; ;) {
+    const box = await inspectSandboxSessionRunner({ runner: runner as CommandManagedRuntimeRunner, stateDirectory });
+    if (box?.state?.runId === runId && box.state.runnerInstanceId === runnerInstanceId && box.markerRunnerIdMatchesState &&
+        box.procfs && box.unreadableProcesses === 0 && !box.processes.some(process => process.carriesRunnerId && process.state !== "Z")) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise(done => setTimeout(done, 500));
+  }
+}
+
 /** The delivered crash decision chooses B, never a filename or an incoming wake. The saved
  * provider session predates B; its presence isn't an accepted turn. Require B's own failed
- * attach and settled maintenance commands, on the same Runner, lease and session as A. */
-async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
+ * attach and nothing but orders to end after it, on the same Runner, lease and session as A.
+ * A Runner that ended in order shows it in its state; of any other the computer must say that
+ * its process is gone (`gone`). */
+async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>,
+  gone: (runId: string) => Promise<boolean>) {
   if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId) return null;
   const kept = await readKeptPiCrash(db, execution.binding);
   if (!kept || kept.nativeSessionId !== prior.normalizedSessionId || kept.sourceRunId === prior.runId ||
@@ -37,7 +60,7 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
       eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.status, "failed"),
       eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
   const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
-  if (crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return null;
+  if (!["initialize", "thread_open"].includes(String(crash?.failedStage)) || failed?.detail?.providerEventsExist !== false) return null;
   // Includes both acceptance events and every progress event, in this company only.
   const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
@@ -46,22 +69,34 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   if (event || result) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
   if (!journal || journal.predecessor || journal.workCommandIds.length !== 1) return null;
-  if ([...journal.records.keys()].filter(key => key.startsWith("command:")).length !== 3) return null;
   const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
   if (!identity || !matches(live, identity) || identity.runId !== runId || identity.runnerInstanceId !== prior.runnerInstanceId ||
       identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== kept.nativeSessionId) return null;
-  const commands = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
-  if (!commands || live.compactedThroughControllerSeq !== 0 || live.pendingTerminalDelivery != null || live.pendingProviderCleanup != null ||
-      live.warmTransition != null || !Array.isArray(live.outbox) || live.outbox.length !== 0 ||
-      live.lastControllerCommandSeq !== 3 || Object.keys(commands).length !== 3) return null;
-  for (const [index, type] of ["run.attach", "runner.drain", "runner.suspend"].entries()) {
-    const seq = index + 1;
-    const command = JSON.parse(journal.records.get(`command:${seq}`) ?? "null");
-    const receipt = commands[command?.commandId];
-    if (!receipt || command.type !== type || command.status !== (index === 0 ? "failed" : "completed") ||
-        receipt.commandId !== command.commandId || receipt.commandType !== type || receipt.controllerSeq !== seq || receipt.status !== command.status) return null;
+  const receipts = live.processedCommands as Record<string, Record<string, unknown>> | undefined;
+  if (!receipts || live.compactedThroughControllerSeq !== 0 || live.warmTransition != null || !Array.isArray(live.outbox)) return null;
+  // The journal holds every command before it is sent. After the failed attach only the orders to end may follow, once or
+  // several times: a Runner that can't yet prove that the provider is gone refuses them, and is asked again.
+  const sent = [...journal.records.keys()].filter(key => key.startsWith("command:")).length;
+  const commands = Array.from({ length: sent }, (_, index) => JSON.parse(journal.records.get(`command:${index + 1}`) ?? "null"));
+  const seen = Object.keys(receipts).length;
+  if (seen < 1 || seen > sent || live.lastControllerCommandSeq !== seen) return null;
+  for (const [index, command] of commands.entries()) {
+    const receipt = receipts[command?.commandId], first = index === 0;
+    if (!command || (first ? command.type !== "run.attach" || command.status !== "failed" : !ENDING_ORDERS.includes(command.type))) return null;
+    if (!receipt ? index < seen : receipt.commandId !== command.commandId || receipt.commandType !== command.type ||
+        receipt.controllerSeq !== index + 1 || (first && receipt.status !== command.status)) return null;
   }
-  return identity;
+  const ended = live.lifecycle === "suspended" && sent === 3 && seen === 3 && live.outbox.length === 0 &&
+    live.pendingTerminalDelivery == null && live.pendingProviderCleanup == null && commands.every((command, index) =>
+      command.type === ["run.attach", ...ENDING_ORDERS][index] && command.status === (index ? "completed" : "failed") &&
+      receipts[command.commandId]!.status === command.status);
+  if (ended) return identity;
+  // Cut off while it ended: what it could not deliver or finish may only belong to those orders, never to a turn.
+  const open = [live.pendingTerminalDelivery, live.pendingProviderCleanup].filter(value => value != null) as Record<string, unknown>[];
+  const events = [...journal.records].filter(([part]) => part.startsWith("event:")).map(([, value]) => JSON.parse(value));
+  if (open.some(value => !commands.some((command, index) => index > 0 && command.commandId === value.commandId)) ||
+      ![...live.outbox, ...events].every(entry => saidByRunner(entry?.eventType))) return null;
+  return await gone(runId) ? identity : null;
 }
 
 // Fork: unlike the suspended crash above, this Runner was stopped while
@@ -175,7 +210,7 @@ export async function resolveRunnerAuthorityCollision(input: {
     const bytes = Buffer.from(line, "base64");
     const state: Record<string, unknown> = JSON.parse(bytes.toString("utf8"));
     if (bytes.toString("base64") !== line || state.schema !== "paperclip.runner.durable.state.v1" ||
-        (state.lifecycle !== "suspended" && state.lifecycle !== "connecting") ||
+        !LIFECYCLES.includes(String(state.lifecycle)) ||
         !Number.isSafeInteger(state.lastControllerCommandSeq) || Number(state.lastControllerCommandSeq) < 0) {
       throw new Error("runner_remote_authority_archive_failed");
     }
@@ -183,8 +218,11 @@ export async function resolveRunnerAuthorityCollision(input: {
   });
   if (!live || !archived || archived.state.lifecycle !== "suspended" || !matches(archived.state, prior) ||
       live.state.runId === prior.runId || !input.current) return null;
-  const failed = live.state.lifecycle === "connecting" ? await stoppedSignInIdentity(input.current, prior, live.state)
-    : await failedAttachIdentity(input.current, prior, live.state);
+  // Fork: a Runner that lost its server is connecting again too. Only one that never got a command was stopped at sign-in.
+  const gone = (runId: string) => runnerGone(runner, posix.dirname(sourcePath), runId, prior.runnerInstanceId);
+  const failed = live.state.lifecycle === "connecting" && live.state.lastControllerCommandSeq === 0
+    ? await stoppedSignInIdentity(input.current, prior, live.state)
+    : await failedAttachIdentity(input.current, prior, live.state, gone);
   if (!failed) return null;
   const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination);
