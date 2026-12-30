@@ -16,7 +16,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { cancellationResultJson } from "./run-cancellation.js";
 import { heartbeatService } from "./heartbeat.js";
 import { applyOwnershipReportBackstops } from "./native-runtime/native-finalization-reconciler.js";
-import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass, USER_COMMENT_WITHOUT_WAKE } from "./recovery/ownership-invariant-report.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 
 const refusedVersion = vi.hoisted(() => ({ issueId: "" }));
@@ -132,8 +132,8 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     eq(agentWakeupRequests.status, "deferred_issue_execution")))).map(row => (row.payload?.executionWait as { reason?: string } | undefined)?.reason);
   /** What a server does with saved messages on its own. */
   const sweep = (f: Fixture) => heartbeatService(db).resumeExecutionWaitComments({ companyId: f.companyId });
-  const waiting = () => expect.poll(async () => (await outside.execute(sql`select 1 from pg_stat_activity where datname = current_database()
-    and wait_event_type = 'Lock'`)).length, { timeout: 20_000, interval: 20 }).toBeGreaterThan(0);
+  const waiting = (count = 1) => expect.poll(async () => (await outside.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+    and wait_event_type = 'Lock'`)).length, { timeout: 20_000, interval: 20 }).toBeGreaterThanOrEqual(count);
 
   it.each(["the run's own last write", "the insert of a workspace operation"])("is heard once when it loses against %s", async writer => {
     const f = await stoppedRun(), commentId = await comment(f);
@@ -152,6 +152,23 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
     expect(await heard(f, commentId)).toBe(1);
     await sweep(f);
     expect(await heard(f, commentId)).toBe(1);
+    expect(await saved(f)).toEqual([]);
+  }, 60_000);
+
+  it("does not start a run when the transaction that wins the deadlock cancels the task", async () => {
+    const f = await stoppedRun(), commentId = await comment(f);
+    let answer!: Promise<unknown>;
+    await outside.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '20s'`);
+      // The wake holds the task when it tries to insert the run. Cancel in the opposite order.
+      await tx.execute(sql`lock table heartbeat_runs in share mode`);
+      answer = wake(f, commentId).then(() => "settled", error => String(error));
+      await waiting();
+      await tx.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(eq(issues.id, f.issueId));
+    });
+    expect(await answer).toBe("settled");
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]?.status).toBe("cancelled");
+    expect(await heard(f, commentId)).toBe(0);
     expect(await saved(f)).toEqual([]);
   }, 60_000);
 
@@ -276,6 +293,43 @@ describe.skipIf(!support.supported).each([["one server", "false"], ["shared work
   const blocked = { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the bank." } };
   const comments = async (f: Fixture) => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
     eq(issueComments.authorUserId, person)))).map(row => row.id);
+
+  async function scan(commentId: string) {
+    const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), now: new Date(Date.now() + 31_000) });
+    expect(report.violations).toContainEqual(expect.objectContaining({ reason: USER_COMMENT_WITHOUT_WAKE, recordId: commentId }));
+    return report;
+  }
+
+  it("does not act on a scan made before a person closed the task and set it back to Blocked", async () => {
+    const f = await stoppedRun(), commentId = await comment(f);
+    const report = await scan(commentId);
+    const { change } = page(f);
+    await change({ status: "done" });
+    await change(blocked);
+    expect(await applyOwnershipReportBackstops(db, report)).toEqual({ retryNeeded: false });
+    const receipts = await saved(f);
+    await sweep(f);
+    expect({ receipts, runs: await heard(f, commentId) }).toEqual({ receipts: [], runs: 0 });
+  }, 60_000);
+
+  it("writes one receipt when two servers find the same unheard comment on a blocked task", async () => {
+    const f = await stoppedRun(), commentId = await comment(f);
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    const first = await scan(commentId), second = await scan(commentId);
+    let results!: Promise<{ retryNeeded: boolean }[]>;
+    await db.transaction(async tx => {
+      // Both writers must get past any unlocked checks before either can save a receipt.
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+      results = Promise.all([applyOwnershipReportBackstops(db, first), applyOwnershipReportBackstops(outside, second)]);
+      await waiting(2);
+    });
+    expect(await results).toEqual([{ retryNeeded: false }, { retryNeeded: false }]);
+    // The drain can coalesce duplicate receipts into a single run. Count them before it runs.
+    expect(await saved(f)).toEqual(["wake_lost"]);
+    await sweep(f);
+    expect(await heard(f, commentId)).toBe(1);
+    expect(await saved(f)).toEqual([]);
+  }, 60_000);
 
   it.each(["cancels the task, writes a closing word", "closes the task with a word", "writes on a task in review", "writes a word, closes the task"])(
     "starts nothing when the person %s and then sets it to Blocked", async order => {

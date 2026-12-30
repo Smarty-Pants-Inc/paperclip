@@ -38,6 +38,7 @@ import {
   DEFERRED_INTENT_NOT_PROMOTED,
   USER_COMMENT_DROPPED_BY_STALE_RUN,
   USER_COMMENT_WITHOUT_WAKE,
+  userCommentStillWithoutWake,
   ownershipReportFingerprint,
   recheckSettlingKinds,
   runOwnershipReconciliationPass,
@@ -1094,15 +1095,18 @@ export async function applyOwnershipReportBackstops(db: Db, report: OwnershipRep
     if (!violation.companyId || !violation.issueId) continue;
     const lost = violation.reason === USER_COMMENT_WITHOUT_WAKE;
     try {
-      const [issue] = await db.select({ id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId })
+      const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId })
         .from(issues).where(and(eq(issues.companyId, violation.companyId), eq(issues.id, violation.issueId)));
       if (!issue?.assigneeAgentId) continue;
-      // Fork: the one blocked task on which a person's message is kept without a wake on purpose (the comment route).
-      if (await readTaskClaudeCodeRetryBlock(db, issue)) continue;
       const saved = await saveUndeliveredUserComments(db, { companyId: violation.companyId, issueId: violation.issueId,
         agentId: issue.assigneeAgentId, commentIds: [violation.recordId], allowedStatuses: lost ? ["todo", "in_progress", "blocked", "done"] : ["done"],
-        ...(lost ? { executionWait: deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now."),
-          reopenAgentClosedDone: true } : {}) });
+        executionWait: lost ? deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now.") : undefined,
+        reopenAgentClosedDone: lost,
+        stillEligible: lost ? async (tx, locked) => {
+          if (await readTaskClaudeCodeRetryBlock(tx, locked)) return false;
+          return userCommentStillWithoutWake(tx, locked.companyId, locked.id, violation.recordId);
+        } : undefined,
+      });
       if (saved) await db.transaction(tx => promoteDeferredWorkIntents(tx, { companyId: violation.companyId!,
         trigger: "reconciler_backstop", issueId: violation.issueId }));
     } catch (error) {

@@ -6547,6 +6547,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          // The route's decision can predate a cancellation, especially when admission lost a deadlock.
+          // Check the locked task on every attempt, before handing off or queuing the message.
+          if (issue.status === "cancelled" && !receiptRequest && isNewUserMessage()) return { kind: "skipped" as const };
+
           // Fork: recheck late comments, not confirmations or answers sharing
           // the issue_commented reason. Mention-only wakes already exit above.
           if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
