@@ -737,7 +737,8 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
         ${issueRecoveryActions.evidence}#>>'{nativeBootstrapFailureBlock,statusVersion}' = ${issues.statusVersion}::text)))`;
   const now = Date.now();
   const dueHold = sql`(${retainedSourceFallbackDueCondition(now)} or ${stopProofRearmDueCondition(now)} or ${capturePolicyRearmDueCondition(now)})`;
-  return db.select({ action: issueRecoveryActions, run: heartbeatRuns }).from(issueRecoveryActions)
+  // Only the run's id is used: its attempt reads the run again when it needs it. A whole row weighs hundreds of kilobytes.
+  return db.select({ action: issueRecoveryActions, run: { id: heartbeatRuns.id } }).from(issueRecoveryActions)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id,
       sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
         then (${issueRecoveryActions.evidence}->>'runId')::uuid end`)))
@@ -826,7 +827,7 @@ export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRu
   // run one after another in that run's job. Skipping the later one would
   // starve it while the earlier one stays selectable (for example while saved
   // input waits for the later one to settle).
-  const groups = new Map<string, { run: typeof heartbeatRuns.$inferSelect; actions: (typeof issueRecoveryActions.$inferSelect)[] }>();
+  const groups = new Map<string, { run: CandidateRow["run"]; actions: (typeof issueRecoveryActions.$inferSelect)[] }>();
   const join = (lane: CandidateLane) => {
     for (; lane.index < lane.rows.length; lane.index += 1) {
       const { action, run } = lane.rows[lane.index]!;
@@ -898,7 +899,7 @@ export async function startOverdueWorkspaceRecovery(db: Db, runtime: Environment
 
 async function recoverRunAction(db: Db, runtime: EnvironmentRuntimeService,
   onRecovered: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>,
-  action: typeof issueRecoveryActions.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
+  action: typeof issueRecoveryActions.$inferSelect, run: CandidateRow["run"]) {
   try {
     await recoverRetainedWorkspace({ db, environmentRuntime: runtime, companyId: action.companyId, issueId: action.sourceIssueId, runId: run.id, actionId: action.id });
     const [updated] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
