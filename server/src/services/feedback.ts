@@ -49,6 +49,7 @@ import {
   sha256Digest,
 } from "./feedback-redaction.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { withoutVariableValues } from "../run-variable-values.fork.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { readRunSpanEvents, runSpanEventSnapshotColumns } from "./heartbeat/run-span-events.js";
 import { isObjectJournalBusyError } from "./object-byte-journal.js";
@@ -1632,7 +1633,7 @@ async function buildFeedbackTraceBundleFromRow(
       }));
 
       const sanitizedEvents = sanitizeFeedbackValue(
-        redactRun(events),
+        redactRun(events.map(withoutVariableValues)), // Fork: a run's start keeps the names of its variables only.
         state,
         "bundle.paperclipRun.events",
         MAX_TRACE_FILE_CHARS,

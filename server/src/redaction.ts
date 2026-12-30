@@ -12,6 +12,7 @@ import {
   protectTransferCapabilityUrlParameters,
 } from "@paperclipai/adapter-utils/transfer-capabilities";
 import { looksLikeCredentialToken } from "@paperclipai/shared";
+import { withoutVariableValues } from "./run-variable-values.fork.js";
 
 export interface RedactionOptions {
   /**
@@ -1157,7 +1158,7 @@ export function redactEventPayload(
 ): Record<string, unknown> | null {
   if (!payload) return null;
   if (!isPlainObject(payload)) return payload;
-  const sanitized = sanitizeRecord(payload, options);
+  const sanitized = sanitizeRecord(withoutVariableValues(payload), options); // Fork: a run's start keeps the names of its variables only.
   if (payload.schema !== NATIVE_RUN_SPAN_SCHEMA) return sanitized;
 
   // Native run span identities are controlled diagnostics emitted by
