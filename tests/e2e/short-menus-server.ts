@@ -17,9 +17,10 @@ export async function restartableApp() {
   await new Promise<void>((resolve) => reservation.close(() => resolve()));
   const origin = `http://127.0.0.1:${port}`;
   let stop: (() => Promise<void>) | undefined;
-  async function start(hidden: boolean) {
+  // true hides what the config hides, false nothing; a key hides only that one.
+  async function start(hidden: boolean | "navigation.advanced") {
     await stop?.();
-    const settings = hidden ? server.env!.PAPERCLIP_HIDDEN_SETTINGS : "";
+    const settings = hidden === true ? server.env!.PAPERCLIP_HIDDEN_SETTINGS : hidden || "";
     const child = spawn(process.execPath, ["--import", "./server/node_modules/tsx/dist/loader.mjs", "server/src/index.ts"], {
       cwd: server.cwd,
       stdio: "ignore",

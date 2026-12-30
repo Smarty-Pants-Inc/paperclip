@@ -248,6 +248,65 @@ async function checkWebhook(page: Page, data: Data) {
   console.log("Add hidden; API creation, configure, pause, remove and readback succeeded");
 }
 
+// The Conference Room shows the open standing task with this title. The same
+// process fixture answers there; sending from the page itself needs a server
+// without sign-in.
+async function writeRoomAnswer(data: Data): Promise<{ id: string; body: string }> {
+  const { call, scope, agent } = data;
+  await call("instance/settings/experimental", "PATCH", { enableConferenceRoomChat: true });
+  const room = await call(`${scope}/issues`, "POST", {
+    title: "Conference Room Operations", status: "todo", assigneeAgentId: agent.id, initialPlan: "Say hello to the room.",
+  });
+  // Let the run end by itself: taking the task off the agent earlier cancels it.
+  const runs = async () => (await call(`issues/${room.id}/runs`)).map((run: { status: string }) => run.status);
+  await expect.poll(runs, { timeout: 60_000 }).toEqual(["succeeded"]);
+  await call(`issues/${room.id}`, "PATCH", { status: "todo", assigneeAgentId: null });
+  return (await call(`issues/${room.id}/comments`)).find((c: { authorAgentId: string }) => c.authorAgentId === agent.id);
+}
+
+async function checkRoom(page: Page, root: string, answer: { id: string; body: string }, visible: boolean) {
+  // On a phone the message list has no height today, with or without the short
+  // menus: there this checks what is in the page, not what a person can see.
+  await page.goto(`${root}/board-chat`);
+  await expect(page.getByText(answer.body, { exact: true })).toBeVisible({ timeout: 30_000 });
+  // The time links to the answer; the buttons stand beside it.
+  const time = page.locator(`a[href="#comment-${answer.id}"]`);
+  const row = time.locator("..");
+  await expect(time).toBeVisible();
+  await expect(row.getByRole("button", { name: "Copy message", exact: true })).toBeVisible();
+  await thumbs(row, visible);
+  if (!visible) await expectShortPaints(page);
+  console.log("Conference Room", { thumbs: visible, copy: true, time: true });
+}
+
+async function checkReplaceKey(page: Page, data: Data) {
+  const path = `routines/${data.routine.id}`;
+  const made = await data.call(`${path}/triggers`, "POST", { kind: "webhook", label: "Newsletter", signingMode: "app_webhook" });
+  await page.goto(data.edit);
+  const configure = editor(page).getByRole("button", { name: "Configure Webhook · Newsletter" });
+  await expect(configure).toBeVisible();
+  await expect(add(page)).toHaveCount(0);
+  // Keep the webhook URL and its new key out of the recording.
+  await page.addStyleTag({ content: '[role="dialog"] code { visibility: hidden }' });
+  await configure.click();
+  const webhook = page.getByRole("dialog", { name: "Webhook · Newsletter" });
+  await webhook.getByRole("button", { name: "Replace key", exact: true }).click();
+  // Off until the change is saved; before that the window ignores Done.
+  const copyKey = webhook.getByRole("button", { name: "Copy Secret key", exact: true });
+  await expect(copyKey).toBeEnabled();
+  // Compare here and hand on only yes or no: a failed check prints its values.
+  const shown = await webhook.locator("code").last().textContent();
+  expect(Boolean(shown) && shown !== made.secretMaterial.webhookSecret, "a new key is shown").toBe(true);
+  await webhook.getByRole("button", { name: "Done", exact: true }).click();
+  await configure.click();
+  await expect(webhook.getByText("The secret key is hidden.", { exact: true })).toBeVisible();
+  await expect(copyKey).toHaveCount(0);
+  const saved = (await data.call(path)).triggers.find((t: { id: string }) => t.id === made.trigger.id);
+  expect(Date.parse(saved.lastRotatedAt)).toBeGreaterThan(Date.parse(made.trigger.lastRotatedAt));
+  expect(saved.enabled).toBe(true);
+  console.log("Add hidden; saved webhook has a new key, shown once");
+}
+
 for (const phone of [false, true]) test.describe(phone ? "phone" : "computer", () => {
   test.use({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 960 }, isMobile: phone, hasTouch: phone });
   for (const late of [false, true]) {
@@ -292,5 +351,47 @@ for (const phone of [false, true]) test.describe(phone ? "phone" : "computer", (
       await checkAnswers(page, data, issue, phone, true);
       expect(await votes()).toEqual(saved);
     } finally { await app.close(); }
+  });
+
+  test("Conference Room answers with and without short menus", async ({ page, baseURL }) => {
+    const app = await restartableApp();
+    try {
+      await app.start(false);
+      const data = await setup(page, app.origin);
+      const answer = await writeRoomAnswer(data);
+      await checkRoom(page, data.root, answer, true);
+      await watchPaints(page);
+      await checkRoom(page, data.root.replace(app.origin, baseURL!), answer, false);
+      await checkRoom(page, data.root, answer, true);
+      await data.call("instance/settings/experimental", "PATCH", { enableConferenceRoomChat: false });
+    } finally { await app.close(); }
+  });
+
+  test("navigation.advanced alone: no cards and no thumbs, Add webhook stays", async ({ page }) => {
+    const app = await restartableApp();
+    try {
+      await app.start("navigation.advanced");
+      const data = await setup(page, app.origin);
+      const issue = await writeAnswers(data);
+      const answer = await writeRoomAnswer(data);
+      await watchPaints(page);
+      await page.goto(`${data.settings}/experimental`);
+      await expect(page.getByText("Combined Inbox + Task List", { exact: true })).toBeVisible();
+      await expect(classic(page)).toHaveCount(0);
+      await expect(legacy(page)).toHaveCount(0);
+      await expectShortPaints(page);
+      await checkAnswers(page, data, issue, phone, false);
+      await checkRoom(page, data.root, answer, false);
+      await page.goto(data.edit);
+      await add(page).click();
+      const webhook = page.getByRole("dialog", { name: "Add webhook", exact: true });
+      await expect(webhook.getByRole("button", { name: "Create webhook", exact: true })).toBeVisible();
+      console.log("Only navigation.advanced hidden: no cards, Add webhook opens its window");
+      await data.call("instance/settings/experimental", "PATCH", { enableConferenceRoomChat: false });
+    } finally { await app.close(); }
+  });
+
+  test("Replace key of a saved webhook with both settings hidden", async ({ page, baseURL }) => {
+    await checkReplaceKey(page, await setup(page, baseURL!));
   });
 });
