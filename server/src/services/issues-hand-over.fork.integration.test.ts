@@ -8,7 +8,7 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
@@ -158,7 +158,12 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await work();
       const waits = (await s.wakes()).some(wake => wake.requestedByActorType === "user" && ["queued", "deferred_issue_execution"].includes(wake.status));
       return Date.now() - began > 3_000 && !waits && !(await s.runs()).some(run => ["queued", "running"].includes(run.status));
-    }, { timeout: 75_000, interval: 25 }).toBe(true);
+    }, { timeout: 75_000, interval: 25 }).toBe(true).catch(async error => {
+      const [task] = await s.db.select().from(issues).where(eq(issues.id, s.task));
+      throw new Error(`${error}\n${JSON.stringify({ clerk: s.clerk, colleague: s.colleague, status: task!.status, version: task!.statusVersion, holder: task!.assigneeAgentId, run: task!.executionRunId, holds: await s.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, s.task)),
+        runs: (await s.runs()).map(run => [run.id, run.agentId, run.status, run.startedAt, run.finishedAt, run.errorCode, run.responsibleUserId, run.contextSnapshot?.wakeReason, run.resultJson]),
+        wakes: (await s.wakes()).map(wake => [wake.agentId, wake.status, wake.reason, wake.error, wake.requestedAt, wake.requestedByActorId, wake.runId, wake.payload]) }, null, 1)}`);
+    });
   };
 
   /** The clerk works on the task. */
@@ -311,7 +316,8 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
         await s.page({ assigneeAgentId: s.colleague });
       }
       await settled(s);
-      expect(await s.access()).toEqual([[MARA], [CLEO, hers]]);
+      // Whoever gives a task that nobody has to an agent answers for it from then on.
+      expect(await s.access()).toEqual([[first ? BEN : MARA], [CLEO, hers]]);
       expect((await s.runs()).filter(run => run.agentId === s.clerk)).toEqual([]);
     }, 90_000);
 
@@ -385,7 +391,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
   }, 90_000);
 
   it.each<[string, object]>([["a person", { assigneeAgentId: null, assigneeUserId: BEN }], ["nobody", { assigneeAgentId: null, status: "todo" }]])(
-    "nothing holds the task that goes to %s, and the agent that gets it later hears Cleo", async (_whom, change) => {
+    "nothing holds the task that goes to %s, and the agent that gets it later hears Cleo", async (whom, change) => {
       const s = await scene(), hers = await s.write("Please add May.", CLEO);
       await s.page(change);
       await s.free(s.clerk);
@@ -393,7 +399,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       expect([await s.turns(), await s.waiting(s.clerk)]).toEqual([[], [0, 0]]);
       await s.page({ assigneeAgentId: s.colleague, assigneeUserId: null });
       await settled(s);
-      expect((await s.access()).map(([person, ...words]) => words.length ? [person, ...words] : [])).toEqual([[], [CLEO, hers]]);
+      expect(await s.access()).toEqual([[whom === "nobody" ? BEN : MARA], [CLEO, hers]]);
     }, 90_000);
 
   it("a review's decision that comes with the hand-over reaches the colleague, and he hears Cleo once", async () => {
