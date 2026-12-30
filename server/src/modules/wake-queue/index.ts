@@ -16,7 +16,7 @@ import { createQueuedCommentIssueLockWriter, reorderChatDispatchGroup } from "./
 import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
 import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments, sendWouldSteer } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
-import { releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";
+import { answerStillBeingSaved, releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
 import { createWakeRecoveryAdmission } from "./application/recovery-admission.js";
@@ -118,6 +118,9 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       return outcome;
     },
     releaseIssueExecution: async (input: Parameters<ReturnType<typeof createReleaseIssueExecution>>[0]) => {
+      // The pass for saved messages is not the turn's own end. While that end saves the answer, the chat is left to it: it releases the chat itself,
+      // and the pass asks again as long as a message waits.
+      if (input.resumeStrandedQueue && await answerStillBeingSaved(db, input)) return { outcome: { kind: "released" as const }, postCommitEffects: [] };
       // A run that ends owes its acknowledged steered messages a reply: any that no reply covers get their cancelled wake back before the drain promotes the next one.
       try { await releaseUncoveredSteeredWakes(db, { companyId: input.companyId, runId: input.runId, now: input.now }); }
       catch (error) { logger.warn({ error, runId: input.runId }, "could not release uncovered steered wakes"); }
