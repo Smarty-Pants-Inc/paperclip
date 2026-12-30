@@ -4,15 +4,18 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { afterEach, beforeEach, expect } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
-import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
@@ -188,4 +191,77 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
       expect((await t.opens()).at(-1)).toBe("thread/start:-");
     }
   }, 240_000);
+});
+
+// The same in a sandbox, where the server's own rule for a start that falls again is at work. The agent ends its Runner after each
+// turn: for one that keeps it warm, the start after a fallen one is refused before it reaches Pi.
+describeEmbeddedPostgres("the second start in a row that Pi does not answer", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
+  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  afterEach(async () => { await t?.close(); });
+  const FIRST = "Check April too.", SECOND = "And May.";
+
+  /** What the server does by itself after a fall: it looks after the saved files, lets in what waited for them, and begins its own start. */
+  async function pass({ files = true, own = true } = {}) {
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    if (files) await Promise.all(await reconcileRetainedWorkspaces(t.db, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }),
+      t.heartbeat.resumeRemoteStopComments, true) ?? []);
+    if (own) {
+      await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    }
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.heartbeat.resumeQueuedRuns();
+  }
+
+  /** Two starts get no answer. `ask` brings the second; `whileItHangs` happens before it falls. */
+  async function twoFalls(ask: "message" | "server", { chat = false, whileItHangs }: { chat?: boolean; whileItHangs?: (runId: string) => Promise<unknown> } = {}) {
+    t.provider.reopenRecordedFolder = true;
+    if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
+    await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "per_turn" } }).where(eq(agents.id, t.agentId));
+    const [answered] = await t.wake();
+    expect(answered!.status, answered!.error ?? "the answered turn").toBe("succeeded");
+    await t.holdNextResume();
+    await t.say(FIRST);
+    const fallen = (await t.drain()).at(-1)!;
+    expect(fallen, fallen.error ?? "the first fall").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    await t.holdNextResume();
+    if (ask === "message") await t.say(SECOND);
+    await expect.poll(async () => {
+      if ((await t.runs()).length < 3) await pass(ask === "server" ? { files: false } : { own: false });
+      return (await t.opens()).length > 2 || !!(await t.runs())[2]?.finishedAt;
+    }, { timeout: 180_000, interval: 1_000 }).toBe(true);
+    expect((await t.opens()).map(open => open.event), (await t.runs())[2]!.error ?? "the second start").toEqual(["start", "resume", "resume"]);
+    await whileItHangs?.((await t.runs())[2]!.id);
+    await t.drain();
+    const opens = async () => (await t.opens()).map(open => open.event), third = { status: (await t.runs())[2]!.status, opens: await opens() };
+    // Nobody presses anything. These passes are what the server has left to do.
+    for (let round = 0; round < 3; round++) { await pass(); await t.drain(); }
+    const [task] = await t.db.select({ status: issues.status }).from(issues).where(eq(issues.id, t.issueId)), runs = await t.runs();
+    return { third, status: task!.status, runs: runs.map(run => run.status), why: runs.map(run => run.error).join(" | "),
+      opens: await opens(), board: (await t.holds()).filter(hold => hold.status === "active" && hold.ownerType === "board").length,
+      heard: [await t.heard(FIRST), await t.heard(SECOND)] };
+  }
+
+  boxIt.each([{ where: "a task", chat: false }, { where: "a chat", chat: true }])(
+    "answers the person's message in a new conversation, in the same run, in $where", async ({ chat }) => {
+    const end = await twoFalls("message", { chat });
+    expect(end, end.why).toMatchObject({ runs: ["succeeded", "failed", "succeeded"], opens: ["start", "resume", "resume", "start"],
+      heard: [1, 1], board: 0 });
+    expect(end.status).not.toBe("blocked");
+  }, 400_000);
+
+  boxIt("leaves the server's own second start with the board, in the saved conversation", async () => {
+    const end = await twoFalls("server");
+    expect(end, end.why).toMatchObject({ runs: ["succeeded", "failed", "failed"], opens: ["start", "resume", "resume"], heard: [0, 0], board: 1, status: "blocked" });
+  }, 400_000);
+
+  boxIt("opens no new conversation in a start that the person stops", async () => {
+    const end = await twoFalls("message", { whileItHangs: runId => t.heartbeat.cancelRun(runId, "Stopped from the board",
+      { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } }) });
+    expect(end.third, end.why).toEqual({ status: "cancelled", opens: ["start", "resume", "resume"] });
+  }, 400_000);
 });
