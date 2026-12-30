@@ -3,6 +3,7 @@ import { ArrowUpRight } from "lucide-react";
 import { attentionCardKind, attentionCardType, type AttentionCardType, type AttentionItem } from "@paperclipai/shared";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/router";
+import { isMissingPlanCard } from "@/lib/missing-plan";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
@@ -80,6 +81,7 @@ export function needsYouCardLabel(item: AttentionItem): string {
   if (type === "board_approval") return APPROVAL_LABELS[String(item.subject.metadata?.type ?? "")] ?? CARD_TYPE_LABELS.board_approval;
   if (type === "failed_run" && item.sourceKind === "agent_error_alert") return "Fix an agent error";
   if (type === "budget_stop" && item.subject.metadata?.thresholdType === "soft") return "Review a budget warning";
+  if (isMissingPlanCard(item)) return "Ask for a plan";
   return CARD_TYPE_LABELS[type];
 }
 

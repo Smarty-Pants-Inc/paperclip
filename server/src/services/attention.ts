@@ -108,7 +108,7 @@ import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interac
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
-import { planAskedBy } from "./native-runtime/plan-mode-status.js";
+import { PLAN_NOT_PRODUCED_REASON, planAskedBy } from "./native-runtime/plan-mode-status.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import {
   decisionRetentionService,
@@ -2008,8 +2008,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             // PAP-749 Rule 7: resolving, reassigning or cancelling a recovery
             // also sets the task's next status, so the card links to the recovery
             // control on the task instead of offering verbs it cannot complete.
+            // A missing plan has no recovery control: the person writes on the task or changes its mode there.
             decisionVerbs: decisionVerbs(
-              { id: "open_recovery", label: "Open recovery", description: "Resolve, reassign or cancel this recovery on its task." },
+              { id: "open_recovery", ...(recovery.cause === PLAN_NOT_PRODUCED_REASON ? { label: "Open task", description: shownNextAction }
+                : { label: "Open recovery", description: "Resolve, reassign or cancel this recovery on its task." }) },
             ),
             inlineResolvable: false,
             entryRule: "issue_recovery_actions.status in ('active','escalated') and owner_type in ('user','board')",

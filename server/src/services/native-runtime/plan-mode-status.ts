@@ -22,7 +22,7 @@ export function planNotProducedDecision(input: {
       statusAction: "preserve", toStatus: input.priorIssueStatus,
       reasonCode: PLAN_NOT_PRODUCED_REASON, unblockDescriptor: null,
       effects: [{ kind: "record_finalization_error", cause: PLAN_NOT_PRODUCED_REASON,
-        nextAction: "The agent finished in Plan mode without a new plan to review. Ask it to write the plan, or switch the task out of Plan mode.",
+        nextAction: "The agent finished in Plan mode without a new plan to review. Send it a message: ask for the plan, or remove Plan mode first and tell it to start the work.",
         agentId: input.agentId }],
     };
   }

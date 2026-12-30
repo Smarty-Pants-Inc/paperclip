@@ -279,6 +279,7 @@ import {
   visibleRunCostUsd,
   visibleRunTokenTotal,
 } from "../lib/utils";
+import { missingPlanNextStep } from "../lib/missing-plan";
 import { agentDetailHref } from "./agent-detail-navigation";
 import { routinePath } from "@/components/routine-page/routine-routes";
 import { liveBlueBadge } from "../lib/status-colors";
@@ -10053,6 +10054,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                 issueId={issue.id} blocker={issue.executionBlocker} canManage={canManageBoardRuntime}
                 onRecorded={() => { invalidateIssueDetail(); invalidateIssueCollections(); }} />
             </div>
+          )}
+
+          {resolvedDetailTab === "chat" && !issue.executionRunId && liveRunCount === 0 && missingPlanNextStep(issue) && (
+            <p role="status" className={cn("rounded-lg bg-muted p-3 text-sm", shellSectionClass, !(taskChatShellEnabled && isMobile) && "mt-3")}>{missingPlanNextStep(issue)}</p>
           )}
 
           {issue.status === "in_review" && issue.externalConversationState === "waiting" && (

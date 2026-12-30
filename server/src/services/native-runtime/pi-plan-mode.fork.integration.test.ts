@@ -294,7 +294,7 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(task.decisions).toEqual([{ reason: "plan_mode_plan_not_produced", effect: "enqueue_continuation" },
         { reason: "plan_mode_plan_not_produced", effect: "record_finalization_error" }]);
       expect([task.plans, task.cards]).toEqual([[], []]);
-      expect(task.steps).toEqual([{ owner: "board", cause: "plan_mode_plan_not_produced", next: expect.stringContaining("Ask it to write the plan") }]);
+      expect(task.steps).toEqual([{ owner: "board", cause: "plan_mode_plan_not_produced", next: expect.stringContaining("Send it a message: ask for the plan") }]);
     }, 120_000);
   }
 

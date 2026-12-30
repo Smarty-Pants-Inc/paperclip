@@ -34,8 +34,29 @@ test("an agent that brings no plan in Plan mode works twice, and then the Inbox 
   await expect(page.getByText("In a sentence, please.").first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText(/^Worked for/).first(), "the page shows what became of the turns").toBeVisible({ timeout: 30_000 });
   await expect(page.getByText(/Retry scheduled/), "no retry comes, so none is promised").toHaveCount(0);
+  const words = page.getByText("Send it a message: ask for the plan, or remove Plan mode first and tell it to start the work."), task$ = new RegExp(`/issues/${plan.identifier}`);
+  await expect(words, "the task says what to do").toBeVisible({ timeout: 30_000 });
   await page.getByRole("link", { name: "Inbox" }).first().click();
-  await expect(page.getByText("Ask it to write the plan, or switch the task out of Plan mode.").first()).toBeVisible({ timeout: 30_000 });
+  await expect(words.first(), "the Inbox says the same").toBeVisible({ timeout: 30_000 });
+  // The agent did finish, and the task has no recovery control: the card doesn't speak of one, and it leads to the task.
+  await expect(page.getByText("Ask for a plan", { exact: true })).toBeVisible();
+  for (const text of [/Recover a run/, /Run gone quiet/, /recovery control/, /Open recovery/]) await expect(page.getByText(text)).toHaveCount(0);
+  await page.getByRole("link", { name: "Open task" }).click();
+  await expect(page).toHaveURL(task$);
+  await expect(words).toBeVisible();
+  // The second way that the sentence names. Removing Plan mode changes only the message box: until the message is sent, nothing starts.
+  const mode = async () => (await json(await request.get(`/api/issues/${plan.id}`))).workMode;
+  await page.getByRole("button", { name: /Plan mode/ }).click();
+  await expect(page.getByRole("button", { name: /Plan mode/ })).toHaveCount(0);
+  await expect(words).toBeVisible();
+  expect([await mode(), (await runs(plan)).length]).toEqual(["planning", 2]);
+  await page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]').fill("No plan needed, please start.");
+  await page.getByTestId("task-chat-composer-send").click();
+  await expect.poll(mode, { timeout: 30_000 }).toBe("standard");
+  await expect(words).toHaveCount(0, { timeout: 30_000 });
+  await expect.poll(() => ended(plan), { timeout: 60_000 }).toBe(3);
+  await page.getByRole("link", { name: "Inbox" }).first().click();
+  await expect(page.getByText("You're caught up.")).toBeVisible({ timeout: 60_000 });
 });
 
 type Task = { id: string; identifier: string };

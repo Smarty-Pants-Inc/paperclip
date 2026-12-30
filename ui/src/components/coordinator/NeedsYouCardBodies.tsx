@@ -2,6 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { FileText, TriangleAlert } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
+import { isMissingPlanCard } from "@/lib/missing-plan";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { StalledReviewActions } from "@/components/StalledReviewActions";
@@ -148,6 +149,13 @@ export function RecoveryCardBody({ item, leading, footerContext, onOpen }: Needs
     item.subject.status === "escalated" ? "Recovery escalated" : "Recovery paused",
   ].join(" · ");
   const href = item.subject.href;
+  // The agent finished and only the plan is missing: the ask above says it all, and the task is where it's done.
+  if (isMissingPlanCard(item)) return <>
+    {footerContext}
+    <DecisionCardFooter leading={leading}>
+      {href ? <OpenButton href={href} onOpen={onOpen}>Open task</OpenButton> : null}
+    </DecisionCardFooter>
+  </>;
   return <>
     <NeedsYouPanel>
       <NeedsYouPanelRow icon={<TriangleAlert className={uiStyle("text-amber-600 dark:text-amber-300", "text-warning")} />} title={title} />
