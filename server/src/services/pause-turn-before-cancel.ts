@@ -293,6 +293,27 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
   return saved;
 }
 
+/**
+ * The company's STOP cancels what waits for an agent, but what a person asked for is put off, not refused: her saved or
+ * queued comment waits for the company's Resume, as after any other pause. A chat receipt and an Interrupt's queue keep
+ * their own way back. Call it in the STOP's transaction, before it cancels, and leave out what keptByCompanyStopSql names.
+ */
+export async function saveCompanyStopMessages(tx: Db, companyId: string) {
+  const rows = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+    personWaitingCommentSql, sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
+      and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId' and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`))
+    .orderBy(asc(agentWakeupRequests.id)).for("update");
+  if (!rows.length) return;
+  const wait = deferredWorkIntentWait("company.inactive", "Company is not active. Your message is saved.", { status: "paused", savedAtPauseStop: true });
+  await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", updatedAt: new Date(),
+    payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('executionWait', ${JSON.stringify(wait)}::jsonb)` })
+    .where(inArray(agentWakeupRequests.id, rows.map(row => row.id)));
+}
+
+/** A person's request the company's STOP leaves waiting (saveCompanyStopMessages, and the two that come back by their own way). */
+export const keptByCompanyStopSql = sql`coalesce(${personWaitingWakeSql} and (${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
+  or ${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%' or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null), false)`;
+
 type PausingAgent = Pick<typeof agents.$inferSelect, "lifecycleState" | "lifecycleHolds" | "lifecycleOperation">;
 type QueuedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "status" | "startedAt" | "controllerBootId"
   | "controllerLeaseExpiresAt" | "processPid" | "executionStage">;
