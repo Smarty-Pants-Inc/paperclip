@@ -8,6 +8,7 @@ import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
+import { handPauseToTurnOwner } from "./native-runtime/native-cancellation-delivery.js";
 import { admitPersonStop, answerPersonStop } from "./native-runtime/native-person-stop-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { processMayOwnRuns } from "./server-process-role.js";
@@ -133,6 +134,9 @@ async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Pr
   }
   const outcome = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
   if (outcome && outcome !== "no_turn") return true;
+  // Another server runs this turn. A person's Stop already on the run keeps its own way.
+  const turnId = outcome === "no_turn" && !run.resultJson?.personStop && crossProcessWorkEnabled() ? await readActiveNativeTurn(db, run.companyId, runId) : null;
+  if (turnId && await handPauseToTurnOwner(db, run, turnId)) return true;
   if ((await clearMark(claimed.mark, false)).length === 0) return true;
   return finishing();
 }
