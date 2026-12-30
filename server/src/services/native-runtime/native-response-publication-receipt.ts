@@ -125,13 +125,11 @@ export async function recordNativeResponsePublicationAttempt(db: Db, input: {
   });
 }
 
-/**
- * Announces a run's saved reply once; only on this event does the page read the run, and its end time, again. Call it
- * in or after the saving write. A note the run announced itself is announced again only if it is a final message.
- */
+/** Announce the saved reply so the page rereads its end time. Reannounce a note only as a final message.
+ * Recovery queues publication until commit: a preview cut through an emoji would roll back the reply. */
 export async function announceRunReply(db: Db, run: { id: string; companyId: string; agentId: string },
   issue: { id: string; identifier?: string | null; title?: string | null }, comment: { id: string; body: string; snippetOverride?: string },
-  authorizationReason: string | null | undefined, presentationSource: string, postCommit?: ActivityPublication[]) {
+  authorizationReason: string | null | undefined, presentationSource: string, recoveryQueue?: ActivityPublication[]) {
   const [announced] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
     eq(activityLog.companyId, run.companyId), eq(activityLog.runId, run.id), eq(activityLog.action, "issue.comment_added"),
     sql`${activityLog.details} ->> 'commentId' = ${comment.id} and (${activityLog.details} ->> 'source' = 'run_presentation_resolver' or ${presentationSource !== "final_agent_message"})`)).limit(1);
@@ -139,9 +137,10 @@ export async function announceRunReply(db: Db, run: { id: string; companyId: str
   await logActivity(db, {
     companyId: run.companyId, actorType: "agent", actorId: run.agentId, agentId: run.agentId, runId: run.id,
     issueId: issue.id, action: "issue.comment_added", entityType: "issue", entityId: issue.id,
-    details: { commentId: comment.id, bodySnippet: comment.snippetOverride ?? comment.body.slice(0, 120), identifier: issue.identifier ?? null,
-      issueTitle: issue.title ?? null, authorizationReason, source: "run_presentation_resolver", presentationSource },
-  }, postCommit);
+    details: { commentId: comment.id, authorizationReason, source: "run_presentation_resolver", presentationSource,
+      ...(recoveryQueue ? {} : { bodySnippet: comment.snippetOverride ?? comment.body.slice(0, 120),
+        identifier: issue.identifier ?? null, issueTitle: issue.title ?? null }) },
+  }, recoveryQueue);
 }
 
 /** JSON object to merge into `result_json` in the same write that records a
