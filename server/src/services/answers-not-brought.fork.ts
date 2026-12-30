@@ -30,6 +30,8 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
     // What the card held was read in the turn that asked. It stays that turn's input, which the next reply answers.
     for (const id of [...queuedCommentIdsFromRunContext(run.context), ...queuedCommentIdsFromRunContext({ wakeCommentIds: run.context.carried })]) messages.add(id);
   }
+  const retried = await cardOfRetriedTurn(db, input);
+  if (retried) failed.add(retried);
   if (!failed.size) return { cardIds: [], messageIds: [] };
   const cards = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).innerJoin(issues, eq(issues.id, issueThreadInteractions.issueId)).where(and(
     eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.createdByAgentId, input.agentId),
@@ -42,6 +44,30 @@ export async function answersNotBrought(db: Db, input: { companyId: string; issu
     sql`not exists (select 1 from issue_comments boundary where boundary.company_id = ${issues.companyId} and boundary.id = ${issues.conversationBoundaryCommentId}
       and boundary.created_at >= ${issueThreadInteractions.createdAt})`)).orderBy(issueThreadInteractions.createdAt, issueThreadInteractions.id);
   return { cardIds: cards.map(card => card.id), messageIds: messages.size ? await unansweredHandedInputs(db, input.companyId, input.issueId, [...messages]) : [] };
+}
+
+/**
+ * Ours: the card of a fallen turn that the person's Retry takes up. The Retry starts a new session, which never heard the answer, so the
+ * retried run is followed back, through its automatic retry, to the run that brought the card. A turn that worked on the way ends the search.
+ */
+async function cardOfRetriedTurn(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string; runId: string }) {
+  let id: string | null = input.runId;
+  for (let step = 0; id && step < 8; step++) {
+    const [run]: Array<{ status: string; usedSince: boolean; reason: string | null; cardId: string | null; before: string | null }> = await db.select({ status: heartbeatRuns.status,
+      usedSince: sql<boolean>`exists (select 1 from heartbeat_runs later where later.company_id = ${input.companyId}::uuid and later.agent_id = ${input.agentId}::uuid
+        and later.context_snapshot->>'issueId' = ${input.issueId} and later.status = 'succeeded' and later.created_at > ${heartbeatRuns}.created_at)`,
+      reason: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'wakeReason'`,
+      cardId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'interactionId'`,
+      before: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}->>'previousRunId', ${heartbeatRuns.contextSnapshot}#>>'{nativeStatusRetry,sourceRunId}')` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+        sql`${heartbeatRuns.id}::text = ${id}`, sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`));
+    if (!run || (step && !["failed", "timed_out", "interrupted", "cancelled"].includes(run.status))) return null;
+    // A turn that worked since then, beside the line of retries, has had the answer.
+    if (step && run.cardId) return run.usedSince ? null : run.cardId;
+    // Only the person's Retry leads back: an automatic retry resumes the session that has the answer.
+    id = step || run.reason === "task_retry" || run.reason === "retry_failed_run" ? run.before : null;
+  }
+  return null;
 }
 
 /**
