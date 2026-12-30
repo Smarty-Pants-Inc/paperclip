@@ -66,7 +66,7 @@ describe.skipIf(!support.supported)("a chat message whose start fell before its 
     /** The run opens its turn. Which words it is asked for, in their order. */
     const opens = async (run: typeof heartbeatRuns.$inferSelect, on = db) => {
       await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issueId));
-      const { context } = await prepareConversationTurn(on, run);
+      const context: Record<string, unknown> = (await prepareConversationTurn(on, run)).context;
       const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
       expect(saved!.contextSnapshot!.wakeCommentIds).toEqual(context.wakeCommentIds);
       return { context, asked: ((context.wakeCommentIds ?? []) as string[]).map(id => words.get(id) ?? id) };
@@ -181,7 +181,7 @@ describe.skipIf(!support.supported)("a chat message whose start fell before its 
     const later = await chat.ran({ status: "running", says: [c] });
     await db.update(issues).set({ executionRunId: later.id }).where(eq(issues.id, chat.issueId));
     const [planned, opened] = await Promise.all([plan(fell.id), prepareConversationTurn(db, later)]);
-    expect([planned.outcome === "scheduled", (opened.context.wakeCommentIds as string[]).includes(a)].filter(Boolean)).toHaveLength(1);
+    expect([planned.outcome === "scheduled", ((opened.context as Record<string, unknown>).wakeCommentIds as string[]).includes(a)].filter(Boolean)).toHaveLength(1);
   });
 
   it("costs a long chat at most four questions more when something fell than when nothing did", async () => {
