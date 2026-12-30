@@ -2,8 +2,8 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, assets, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents,
+  heartbeatRuns, issueAttachments, issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
@@ -144,6 +144,27 @@ describe("what a person put into a turn that was cut", () => {
         expect(heard.all).toEqual(kind === "chat" ? [f.messages[0]!.id, f.opening.id] : [f.messages[0]!.id]);
       } finally { await f.work.stop(); }
     }, 180_000);
+
+  it.each(["chat", "task"] as const)("%s, cut by Pause after he had copied her picture: the message is heard once more after Resume, and she isn't asked to send it again", async kind => {
+    const f = await turnAtWork(kind === "chat", 1), { issueId } = f.opening.context, message = f.messages[0]!.id;
+    const [asset] = await db.insert(assets).values({ companyId: f.companyId, provider: "local_disk", objectKey: message, originalFilename: "total.png",
+      contentType: "image/png", byteSize: 3, sha256: "0".repeat(64) }).returning();
+    await db.insert(issueAttachments).values({ companyId: f.companyId, issueId, assetId: asset!.id, issueCommentId: message });
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, runId: f.runId, action: "runner.artifact_install",
+      entityType: "issue", entityId: issueId, details: { artifactId: asset!.id, outcome: "completed" } });
+    try {
+      await f.lifecycle.pauseAgent(f.agentId);
+      await Promise.all([f.ownerTakesTheStop(), f.reaches("paused")]);
+      await f.lifecycle.resumeAgent(f.agentId);
+      await f.reaches("ready");
+      await f.passes();
+      const heard = await f.heard();
+      expect(heard).toMatchObject({ turns: 1, by: f.person });
+      expect(heard.all).toEqual(kind === "chat" ? [message, f.opening.id] : [message]);
+      const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system")));
+      expect(notices.filter(row => row.body.includes("send the files again"))).toEqual([]);
+    } finally { await f.work.stop(); }
+  }, 180_000);
 
   it.each([["chat", "behind the turn"], ["task", "behind the turn"], ["task", "in line, never begun"]] as const)("the company's STOP: %s, a message %s is heard once after Resume", async (kind, where) => {
     const inLine = where !== "behind the turn", f = await turnAtWork(kind === "chat", 0, inLine ? 0 : 1), actor = { actorType: "user" as const, actorId: f.person };
