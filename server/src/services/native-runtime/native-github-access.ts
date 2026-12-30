@@ -11,6 +11,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
+import { launcherStart } from "@paperclipai/adapter-utils/launcher-start-fence.fork";
 import { gitHubRepositoryHint } from "../git-credentials.js";
 import { logger } from "../../middleware/logger.js"; // Fork: the count of credential requests.
 
@@ -48,6 +49,8 @@ export async function createNativeGitHubAccess(input: {
   resolveCredentials: (binding: Binding & { repository?: string }) => Promise<unknown>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   launcherKey?: string;
+  /** Fork: when this start began, by the database's clock: every server that starts this session agrees on it. Asked for a sandbox only. */
+  startedAt?: () => Promise<number>;
   /** Times one part of the setup. Diagnostic only: it must return what the work returns. */
   time?: <T>(step: NativeGitHubAccessStep, work: () => Promise<T>) => Promise<T>;
   /** Return once the bridge has started and the launchers are staged, and check
@@ -55,6 +58,8 @@ export async function createNativeGitHubAccess(input: {
    * no credential: a launcher is told to retry (503). A failed check ends as it
    * does when awaited: the launchers are published without a broker. */
   deferTransportCheck?: boolean;
+  /** Fork: a Stop of the start that sets this up. The launchers' first writing then has its shorter limit; a later one isn't part of the start. */
+  stop?: AbortSignal;
 }, startBridge = startAdapterExecutionTargetPaperclipBridge, deps: {
   prepareLaunchers?: typeof prepareGitHubOperationLaunchers;
   runProcess?: typeof runAdapterExecutionTargetProcess;
@@ -65,7 +70,10 @@ export async function createNativeGitHubAccess(input: {
   const duplexRequested = adapterExecutionTargetEnablesSandboxDuplexBridge(input.target);
   const token = randomBytes(32).toString("hex");
   const location = { runId: `native-session-${randomUUID()}`, target: input.target };
-  const launcherLocation = input.launcherKey === undefined ? location : {
+  // Fork: later starts write their launchers into the same folder of the sandbox. A late command of this one must not touch theirs.
+  const start = input.launcherKey !== undefined && input.startedAt && input.target?.kind === "remote"
+    ? launcherStart(await input.startedAt(), randomUUID()) : undefined;
+  const launcherLocation = input.launcherKey === undefined ? location : { ...(start ? { start } : {}),
     runId: `native-github-${createHash("sha256").update(input.launcherKey).digest("hex").slice(0, 32)}`,
     target: input.target,
   };
@@ -240,7 +248,7 @@ export async function createNativeGitHubAccess(input: {
         throw new Error("GitHub session transport verification failed");
       }
     };
-    const stageLaunchers = (broker: { url: string; token: string }) => {
+    const stageLaunchers = (broker: { url: string; token: string }, startStop?: AbortSignal) => {
       launcherOwners.set(launcherDirectory, launcherOwner);
       return time("github_access_launchers", () => prepareLaunchers({
         ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
@@ -249,6 +257,7 @@ export async function createNativeGitHubAccess(input: {
           // Never retain an old run's bridge authentication override.
           PAPERCLIP_GITHUB_BRIDGE_TOKEN: broker.token,
         },
+        ...(startStop ? { stop: startStop } : {}),
       }));
     };
     const currentBroker = () => ({
@@ -310,7 +319,7 @@ export async function createNativeGitHubAccess(input: {
         };
         const [probeResult, launchersResult] = await Promise.allSettled([
           checkTransport(started),
-          stageLaunchers(candidateBroker),
+          stageLaunchers(candidateBroker, input.stop),
         ]);
         if (probeResult.status === "rejected") throw probeResult.reason;
         if (launchersResult.status === "rejected") {
@@ -341,7 +350,7 @@ export async function createNativeGitHubAccess(input: {
         await giveUpTransport();
       }
       if (launcherError !== undefined) throw launcherError;
-      return handle(stagedEnv ?? await stageLaunchers(currentBroker()));
+      return handle(stagedEnv ?? await stageLaunchers(currentBroker(), input.stop));
     }
 
     // Deferred check (fork): return once the bridge has started and the
@@ -377,7 +386,7 @@ export async function createNativeGitHubAccess(input: {
     const check = deferred.check;
     // Refuse credentials before the launchers can name this unchecked bridge.
     if (check) verified = false;
-    const staging = stageLaunchers(broker);
+    const staging = stageLaunchers(broker, input.stop);
     // One check of the current bridge. A failed HTTP/2 check moves to the file
     // bridge, which is checked at once; any other failure keeps the bridge for
     // the next check. False when the check failed or no bridge is left.
