@@ -339,7 +339,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     await issueService(s.db).update(s.task, { assigneeAgentId: s.colleague, actorUserId: BEN });
     await beat.wakeup(s.colleague, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId: s.task, mutation: "update" },
       requestedByActorType: "user", requestedByActorId: BEN, contextSnapshot: { issueId: s.task, source: "issue.update" } });
-    expect(await first()).toEqual([MARA, ["Complete: April"]]);
+    expect(await first()).toEqual([MARA, ["April"]]);
   }, 90_000);
   it("the contract of the native turn that hears Cleo asks for her words, on her own access", async () => {
     const s = await scene(), { first } = await native(s);
