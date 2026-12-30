@@ -38,7 +38,8 @@ import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd, resu
 import { classifyNativeWorkspaceFailure, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
 
 import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
-import { STOP_PROOF_WAIT_CODE, SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
+import { STOP_PROOF_WAIT_CODE, SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, spentProviderSave, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
+import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { saveWaitsOnEmergencyStop, stoppedForHolder } from "./own-sandbox-stop.fork.js";
 import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
@@ -268,6 +269,16 @@ async function deferSave(db: Db, input: Source, before: SystemRecoveryState, unt
   });
 }
 
+// A warm close can outlast the failed writer's first check. Ask again when the
+// provider has spent this save, not while a later attempt can still save it.
+async function recordSaveFailure(db: Db, input: Source, current: SystemRecoveryState, next: SystemRecoveryState) {
+  if (!spentProviderSave(next)) return updateSystemRecovery(db, input, current, next);
+  return db.transaction(async tx => {
+    await notifyCancelledWorkspacePreservation(tx, { companyId: input.companyId, runId: input.runId });
+    return updateSystemRecovery(tx as unknown as Db, input, current, next);
+  });
+}
+
 async function reserveDueSave(db: Db, input: Source, current: SystemRecoveryState) {
   const reserved = reserveSystemRecoveryAttempt(current);
   if (reserved || current.deadlineAt === null || Date.now() < current.deadlineAt) return reserved;
@@ -370,7 +381,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
     const reserved = await reserveDueSave(db, input, before);
     if (!reserved) {
       if (current.state !== "exhausted" && current.deadlineAt !== null && Date.now() >= current.deadlineAt)
-        await updateSystemRecovery(db, input, current, { ...current, revision: current.revision + 1,
+        await recordSaveFailure(db, input, current, { ...current, revision: current.revision + 1,
           state: "exhausted", nextAttemptAt: null });
       return;
     }
@@ -692,7 +703,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         ...(cause ? { cause } : {}),
         ...(gitSettingRefusal ? { refusal: gitSettingRefusal } : {}),
       });
-      const recorded = await updateSystemRecovery(db, input, current!, failed);
+      const recorded = await recordSaveFailure(db, input, current!, failed);
       if (recorded && failed.state === "exhausted" && await settleHoldIntoAbandonedEpochContinuation(db, input)) return;
       // A permanent refusal of the recorded source repeats on every retry.
       // Continue from the last save in this same pass, under this ownership.
