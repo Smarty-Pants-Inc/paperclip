@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { agents, agentWakeupRequests, authUsers, chatActions, chatDeliveries, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueComments, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
+  heartbeatRuns, issueComments, issues, issueThreadInteractions, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../../middleware/logger.js";
@@ -21,7 +21,7 @@ import { readRunsWaitingForSlot, runSlotMemory } from "./run-slot-priority.js";
 describe("a free place goes to the most important waiting task", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: Db;
   let company: string, minutes: number;
-  const user = "slot-priority-owner", account = "slot-priority-service", children: ChildProcess[] = [];
+  const user = "slot-priority-owner", account = "slot-priority-service", colleague = "slot-priority-colleague", children: ChildProcess[] = [];
   /** Held, it lets every start of this agent hang where no check sees it before (the trigger below). */
   const gate = (agentId: string) => sql`select pg_advisory_xact_lock(hashtextextended(${`test-gate:${agentId}`}, 0))`;
   beforeAll(async () => {
@@ -37,10 +37,10 @@ describe("a free place goes to the most important waiting task", () => {
   beforeEach(async () => {
     db = createDb(database.connectionString, { maxConnections: 6 });
     await db.execute(sql`truncate table companies restart identity cascade`);
-    await db.insert(authUsers).values([user, account].map(id => ({ id, name: id, email: `${id}@paperclip.test`, createdAt: new Date(),
+    await db.insert(authUsers).values([user, account, colleague].map(id => ({ id, name: id, email: `${id}@paperclip.test`, createdAt: new Date(),
       updatedAt: new Date() }))).onConflictDoNothing();
     company = (await db.insert(companies).values({ name: "Slots", issuePrefix: "SL", defaultResponsibleUserId: user }).returning())[0]!.id;
-    await db.insert(companyMemberships).values([user, account].map(principalId => ({ companyId: company, principalType: "user" as const, principalId,
+    await db.insert(companyMemberships).values([user, account, colleague].map(principalId => ({ companyId: company, principalType: "user" as const, principalId,
       status: "active" as const, membershipRole: "operator" as const })));
     minutes = 600;
     vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
@@ -312,6 +312,108 @@ describe("a free place goes to the most important waiting task", () => {
       vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "1");
       expect(await readRunsWaitingForSlot(db, { cutoff: null })).toMatchObject([{ id: run.runId, person: hers }]);
     }, 120_000);
+
+  /** A request that is saved behind the run that waits on the task. */
+  async function savedBehind(run: Run, by = user, o: { payload?: object; row?: Partial<typeof agentWakeupRequests.$inferInsert> } = {}) {
+    await db.update(issues).set({ executionRunId: run.runId }).where(eq(issues.id, run.issueId));
+    await db.insert(agentWakeupRequests).values({ companyId: company, agentId: run.agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: by,
+      payload: { issueId: run.issueId, mutation: "interaction", interactionStatus: "answered", ...o.payload }, ...o.row });
+  }
+  const comment = (wakeReason: string) => ({ mutation: "comment", _paperclipWakeContext: { wakeReason } });
+
+  it.each([["answers a question", "ask_user_questions", "answered", user], ["accepts a confirmation", "request_confirmation", "accepted", user],
+    ["rejects a confirmation", "request_confirmation", "rejected", user], ["answers a question on a colleague's task", "ask_user_questions", "answered", colleague]] as const)(
+    "starts a medium task that waits next when a person %s on it, while critical and high ones keep coming", async (_what, kind, status, by) => {
+      const [busy] = await works(1), s = server(1), first = await waits("critical");
+      const hers = await waits("medium", { issue: { createdByUserId: user, responsibleUserId: user } });
+      const [card] = await db.insert(issueThreadInteractions).values({ companyId: company, issueId: hers.issueId, createdByAgentId: hers.agentId, kind, status,
+        resolvedByUserId: by, resolvedAt: new Date(), payload: { version: 1, prompt: "Go on?", questions: [] } as never }).returning();
+      const answer = { issueId: hers.issueId, interactionId: card!.id, interactionKind: kind, interactionStatus: status };
+      await s.queue.enqueueWakeup(hers.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user",
+        requestedByActorId: by, idempotencyKey: `interaction:${card!.id}:${status}`, payload: { ...answer, mutation: "interaction" },
+        contextSnapshot: { ...answer, taskId: hers.issueId, wakeReason: "issue_commented", source: "issue.interaction.respond" } });
+      await s.settle();
+      // The server's own door saves it behind the run that waits; it joins no run.
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, hers.agentId)))
+        .toMatchObject([{ status: "deferred_issue_execution", runId: null, requestedByActorType: "user", requestedByActorId: by }]);
+      let last = busy!.id;
+      for (const next of ["high", "critical"] as const) { await waits(next); await s.ends(last); await s.drain(); last = s.started.at(-1)!; }
+      expect(s.started).toEqual([hers.runId, first.runId]);
+    }, 120_000);
+
+  it.each(["she took one of two answers back", "the turn she answered in was cut", "she names another agent in a comment"])(
+    "starts the waiting task next also when %s", async why => {
+      const [busy] = await works(1), s = server(1), critical = await waits("critical"), hers = await waits("medium");
+      if (why.startsWith("she took")) await savedBehind(hers, user, { row: { status: "cancelled" } });
+      await savedBehind(hers, user, why.startsWith("she names") ? { payload: comment("issue_comment_mentioned"), row: { agentId: await agent() } } : {});
+      if (why.startsWith("the turn")) await db.update(issues).set({ executionRunId: await before(hers) }).where(eq(issues.id, hers.issueId));
+      let last = busy!.id;
+      for (let n = 0; n < 2; n++) { await s.ends(last); await s.drain(); last = s.started.at(-1)!; }
+      expect(s.started).toEqual([hers.runId, critical.runId]);
+    }, 120_000);
+
+  it("gives her rank to the one of two waiting runs that holds the task, and to the other when that has ended", async () => {
+    const [busy] = await works(1), s = server(1), critical = await waits("critical"), holds = await waits("medium");
+    const [other] = await db.insert(heartbeatRuns).values({ companyId: company, agentId: holds.agentId, issueId: holds.issueId, status: "queued", invocationSource: "automation",
+      triggerDetail: "system", createdAt: new Date(), contextSnapshot: { issueId: holds.issueId, taskId: holds.issueId, wakeReason: "issue_assigned" } }).returning();
+    await savedBehind(holds);
+    const hers: string[][] = [];
+    let last = busy!.id;
+    for (let n = 0; n < 3; n++) {
+      await s.ends(last);
+      // Only now: while every place is taken, the line reads as empty.
+      hers.push((await readRunsWaitingForSlot(db, { cutoff: null })).filter(run => run.person).map(run => run.id));
+      await s.drain();
+      last = s.started.at(-1)!;
+    }
+    expect(s.started).toEqual([holds.runId, other!.id, critical.runId]);
+    expect(hers).toEqual([[holds.runId], [other!.id], []]);
+  }, 120_000);
+
+  it.each(["a service account answered", "an agent asked", "the system asked", "she deleted her comment", "she took her answer back", "the task is closed",
+    "the agent it is for is paused", "it waits for a hold", "her comment is for an agent that no longer has the task", "another run is at work on the task"])(
+    "leaves a waiting task its own priority when %s", async why => {
+      const [busy, atWork] = await works(2), s = server(2), low = await waits("low"), critical = await waits("critical");
+      const says = (start: string) => why.startsWith(start);
+      await lists([account]);
+      const [word] = await db.insert(issueComments).values({ companyId: company, issueId: low.issueId, authorType: "user", authorUserId: user, body: "Please",
+        deletedAt: says("she deleted") ? new Date() : null }).returning();
+      await savedBehind(low, says("a service") ? account : user, {
+        payload: says("she deleted") ? { ...comment("issue_commented"), commentId: word!.id } : says("her comment") ? comment("issue_commented")
+          : says("it waits") ? { executionWait: { reason: "budget.blocked" } } : {},
+        row: { ...(says("an agent") ? { requestedByActorType: "agent" } : says("the system") ? { requestedByActorType: "system" } : {}),
+          ...(says("she took") ? { status: "cancelled" } : {}), ...(says("the agent") ? { agentId: await agent({ status: "paused" }) } : {}),
+          ...(says("her comment") ? { agentId: await agent() } : {}) } });
+      if (says("the task")) await db.update(issues).set({ status: "done" }).where(eq(issues.id, low.issueId));
+      if (says("another run")) await db.update(issues).set({ executionRunId: atWork!.id }).where(eq(issues.id, low.issueId));
+      await s.ends(busy!.id);
+      await s.drain();
+      expect(s.started).toEqual([critical.runId]);
+    }, 120_000);
+
+  it("starts the task a person's answer waits behind among the first on two servers", async () => {
+    const servers = await Promise.all([controller("1", "2"), controller("1", "2")]), critical = [await waits("critical"), await waits("critical"), await waits("critical")];
+    const hers = await waits("medium");
+    await savedBehind(hers);
+    await Promise.all(servers.map(one => one.send([{ companyId: company, agentId: critical[0]!.agentId }])));
+    const now = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.status, "running"));
+    expect(now).toHaveLength(2);
+    expect(now.map(run => run.id)).toContain(hers.runId);
+  }, 120_000);
+
+  it("asks nothing about saved answers without the setting, and goes to the longest wait", async () => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "");
+    const pool = createDb(database.connectionString, { maxConnections: 4 }), asked: string[] = [];
+    (pool as unknown as { session: { logger: object } }).session.logger = { logQuery: (query: string) => { if (query.includes("with recursive turn")) asked.push(query); } };
+    const [busy] = await works(1), s = server(1, pool), oldest = await waits("low"), hers = await waits("medium");
+    await savedBehind(hers);
+    await s.ends(busy!.id);
+    await s.drain();
+    expect(s.started).toEqual([oldest.runId]);
+    expect(asked).toEqual([]);
+    await pool.$client.end();
+  }, 120_000);
 
   it("asks for a person's turn again at every free place while the run before it still settles", async () => {
     const busy = await works(2), s = server(2), hers = await waits("medium", { asked: "issue_commented" }), critical = [await waits("critical"), await waits("critical")];
