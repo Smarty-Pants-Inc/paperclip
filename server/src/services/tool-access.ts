@@ -5982,10 +5982,30 @@ export function toolAccessService(
       await assertGoogleSheetsSpreadsheetOwnership(existing.companyId, config, {
         excludeConnectionId: existing.id,
       });
-      await assertSecretRefs(existing.companyId, [
+      // Remove may come first. Its keys are gone, and an edit written after it
+      // would bring the connection back, so nothing of the edit is stored.
+      const removedMeanwhile = async (row: PromiseLike<Array<{ status: string }>>) => {
+        if (existing.status === "archived" || (await row)[0]?.status !== "archived") return;
+        throw conflict("This app was removed while you were changing it, so nothing was saved. Reload it and try again.", {
+          code: "connection_removed", connectionId, retryable: true,
+        });
+      };
+      const storedStatus = (database: Pick<Db, "select">) => database.select({ status: toolConnections.status }).from(toolConnections)
+        .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)));
+      // A key these checks miss may have gone with the connection. Whoever may
+      // not make the edit is told only that.
+      const unlessRemoved = async (check: Promise<unknown> | undefined) => {
+        try {
+          await check;
+        } catch (error) {
+          if (!(error instanceof HttpError && error.status === 403)) await removedMeanwhile(storedStatus(db));
+          throw error;
+        }
+      };
+      await unlessRemoved(assertSecretRefs(existing.companyId, [
         ...(input.credentialRefs ?? existing.credentialRefs),
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
-      ]);
+      ]));
       // Agent calls to a shared connection, and those without a personal grant
       // to a per_user_with_fallback one, read its credentials from the default
       // organization grant, so a credential edit must reach it.
@@ -5997,10 +6017,10 @@ export function toolAccessService(
       // The grant takes these refs, and an organization grant resolves only
       // company secrets: refuse any other before anything is written.
       if (alignsCredentials && input.credentialSecretRefs !== undefined)
-        await assertCompanyScopedSecretRefs(db, existing.companyId, input.credentialSecretRefs, "credentialSecretRefs");
+        await unlessRemoved(assertCompanyScopedSecretRefs(db, existing.companyId, input.credentialSecretRefs, "credentialSecretRefs"));
       if (alignsCredentials && input.credentialRefs !== undefined)
-        await assertCompanyScopedSecretRefs(db, existing.companyId, input.credentialRefs, "credentialRefs");
-      await managementContext?.reauthorize();
+        await unlessRemoved(assertCompanyScopedSecretRefs(db, existing.companyId, input.credentialRefs, "credentialRefs"));
+      await unlessRemoved(managementContext?.reauthorize());
       // The connection's credentials as read under the lock: the grant follows
       // the paths at which this edit changes them, and what it takes off is kept.
       let lockedCredentials: Pick<typeof existing, "credentialRefs" | "credentialSecretRefs"> = existing;
@@ -6062,6 +6082,7 @@ export function toolAccessService(
       };
       const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
       const write = async (database: Db) => {
+        await removedMeanwhile(storedStatus(database).for("update"));
         // The address rule comes first. Refs this edit leaves out are written
         // from the row under its lock, so only the ones it sends can be new to
         // the connection.

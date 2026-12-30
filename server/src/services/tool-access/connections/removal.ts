@@ -459,7 +459,7 @@ async function removeConnection(
     // provider round-trip rather than after it. They are also not needed to
     // finish the job: the refs on the connection row are what a resumed removal
     // reads to find the secrets it still owes a revocation.
-    const removedSecretBindings = await db
+    const removeSecretBindings = () => db
       .delete(companySecretBindings)
       .where(
         and(
@@ -469,6 +469,7 @@ async function removeConnection(
         ),
       )
       .returning({ id: companySecretBindings.id });
+    const removedSecretBindings = await removeSecretBindings();
 
     const removedInstalls = await db
       .delete(toolConnectionInstalls)
@@ -835,6 +836,10 @@ async function removeConnection(
           ),
         );
     }
+
+    // An edit that landed meanwhile bound the keys it named, which may be
+    // somebody else's and stay. Nothing binds them to this connection now.
+    removedSecretBindings.push(...await removeSecretBindings());
 
     return {
       connection: toConnection(cleared ?? archived.connection),

@@ -3900,6 +3900,69 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     });
   });
 
+  // The same for an edit: Remove takes the keys away, so an edit that read the
+  // connection before must neither store anything nor bring the connection back.
+  describe("63: an edit and Remove at once", () => {
+    const edits = {
+      "another key": (row: { id: string }, second: string) => namingInBothLists(second),
+      "one more key": (row: { id: string; own: string }, second: string) => ({ credentialSecretRefs: [secretRef(row.own), secretRef(second, EXTRA_HEADER_PATH)] }),
+      "a new name": () => ({ name: `Renamed ${randomUUID()}` }),
+      "switched on": () => ({ status: "active", enabled: true }),
+      "other settings": (row: { url: string }) => ({ config: { url: row.url, note: "synthetic" } }),
+    } as const;
+    it.each(policies.flatMap((policy) => (Object.keys(edits) as Array<keyof typeof edits>).map((change) => [policy, change] as const)))("(%s, %s) wherever in the edit Remove lands, the edit says to try again or was stored before, and the connection stays removed without a key", async (policy, change) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const answers = new Set<string>();
+        for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+          const connection = await connectionWithOwnKey(company.id, remote.url, policy);
+          const second = await createSecretThroughRoute(db, company.id, synthetic());
+          const body = edits[change]({ id: connection.id, own: connection.secretId, url: remote.url }, second.id);
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => { await removeThroughRoute(connection.id); } };
+          const edited = await request(toolAccessApp(readingAcross(db, gap))).patch(`/api/tool-connections/${connection.id}`).send(body);
+          landed = gap.between === null;
+          if (!landed) break;
+          answers.add(`${edited.status} ${edited.body?.details?.code ?? edited.body?.code ?? ""}`.trim());
+          const row = await connectionRow(db, connection.id);
+          expect({ moment: reads, status: row.status, enabled: row.enabled, refs: [...row.credentialRefs, ...row.credentialSecretRefs], keys: await ownKeysLeft(company.id) })
+            .toEqual({ moment: reads, status: "archived", enabled: false, refs: [], keys: [] });
+          expect((await db.select().from(companySecretBindings).where(eq(companySecretBindings.targetId, connection.id))).length).toBe(0);
+        }
+        expect([...answers].filter((answer) => answer !== "200")).toEqual(["409 connection_removed"]);
+      } finally {
+        await remote.close();
+      }
+    }, 120_000);
+
+    it.each(policies)("(%s) wherever in Remove an edit that names a key made by hand lands, the connection stays removed, its own key is gone and the other one is in no list", async (policy) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const answers = new Set<number>();
+        for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+          const connection = await connectionWithOwnKey(company.id, remote.url, policy);
+          const value = synthetic();
+          const second = await createSecretThroughRoute(db, company.id, value);
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => {
+            answers.add((await patchConnection(db, connection.id, namingInBothLists(second.id))).status);
+          } };
+          const removed = await request(toolAccessApp(readingAcross(db, gap))).delete(`/api/tool-connections/${connection.id}`);
+          expect(removed.status, JSON.stringify(removed.body?.error ?? null)).toBe(200);
+          landed = gap.between === null;
+          const row = await connectionRow(db, connection.id);
+          const named = [...row.credentialRefs, ...row.credentialSecretRefs, ...(await allGrants(connection.id)).flatMap((grant) => grant.credentialSecretRefs)];
+          expect({ moment: reads, status: row.status, named, keys: await ownKeysLeft(company.id), bindings: await connectionBindings(db, second.id, connection.id) })
+            .toEqual({ moment: reads, status: "archived", named: [], keys: [], bindings: [] });
+          await expectSecretKept(company.id, second.id, value);
+        }
+        expect([...answers].filter((status) => status >= 500)).toEqual([]);
+      } finally {
+        await remote.close();
+      }
+    }, 120_000);
+  });
+
   // Cognee's address is a saved value beside its key. A key goes on to the
   // tenant it was entered for: whoever names another address enters a key with it.
   describe("54: a saved address and the key that belongs to it", () => {
