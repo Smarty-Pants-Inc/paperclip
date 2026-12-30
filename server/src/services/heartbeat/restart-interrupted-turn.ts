@@ -9,6 +9,7 @@ import { loadLatestAttemptRunIdsForIssues } from "../task-retry-eligibility.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, previousStartCrashed, unansweredPiStart } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
 
 /** Reattachment could not find the run's original runner or allocation: the
@@ -173,6 +174,8 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
   const latest = (await loadLatestAttemptRunIdsForIssues(db, companyId, [issueId])).get(issueId);
   if (!latest) return null;
   const [source] = await db.select({ error: heartbeatRuns.error, context: heartbeatRuns.contextSnapshot,
+    failedOpening: sql<string | null>`case when ${heartbeatRuns.driverKind} = 'pi_rpc' and ${heartbeatRuns.errorCode} = ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE}
+      and ${heartbeatRuns.resultJson}#>>'{providerCrash,failedStage}' = 'thread_open' then ${heartbeatRuns.nativeSessionId} end`,
     reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload, person: heartbeatRuns.responsibleUserId,
     asked: sql<boolean>`coalesce(${agentWakeupRequests.requestedByActorType} = 'user' and ${agentWakeupRequests.requestedByActorId} = ${userId}, false)`,
     inherited: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId'`,
@@ -202,7 +205,13 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
   // once, and the server then has no start left to make: nobody else would bring this person's messages of the ended one.
   if (!isReattachmentLoss(source.error)) {
     const { preTurnFailure } = await import("../native-runtime/pre-turn-session.js");
-    if (source.person !== userId || !await preTurnFailure(db, { companyId, issueId, agentId, runId: latest })) return null;
+    if (source.person !== userId) return null;
+    const binding = { companyId, issueId, agentId, runId: latest };
+    // Without a file-recovery hold there is no explicit continuation to request a fresh session after the
+    // second failed opening. Don't send the next message back to the same unusable state a third time.
+    if (source.failedOpening && await previousStartCrashed(db, binding, source.failedOpening)
+      && await crashSourceStillSaved(db, binding)) return "fresh" as const;
+    if (!(await preTurnFailure(db, binding) || await unansweredPiStart(db, binding))) return null;
     const { ids } = await liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);
     return ids.length ? { ids, heldRunId: null } : null;
   }
