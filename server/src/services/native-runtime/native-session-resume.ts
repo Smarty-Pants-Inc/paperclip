@@ -25,6 +25,7 @@ import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { personsPiCrash } from "./native-terminal-hold.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
@@ -465,6 +466,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
+    if (await personsPiCrash(db, { ...input, runId: input.currentRunId }, barrier.id)) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     const pin = await readKeptRestart(db, input, barrier);
     if (pin && !pin.stage) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     if (pin?.stage) {
