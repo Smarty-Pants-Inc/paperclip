@@ -957,6 +957,9 @@ export async function reopenTask(
     const hasOpenBlockers = Number(blockerRows[0]?.cnt ?? 0) > 0;
 
     const now = new Date();
+    // Fork: a task that a stall holds gets going as with To do on the page.
+    const movedOn = targetStatus === "todo"
+      && await handOnStalledTask(db, tx, issue, { agentId: issue.assigneeAgentId, movedOn: true, actorUserId: actor.userId });
     if (
       targetStatus === "todo" &&
       !hasOpenBlockers &&
@@ -970,6 +973,7 @@ export async function reopenTask(
       .update(issues)
       .set({
         status: targetStatus,
+        ...(movedOn ? { unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null } : {}),
         completedAt: null,
         cancelledAt: null,
         checkoutRunId: null,

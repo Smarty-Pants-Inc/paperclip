@@ -1169,8 +1169,8 @@ child.on('exit', code => process.exit(code ?? 0));
     .filter(Boolean).map(Number).flatMap(child => [child, ...processesBelow(child)]);
 
   /** A turn that takes the interrupt and never ends: its run is cancelled, and the task gets a hold. */
-  async function heldTask(t: Task, options: { waiting?: string } = {}) {
-    const run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
+  async function heldTask(t: Task, options: { waiting?: string; ofBlake?: boolean } = {}) {
+    const run = await t.openTurn(options.ofBlake ? t.blake : t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
     const waiting = options.waiting ? await t.comment(t.avery, options.waiting) : null;
     await t.quiet(run, 31);
     await t.workers();
@@ -1186,7 +1186,7 @@ child.on('exit', code => process.exit(code ?? 0));
     for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
     expect(await t.runs()).toHaveLength(2);
     expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_conversation_kept", ownerType: "board",
-      nextAction: expect.stringContaining("A message from Avery continues it.") }]);
+      nextAction: expect.stringContaining(`A message from ${options.ofBlake ? "Blake" : "Avery"} continues it.`) }]);
     expect(await t.issue()).toMatchObject({ status: "blocked", completedAt: null });
     return { run, waiting };
   }
@@ -1314,6 +1314,45 @@ child.on('exit', code => process.exit(code ?? 0));
     const next = await t.opened("the task's own agent works again");
     await expectSameConversation(t, next);
     expect(await t.delivered(waiting!.id)).toEqual([next]);
+  });
+
+  // Again the page is the measure: its own change to To do. The next run is for the person whose conversation it is, whoever sets it going.
+  for (const road of ["the page", "the reopen route"] as const) for (const [kind, by, of] of [["a cancelled stall", "Avery", "Avery"], ["a cancelled stall", "Blake", "Avery"],
+    ["a cancelled stall", "Avery", "Blake"], ["two stalls in a row", "Avery", "Avery"], ["two stalls in a row", "Blake", "Avery"]] as const)
+    scenario(`${by} sets Avery's task to To do by ${road}, held after ${kind} of ${of}'s turn: its own agent goes on in the same conversation, for ${of}`, async () => {
+      const t = await task(), url = `/api/issues/${t.issueId}`;
+      let waiting: string | undefined;
+      if (kind === "a cancelled stall") waiting = (await heldTask(t, of === "Avery" ? { waiting: "And May." } : { ofBlake: true })).waiting?.id;
+      else await expectHeldBy(t, (await stalledOnce(t)).second, "The run before it stalled too");
+      const before = (await t.runs()).length;
+      await t.onPage(async () => {
+        const response = await (road === "the page" ? request(t.app).patch(url).send({ status: "todo" }) : request(t.app).post(`${url}/reopen`).send({})).set("x-person", by === "Avery" ? t.avery : t.blake);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+      });
+      expect(await activeHolds(t)).toEqual([]);
+      expect(await t.issue()).toMatchObject({ status: "todo", assigneeAgentId: t.agentId, unblockDescriptor: null, blockedTransitionAt: null });
+      await t.hold();
+      t.working.push(t.drain());
+      const next = await t.opened("the task's own agent works again");
+      await expectSameConversation(t, next);
+      expect((await t.read(next)).responsibleUserId).toBe(of === "Avery" ? t.avery : t.blake);
+      if (waiting) expect(await t.delivered(waiting)).toEqual([next]);
+      expect(await t.runs()).toHaveLength(before + 1);
+    });
+
+  scenario("a held task that a person reopens into the backlog stays held, and starts nothing", async () => {
+    const t = await task();
+    await heldTask(t);
+    const reopen = (body: object) => t.onPage(async () => expect((await request(t.app).post(`/api/issues/${t.issueId}/reopen`).set("x-person", t.avery).send(body)).status).toBe(200));
+    await reopen({ status: "backlog" });
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_conversation_kept" }]);
+    expect(await t.runs()).toHaveLength(2);
+    await reopen({});
+    expect(await activeHolds(t)).toEqual([]);
+    await t.hold();
+    t.working.push(t.drain());
+    await expectSameConversation(t, await t.opened("the task's own agent works again"));
   });
 
   scenario("a held task that a person took from its agent and checks out for another one goes on with that one", async () => {
