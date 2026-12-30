@@ -101,7 +101,7 @@ import {
 } from "./status-decision-committer.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
-import { preservedResultHasStop, readPreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
+import { preservedResultHasStop, readPreservedNativeResultFinalization, savedAcrossCompanyStop, stoppedByCompanyOnly } from "./preserved-native-result-finalization.js";
 import { issueService } from "../issues.js";
 import { publishChatPublicationCommitSignal } from "../chat-publication-reconciliation.js";
 import { nativeSha256 } from "./canonical.js";
@@ -824,7 +824,10 @@ async function recordRetryableFailure(input: {
       // Stop ends the turn, not the task. Workspace and secret protections
       // still require a block even if the person stopped the turn.
       const mustBlock = input.failureScope === "workspace" || withheld;
-      const preserve = !mustBlock && record(input.run.resultJson?.personStop).requestedAt !== undefined;
+      // A delayed export may still owe files after the task was closed or handed on.
+      const preserve = (!mustBlock && record(input.run.resultJson?.personStop).requestedAt !== undefined)
+        || (input.failureScope === "workspace" && !!issue && (issue.status === "cancelled" || issue.status === "done"
+          || issue.assigneeAgentId !== input.run.agentId || !!issue.assigneeUserId));
       const blocked = preserve ? issue : await issueService(tx as unknown as Db).update(
         input.coordinator.issueId, { status: mustBlock ? "blocked" : "in_review" }, tx,
       );
@@ -838,7 +841,7 @@ async function recordRetryableFailure(input: {
       if (input.failureScope === "workspace" && issue && blocked?.status === "blocked"
         && !["blocked", "done", "cancelled"].includes(issue.status)
         && issue.assigneeAgentId === input.run.agentId && !issue.assigneeUserId
-        && input.run.status !== "cancelled" && !preservedResultHasStop(input.run.resultJson)
+        && updatedRun && (stoppedByCompanyOnly(updatedRun) || (updatedRun.status !== "cancelled" && !preservedResultHasStop(updatedRun.resultJson)))
         && input.coordinator.resultId && input.run.completionContractId && input.run.completionContractSha256) {
         const [accepted] = await tx.select({ id: nativeRunResults.id, sha256: nativeRunResults.canonicalSha256 })
           .from(nativeRunResults).where(and(eq(nativeRunResults.companyId, input.run.companyId),
@@ -1307,6 +1310,9 @@ async function recoverCommittedNativeChatResponseInScope(
         !run.finishedAt
       )
         return false;
+      // The task can change hands between committing a rescued turn and posting its reply.
+      if ((savedAcrossCompanyStop(run) || coordinator.recoveryHistory.some(entry => entry.kind === "preserved_result_finalization"))
+        && (issue.status === "cancelled" || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId)) return false;
       // An existing selected answer, including a subsequently deleted one, must
       // never be replaced or resurrected by a background presentation repair.
       const recordedPresentation = record(record(run.resultJson).presentationDecision);
@@ -2402,6 +2408,11 @@ export async function finalizeNativeRun(input: {
       workspaceFinalizeStatus: input.workspaceFinalizeStatus, hasGovernanceGate: !!governanceGate,
       priorStatus: authoritativeStatus(authoritativeIssue.status), decision: proposedDecision,
     });
+    // A finished chat preserves in_progress until its answer is posted. Do not
+    // preserve our temporary file block instead, or undo somebody else's block.
+    if (decision.reasonCode === "conversation_turn_finished" && preservedResultFinalization?.statusRestoration === "owned") {
+      decision = { ...decision, statusAction: "in_progress", toStatus: "in_progress" };
+    }
     const assessmentRow = await recordNativeWorkAssessment({
       db: input.db,
       companyId: run.companyId,
@@ -2460,6 +2471,8 @@ export async function finalizeNativeRun(input: {
         priorDecisionId: authoritativeIssue.lastStatusDecisionId,
         decision,
         requirePreservedResultFinalization: preservedResultFinalization ?? undefined,
+        companyStoppedResultId: input.workspaceFinalizeStatus === "succeeded" && terminalState === "succeeded"
+          && stoppedByCompanyOnly(run) ? resultRow.id : undefined,
         supersededExternalReviewRequests: supersededReviews.length && !governanceGate &&
           ["completion_claim_policy_accepted", "completion_contract_satisfied", "external_chat_response_waiting", "scheduled_monitor_waiting"].includes(decision.reasonCode ?? "")
           ? { agentId: run.agentId, resultId: resultRow.id, interactionIds: supersededReviews.map(({ interaction }) => interaction.id) } : undefined,

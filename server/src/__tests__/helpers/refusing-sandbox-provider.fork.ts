@@ -116,6 +116,11 @@ function answer(frame) {
     if (custom) renameSync(shared + "/answer.json", shared + "/answered.json");
     frame.params.arguments = JSON.parse(readFileSync(shared + (custom ? "/answered.json" : "/result.json"), "utf8"));
   }
+  // The fake server normally emits a progress preview, not a publishable final answer.
+  if (frame.method === "item/completed" && frame.params.item.type === "agentMessage" && existsSync(shared + "/final")) {
+    frame.params.item.phase = "final_answer";
+    frame.params.item.text = readFileSync(shared + "/final", "utf8");
+  }
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
     appendFileSync(shared + "/answers", "answer\\n");
@@ -567,6 +572,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
+    finalAnswer: (text: string) => writeFile(join(shared, "final"), text),
     /** The model's program takes the next request to open a conversation and gives no answer. */
     holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
     startIsHeld: () => existsSync(join(shared, "start-held")),
