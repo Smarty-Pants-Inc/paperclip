@@ -1,3 +1,4 @@
+import { localTimeZone } from "@/lib/local-time-zone";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -53,14 +54,6 @@ const WEEKDAY_ORDER: readonly RoutineSuggestionWeekday[] = [...ROUTINE_SUGGESTIO
 
 function capitalize(word: string) {
   return word.charAt(0).toUpperCase() + word.slice(1);
-}
-
-export function localTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  } catch {
-    return "UTC";
-  }
 }
 
 /**
