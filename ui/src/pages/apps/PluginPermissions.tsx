@@ -165,7 +165,7 @@ function ConnectionPermissions({ companyId, connection }: { companyId: string; c
     const active = (catalogQuery.data?.catalog ?? []).filter((entry) => entry.status === "active");
     return { active, reads: active.filter((entry) => entry.isReadOnly).sort(byName), writes: active.filter((entry) => !entry.isReadOnly).sort(byName) };
   }, [catalogQuery.data]);
-  const profile = useMemo(() => (profilesQuery.data?.profiles ?? []).find((entry) => entry.profileKey === `app:${connectionId}`), [profilesQuery.data, connectionId]);
+  const profile = useMemo(() => (profilesQuery.data?.profiles ?? []).find((entry) => entry.profileKey === `app:${connectionId}` && entry.status === "active"), [profilesQuery.data, connectionId]);
   const savedEnabled = useMemo(() => enabledCatalogIds(profile), [profile]);
   const savedAskFirst = useMemo(() => askFirstCatalogIds(policiesQuery.data?.policies ?? [], connectionId), [policiesQuery.data, connectionId]);
   const extraApprovalById = useMemo(

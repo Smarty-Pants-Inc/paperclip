@@ -393,7 +393,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     onError: error => pushToast({ title: "Couldn't save that", body: describeError(error).body, tone: "error" }),
   });
   const profile = useMemo(
-    () => (profilesQuery.data?.profiles ?? []).find((p) => p.profileKey === `app:${connectionId}`),
+    () => (profilesQuery.data?.profiles ?? []).find((p) => p.profileKey === `app:${connectionId}` && p.status === "active"),
     [profilesQuery.data, connectionId],
   );
   const savedEnabledIds = useMemo(() => enabledCatalogIds(profile), [profile]);
