@@ -1,6 +1,7 @@
 // Fork: a turn stalls in a sandbox. The provider confirms the interrupt, and then the turn never ends, so the run is cancelled and its task is held.
 // The hold says that the conversation is saved. The Runner still has the turn open, and a copy of its files can't be opened again: the last good
 // save has to stay. The message of the conversation's person then goes on from it, also when the server went in the middle of the stop.
+// When the Runner itself is frozen, nothing proves that it stopped. The hold then promises nothing, neither that the conversation goes on nor a new one.
 // Real queue, routes, workers, watchdog, executor, Runner and store. The provider of the sandbox and the model are stand-ins.
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
@@ -23,8 +24,9 @@ describeEmbeddedPostgres("a turn that stalls in a sandbox and never ends", () =>
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   boxIt.each([
-    ["one server", false, false], ["one server, which goes in the middle of the stop", false, true], ["several servers, and the one with the run goes in the middle of the stop", true, true],
-  ])("leaves the last good save, and its person's message goes on from there: %s", async (_name, several, goes) => {
+    ["one server", false, false, false], ["one server, which goes in the middle of the stop", false, true, false],
+    ["several servers, and the one with the run goes in the middle of the stop", true, true, false], ["one server, and the Runner is frozen", false, false, true],
+  ])("leaves the last good save, and its person's message goes on from there: %s", async (_name, several, goes, frozen) => {
     Object.assign(process.env, { PAPERCLIP_CROSS_PROCESS_WORK: String(several), PAPERCLIP_SERVER_ROLE: several ? "controller" : "all", HEARTBEAT_SCHEDULER_ENABLED: "true",
       PAPERCLIP_STALLED_RUN_STOP_MINUTES: "0.5" });
     t = await sandboxConversation(fixture);
@@ -64,11 +66,15 @@ describeEmbeddedPostgres("a turn that stalls in a sandbox and never ends", () =>
       servers = servers.filter(server => server !== first);
       if (!servers.length) { servers = [await t.startController()]; await servers[0]!.work(); }
     }
+    if (frozen) expect(t.hangRunner().length).toBeGreaterThan(0);
     const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.status, "active")));
-    await pass(async () => (await stop())?.settlement !== undefined && (await holds()).some(hold => hold.cause === "stalled_conversation_kept"), 300_000);
+    await pass(async () => (await stop())?.settlement !== undefined && (await holds()).some(hold => hold.cause === (frozen ? "stalled_stop_unsettled" : "stalled_conversation_kept")), 300_000);
     expect((await runs())[1], await seen()).toMatchObject({ id: stalled!.id, status: "cancelled", errorCode: "run_stalled" });
-    expect((await holds()).map(hold => hold.nextAction), await seen()).toEqual([expect.stringContaining("Its conversation is saved. A message from Owner continues it.")]);
+    expect((await holds()).map(hold => hold.nextAction), await seen()).toEqual([frozen
+      ? "This turn made no progress for 1 minute, so Paperclip stopped it. Paperclip could not confirm that its Runner stopped. Open the run and check its environment. "
+        + "Once the run has stopped, the next message sets the task going again. Paperclip can't promise that the conversation goes on."
+      : expect.stringContaining("Its conversation is saved. A message from Owner continues it.")]);
     // The files of the ended run are put away a moment later.
     for (let n = 0; n < 15; n++) await pass(async () => false, 1_000);
     expect(await saves(), await seen()).toEqual(saved);

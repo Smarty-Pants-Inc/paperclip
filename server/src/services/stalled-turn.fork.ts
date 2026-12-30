@@ -518,7 +518,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     // executor is still draining. Report that outcome now, without taking its lease.
     if (hold && stop.settlement?.settled === false) {
       const nextAction = `${stoppedTurn(stop)} Paperclip could not confirm that its Runner stopped. `
-        + "Open the run and check its environment. Once the run has stopped, the next message starts a new conversation.";
+        + "Open the run and check its environment. Once the run has stopped, the next message sets the task going again. Paperclip can't promise that the conversation goes on.";
       if (hold.nextAction !== nextAction || hold.cause !== STALLED_STOP_UNSETTLED) {
         await tx.update(issueRecoveryActions).set({ cause: STALLED_STOP_UNSETTLED, updatedAt: now, nextAction })
           .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
