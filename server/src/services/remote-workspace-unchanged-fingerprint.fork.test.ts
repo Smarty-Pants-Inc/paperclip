@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -8,17 +8,18 @@ import { CAPTURE_FINGERPRINT } from "./remote-workspace-transport.js";
 let root: string;
 const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=a", "-c", "user.email=a@example.com", ...args], { cwd: root, stdio: "pipe" });
 const at = (name: string) => path.join(root, name);
-const digest = () => JSON.parse(execFileSync(process.execPath, ["-e",
+const look = () => JSON.parse(execFileSync(process.execPath, ["-e",
   `const fs=require("node:fs/promises"),path=require("node:path");${CAPTURE_FINGERPRINT};treeFingerprint(process.argv[1],60000).then(r=>process.stdout.write(JSON.stringify(r)));`,
-  root]).toString()).digest as string;
+  root]).toString()) as { digest: string; whole: string };
+const digest = () => look().digest;
 
 describe("the fingerprint of an unchanged workspace", () => {
   beforeEach(() => {
     root = mkdtempSync(path.join(os.tmpdir(), "unchanged-fingerprint-"));
     git("init", "-q", "-b", "main");
-    mkdirSync(at("src")); writeFileSync(at("src/a.txt"), "one\n"); writeFileSync(at("b.txt"), "two\n");
+    mkdirSync(at("src/deep"), { recursive: true }); writeFileSync(at("src/a.txt"), "one\n"); writeFileSync(at("src/deep/c.txt"), "deep\n"); writeFileSync(at("b.txt"), "two\n");
     // Older than Git's index, or its next "git status" rewrites the index itself.
-    const past = new Date(Date.now() - 60_000); for (const name of ["src/a.txt", "b.txt"]) utimesSync(at(name), past, past);
+    const past = new Date(Date.now() - 60_000); for (const name of ["src/a.txt", "src/deep/c.txt", "b.txt"]) utimesSync(at(name), past, past);
     git("add", "-A"); git("commit", "-qm", "first"); git("status");
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -31,6 +32,20 @@ describe("the fingerprint of an unchanged workspace", () => {
     ["FETCH_HEAD, which is never saved", () => writeFileSync(at(".git/FETCH_HEAD"), "x\n")],
   ])("stays the same after %s", (_name, act) => {
     const before = digest(); act(); expect(digest()).toBe(before);
+  });
+
+  it.each<[string, () => void]>([
+    ["a folder moved away and back", () => { renameSync(at("src"), at("away")); renameSync(at("away"), at("src")); }],
+    ["a Git folder moved away and back", () => { renameSync(at(".git"), at("away")); renameSync(at("away"), at(".git")); }],
+    ["a folder in a folder moved away and back", () => { renameSync(at("src/deep"), at("away")); renameSync(at("away"), at("src/deep")); }],
+    ["a temporary file that comes and goes", () => { writeFileSync(at("src/x.tmp"), "x"); unlinkSync(at("src/x.tmp")); }],
+  ])("tells that the tree moved while a capture ran, after %s", (_name, act) => {
+    const before = look(); act(); const after = look();
+    expect(after.whole).not.toBe(before.whole); expect(after.digest).toBe(before.digest);
+  });
+
+  it("gives the same whole digest while nothing happens", () => {
+    const before = look(); expect(look()).toEqual(before);
   });
 
   it.each<[string, () => void]>([
