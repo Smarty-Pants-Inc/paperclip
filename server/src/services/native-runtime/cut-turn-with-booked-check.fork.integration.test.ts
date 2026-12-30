@@ -5,7 +5,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { activityLog, approvals, completionContracts, heartbeatRunEvents, issueApprovals, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, approvals, completionContracts, heartbeatRunEvents, issueApprovals, issues, nativeRunFinalizations, personStopReceipts } from "@paperclipai/db";
 import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
 import { startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -161,6 +161,8 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
     await firstTurnBooksCheck();
     const cut = await cutTurn("A", stopWhileTheEndIsSaved);
     expect(await t.db.select().from(activityLog).where(and(eq(activityLog.entityId, cut.id), eq(activityLog.action, "heartbeat.cancelled"))), "the Stop came before the end was written").toEqual([]);
+    expect(await t.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, cut.id)),
+      "the Stop that waited for the run left a receipt").toHaveLength(1);
     await later(10 * 60_000);
     await vi.waitUntil(async () => (await t.runs()).length > 2, { timeout: 20_000 }).catch(() => undefined);
     expect(await statuses()).toEqual(["succeeded", "cancelled"]);
