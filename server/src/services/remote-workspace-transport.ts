@@ -816,7 +816,8 @@ export async function prepareRemoteRepository(input: {
    await fs.mkdir(parent,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const entry=await fs.lstat(parent);
    if(!entry.isDirectory()||entry.isSymbolicLink()||await fs.realpath(parent)!==parent)throw Error('unsafe_repository_parent');}
   stage='inspect';const existing=await fs.lstat(root).catch(e=>{if(e.code==='ENOENT')return null;throw e});
-  if(existing){if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
+  if(existing){if(input.stagedClone)throw Error('repository_place_taken');
+   if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
   else if(input.stagedClone){stage='publish';const staged=await fs.lstat(input.stagedClone);
    if(!staged.isDirectory()||staged.isSymbolicLink()||await fs.realpath(input.stagedClone)!==input.stagedClone)throw Error('unsafe_repository');
    await fs.rename(input.stagedClone,root);}
