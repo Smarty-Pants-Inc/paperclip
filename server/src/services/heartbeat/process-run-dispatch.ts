@@ -1,5 +1,5 @@
-import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
-import { agentTaskSessions, controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { agentTaskSessions, controllerInstances, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
 import { currentControllerBootId } from "../controller-process-identity.js";
@@ -15,6 +15,9 @@ import { logger } from "../../middleware/logger.js";
 // agent's queue after cleanup; let that pass claim the follow-up without waiting on an owner hand-over.
 export const WARM_RUN_DISPATCH_AFFINITY_MS = 12_000;
 const FULL_OWNER_GRACE_MS = 5_000;
+// Fork: how long after a turn's end its owner may still be tidying up before a peer stops waiting for the mark.
+const OWNER_TIDYING_LIMIT_MS = 30_000;
+const OWNER_TIDYING_RECHECK_MS = 2_000;
 const MAX_PENDING_DISPATCH_SCOPES = 4_096;
 
 type DispatchScope = { id: string; companyId: string; agentId: string };
@@ -271,7 +274,7 @@ function createProcessRunDispatch(db: Db) {
         shouldResetTaskSessionForWake(run.contextSnapshot)) return false;
       const taskKey = deriveTaskKey(run.contextSnapshot, null);
       if (!taskKey) return false;
-      const [prior] = await db.select({ finishedAt: heartbeatRuns.finishedAt, owner: controllerInstances.bootId,
+      const [prior] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt, owner: controllerInstances.bootId,
         dispatchUntil: controllerInstances.dispatchLeaseExpiresAt,
         idleMs: sql<unknown>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,session,lifecyclePolicy,idleTimeoutMs}'` })
         .from(agentTaskSessions)
@@ -293,7 +296,20 @@ function createProcessRunDispatch(db: Db) {
       if (!prior?.finishedAt || !prior.dispatchUntil) return false;
       const finished = prior.finishedAt.getTime();
       const since = Math.max(run.createdAt.getTime(), finished);
-      let at = Math.min(since + WARM_RUN_DISPATCH_AFFINITY_MS,
+      // Fork: the owner refuses this turn until its execution of the last one has quite ended, and marks that end in the run's
+      // events. Its time to take the turn begins there: a peer that took it earlier would have to wait for the session's save.
+      // Only after a turn that ended as succeeded, also one a person stopped: its session goes on. Behind a cancelled or
+      // failed one that end can take many minutes.
+      let until = since + WARM_RUN_DISPATCH_AFFINITY_MS;
+      if (prior.status === "succeeded" && Date.now() < finished + OWNER_TIDYING_LIMIT_MS) {
+        const latest = db.select({ message: heartbeatRunEvents.message, createdAt: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, prior.id)))
+          .orderBy(desc(heartbeatRunEvents.seq)).limit(50).as("latest");
+        const [tidied] = await db.select({ at: latest.createdAt }).from(latest).where(eq(latest.message, "task.run.measured")).limit(1);
+        until = Math.max(until, tidied ? tidied.at.getTime() + WARM_RUN_DISPATCH_AFFINITY_MS
+          : Math.min(Date.now() + OWNER_TIDYING_RECHECK_MS, finished + OWNER_TIDYING_LIMIT_MS));
+      }
+      let at = Math.min(until,
         finished + (typeof prior.idleMs === "number" ? prior.idleMs : PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS),
         prior.dispatchUntil.getTime());
       if (at <= Date.now()) return false;
