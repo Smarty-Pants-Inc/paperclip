@@ -110,12 +110,12 @@ const accountAndModel = sql`r.context_snapshot#>>'{aiConnection,sessionIdentity}
   r.runner_profile_json#>>'{nativeExecutionInput,provider,model}' model, r.runner_profile_json#>>'{providerResponseModel,name}' answered`;
 type AccountAndModel = { account: string | null; model: string | null; answered: string | null };
 
-/** One login and one provider. What a record does not name counts as another one. A gateway can also answer with another provider's model. */
+/** One login and one provider. What a record does not name counts as another one. A gateway can also answer with another provider's model,
+ * and an answer whose name does not say whose it is counts as one. */
 function sameAccountAndProvider(earlier: AccountAndModel, current: AccountAndModel): boolean {
   if (!current.account || !current.model || earlier.account !== current.account || !earlier.model
     || !sameModelProvider(earlier.model, current.model)) return false;
-  const wanted = modelFamily(current.model), answered = earlier.answered ? modelFamily(earlier.answered) : null;
-  return !wanted || !answered || answered === wanted;
+  return !modelFamily(current.model) || !earlier.answered || sameModelProvider(earlier.answered, current.model);
 }
 
 /** Use the admission, not the clock at tool call time or the detached continuity write.

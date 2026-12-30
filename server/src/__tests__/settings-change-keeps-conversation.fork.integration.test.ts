@@ -475,7 +475,8 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
   }, 120_000);
 
   // A connection can answer the name of one provider's model with another provider's. The provider reports which one it was.
-  it.each([["another provider's model", "claude-sample", "not_yours"], ["a model of the same provider", "gpt-sample-dated", "no_backup"]])(
+  it.each([["another provider's model", "claude-sample", "not_yours"], ["a model whose name does not say its provider", "sample-dated", "not_yours"],
+    ["a model of the same provider", "gpt-sample-dated", "no_backup"]])(
     "after a turn that %s answered, a new conversation is told of the earlier one only if that was the same provider's", async (_, answer, code) => {
       const t = await seed({ model: "gateway/gpt-sample" });
       await connect(t);

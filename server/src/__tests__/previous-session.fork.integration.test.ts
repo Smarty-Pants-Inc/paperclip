@@ -1196,6 +1196,26 @@ process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => proces
     expect(await callReader(c, next)).toEqual(notYours);
   }, CASE_MS);
 
+  it.each([
+    ["auto", "example/auto", "example/auto"],
+    ["auto with a level", "example/auto(high)", "example/auto(high)"],
+    ["such a name for both runs", "example/claude-fable-5-dd-otua", "example/claude-fable-5-dd-otua"],
+    ["such a name after a Claude model", "example/claude-sample", "example/claude-fable-5-dd-elpmas-tpg"],
+  ])("no offer and no read where another provider's model can answer the name: %s", async (_, before, after) => {
+    const c = await company();
+    await c.move({ model: before });
+    const first = await c.firstTurn();
+    await c.move({ model: after });
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    // Both runs name the model that they asked for, and one login.
+    const named = [first, next].map(run => [run.runnerProfileJson, run.contextSnapshot] as Record<string, any>[]);
+    expect(named.map(([profile]) => profile!.nativeExecutionInput.provider.model)).toEqual(["paperclip/" + before, "paperclip/" + after]);
+    expect(named[1]![1]!.aiConnection.sessionIdentity).toBe(named[0]![1]!.aiConnection.sessionIdentity);
+    await verifyRefused(c, next, [first]);
+    expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
   it("no offer and no read after a refused turn and a move to another provider", async () => {
     const c = await company();
     await writeFile(join(root, "refuses"), "");

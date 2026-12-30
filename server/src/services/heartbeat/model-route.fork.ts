@@ -9,12 +9,18 @@ export function sameModelRoute(before: string | null, after: string | null): boo
 /** The provider of a model by its own name, on whatever route or connection it runs. Null: the name does not say it. */
 export function modelFamily(model: string): "claude" | "openai" | null {
   const id = model.slice(model.lastIndexOf("/") + 1);
-  if (/^claude-/.test(id)) return "claude";
+  // Another provider's model can answer a name that begins with `claude-fable-5-dd-`.
+  if (/^claude-(?!fable-5-dd-)/.test(id)) return "claude";
   return /^(?:gpt-|codex-|o\d)/.test(id) ? "openai" : null;
 }
 
-/** Whether both models are one provider's. Where a name does not say whose it is, only the very same name counts. */
+/** Names that another provider's model can answer, and not always the same one. Asked of the whole name, with its route. */
+const ANSWERED_BY_ANY = /(?:^|\/)(?:auto(?:\(.*\))?$|claude-fable-5-dd-)/;
+
+/** Whether both models are one provider's. Where a name does not say whose it is, only the very same name counts, and one that any provider's
+ * model can answer never does. */
 export function sameModelProvider(before: string, after: string): boolean {
+  if (ANSWERED_BY_ANY.test(before) || ANSWERED_BY_ANY.test(after)) return false;
   const family = modelFamily(after);
   return family === null ? before === after : modelFamily(before) === family;
 }
