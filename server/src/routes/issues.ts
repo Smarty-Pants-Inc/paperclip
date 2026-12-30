@@ -5169,8 +5169,9 @@ export function issueRoutes(
       || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
     // Once a newer run exists there is nothing left to resume, and the hold would only turn away what wakes the agent next.
-    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction) && !(activeRecoveryAction.sourceRunId && await hasNewerIssueRun(dbOrTx as Db,
-      { companyId: input.issue.companyId, issueId: input.issue.id, runId: activeRecoveryAction.sourceRunId }))) return activeRecoveryAction;
+    const crashedRunId = activeRecoveryAction.evidence.runId;
+    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction) && !(typeof crashedRunId === "string" && await hasNewerIssueRun(dbOrTx as Db,
+      { companyId: input.issue.companyId, issueId: input.issue.id, runId: crashedRunId }))) return activeRecoveryAction;
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;

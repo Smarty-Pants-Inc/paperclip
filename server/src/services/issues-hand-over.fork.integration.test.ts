@@ -175,7 +175,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     await expect.poll(async () => { await s.work(); return (await s.runs()).some(run => run.status === "running" && run.processPid); }, { timeout: 15_000 }).toBe(true);
     const said = s.say;
     /** Says it, and waits until it stands in line behind his turn. */
-    const write = async (body: string, who: string) => {
+    const write = async (body: string, who?: string) => {
       const id = await said(body, who);
       await expect.poll(async () => (await s.wakes()).some(wake => wake.status === "deferred_issue_execution" && JSON.stringify(wake.payload).includes(id)), { timeout: 15_000 }).toBe(true);
       return id;
