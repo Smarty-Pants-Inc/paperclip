@@ -39,6 +39,7 @@ import {
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { handOverWaitingStarts } from "../modules/wake-queue/index.js"; // Fork
 
 function hasActiveWork(issue: {
   claimTokenHash: string | null;
@@ -233,6 +234,9 @@ export async function assignTask(
       .returning();
     // A hiring manager's retirement of the new assignee cannot interleave (see the helper).
     if (resolvedAgentId && resolvedAgentId !== issue.assigneeAgentId) await assertAssigneesNotRetired(tx, issue.companyId, [resolvedAgentId]);
+    // Fork: this route writes the task itself, so it also passes on what a person wrote before the former agent's turn began.
+    if (resolvedAgentId !== issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      fromAgentId: issue.assigneeAgentId, toAgentId: nextStatus === "done" || nextStatus === "cancelled" ? null : resolvedAgentId });
 
     if (input.comment?.trim()) {
       await tx.insert(issueComments).values({
@@ -534,6 +538,8 @@ export async function handoffTask(
     if (assigneeChanging && nextAssigneeAgentId && nextAssigneeAgentId !== issue.assigneeAgentId) {
       await assertAssigneesNotRetired(tx, issue.companyId, [nextAssigneeAgentId]);
     }
+    if (nextAssigneeAgentId !== issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      fromAgentId: issue.assigneeAgentId, toAgentId: nextAssigneeAgentId }); // Fork: as assignTask; a task handed off is always open
 
     if (finalChannel && finalChannel.id !== issue.channelId) {
       if (issue.channelId) await recordTaskContentWithdrawn(tx, { companyId: issue.companyId, issueIds: [issue.id] });
