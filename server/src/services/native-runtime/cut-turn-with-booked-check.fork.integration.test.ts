@@ -1,17 +1,15 @@
 // Fork: a check that the agent booked in an earlier turn is no reason to stand still after a later turn was cut off without anybody's order.
 // Real queue, worker, PostgreSQL, Runner and the server's own passes; the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { and, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
 import { activityLog, approvals, completionContracts, heartbeatRunEvents, issueApprovals, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
+import { startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
-import { startSharedServerWork } from "../../__tests__/helpers/shared-server-work.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -21,8 +19,8 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
   const fixture = nativeRestartFixture(), boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   objectStorage(fixture);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopWork = async () => {};
-  afterEach(async () => { await stopWork(); stopWork = async () => {}; await t?.close(); });
-  const startWork = async () => { stopWork = await startSharedServerWork(t.db, t.heartbeat, t.pluginWorkerManager, fixture.current.temporary.connectionString, false); };
+  afterEach(async () => { await t?.releaseAnswer(); await stopWork(); stopWork = async () => {}; await t?.close(); });
+  const startWork = async () => { stopWork = await startServerWorkers(t); };
   const inHours = (hours: number) => new Date(Date.now() + hours * 60 * 60_000).toISOString();
   const bookedFor = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.monitorNextCheckAt?.toISOString();
   const statuses = async () => (await t.runs()).map(run => run.status);
@@ -36,11 +34,10 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
   async function endsInOrder() {
     const [contract] = await t.db.select().from(completionContracts).where(eq(completionContracts.issueId, t.issueId)).orderBy(desc(completionContracts.revision)).limit(1);
     const { criteria } = contract!.contractJson as { criteria: { id: string }[] };
-    await writeFile(join(t.controller, "../model/result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "I look again later.",
+    await t.releaseAnswer({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "I look again later.",
       completionClaim: { contractRevision: String(contract!.revision), objectiveSatisfied: false, criteria: criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [] })),
         remainingWork: [{ description: "Look at the March file again", blocksCompletion: true }] },
-      continuation: { kind: "monitor", summary: "Wait for the booked check", idempotencyKey: "wait" }, evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
-    await t.releaseAnswer();
+      continuation: { kind: "monitor", summary: "Wait for the booked check", idempotencyKey: "wait" }, evidence: [], verification: [], artifacts: [], attentionRequests: [] });
   }
   async function firstTurnBooksCheck() {
     t = await refusingSandboxTask(fixture);
@@ -52,6 +49,8 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
     await books(nextCheckAt);
     await endsInOrder();
     await ended;
+    expect(await statuses()).toEqual(["succeeded"]);
+    expect(await bookedFor()).toBe(nextCheckAt);
     await startWork();
     return nextCheckAt;
   }

@@ -78,15 +78,27 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
 let thread = lines()[0]?.id, cut = false, atWork = false, stopping = false;
 // Who is at work leaves a trace, as a program does that writes into the folder.
 setInterval(() => { if (atWork) appendFileSync(shared + "/at-work", Date.now() + "\\n"); }, 250).unref();
-createInterface({ input: child.stdout }).on("line", line => {
-  const frame = JSON.parse(line);
+// The child waits for its finish call's reply. While it waits, the model can call a tool in that same turn.
+let modelCall;
+createInterface({ input: child.stdout }).on("line", line => answer(JSON.parse(line)));
+function answer(frame) {
+  if (frame.method === "item/tool/call" && existsSync(shared + "/hold-answer")) {
+    if (existsSync(shared + "/call.json")) {
+      renameSync(shared + "/call.json", shared + "/called.json");
+      const call = JSON.parse(readFileSync(shared + "/called.json", "utf8"));
+      modelCall = "model-call-" + randomUUID();
+      process.stdout.write(JSON.stringify({ id: modelCall, method: "item/tool/call",
+        params: { threadId: thread, turnId: frame.params.turnId, callId: modelCall, ...call } }) + "\\n");
+    }
+    return setTimeout(() => answer(frame), 25);
+  }
   if (cut && frame.method === "item/tool/call") {
     child.stdin.write(JSON.stringify({ id: frame.id, result: { success: false, contentItems: [] } }) + "\\n");
     return;
   }
   if (cut && frame.method === "turn/completed") {
+    frame.params.turn.status = cut;
     cut = false;
-    frame.params.turn.status = "interrupted";
     process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
     return;
   }
@@ -98,15 +110,21 @@ createInterface({ input: child.stdout }).on("line", line => {
     return;
   }
   if (atWork && frame.method && frame.method !== "turn/started") return;
-  if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+  if (frame.method === "item/tool/call") {
+    // Provider RPCs refresh result.json. A held turn's own answer is for this call only.
+    const custom = existsSync(shared + "/answer.json");
+    if (custom) renameSync(shared + "/answer.json", shared + "/answered.json");
+    frame.params.arguments = JSON.parse(readFileSync(shared + (custom ? "/answered.json" : "/result.json"), "utf8"));
+  }
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
     appendFileSync(shared + "/answers", "answer\\n");
   }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
-});
+}
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
+  if (modelCall && id === modelCall) { modelCall = undefined; return; }
   if (method === "thread/start") {
     if (existsSync(shared + "/hold-next-start")) {
       renameSync(shared + "/hold-next-start", shared + "/start-held");
@@ -141,7 +159,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     if (existsSync(shared + "/cut-next-turn")) {
       renameSync(shared + "/cut-next-turn", shared + "/turn-cut");
-      cut = true;
+      cut = readFileSync(shared + "/turn-cut", "utf8");
     }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
@@ -554,7 +572,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     startIsHeld: () => existsSync(join(shared, "start-held")),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     /** The provider ends the next turn by itself, before its answer. Nobody asked it to stop. */
-    cutNextTurn: () => writeFile(join(shared, "cut-next-turn"), ""),
+    cutNextTurn: (status: "interrupted" | "cancelled" = "interrupted") => writeFile(join(shared, "cut-next-turn"), status),
+    waitForInput: () => writeFile(join(shared, "hold-answer"), ""),
+    async calls(tool: string, args: Record<string, unknown>) {
+      await writeFile(join(shared, "call.next"), JSON.stringify({ tool, arguments: args }));
+      await rename(join(shared, "call.next"), join(shared, "call.json"));
+    },
+    async releaseAnswer(result?: Record<string, unknown>) {
+      if (result) await writeFile(join(shared, "answer.json"), JSON.stringify(result));
+      await rm(join(shared, "hold-answer"), { force: true });
+    },
     /** The next program's reply has no end but a Stop. */ holdReply: () => writeFile(join(shared, "hold-reply"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     /** Every turn from now on works until it is told to stop, or answers as before. */
