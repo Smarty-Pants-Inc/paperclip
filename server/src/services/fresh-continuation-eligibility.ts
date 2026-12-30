@@ -113,11 +113,15 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
     and source.id = ${sourceRunKey(input.sourceRunId)} and ${condition})`;
   const refusedLater = sql`held.company_id = source.company_id and held.id <> source.id and ${runOfTask("held", input.issueId)}
     and (held.created_at, held.id) > (source.created_at, source.id) and ${cancelledAtDispatch("held")}`;
+  // Fork: PostgreSQL may test joined conditions in any order, and a long task's runs can each carry megabytes of context.
+  // `case` settles the short columns first, so only a run that was cancelled before it started has its context read.
+  // The plain test stays beside it: it is the cheapest condition, so it also comes before the task link, which can read the context too.
+  const refusedLaterWhere = (context: SQL) => sql`${refusedLater} and case when ${cancelledAtDispatch("held")} then ${context} else false end`;
   const personAsked = source(sql`(exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = source.company_id
       and retry.status = 'deferred_issue_execution' and retry.reason = 'task_retry' and retry.requested_by_actor_type = 'user'
       and retry.run_id is null and retry.payload->>'issueId' = ${input.issueId}::text and retry.requested_at > source.finished_at)
-    or exists (select 1 from ${heartbeatRuns} held where ${refusedLater}
-      and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since})
+    or exists (select 1 from ${heartbeatRuns} held where ${refusedLaterWhere(
+      sql`held.context_snapshot->>'wakeReason' = 'task_retry'`)} and held.finished_at > ${since})
     or exists (select 1 from ${agentWakeupRequests} person_wake where person_wake.company_id = source.company_id
       and person_wake.status = 'deferred_issue_execution' and person_wake.payload->>'issueId' = ${input.issueId}::text
       and person_wake.requested_at > source.finished_at
@@ -126,7 +130,7 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
         idempotencyKey: sql`person_wake.idempotency_key` })}))`);
   const systemRetriedSource = sql`(${continuationCauseIsSystemOwnedSql("source")}
     and coalesce(source.context_snapshot->>'wakeReason', '') <> 'task_retry' and not coalesce(source.context_snapshot ? 'explicitUserContinuation', false)
-    and exists (select 1 from ${heartbeatRuns} held where ${refusedLater} and ${recoveryRunSql("held")}))`;
+    and exists (select 1 from ${heartbeatRuns} held where ${refusedLaterWhere(recoveryRunSql("held"))}))`;
   // Saved-work recovery proved the run's unsaved files are permanently gone
   // (`source_unavailable`, use another strategy). The only way on is a fresh
   // run in a new workspace, which is exactly what Retry would do: a person

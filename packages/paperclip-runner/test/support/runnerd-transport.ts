@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect } from "vitest";
 import {
@@ -14,6 +15,12 @@ import { defaultCapabilityRunnerdBinary as qualifiedCapabilityRunnerdBinary } fr
 export const defaultCapabilityRunnerdBinary = () =>
   process.env.PAPERCLIP_ATTACH_TRANSITION_RUNNER ??
   qualifiedCapabilityRunnerdBinary();
+
+/** Whether the Runner in hand reads the controller's wait for a start, and hears a Stop meanwhile. */
+export const runnerKnowsStartWait = () => {
+  const program = readFileSync(defaultCapabilityRunnerdBinary());
+  return program.includes("providerStartWaitMs") && program.includes("startStopVersion");
+};
 
 export async function expectTurnStarted(
   notifications: AsyncIterator<{ method: string }>,

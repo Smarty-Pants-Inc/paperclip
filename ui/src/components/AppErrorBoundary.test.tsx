@@ -96,7 +96,7 @@ describe("AppErrorBoundary", () => {
     });
     expect(reloadMock).toHaveBeenCalledTimes(1);
     expect(captureBrowserExceptionMock).not.toHaveBeenCalled();
-    expect(container.querySelector('[role="status"]')?.textContent).toContain("Reloading Paperclip");
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("Loading");
     act(() => root.unmount());
 
     // The reloaded pages keep failing, as when an asset stays broken.

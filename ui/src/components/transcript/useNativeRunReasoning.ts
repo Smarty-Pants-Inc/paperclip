@@ -1,9 +1,11 @@
 import { useContext } from "react";
 import { QueryClient, QueryClientContext, useQueries, type UseQueryOptions } from "@tanstack/react-query";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
+import { errorRetryAfterMs } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { nativeRunEventsToTranscript } from "./native-run-events";
 import { readTranscriptRequest } from "./read-transcript-request";
+import { historyReadTurn, holdHistoryReads } from "./history-read-queue";
 
 const PAGE_SIZE = 200;
 let detachedClient: QueryClient | undefined;
@@ -14,6 +16,8 @@ export interface NativeRunReasoningSource {
   runId: string;
   /** An inspection already in progress can keep using the cached compact view. */
   read: boolean;
+  /** Fork: when the run began. Its turn among the page's history reads goes by it, as its answer's does. */
+  startedAt?: number;
 }
 
 interface AuthoredReasoning {
@@ -58,15 +62,26 @@ export function useNativeRunReasoning(source: NativeRunReasoningSource | undefin
       const { runId } = source;
       const events: HeartbeatRunEvent[] = [];
       let cursor = 0;
-      for (;;) {
-        const afterSeq = cursor;
-        const page = await readTranscriptRequest(signal => heartbeatsApi.reasoningEvents(runId, afterSeq, PAGE_SIZE, { signal }), signal);
-        for (const row of page) {
-          if (row.seq <= cursor) continue;
-          events.push(row);
-          cursor = row.seq;
+      // Fork: these reads take turns with the page's other history reads.
+      const release = await historyReadTurn(source.startedAt ?? 0, signal);
+      if (!release) throw new DOMException("History read cancelled", "AbortError");
+      try {
+        for (;;) {
+          const afterSeq = cursor;
+          const page = await readTranscriptRequest(signal => heartbeatsApi.reasoningEvents(runId, afterSeq, PAGE_SIZE, { signal }), signal);
+          for (const row of page) {
+            if (row.seq <= cursor) continue;
+            events.push(row);
+            cursor = row.seq;
+          }
+          if (page.length < PAGE_SIZE || cursor === afterSeq) break;
         }
-        if (page.length < PAGE_SIZE || cursor === afterSeq) break;
+      } catch (error) {
+        const retryAfterMs = signal.aborted ? null : errorRetryAfterMs(error);
+        if (retryAfterMs !== null) holdHistoryReads(retryAfterMs);
+        throw error;
+      } finally {
+        release();
       }
       return settledReasoning(events, runId);
     },

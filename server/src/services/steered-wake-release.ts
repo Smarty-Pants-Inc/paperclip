@@ -5,6 +5,7 @@ import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
@@ -351,6 +352,46 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
 }
 
 /**
+ * On a task a text that joined a turn is in the next run's history, but its files are not. So a message with files stays owed until the agent
+ * has copied each of them, or has completed a turn whose last answer doesn't leave the message out. One that was cut off before gets its wake
+ * back, and opens a run with its files. An accepted result is no proof: a run that lost its Runner has one, too, though nobody read the message.
+ */
+async function owedForItsFiles(tx: Tx, input: { companyId: string; runId: string; commentId: string; afterEventSeq: number; first?: boolean }) {
+  const rows = await tx.execute(sql`select 1 as owed from issue_comments message join issues task on task.id = message.issue_id
+    where message.id::text = ${input.commentId} and message.company_id = ${input.companyId}::uuid and message.deleted_at is null and task.conversation_agent_id is null
+      and exists (select 1 from issue_attachments file where file.issue_comment_id = message.id and not exists (select 1 from activity_log copied
+        where copied.run_id = ${input.runId}::uuid and copied.action = 'runner.artifact_install' and copied.details->>'outcome' = 'completed'
+          and copied.details->>'artifactId' = file.asset_id::text))
+      and not exists (${input.first ? sql`select 1 from heartbeat_run_events ended where ended.run_id = ${input.runId}::uuid and ended.event_type = 'turn.completed'
+        and ended.source_event_id is not null and ended.payload#>>'{prpEvent,turnId}' = (select began.payload#>>'{prpEvent,turnId}' from heartbeat_run_events began
+          where began.run_id = ended.run_id and began.event_type in ('turn.accepted', 'turn.started') order by began.seq limit 1)
+        union all select 1 from heartbeat_runs later join heartbeat_runs lost on lost.id = ${input.runId}::uuid
+          where later.company_id = lost.company_id and later.agent_id = lost.agent_id and later.native_issue_id = message.issue_id and later.id <> lost.id
+            and later.created_at >= lost.created_at and ((later.context_snapshot#>>'{firstTurnQueuedInput,runId}' = later.id::text
+              and later.context_snapshot#>'{firstTurnQueuedInput,commentIds}' ? ${input.commentId}
+              and exists (select 1 from heartbeat_run_events began where began.run_id = later.id and began.event_type in ('turn.accepted', 'turn.started')))
+              or later.result_json#>>array['queuedSteeringAcknowledgements', ${input.commentId}, 'status'] = 'acknowledged')`
+        : sql`select 1 from heartbeat_run_events said join heartbeat_run_events ended on ended.run_id = said.run_id and ended.seq > said.seq
+        and ended.event_type = 'turn.completed' and ended.source_event_id is not null
+        and ended.payload#>>'{prpEvent,turnId}' = said.payload#>>'{prpEvent,turnId}'
+        where said.run_id = ${input.runId}::uuid and said.seq > ${input.afterEventSeq} and said.event_type = 'item.completed' and said.source_event_id is not null
+          and said.payload#>>'{prpEvent,payload,kind}' = 'agentMessage' and said.payload#>>'{prpEvent,payload,channel}' in ('final', 'unknown')
+          and said.payload#>>'{prpEvent,itemId}' not like '%:stopped'
+          and coalesce(said.payload#>'{prpEvent,payload,answers}' ? ${input.commentId}, true)`})`);
+  return rows.length > 0;
+}
+
+/** The messages the run's first turn took in as it began: each with the request it came by. */
+async function takenIntoFirstTurn(tx: Tx, companyId: string, run: { id: string; contextSnapshot: unknown }) {
+  const receipt = readFirstTurnQueuedInputReceipt(run);
+  if (!receipt?.commentIds.length || !receipt.wakeupRequestIds.length) return [];
+  const wakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, receipt.wakeupRequestIds)));
+  return receipt.commentIds.map(commentId => ({ commentId, turnId: null, afterEventSeq: 0, acknowledgedAt: new Date(receipt.claimedAt), first: true,
+    queueId: wakes.find(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId))?.id ?? null }));
+}
+
+/**
  * A person's message steered into a running chat turn is acknowledged by the provider, and the ACK cancels the message's own wake (queued-comment-board-postgres.ts: nothing else
  * owns it any more, the live turn does). The turn owns it only until the run ends: when the run ends without a reply that COVERS the message, the message would be left with no reply
  * and no wake.
@@ -384,8 +425,10 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         turnId: typeof ack.turnId === "string" && ack.turnId.length > 0 ? ack.turnId : null,
+        afterEventSeq: typeof ack.afterEventSeq === "number" ? ack.afterEventSeq : 0,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
-    if (acknowledgements.length === 0) return restored;
+    const first = await takenIntoFirstTurn(tx, input.companyId, run);
+    if (acknowledgements.length === 0 && first.length === 0) return restored;
     const released = record(result.steeredWakeReleases);
     const holds = record(result.cardHolds);
     const generation = context.conversationSessionGeneration ?? null;
@@ -397,7 +440,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     // While the turn's own card still waits (ownCardTakingUpSql), the opening waits on it instead: no run starts before the
     // person answers, the answer's wake carries the turn on, and the opening comes back once if that card closes unanswered
     // (restoreHeldOnClosedCards).
-    const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
+    const opening = acknowledgements.length > 0 && await unansweredSteeredOpening(tx, input.companyId, run.id);
     if (opening && !released[opening.commentId] && !holds[opening.commentId]) {
       const card = await ownCardTakingUp(tx, input.companyId, run.id, opening.commentId, "pending");
       if (card) {
@@ -411,16 +454,16 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         done.push(opening.commentId);
       }
     }
-    for (const ack of acknowledgements) {
+    for (const ack of [...acknowledgements.map(ack => ({ ...ack, first: false })), ...first]) {
       if (released[ack.commentId] || holds[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       if (replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId))) continue;
-      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments)
+      const [message] = ack.first ? [] : await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments)
         .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(issues.conversationAgentId, run.agentId)))
         .where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
-      if (!message) continue;
-      const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
+      if (!message && !await owedForItsFiles(tx, { companyId: input.companyId, runId: run.id, ...ack })) continue;
+      const covered = !message ? [] : await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
         agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
       if (covered[0]?.covered === true) continue;
       // The run's own card was asked after the model read this message (ownCardTakingUpSql). An answered card took the
@@ -428,10 +471,10 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // sent again, it would be done twice. A card that still waits holds the message: no run starts for it before the
       // person answers, and it comes back once if the card closes unanswered. A card with no recorded tool call (made before
       // calls were recorded, or by another path) takes up nothing: the message gets its wake back, as before.
-      const card = ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
+      const card = message && ack.turnId ? await ownCardTakingUp(tx, input.companyId, run.id, ack.commentId) : null;
       if (card && !card.pending) continue;
       if (card) {
-        holds[ack.commentId] = { cardId: card.id, covers: card.covers, issueId: message.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
+        holds[ack.commentId] = { cardId: card.id, covers: card.covers, issueId: message!.issueId, generation, queueId: ack.queueId, at: now.toISOString() };
         held = true;
         continue;
       }
