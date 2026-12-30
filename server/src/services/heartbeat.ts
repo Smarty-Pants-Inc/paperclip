@@ -4698,6 +4698,7 @@ export function heartbeatService(
             pluginTaskDescription: runtimeSelection.pluginTaskDescription,
             toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
             registeredTaskValues: runtimeSelection.registeredTaskValues,
+            longWakeReason: runtimeSelection.longWakeReason,
             settingsChanged: preparedSession.settingsChanged,
             ...resumeAuthorizationsFor(runtimeSelection),
             getFreshSessionHandoff,
