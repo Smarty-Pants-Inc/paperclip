@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { setInterval as samples } from "node:timers/promises";
 import { asc, eq } from "drizzle-orm";
 import { expect, vi } from "vitest";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, companies, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
 import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -32,10 +33,11 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
     "is being saved on another server, which takes 48 s": { other: true, cut: "long save" },
     "works here, and the provider doesn't answer the stop for 25 s": { silent: true },
     "waits on another server, and she resumes after 5 s": { other: true, idle: true, quickResume: true },
-  } as Record<string, { stuck?: boolean; sluggish?: boolean; slowHolder?: boolean; other?: boolean; idle?: boolean; cut?: "killed" | "hangs" | "long save"; silent?: boolean; quickResume?: boolean }>;
+    "is just being woken here, and the provider doesn't answer": { idle: true, waking: true },
+  } as Record<string, { waking?: boolean; stuck?: boolean; sluggish?: boolean; slowHolder?: boolean; other?: boolean; idle?: boolean; cut?: "killed" | "hangs" | "long save"; silent?: boolean; quickResume?: boolean }>;
 
   boxIt.each(Object.keys(cases))("he %s", async where => {
-    const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish } = cases[where]!;
+    const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish, waking } = cases[where]!;
     const t = await refusingSandboxTask(fixture);
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
@@ -74,12 +76,23 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       }
       const held = await lease(), id = held.providerLeaseId!, box = t.boxes.get(id)!;
       expect(box.runners()).toBe(1);
+      // His sandbox sleeps: the cleanup's first pass finds that it wasn't used since yesterday.
+      if (waking) await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 24 * 3_600_000) }).where(eq(environmentLeases.id, held.id));
       // Only now, so that the turn is where the case wants it.
       let stops = 0, answered = !silent, pressed = 0, answeredMs = 0;
       stopWorkers = await startServerWorkers(t, () => !sluggish || pressed > 0 && Date.now() - pressed > 25_000);
       const late: string[] = [];
+      if (waking) {
+        await expect.poll(async () => (await lease()).status, { timeout: 60_000 }).toBe("released");
+        answered = false;
+      }
+      let wakes = 0;
       t.provider.before = async (method, box) => {
         if (box !== id) return;
+        if (waking && method === "environmentResumeLease" && ++wakes) {
+          await expect.poll(() => answered, { timeout: 60_000 }).toBe(true);
+          throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "the wake got no answer" });
+        }
         if (method === "environmentStopLease") {
           stops++;
           await expect.poll(() => answered, { timeout: 60_000 }).toBe(true);
@@ -87,6 +100,10 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         else if (slowHolder && pressed) await new Promise(resolve => setTimeout(resolve, Math.max(0, pressed + 6_000 - Date.now())));
       };
 
+      if (waking) {
+        working = say("Check April.");
+        await expect.poll(() => wakes, { timeout: 60_000 }).toBe(1);
+      }
       // His programs only sleep in a sandbox that others put down, as at the provider: who wakes it wakes them.
       t.provider.freezes = cut !== undefined || slowHolder || stuck || sluggish;
       if (stuck || sluggish) box.freeze(true);
@@ -102,6 +119,15 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         await expect.poll(() => stops, { timeout: 30_000 }).toBe(1);
         await forSeconds(25, async () => { expect(await verified(), "the page says stopped while the provider is silent").toBe(false); });
         answered = true;
+      }
+      if (waking) {
+        // His run is over, and all rows say that nothing runs. A sandbox can be starting all the same.
+        await expect.poll(async () => (await getCompanyStopStatus(t.db, t.companyId)).activeRuns, { timeout: 60_000 }).toBe(0);
+        await forSeconds(10, async () => { expect(await verified(), "the page says stopped while a wake is on its way").toBe(false); });
+        answered = true;
+        await expect.poll(async () => ({ stops, verified: await verified() }), { timeout: 60_000 }).toEqual({ stops: 1, verified: true });
+        t.provider.before = async (method, box) => { if (box === id && method === "environmentStopLease") stops++; };
+        expect(wakes, "not woken a second time").toBe(1);
       }
       if (quickResume) {
         await pressing;
@@ -121,7 +147,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
           const [run] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, held.heartbeatRunId!));
           expect({ byItsHolder, closedBy: run!.errorCode }, "his own server ends him").toEqual({ byItsHolder: true, closedBy: "company_emergency_stop" });
         }
-        if (cut || stuck) expect(byItsHolder).toBe(false);
+        if (cut || stuck || waking) expect(byItsHolder).toBe(false);
         const [end] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, held.heartbeatRunId!));
         if (byItsHolder) expect(end!.failureDetail?.warmSessionClosed, "his program was seen to end before").toBeDefined();
         if (cut === "hangs") other!.child.kill("SIGCONT");
