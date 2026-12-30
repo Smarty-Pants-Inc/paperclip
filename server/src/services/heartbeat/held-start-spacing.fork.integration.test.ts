@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+  environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -13,6 +13,7 @@ import { currentProcessSpaceHash } from "../controller-process-identity.js";
 import { recordFreshContinuationCheck, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { heartbeatService } from "../heartbeat.js";
 import { readProcessStartedAt } from "../hot-restart.js";
+import { buildIssueBlockersResolvedWakeStateKey, findExistingIssueBlockersResolvedWakeForReadyState } from "../issue-dependency-wakeups.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 
 type Coordinator = ReturnType<typeof createDeliveryWorkCoordinator>;
@@ -124,6 +125,18 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     expect(await f.newRuns()).toEqual([]);
   }, 120_000);
 
+  it.each(["done", "cancelled"])("only compares a paused start on a %s task, then tries it as soon as the task reopens", async status => {
+    const f = await seed({ behind: "queue", run: "stopped", status }), passes = server(f.companyId);
+    expect((await passes(3)).releases).toEqual([1, 1, 1]);
+    const queries: string[] = [];
+    await passes(1, {}, query => queries.push(query));
+    // Two company-wide loads (priority and ordinary), then just the comparison for this start.
+    expect(queries).toEqual([expect.stringContaining("order by"), expect.stringContaining("order by"), expect.stringContaining("concat_ws")]);
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+    expect((await passes(1)).releases).toEqual([1]);
+    expect(await f.newRuns()).toEqual([]); // Reopening does not undo the person's Stop.
+  }, 60_000);
+
   it.each(["the hold", "the task", "the agent", "a comment", "the start itself", "a hint that names it", "its run", "its run's lease"])(
     "is tried at the very next pass after a change: %s", async change => {
     const f = await seed({ behind: "hold", run: "stopped", status: "blocked" }), passes = server(f.companyId);
@@ -196,6 +209,29 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     expect(await f.newRuns()).toHaveLength(1);
   }, 60_000);
 
+  it("starts at the next pass when a reopened dependency finishes again behind a settled hold", async () => {
+    const f = await seed({ behind: "hold", run: "failed", status: "in_progress" });
+    const { companyId, issueId, runId } = f, blocker = randomUUID();
+    await db.insert(issues).values({ id: blocker, companyId, title: "Figures", status: "done" });
+    await db.insert(issueRelations).values({ companyId, issueId: blocker, relatedIssueId: issueId, type: "blocks" });
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure" });
+    const key = { companyId, dependentIssueId: issueId, blockerIssueIds: [blocker] };
+    await db.update(agentWakeupRequests).set({ reason: "issue_execution_deferred", requestedByActorType: "system", requestedByActorId: null,
+      idempotencyKey: buildIssueBlockersResolvedWakeStateKey(key), payload: { issueId, resolvedBlockerIssueId: blocker,
+        dependencyWait: { runId, statusVersion: 0, lastStatusDecisionId: null },
+        _paperclipWakeContext: { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved", resolvedBlockerIssueId: blocker } } })
+      .where(eq(agentWakeupRequests.id, f.wake.id));
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, blocker));
+    const passes = server(companyId);
+    await passes(6);
+    expect(await f.newRuns()).toEqual([]);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blocker));
+    expect(await findExistingIssueBlockersResolvedWakeForReadyState(db, key)).toMatchObject({ id: f.wake.id });
+    await passes(1);
+    expect((await f.newRuns()).map(run => run.wakeupRequestId)).toEqual([f.wake.id]);
+  }, 60_000);
+
   it.each(["a person's own request", "an agent's start that carries a person's message", "an agent's start beside a person's request"])(
     "is tried at every pass while a person waits for it: %s", async kind => {
     const own = kind.startsWith("a person"), f = await seed({ behind: "queue", run: "stopped", status: "done", from: own ? "person" : "agent" });
@@ -243,8 +279,8 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
   }, 60_000);
 
   /** A start on hold only because the process of an ended run may still work, on this machine. */
-  async function behindProcess(which: "its last run" | "an earlier run") {
-    const f = await seed({ behind: "queue", run: which === "its last run" ? "failed" : "succeeded" });
+  async function behindProcess(which: "its last run" | "an earlier run" | "before a stop") {
+    const f = await seed({ behind: "queue", run: which === "its last run" ? "failed" : which === "before a stop" ? "stopped" : "succeeded" });
     const child = spawn("sleep", ["600"], { detached: true, stdio: "ignore" });
     children.push(child);
     await once(child, "spawn");
@@ -266,6 +302,54 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     await f.end();
     await passes(1);
     expect(await f.started()).toBe(1);
+  }, 60_000);
+
+  /** The seeded run stays last; put the others between it and the old process. */
+  async function newerRuns(f: Awaited<ReturnType<typeof behindProcess>>, count: number) {
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, issue_id, native_issue_id, responsible_user_id,
+        context_snapshot, runtime_mode, status, created_at, finished_at)
+      select ${f.companyId}, ${f.agentId}, ${f.issueId}, ${f.issueId}, ${f.userId}, jsonb_build_object('issueId', ${f.issueId}::text),
+        'native', 'succeeded', at, at from (select now() - interval '90 minutes' + n * interval '1 millisecond' as at
+          from generate_series(1, ${count}) n) runs`);
+  }
+
+  it.each(["issue", "native", "context"])("tries every pass and starts on process exit behind twenty newer runs: %s", async binding => {
+    const f = await behindProcess("an earlier run"), sender = randomUUID();
+    await db.insert(agents).values({ id: sender, companyId: f.companyId, name: "Sender", status: "idle", adapterType: "process" });
+    await db.update(issueComments).set({ authorAgentId: sender }).where(eq(issueComments.issueId, f.issueId));
+    await db.update(agentWakeupRequests).set({ requestedByActorId: sender }).where(eq(agentWakeupRequests.id, f.wake.id));
+    if (binding === "native") await db.update(heartbeatRuns).set({ nativeIssueId: f.issueId, issueId: null, contextSnapshot: {}, processPid: null })
+      .where(eq(heartbeatRuns.processPid, f.pid));
+    if (binding === "context") await db.update(heartbeatRuns).set({ issueId: null, processGroupId: null }).where(eq(heartbeatRuns.processPid, f.pid));
+    await newerRuns(f, 19);
+    const passes = server(f.companyId), seen = (await passes(8)).releases;
+    expect(await f.started()).toBe(0);
+    await f.end();
+    await passes(1);
+    console.info(`releases behind twenty newer runs (${binding}):`, seen.join(" "));
+    expect(await f.started()).toBe(1);
+    expect(seen.every(count => count > 0)).toBe(true);
+  }, 60_000);
+
+  it("still pauses behind a stop when the older process is gone, without scanning the company's runs", async () => {
+    const f = await behindProcess("before a stop");
+    await db.update(heartbeatRuns).set({ contextSnapshot: {} }).where(eq(heartbeatRuns.processPid, f.pid));
+    await newerRuns(f, 2_000);
+    await db.execute(sql`analyze heartbeat_runs`);
+    const passes = server(f.companyId);
+    // Only issue_id names the task here. The stop keeps the message waiting even after exit.
+    expect((await passes(5)).releases).toEqual([1, 1, 1, 1, 1]);
+    await f.end();
+    let look: { query: string; params: unknown[] } | undefined;
+    const seen = await passes(6, {}, (query, params) => {
+      if (query.includes("concat_ws") && params.includes(f.wake.id)) look = { query, params: [...params] };
+    });
+    expect(seen.releases).toEqual([1, 1, 1, 0, 0, 0]);
+    const plan = await db.$client.unsafe(`explain (analyze, buffers) ${look!.query}`, look!.params as never[]);
+    const lines = plan.map(row => row["QUERY PLAN"]).filter(line => line.includes("heartbeat_runs"));
+    console.info("run reads with 2,000 newer runs:", lines);
+    expect(lines.filter(line => /Index .*Scan .*heartbeat_runs/.test(line) && !line.includes("never executed")).length).toBeGreaterThanOrEqual(2);
+    expect(lines.join("\n")).not.toContain("Seq Scan on heartbeat_runs");
   }, 60_000);
 
   it("starts once, at the next pass of either of two servers, when the process has ended", async () => {

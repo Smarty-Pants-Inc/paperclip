@@ -6,7 +6,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { processExists } from "../controller-process-identity.js";
 import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
-import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
+import { dependencyResolvedWakePayloadSql, ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean; operatorRetry?: boolean; forced?: boolean; gateCleared?: boolean };
@@ -23,14 +23,16 @@ const VAIN_TRY_PAUSES_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
  * try ends as the last one did. Null, so tried at every pass, for whatever a
  * person waits for (their request, answer, Retry or interrupt, a wake that
  * carries their message, or one beside their saved request on the same task)
- * and for a wait on another gate than execution recovery. With it the task's
- * last runs: only this server knows whether it still works on an ended one, and
+ * and for a wait on another gate than execution recovery. Try a dependency
+ * start every pass too: a blocker can finish again without changing this task.
+ * Check the runs: only this server knows whether it still works on an ended one, and
  * only a look at this machine whether its process still lives.
  * Many writers of a hold, a lease or a completion record leave updated_at alone,
  * and other code reads that time, so what was written counts here: every write of
  * the last two, and a hold's content without the marks that a waiting hold's own
  * checks renew. */
 type LastRun = [id: string, version: string | null, leased: boolean | null, pid: number | null, group: number | null];
+type RunProcess = [id: string, pid: number | null, group: number | null];
 const heldStartState = (() => {
   const wake = agentWakeupRequests, task = sql`saved.task`;
   // PostgreSQL unpacks the payload at each use, which can be once for every row it compares: so use it once, first.
@@ -47,9 +49,18 @@ const heldStartState = (() => {
   const holds = sql`(select md5(string_agg(concat_ws('|', t.id, t.updated_at, t.status, t.outcome,
           t.evidence ${sql.raw(renewed.map(path => `#- '{${path}}'`).join(" "))}), ',' ORDER BY t.id))
         from issue_recovery_actions t where t.company_id = ${wake.companyId} and t.source_issue_id = ${task})`;
+  // Conversation ownership can wait on a process older than the last twenty runs.
+  // Its exit writes nothing, so check it on every pass, not as part of the saved state.
+  const processes = sql`(select jsonb_agg(jsonb_build_array(t.id, t.process_pid, t.process_group_id))
+    from heartbeat_runs t where t.company_id = ${wake.companyId} and t.runtime_mode = 'legacy'
+      and t.status in ('failed', 'timed_out', 'interrupted', 'cancelled')
+      and (t.process_pid is not null or t.process_group_id is not null)
+      and (t.native_issue_id = ${task} or (t.native_issue_id is null
+        and (t.issue_id = ${task} or t.context_snapshot->>'issueId' = saved.issue_id))))`;
   const state = sql`(with saved as materialized (${saved}) select case when ${wake.requestedByActorType} in ('agent', 'system')
       and coalesce(${wake.idempotencyKey}, '') not like 'chat-inbound:%' and coalesce(${wake.reason}, '') <> 'task_retry'
       and coalesce(${wake.payload}->>'mutation', '') not in ('interaction', 'annotation_reaction')
+      and ${wake.payload}#>>'{_paperclipWakeContext,wakeReason}' is distinct from ${ISSUE_BLOCKERS_RESOLVED_WAKE_REASON}
       and ${wake.payload}->'queuedCommentInterrupt' is null
       and coalesce(${wake.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
       and not exists (select 1 from ${wake} other where other.company_id = ${wake.companyId}
@@ -69,9 +80,10 @@ const heldStartState = (() => {
       ${latest("issue_tree_holds", "updated_at", sql`true`)}),
       (select jsonb_agg(jsonb_build_array(r.id, r.version, r.leased, r.process_pid, r.process_group_id)) from (
         select t.id, case when t.finished_at is not null then t.xmin::text end as version, t.controller_lease_expires_at > now() as leased, t.process_pid, t.process_group_id
-        from heartbeat_runs t where t.company_id = ${wake.companyId} and t.issue_id = ${task} ORDER BY t.created_at DESC LIMIT 20) r)) end from saved)`;
+        from heartbeat_runs t where t.company_id = ${wake.companyId} and t.issue_id = ${task} ORDER BY t.created_at DESC LIMIT 20) r),
+      ${processes}) end from saved)`;
   // Nested once: a select from one table drops the table's name from the columns of its own fields.
-  return sql<[string, LastRun[] | null] | null>`${state}`;
+  return sql<[string, LastRun[] | null, RunProcess[] | null] | null>`${state}`;
 })();
 
 export function registerDeferredReceiptWork(
@@ -234,9 +246,13 @@ export function registerDeferredReceiptWork(
                 ? current.updatedAt.getTime() + 30_000 : null;
           const due = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
-          const mayStillWork = ([id, version, , pid, group]: LastRun) => version !== null
-            && (owner.worksOn?.(id) || pid !== null && processExists(pid) || group !== null && processExists(-group));
-          state = current.held && !current.held[1]?.some(mayStillWork) ? JSON.stringify(current.held) : null;
+          const mayStillWork = ([id, pid, group]: RunProcess) => owner.worksOn?.(id)
+            || pid !== null && processExists(pid) || group !== null && processExists(-group);
+          if (current.held) {
+            const [saved, recent, processes] = current.held;
+            if (!recent?.some(([id, version, , pid, group]) => version !== null && mayStillWork([id, pid, group]))
+              && !processes?.some(mayStillWork)) state = JSON.stringify([saved, recent]);
+          }
           const last = vain.get(memoryKey(entry));
           if (last && last.state === state && last.until > Date.now()) return { ...entry, dueAt: last.until, immediate: false };
         }
