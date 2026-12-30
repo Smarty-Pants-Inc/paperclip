@@ -306,9 +306,13 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean } = {}) {
-  const { companyId, runtimeRoot, temporary } = fixture.current;
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; ownCompany?: boolean } = {}) {
+  const { runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
+  // STOP verifies every lease in the company, but this provider only knows this case's boxes.
+  const companyId = options.ownCompany ? randomUUID() : fixture.current.companyId;
+  if (options.ownCompany) await db.insert(companies).values({ id: companyId, name: "Sandbox task",
+    issuePrefix: `BOX${companyId.slice(0, 8).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
   const root = join(runtimeRoot, issueId.slice(0, 8)), shared = join(root, "model");
   await mkdir(shared, { recursive: true });

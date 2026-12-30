@@ -8,7 +8,7 @@ import { setInterval as samples } from "node:timers/promises";
 import { asc, eq } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { agents, companies, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { nativeRunNeverLaunchedRunner } from "../environment-lease-release-deferral.js";
 import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
@@ -25,7 +25,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
 
   boxIt.each([["task", "during"], ["task", "after"], ["chat", "after"]] as const)(
     "the first %s message is heard once when STOP comes %s the initial save", async (kind, when) => {
-    const t = await refusingSandboxTask(fixture);
+    const t = await refusingSandboxTask(fixture, { ownCompany: true });
     const initialSave = process.env.PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE;
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE", "");
@@ -62,14 +62,26 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       await press("emergency-stop");
       await expect.poll(async () => (await t.runs())[0]!.status, { timeout: 60_000 }).toBe("cancelled");
       release();
-      await working;
-      await expect.poll(async () => (await getCompanyStopStatus(t.db, t.companyId)).verifiedStopped, { timeout: 90_000 }).toBe(true);
+      const comment = await working;
+      await expect.poll(() => getCompanyStopStatus(t.db, t.companyId), { timeout: 90_000 }).toMatchObject({ verifiedStopped: true });
+      const handback = () => t.db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${first!.id}`));
+      await expect.poll(handback, { timeout: 10_000 }).toMatchObject([{ status: "deferred_issue_execution", runId: null,
+        requestedByActorId: t.owner, payload: { commentId: comment.id, executionWait: { savedAtPauseStop: true } } }]);
       expect(await nativeRunNeverLaunchedRunner(t.db, first!.id, t.companyId)).toBe(true);
       expect(await t.turns()).toEqual([]);
       expect(await t.runs()).toHaveLength(1);
       await press("emergency-resume");
+      if (!ref.snapshotId) {
+        // Distinguish an unfinished save from a finished one that still blocks the message.
+        await expect.poll(async () => (await t.holds()).find(row => row.evidence.runId === first!.id
+          && row.evidence.workspaceRestoreRecovery)?.evidence, { timeout: 90_000, interval: 500 }).toMatchObject({
+          systemRecovery: { state: "complete" }, workspaceRecovery: { status: "recovered" },
+        });
+      }
       await expect.poll(async () => {
-        const runs = await t.drain();
+        // Observe only: draining here would run the saved-message pass for the server.
+        const runs = await t.runs();
         return runs.map(run => run.errorCode === "workspace_busy" ? run.errorCode : run.status);
       }, { timeout: 180_000, interval: 500 }).toEqual(["cancelled", "succeeded"]);
       const [cut, next] = await t.runs();
@@ -86,6 +98,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       }
       await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
       expect(await t.drain()).toHaveLength(2);
+      expect(await handback()).toMatchObject([{ runId: next!.id }]);
       expect(await t.heard(words)).toBe(1);
       expect(await t.turns()).toHaveLength(1);
     } finally {

@@ -29,7 +29,7 @@ import {
 } from "./execution-blocker-queries.js";
 import { and, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
@@ -314,8 +314,33 @@ export function stoppedBeforeProviderTurnCondition() {
 }
 
 export function interruptedPreparationBeforeProviderWorkCondition() {
-  return sql`(stopped.status = 'interrupted' and stopped.runtime_mode = 'legacy'
-    and stopped.runtime_mode_resolved_at is null and stopped.execution_stage = 'preparing'
+  // Emergency STOP cancels rather than interrupts. The preparer records its unwind and
+  // clears its lease before requesting a full save. Only that first folder qualifies;
+  // the common checks below still require the matching copyback and no execution.
+  const emergency = sql`(stopped.status = 'cancelled' and stopped.execution_stage = 'settled'
+    and stopped.controller_lease_expires_at is null
+    and stopped.result_json#>'{startupCancellation,beforeNativeSelection}' = 'true'::jsonb
+    and jsonb_typeof(stopped.result_json->'startupPreparationSettledAt') = 'string'
+    and stopped.result_json#>>'{cancellation,source}' = 'control_plane'
+    and stopped.result_json#>>'{cancellation,initiator,type}' = 'system'
+    and stopped.result_json#>'{cancellation,expected}' = 'true'::jsonb
+    and (stopped.error_code = 'company_emergency_stop' or
+      (stopped.result_json#>>'{cancellation,reason}' = ${AGENT_LIFECYCLE_STOP_REASON}
+        and stopped.result_json#>>'{pauseStop,companyPauseReason}' = 'emergency_stop'))
+    and not (stopped.result_json ?| array['personStop', 'personStopHeld', 'cancelledByActorType', 'cancelledByUserId', 'firstTurnDispatchCommitted'])
+    and stopped.usage_json#>'{budgetDispatch,handedOffAt}' is null
+    and not exists (select 1 from ${nativeRunnerCheckpoints} checkpoint
+      where checkpoint.company_id = stopped.company_id and checkpoint.run_id = stopped.id)
+    and stopped.runner_profile_json->'nativeWorkspaceSync' is null
+    and stopped.runner_profile_json#>>'{remoteWorkspace,schema}' = 'paperclip.remote-workspace-run.v1'
+    and stopped.runner_profile_json#>>'{remoteWorkspace,state}' = 'saved'
+    and stopped.runner_profile_json#>'{remoteWorkspace,epoch}' = '1'::jsonb
+    and exists (select 1 from ${environmentLeases} box where box.company_id = stopped.company_id
+      and box.heartbeat_run_id = stopped.id and box.issue_id = ${issueRecoveryActions.sourceIssueId}
+      and box.metadata->>'driver' = 'sandbox' and box.provider <> 'local'
+      and box.id::text = stopped.runner_profile_json#>>'{remoteWorkspace,leaseId}'
+      and box.provider_lease_id = stopped.runner_profile_json#>>'{remoteWorkspace,providerLeaseId}'))`;
+  return sql`(stopped.runtime_mode = 'legacy' and stopped.runtime_mode_resolved_at is null
     and stopped.runner_profile_json#>>'{adapterDispatch,adapterType}' = 'paperclip_runner'
     and stopped.runner_profile_json->'nativeExecutionInput' is null
     and stopped.process_pid is null and stopped.process_group_id is null and stopped.process_started_at is null
@@ -326,17 +351,22 @@ export function interruptedPreparationBeforeProviderWorkCondition() {
         then ${issueRecoveryActions.evidence}#>'{systemRecovery,preservationOperationIds}' else '[]'::jsonb end) saved(id)
       join ${workspaceOperations} op on op.id = ${canonicalExecutionUuid(sql`saved.id`)}
       where op.company_id = stopped.company_id and op.heartbeat_run_id = stopped.id and op.status = 'succeeded'
-        and op.metadata->>'snapshotId' = stopped.runner_profile_json#>>'{remoteWorkspace,snapshotId}'))
+        and op.metadata->>'snapshotId' = stopped.runner_profile_json#>>'{remoteWorkspace,snapshotId}'
+        and (stopped.status = 'interrupted' or (op.metadata->>'storage' = 'remote_workspace'
+          and op.metadata->>'leaseId' = stopped.runner_profile_json#>>'{remoteWorkspace,leaseId}'
+          and op.metadata->>'providerLeaseId' = stopped.runner_profile_json#>>'{remoteWorkspace,providerLeaseId}'))))
     and coalesce(stopped.result_json#>'{executionRecovery,providerWorkStarted}', 'false'::jsonb) = 'false'::jsonb
-    and case when stopped.result_json->'cancellation' is null then stopped.error_code = 'server_shutdown_interrupted'
-      else stopped.result_json#>>'{cancellation,initiator,type}' = 'system'
-        and coalesce(stopped.result_json#>>'{cancellation,source}', '') <> 'operator'
-        and (stopped.result_json#>>'{cancellation,source}' = 'shutdown'
-          or stopped.result_json#>'{cancellation,expected}' = 'false'::jsonb) end
+    and (${emergency} or (stopped.status = 'interrupted' and stopped.execution_stage = 'preparing'
+      and case when stopped.result_json->'cancellation' is null then stopped.error_code = 'server_shutdown_interrupted'
+        else stopped.result_json#>>'{cancellation,initiator,type}' = 'system'
+          and coalesce(stopped.result_json#>>'{cancellation,source}', '') <> 'operator'
+          and (stopped.result_json#>>'{cancellation,source}' = 'shutdown'
+            or stopped.result_json#>'{cancellation,expected}' = 'false'::jsonb) end))
     and not exists (select 1 from ${heartbeatRunEvents} work
       where work.company_id = stopped.company_id and work.run_id = stopped.id
         and (work.source_event_id is not null
           or work.event_type in ('adapter.invoke', ${sqlStringLiteral(PROCESS_START_REQUESTED)}, ${sqlStringLiteral(PROCESS_IDENTITY_RECORDED)})
+          or (stopped.status = 'cancelled' and work.event_type in ('harness.ready', 'session.started', 'session.resumed', 'session.updated'))
           or ${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)}))
     and not exists (select 1 from ${nativeRunFinalizations} coordinator
       where coordinator.company_id = stopped.company_id and coordinator.run_id = stopped.id)
