@@ -432,7 +432,7 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
-import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -4374,7 +4374,7 @@ export function issueRoutes(
     issue: { id: string; companyId: string },
     runId?: string | null,
   ) {
-    await taskWatchdogsSvc
+    return taskWatchdogsSvc
       .reconcileForIssueAndAncestors(issue.companyId, issue.id, {
         runId: runId ?? null,
       })
@@ -4383,6 +4383,7 @@ export function issueRoutes(
           { err, issueId: issue.id },
           "task watchdog evaluation hook failed",
         );
+        return null;
       });
   }
 
@@ -19197,6 +19198,9 @@ export function issueRoutes(
         requestedByActorId: actor.actorId,
       });
 
+      // Settled once the wakes are chosen, before the slow clean-up of a task that just ended. Unknown counts as woken.
+      let settleNobodyWoken!: (value: boolean) => void;
+      const nobodyWoken = new Promise<boolean>((resolve) => { settleNobodyWoken = resolve; });
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
         type WakeupRequest = NonNullable<
@@ -19448,6 +19452,7 @@ export function issueRoutes(
           existing.status !== "done" && issue.status === "done";
         if (becameDone) {
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
+          if (dependents.length) settleNobodyWoken(false);
           for (const dependent of dependents) {
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -19547,6 +19552,8 @@ export function issueRoutes(
         const becameTerminal =
           !["done", "cancelled"].includes(existing.status) &&
           ["done", "cancelled"].includes(issue.status);
+        // Whether the parent hears of the end is known only after the clean-up, so it counts as unknown.
+        settleNobodyWoken(!wakeups.size && !(becameTerminal && issue.parentId));
         if (becameTerminal) {
           const expiredInteractions = await issueThreadInteractionService(
             db,
@@ -19640,30 +19647,37 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().finally(() => settleNobodyWoken(false));
 
-      await queueTaskWatchdogEvaluation(issue, actor.runId);
+      const watchdogs = await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
+      // The same receipt as on the comment route, for a peer's comment sent with a change of a task that has ended,
+      // or that this change ends. Whoever ends a task of their own needs no receipt for the closing words.
+      const peerNote = comment && actor.actorType === "agent" && isClosedIssueStatus(issue.status) &&
+        (isClosed || actor.actorId !== existing.assigneeAgentId) && watchdogs?.triggered === 0 && !watchdogs.failed &&
+        !isConversation(issue) && !goalCommentSteered && !commentIsFromAssigneeRun && actor.actorId !== issue.assigneeAgentId;
+      const noteStatus = peerNote && await nobodyWoken ? issue.status : null;
+      const canResume = issueMutationAuthorizationReason !== "allow_direct_parent_report" && Boolean(issue.assigneeAgentId);
       if (prefersMinimalIssueUpdateResponse(req)) {
         res.setHeader("Preference-Applied", "return=minimal");
-        res.json({
+        res.json(withClosedTaskNoteReceipt({
           id: issueResponse.id,
           identifier: issueResponse.identifier,
           updatedAt: issueResponse.updatedAt,
           changes,
           comment,
           ...(parentAdjusted ? { parentAdjusted } : {}),
-        });
+        }, noteStatus, canResume));
         return;
       }
       const updatedChannelPath = await resolveVisibleChannelPathForIssue(req, issue);
-      res.json({
+      res.json(withClosedTaskNoteReceipt({
         ...stripIssueClaimTokenHash(issueResponse),
         channelPath: updatedChannelPath,
         changes,
         comment,
         ...(parentAdjusted ? { parentAdjusted } : {}),
-      });
+      }, noteStatus, canResume));
     },
   );
 
@@ -23699,7 +23713,7 @@ export function issueRoutes(
       const swarmWakeContext = swarmRequested ? { antigravitySwarmCommentId: comment.id } : {};
 
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
-      void (async () => {
+      const unwokenStatus = (async () => {
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -24044,6 +24058,7 @@ export function issueRoutes(
               ),
             );
         }
+        return !selfComment && !goalCommentSteered && !wakeups.size ? wakeIssueSnapshot.status : null;
       })();
 
 
@@ -24058,7 +24073,15 @@ export function issueRoutes(
       }
       // The swarm marker comes from the request record committed with the comment.
       const [response] = await swarmMarkersPromise;
-      res.status(201).json(response);
+      const peerNote = actor.actorType === "agent" && isClosed && !reopened && !isConversation(issue);
+      // The comment is saved: an unknown wake outcome must not turn this answer into an error that the sender repeats.
+      const noteStatus = peerNote ? await unwokenStatus.catch((err) => {
+        logger.warn({ err, issueId: currentIssue.id }, "comment wake decision failed; the answer carries no note receipt");
+        return null;
+      }) : null;
+      // Without an agent on the task, resume is refused, so it is not advised.
+      const canResume = !isDirectParentReportDecision(commentAccessDecision) && Boolean(issue.assigneeAgentId);
+      res.status(201).json(withClosedTaskNoteReceipt(response, noteStatus, canResume));
     },
   );
 
