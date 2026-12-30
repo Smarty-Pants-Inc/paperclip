@@ -374,9 +374,10 @@ function remoteWorkspaceTreeSizeLimit() {
 
 /**
  * The unchanged-tree record. After a full capture whose tree did not change while it ran, the sandbox keeps
- * the capture's receipt, its manifest, and a fingerprint of the tree's metadata: for every entry below the
- * workspace except `.paperclip-runtime`, its path, mode, size, modification and change times (ns), device,
- * inode, link count and link target. The fingerprint covers more than the capture reads (Git internals,
+ * the capture's receipt, its manifest, and a fingerprint of the tree's metadata: for every file and link below
+ * the workspace except `.paperclip-runtime` and Git's FETCH_HEAD (never saved), its path, mode, size,
+ * modification and change times (ns), device, inode, link count and link target; for a folder its path and
+ * mode, which is all the archive keeps of it. The fingerprint covers more than the capture reads (Git internals,
  * dependency trees), so it can only call a tree changed that the capture would call unchanged, never the
  * reverse. The record is kept only when no entry changed in the 2 s before the walk (as Git treats racily
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
@@ -384,7 +385,8 @@ function remoteWorkspaceTreeSizeLimit() {
  * only if it names the committed parent snapshot exactly. Any other case runs the full capture.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
-const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
+/** Exported for its own test. */
+export const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
 const ensureCaptureCacheDir=async root=>{let p=root;for(const s of ['.paperclip-runtime','workspace-capture-cache']){p=path.join(p,s);
   await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe_capture_cache');}return p;};
 const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
@@ -399,8 +401,11 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     return true;};
   const walk=async rel=>{const dir=rel?path.join(root,rel):root;for(const name of (await fs.readdir(dir)).sort()){
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);
-    const s=await fs.lstat(abs,{bigint:true});entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
-    hash.update([r,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink,s.isSymbolicLink()?await fs.readlink(abs):''].join('\0')+'\n');
+    const s=await fs.lstat(abs,{bigint:true}),folder=s.isDirectory();entries++;if(!folder)for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
+    // A folder counts by its name and mode, as in the saved archive: its times also move when a file in it comes and goes (every
+    // "git status" does that in .git), and whatever is in it has its own line. FETCH_HEAD is never saved.
+    if(name==='FETCH_HEAD'&&s.isFile()&&r.split('/').includes('.git'))continue;
+    hash.update((folder?[r,s.mode,'folder']:[r,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink,s.isSymbolicLink()?await fs.readlink(abs):'']).join('\0')+'\n');
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
   if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');
