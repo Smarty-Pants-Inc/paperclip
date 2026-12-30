@@ -8,7 +8,7 @@ import { agents, agentWakeupRequests, environmentLeases, heartbeatRuns, issueCom
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
-import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { reconcileRetainedWorkspaces, recoverRetainedWorkspace } from "../workspace-recovery.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -36,7 +36,7 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
     await t.drain();
   }
-  async function failedSave(place: "chat" | "task" = "chat") {
+  async function failedSave(place: "chat" | "task" = "chat", answer?: string) {
     t.provider.reopenRecordedFolder = true;
     await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"lifecycleMode":"per_turn"}'::jsonb` }).where(eq(agents.id, t.agentId));
     if (place === "chat") await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" })
@@ -44,6 +44,10 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     await say("Check March.");
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    if (answer) {
+      await t.finalAnswer(answer);
+      await t.db.update(issues).set({ conversationState: "active" }).where(eq(issues.id, t.issueId));
+    }
     await t.writeMonthOnNextTurn();
     t.provider.refuse = tr => tr.direction === "out";
     await say("Check May.");
@@ -199,6 +203,29 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     const runs = await t.runs();
     expect(runs).toHaveLength(2);
     expect(runs[1]).toMatchObject({ status: "succeeded", runnerProfileJson: { remoteWorkspace: { state: "saved" } } });
+  }, 360_000);
+
+  boxIt("a server disappeared after saving the chat files but before handing back the answer", async () => {
+    const answer = "May is checked.";
+    const run = await failedSave("chat", answer);
+    t.provider.refuse = () => false;
+    await due();
+    // Stop at the durable receipt, without the queue's in-memory on-success step.
+    await recoverRetainedWorkspace({ db: t.db, companyId: t.companyId, issueId: t.issueId, runId: run.id,
+      actionId: (await hold()).id, environmentRuntime: environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }) });
+    expect((await recovery())?.state).toBe("complete");
+    const transfers = t.transfers.length;
+    await rescue();
+    await deliver();
+    await rescue();
+    expect((await t.runs())[1]?.status).toBe("succeeded");
+    expect((await hold()).outcome).toBe("restored");
+    expect(t.transfers).toHaveLength(transfers);
+    expect(await t.turns()).toHaveLength(2);
+    expect(await t.db.select({ body: issueComments.body }).from(issueComments).where(and(
+      eq(issueComments.createdByRunId, run.id), eq(issueComments.authorAgentId, t.agentId)))).toEqual([{ body: answer }]);
+    expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0])
+      .toMatchObject({ status: "in_review", conversationState: "waiting" });
   }, 360_000);
 
   boxIt("an unsuccessful answer's files are asked for again by a message", async () => {

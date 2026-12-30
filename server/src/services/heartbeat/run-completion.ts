@@ -34,7 +34,8 @@ import { piModelRefusedBeforeTurn } from "../native-runtime/failed-before-provid
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
-import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
+import { materializeCommittedSteeredChatReplies, repairCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
+import { savedAcrossCompanyStop } from "../native-runtime/preserved-native-result-finalization.js";
 import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
 import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
@@ -87,7 +88,7 @@ import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWo
 import { isSecretProviderClientError } from "../../secrets/types.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
-import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { isCompanyEmergencyStop, isGovernancePauseStop } from "../governance-pause-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
@@ -1186,7 +1187,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
-      try {
+      // A late live save must use the same locked reply and receipt as recovery,
+      // never publish separately or bypass a cancellation or handoff.
+      if (issueId && livenessRun.runtimeMode === "native" && adapterResult.nativeFinalization?.terminal.runTerminalState === "succeeded"
+        && (isCompanyEmergencyStop(livenessRun) || savedAcrossCompanyStop(livenessRun))) {
+        await repairCommittedNativeChatResponse(db, { companyId: livenessRun.companyId, issueId, runId: livenessRun.id });
+      } else try {
         let finalAgentMessage =
           await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
             livenessRun.id,

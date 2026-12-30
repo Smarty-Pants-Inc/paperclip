@@ -8,7 +8,7 @@ import { setInterval as samples } from "node:timers/promises";
 import { asc, eq } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { agents, companies, environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, companies, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { nativeRunNeverLaunchedRunner } from "../environment-lease-release-deferral.js";
 import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
@@ -101,6 +101,93 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       vi.stubEnv("PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE", initialSave);
     }
   }, 360_000);
+
+  boxIt.each(["task", "chat"])("the answer was finished when STOP interrupted its save (%s)", async place => {
+    const t = await refusingSandboxTask(fixture);
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
+    const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
+    const press = emergencyButton(t.db, t.companyId, t.owner);
+    let stopWorkers = async () => {};
+    let copying = false, release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const answer = "I checked the ledger and saved March.";
+    const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
+    try {
+      const other = await t.otherServer();
+      const say = (text: string) => t.say(text, { conversationSessionGeneration: 0 }, other.wakeup);
+      if (place === "chat") await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner,
+        conversationState: "active" }).where(eq(issues.id, t.issueId));
+      await t.finalAnswer("The ledger is open.");
+      await say("Open the ledger.");
+      expect((await t.runs())[0]?.status).toBe("succeeded");
+      if (place === "chat") await t.db.update(issues).set({ conversationState: "active" }).where(eq(issues.id, t.issueId));
+      await t.finalAnswer(answer);
+      await t.writeMonthOnNextTurn();
+      t.provider.reopenRecordedFolder = true;
+      t.provider.freezes = true;
+      t.provider.refuse = async transfer => {
+        if (transfer.direction !== "out") return false;
+        if (!copying) {
+          const current = (await t.runs())[1];
+          if (!current || current.nativePhase !== "workspace_finalizing") return false;
+        }
+        copying = true;
+        await held;
+        return true;
+      };
+      const saving = say("Check March.");
+      await expect.poll(() => copying, { timeout: 60_000 }).toBe(true);
+      const run = (await t.runs())[1]!;
+      const end = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)))[0]!;
+      const replies = async () => (await t.db.select().from(issueComments).where(eq(issueComments.createdByRunId, run.id)))
+        .filter(c => c.authorAgentId === t.agentId).map(c => c.body);
+      const accepted = (await t.db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, run.id)))[0]!;
+      expect(accepted).toMatchObject({ schemaStatus: "accepted", resultJson: { terminal: { runTerminalState: "succeeded" } } });
+      expect(await end()).toMatchObject({ resultId: accepted.id, phase: "workspace_finalizing" });
+      stopWorkers = await startServerWorkers(t);
+      await press("emergency-stop");
+      await expect.poll(async () => (await t.runs())[1]?.status, { timeout: 60_000 }).toBe("cancelled");
+      release();
+      await saving;
+      const cause = "native_workspace_sync_out_retry_exhausted";
+      const hold = async () => (await t.holds()).find(h => h.cause === cause && h.evidence.runId === run.id);
+      await expect.poll(async () => (await hold())?.status, { timeout: 180_000 }).toBe("active");
+      expect(await end()).toMatchObject({ phase: "terminal_failure", failureCode: cause });
+      expect((await task()).status).toBe("blocked");
+      expect((await t.runs())[1]?.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "prepared" });
+      expect(await replies()).toEqual([]);
+      t.provider.refuse = () => false;
+      await press("emergency-resume");
+      // No message or Retry helps. First distinguish the files arriving from the answer appearing.
+      await expect.poll(async () => (await t.runs())[1]?.runnerProfileJson?.remoteWorkspace, { timeout: 180_000 }).toMatchObject({ state: "saved" });
+      await expect.poll(replies, { timeout: 90_000 }).toEqual([answer]);
+      await expect.poll(async () => (await hold())?.outcome, { timeout: 60_000 }).toBe("restored");
+      await expect.poll(task, { timeout: 30_000 }).toMatchObject(place === "chat" ? { status: "in_review", conversationState: "waiting" } : { status: "done" });
+      expect(await end()).toMatchObject({ phase: "committed", resultId: accepted.id });
+      expect(await t.runs()).toMatchObject([{}, { status: "succeeded", errorCode: null }]);
+      const prior = (await t.turns())[1]!;
+      await t.finalAnswer("April too.");
+      if (place === "chat") await t.db.update(issues).set({ conversationState: "active" }).where(eq(issues.id, t.issueId));
+      await t.say("Check April.", { conversationSessionGeneration: 0 });
+      await expect.poll(async () => (await t.drain())[2]?.status, { timeout: 120_000 }).toBe("succeeded");
+      expect(await t.turns()).toMatchObject([{}, {}, { thread: prior.thread, before: prior.before! + 1 }]);
+      const next = (await t.runs())[2]!;
+      expect(next.nativeSessionId).toBe(run.nativeSessionId);
+      const folder = next.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
+      expect(readFileSync(join(t.boxes.get(folder.providerLeaseId)!.outside(folder.remoteCwd), "month.txt"), "utf8")).toBe("March");
+      expect(await replies()).toEqual([answer]);
+    } finally {
+      release();
+      t.provider.freezes = false;
+      await stopWorkers();
+      await t.db.update(companies).set({ status: "active", pauseReason: null, pausedAt: null, stopReason: null, stoppedAt: null })
+        .where(eq(companies.id, t.companyId));
+      await leave();
+      await t.close();
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
+    }
+  }, 600_000);
 
   /** Where the agent is when she presses, and what goes wrong. */
   const cases = {

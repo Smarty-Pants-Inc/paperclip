@@ -154,6 +154,23 @@ describe("Native finalization after Stop or a dependency change", () => {
       .resolves.toMatchObject([{ reasonCode: "board_response_waiting", decisionJson: { boardResponseWait: { runId } } }]);
   });
 
+  it.each(["company", "person", "cancelled task", "handed on"])("a successful save after Stop: %s", async who => {
+    const { issueId, runId } = await seedAcceptedRun();
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "company_emergency_stop", finishedAt: new Date(),
+      ...(who === "person" ? { resultJson: sql`${heartbeatRuns.resultJson} || '{"personStop":{"requestedAt":"earlier"}}'::jsonb` } : {}),
+    }).where(eq(heartbeatRuns.id, runId));
+    if (who === "cancelled task") await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
+    if (who === "handed on") await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: userId }).where(eq(issues.id, issueId));
+    for (const projectRunStatus of [false, true]) {
+      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run?.status).toBe(who === "company" ? "succeeded" : "cancelled");
+    }
+    if (who === "cancelled task") expect((await issueRow(issueId)).status).toBe("cancelled");
+    if (who === "handed on") expect((await issueRow(issueId)).assigneeUserId).toBe(userId);
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId))).toHaveLength(1);
+  });
+
   it("logs the status change when an unstopped task moves to review", async () => {
     const { issueId, runId } = await seedAcceptedRun({ brokenResult: true });
     await exhaustFinalization(runId);
