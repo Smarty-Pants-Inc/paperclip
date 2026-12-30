@@ -111,14 +111,23 @@ export async function takenBackByStop(db: Pick<Db, "select">, { companyId, issue
       // Each saved continuation holds the whole thread, so the nearest turns are enough. One that had the note wasn't asked to do it.
       const began = (part: typeof runs) => part.filter(run => run.began).map(run => run.id);
       const before = began(runs.slice(0, at + 1)).slice(-3), near = [...before, ...began(runs.slice(at + 1)).slice(0, 2)];
-      const rows = near.length ? await db.select({ had: sql<string[]>`array(
-        select message->>'id' from jsonb_array_elements(case when jsonb_typeof(${context}#>'{executionContinuation,messages}') = 'array'
-          then ${context}#>'{executionContinuation,messages}' else '[]'::jsonb end) message
-          where message->>'id' = any(${list}) and not starts_with(coalesce(message->>'body', ''), ${TAKEN_BACK})
-        union select jsonb_object_keys(history.payload->'comments') from ${heartbeatRunEvents} history where history.company_id = ${companyId}
-          and history.run_id = "heartbeat_runs"."id" and history.run_id = any(string_to_array(${before.join(",")}, ',')::uuid[]) and history.event_type = ${TASK_HISTORY_READ_EVENT}
-        union select jsonb_object_keys(case when jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object' and ${heartbeatRuns.id} <> ${runId}
-          then ${result}->'queuedSteeringAcknowledgements' else '{}'::jsonb end))` }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, near)) : [];
+      // Look up history events once for the earlier turns. OFFSET 0 keeps the large messages projection
+      // from being repeated for the array check and the expansion.
+      const rows = near.length ? await db.select({ had: sql<string[]>`evidence.had` }).from(sql`(
+        with history_reads as materialized (
+          select run_id, payload from ${heartbeatRunEvents} where company_id = ${companyId} and event_type = ${TASK_HISTORY_READ_EVENT}
+            and run_id = any(string_to_array(${before.join(",")}, ',')::uuid[])
+        )
+        select array(
+          select message->>'id' from jsonb_array_elements(case when jsonb_typeof(saved.messages) = 'array'
+            then saved.messages else '[]'::jsonb end) message
+            where message->>'id' = any(${list}) and not starts_with(coalesce(message->>'body', ''), ${TAKEN_BACK})
+          union select jsonb_object_keys(history.payload->'comments') from history_reads history where history.run_id = ${heartbeatRuns.id}
+          union select jsonb_object_keys(case when jsonb_typeof(${result}->'queuedSteeringAcknowledgements') = 'object' and ${heartbeatRuns.id} <> ${runId}
+            then ${result}->'queuedSteeringAcknowledgements' else '{}'::jsonb end)) as had
+        from ${heartbeatRuns} cross join lateral (select ${context}#>'{executionContinuation,messages}' as messages offset 0) saved
+        where ${inArray(heartbeatRuns.id, near)}
+      ) evidence`) : [];
       told.set(runId, new Set(rows.flatMap(row => row.had)));
     }
     const read = told.get(runId)!.has(id) || [...carried].some(([run, had]) => had.includes(id) && runs[place.get(run) ?? -1]?.began);

@@ -7,7 +7,9 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { captureClientQueries, flattenRawPlan } from "./helpers/query-plan.js";
+import { takenBackByStop } from "../services/person-stop-result.js";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
@@ -28,6 +30,49 @@ describeAttentionEmbeddedPostgres("words a person took back with a Stop", () => 
   const april = "Check April.", may = "Check May.", invoices = "And the invoices.";
   const unread = "[Its sender stopped this before it was read. Don't do it unless they ask for it again, and tell them once that it wasn't done.] Check April.";
   const readBefore = "[Its sender stopped this after an earlier turn had read it. It's no longer a request unless they ask for it again.] Check April.";
+
+  it("reads history once for the last three begun turns only; continuations and steering also count on the next two", async () => {
+    const { db } = h;
+    const { companyId, workerId: agentId } = await h.seedCompany();
+    const [task] = await db.insert(issues).values({ companyId, title: "Returned" }).returning();
+    const issueId = task!.id, foreign = (await h.seedCompany("ALT")).companyId;
+    const ids = { history: randomUUID(), later: randomUUID(), old: randomUUID(), foreign: randomUUID(),
+      continued: randomUUID(), noted: randomUUID(), acknowledged: randomUUID(), atStop: randomUUID(), beyond: randomUUID() };
+    const at = new Date("2026-01-02T00:00:00Z");
+    await db.insert(issueComments).values(Object.values(ids).map(id => ({ companyId, issueId, id, body: april, updatedAt: at })));
+    const turn = { companyId, agentId, issueId, createdAt: at, status: "succeeded" };
+    // All times tie. The returned receipt is on a success, without a separate stop receipt.
+    const [old, first, second, stop, next, last, beyond] = Array.from({ length: 7 }, () => randomUUID()).sort();
+    await db.insert(heartbeatRuns).values([
+      { ...turn, id: old }, { ...turn, id: first, contextSnapshot: { executionContinuation: { messages: {} } } },
+      { ...turn, id: second, resultJson: { queuedSteeringAcknowledgements: [] } },
+      { ...turn, id: stop, resultJson: { personStop: { requestedAt: at.toISOString(), returned: [null, "bad", ...Object.values(ids)] },
+        queuedSteeringAcknowledgements: { [ids.atStop]: {} } } },
+      { ...turn, id: next, contextSnapshot: { executionContinuation: { messages: [null, {}, { id: "bad" }, { id: ids.continued }, { id: ids.noted, body: unread }] } } },
+      { ...turn, id: last, resultJson: { queuedSteeringAcknowledgements: { [ids.acknowledged]: {} } } },
+      { ...turn, id: beyond, resultJson: { queuedSteeringAcknowledgements: { [ids.beyond]: {} } } },
+    ]);
+    const history = (runId: string, id: string) => ({ companyId, agentId, runId, eventType: "task_history.read", seq: 1, payload: { comments: { [id]: {} } } });
+    await db.insert(heartbeatRunEvents).values([history(first!, ids.history), history(old!, ids.old), history(next!, ids.later),
+      { ...history(second!, ids.foreign), companyId: foreign }, { ...history(stop!, ids.atStop), eventType: "other" }]);
+    await db.execute(sql`insert into heartbeat_run_events (company_id, agent_id, run_id, event_type, seq)
+      select ${companyId}, ${agentId}, ${next}, 'other', n from generate_series(2,1025) n`);
+    // Drop only on the disposable embedded instance, never on a caller-provided database.
+    if (!process.env.PAPERCLIP_ATTENTION_TEST_DATABASE_URL) await db.execute(sql`drop index if exists heartbeat_runs_company_bound_issue_updated_idx`);
+    await db.execute(sql`analyze heartbeat_run_events`);
+    const { result, queries } = await captureClientQueries(db, () => takenBackByStop(db, { companyId, issueId }));
+    expect(result.size).toBe(Object.keys(ids).length);
+    for (const [kind, id] of Object.entries(ids)) {
+      expect(result.get(id)! + april, kind).toBe(["history", "continued", "acknowledged"].includes(kind) ? readBefore : unread);
+    }
+    const read = queries.find(q => q.params.includes("task_history.read"))!;
+    const [row] = await db.$client.unsafe(`explain (analyze, format json) ${read.query}`, read.params as never[]);
+    const tree = (row!["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan;
+    const events = flattenRawPlan(tree).filter(node => node["Relation Name"] === "heartbeat_run_events");
+    expect(events).toHaveLength(1);
+    expect(events[0]!["Actual Loops"]).toBe(1);
+    expect(Number(events[0]!["Actual Rows"]) + Number(events[0]!["Rows Removed by Filter"] ?? 0)).toBeLessThan(10);
+  });
 
   /** She asks for April and stops the start while it's being prepared. A colleague's message may have come along in it. */
   async function stopped(options: { colleague?: boolean } = {}) {
