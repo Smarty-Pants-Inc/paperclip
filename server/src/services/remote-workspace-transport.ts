@@ -407,7 +407,7 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     const s=await fs.lstat(abs,{bigint:true}),folder=s.isDirectory(),of=[s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink];entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
     // The digest counts a folder by its name and mode only, as the saved archive does: its times also move when a file in it comes
     // and goes (every "git status" does that in .git), and whatever is in it has its own line. The whole digest counts them.
-    if(name==='FETCH_HEAD'&&s.isFile()&&r.split('/').includes('.git'))continue;
+    if(name==='FETCH_HEAD'&&s.isFile()&&r.split('/').includes('.git')&&!r.split('/').includes('refs'))continue;
     if(folder)add([r,s.mode,'folder'],of);else add([r,s.mode,...of,s.isSymbolicLink()?await fs.readlink(abs):''],[]);
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
