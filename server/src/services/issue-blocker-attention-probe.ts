@@ -26,7 +26,7 @@ function savingFiles() {
   const stopCheckWait = sql`(${ownerType} = 'system' and ${state} = 'exhausted' and ${undecided}
     and ${evidence}#>>'{systemRecovery,failure,code}' = 'agent_stop_unconfirmed')`;
   const adoptedExport = sql`(${status} = 'active' and (${activeSave} or ${stopCheckWait})
-    and ${cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`;
+    and ${cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted', 'native_continuation_requires_reconciliation'))`;
   const afterSave = sql`(${undecided} and (
       (${ownerType} = 'system' and ${state} = 'complete' and ${evidence} ? 'freshContinuationCheck')
       or (${ownerType} in ('system', 'board') and ${state} = 'exhausted'
