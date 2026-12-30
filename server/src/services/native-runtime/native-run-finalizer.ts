@@ -2032,6 +2032,11 @@ export async function finalizeNativeRun(input: {
       ],
     };
     const monitorWaitAt = scheduledIssueMonitorWait(authoritativeIssue, run.agentId);
+    const preservedResult = run.status !== "running"
+      ? readPreservedNativeResultFinalization(input.db, {
+          companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
+        }, false, assessment.continuation?.kind === "monitor" && authoritativeIssue.status === "blocked" && !isConversation(authoritativeIssue))
+      : Promise.resolve(null);
     // An accepted monitor wait a person cleared before finalization (fork). The
     // governance gate is read later; the pause-hold read below already covers it.
     const clearedMonitorWaitBeforeGovernance = resultRow.schemaStatus === "accepted" && terminalState === "succeeded" &&
@@ -2064,11 +2069,7 @@ export async function finalizeNativeRun(input: {
       executionStageApprovedSettled,
       hasQueuedChatRequestSettled,
     ] = await Promise.allSettled([
-      run.status !== "running"
-        ? readPreservedNativeResultFinalization(input.db, {
-            companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-          })
-        : Promise.resolve(null),
+      preservedResult,
       (async () => {
         const publishedReviewContinuation = assessment.reportedDisposition === "yielded" &&
           isPublishedGitHubReviewCompletionContinuation(assessment.continuation)
@@ -2094,9 +2095,9 @@ export async function finalizeNativeRun(input: {
       })(),
       terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
         assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "monitor"
-        ? readNativePreservedMonitorWait(input.db, {
+        ? preservedResult.then(proof => readNativePreservedMonitorWait(input.db, {
           companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-        }, authoritativeIssue)
+        }, authoritativeIssue, proof?.monitorRestoreStatus))
         : Promise.resolve(null),
       terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
         // Fork: `done` from a run that was started in Plan mode needs its plan reviewed too. An ordinary run's `done` stays as it is.
@@ -2268,6 +2269,7 @@ export async function finalizeNativeRun(input: {
       retiredCaseHandoffSuperseded: hasRetiredCaseHandoffContinuation(result) && !ownsProviderFailureDecision,
       monitorWaitDispatched: monitorDelivery !== null,
       monitorWaitPreserved: preservedMonitorWait !== null,
+      monitorRestoreStatus: preservedResultFinalization?.monitorRestoreStatus,
       monitorWaitSuperseded: supersededMonitorWait !== null,
       monitorWaitCleared: clearedMonitorWaitCandidate && pauseHold === null,
       monitorWaitAuthorized: authoritativeIssue.workMode === "standard" && authoritativeIssue.executionRunId === run.id && monitorWaitAt !== null,
