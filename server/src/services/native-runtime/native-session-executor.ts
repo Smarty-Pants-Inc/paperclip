@@ -513,6 +513,7 @@ import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { applyWarmSnapshotMode, localTreeChecksum, sandboxTreeChecksum, tryWarmHandoverCapture } from "./warm-handover-capture.js";
 import { compareCloseJournal, compareSampledClose, isLineageRecord, keepTurnEndBackupSince, RUNNER_JOURNAL_EXCLUDE,
   countKeptClose, sampleIsDue, storeStillHolds, TURN_END_ONLY, type TurnEndBackup } from "./native-turn-end-backup.js";
+import { answerAbsentWarmOwner, releaseBoxHeldForOwner } from "../unsaved-session-box.fork.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -1774,6 +1775,9 @@ async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
     controllerBootId: currentControllerBootId(), controllerGeneration: entry.controllerGeneration }).catch(error => {
     logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not record that the warm native session closed");
   });
+  await releaseBoxHeldForOwner(entry.sandboxLeaseDb, entry).catch(error => {
+    logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not wake the release that waits for this warm native session");
+  });
 }
 
 // Fork: when this process closed each conversation's warm session with proof, or let it go because its Runner or box was
@@ -2366,6 +2370,18 @@ async function warmOwnerRunsWaitedOn(db: Db) {
       or(...Array.from(owners, ([companyId, runs]) => and(eq(nativeRunFinalizations.companyId, companyId), inArray(runId, runs))))));
 }
 
+// A busy, reserved or closing session is not an absent one. Check again
+// after reading the held lease. An absence is never reported as a close.
+function answerIfWarmOwnerAbsent(db: Db, owner: { companyId: string; runId: string }): void {
+  const present = () => activeNativeSessions.has(owner.runId) || nativeSessionStartups.has(owner.runId)
+    || [...warmNativeSessions.values()].some(entry => entry.companyId === owner.companyId && entry.runId === owner.runId);
+  if (present()) return;
+  void answerAbsentWarmOwner(db, owner, box => !present() && !!box.issueId
+    && nativeSessionCleanupBlock({ companyId: box.companyId, issueId: box.issueId }) !== "pending"
+    && !warmNativeSessionHeldOnSandbox({ environmentId: box.environmentId!, providerLeaseId: box.providerLeaseId! }))
+    .catch(error => logger.warn(boundedErrorFields(error), "could not answer a borrowed sandbox hand-over"));
+}
+
 const warmOwnerHandoverScopes = new WeakSet<object>();
 
 /** Hear hand-over requests on this database for as long as the process may hold warm sessions on it. */
@@ -2379,7 +2395,10 @@ function listenForWarmOwnerHandover(db: Db): void {
       const named = [];
       for (const hint of hints ?? []) {
         const owner = readWarmOwnerHandoverHint(hint);
-        if (owner?.controllerBootId === bootId) named.push(owner);
+        if (owner?.controllerBootId === bootId) {
+          named.push(owner);
+          answerIfWarmOwnerAbsent(db, owner);
+        }
       }
       if (named.length > 0) {
         handOverIdleWarmNativeSessions(scope, named);
@@ -14895,6 +14914,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     },
   ) => Promise<unknown>;
 }): Promise<AdapterExecutionResult> {
+  // The session may end before it reaches the idle registry. The owner must
+  // still be able to answer a later hand-over request in that case.
+  if (input.db) listenForWarmOwnerHandover(input.db);
   if (input.agySignIn) assertAgyTarget(input.agySignIn, input.runnerExecutionTarget);
   const agentKeyId = input.runnerEnvironment?.PAPERCLIP_AGENT_KEY_ID;
   if (agentKeyId) {
@@ -18923,7 +18945,6 @@ async function executePaperclipNativeSessionAttempt(
                     idleTimer: null,
                     lastActivityAt: new Date().toISOString(),
                   });
-                listenForWarmOwnerHandover(input.db);
                 const owner = warmNativeSessions.get(warmSessionId);
                 if (owner && input.instructionWorkingCopy?.runId && input.instructionWorkingCopy.checkpointWarm) owner.instructionCopy = {
                   runId: input.instructionWorkingCopy.runId, root: input.instructionWorkingCopy.root, targetIdentity: instructionTargetIdentity(input.runnerExecutionTarget),
