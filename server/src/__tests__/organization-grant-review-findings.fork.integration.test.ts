@@ -4128,6 +4128,108 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     });
   });
 
+  // A connection whose key a person made by hand, listed once.
+  async function connectionWithKey(companyId: string, url: string, policy: (typeof policies)[number]) {
+    const { id: secretId } = await createSecretThroughRoute(db, companyId, synthetic());
+    const { id } = await createConnectionThroughRoute(db, companyId, { config: { url }, credentialPolicy: policy, ...namingInBothLists(secretId) });
+    expect((await refreshCatalog(db, id)).status).toBe(200);
+    return { id, secretId };
+  }
+
+  describe("66: what a reconnect, a revoked share and an installation leave as they were", () => {
+    it.each(policies)("(%s) a reconnect whose new key the app refuses answers with an error, and the key is saved all the same", async (policy) => {
+      const company = await companyWithManager();
+      const refused = synthetic();
+      let refuses = true;
+      const remote = await startRecordingMcpServer((headers) => !(refuses && headers.authorization === `Bearer ${refused}`));
+      try {
+        const connection = await connectionWithKey(company.id, remote.url, policy);
+        const answer = await reconnectRequest(db, connection.id, { [HEADER_PATH]: refused });
+        expect(answer.status).toBeGreaterThanOrEqual(400);
+        const row = await connectionRow(db, connection.id), grant = await defaultOrganizationGrant(db, connection.id);
+        const named = [row.credentialRefs[0]!.secretId, row.credentialSecretRefs[0]!.secretId, grant.credentialSecretRefs[0]!.secretId];
+        for (const secretId of named) expect(await secretService(db).resolveSecretValue(company.id, secretId, "latest") === refused).toBe(true);
+        // Once the app takes the key, everything goes on with it.
+        refuses = false;
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: refused });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: refused });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(policies)("(%s) a reconnect leaves a revoked shared grant revoked, and an agent's call is refused", async (policy) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await connectionWithKey(company.id, remote.url, policy);
+        const call = await prepareAgentCall(db, company.id, connection.id);
+        const { id: grantId } = await defaultOrganizationGrant(db, connection.id);
+        expect((await request(toolAccessApp(db)).delete(`/api/tool-connections/${connection.id}/grants/${grantId}`)).status).toBe(200);
+        const before = (await allGrants(connection.id)).find((grant) => grant.id === grantId);
+        expect((await reconnectRequest(db, connection.id, { [HEADER_PATH]: synthetic() })).status).toBeLessThan(500);
+        const grants = await allGrants(connection.id);
+        expect(grants.find((grant) => grant.id === grantId)).toEqual(before);
+        expect(grants.filter((grant) => grant.status === "active")).toEqual([]);
+        const calls = remote.toolCalls().length;
+        const answer = await call();
+        expect({ refused: answer.status >= 400 && answer.status < 500, sent: remote.toolCalls().length - calls }).toEqual({ refused: true, sent: 0 });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(policies)("(%s) a person's own secret on an installation is not used: the call is refused and nothing is sent", async (policy) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await connectionWithKey(company.id, remote.url, policy);
+        const call = await prepareAgentCall(db, company.id, connection.id);
+        const own = await createPersonalSecret(db, company.id, synthetic());
+        const added = await request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/grants/installations`).send({ isDefault: true, credentialSecretRefs: [secretRef(own.id)] });
+        expect(added.status, JSON.stringify(added.body?.error ?? null)).toBe(201);
+        const before = remote.requestCount();
+        const answer = await call();
+        expect({ refused: answer.status >= 400 && answer.status < 500, sent: remote.requestCount() - before }).toEqual({ refused: true, sent: 0 });
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  describe("67: an edit and Revoke at once", () => {
+    it.each(policies.flatMap((policy) => (["the edit", "Revoke"] as const).map((outer) => [policy, outer] as const)))("(%s) wherever in %s the other one lands, the shared grant ends revoked, the edit is stored or says to try again, and no call goes out", async (policy, outer) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+          const connection = await connectionWithKey(company.id, remote.url, policy);
+          const call = await prepareAgentCall(db, company.id, connection.id);
+          const { id: grantId } = await defaultOrganizationGrant(db, connection.id);
+          const second = await createSecretThroughRoute(db, company.id, synthetic());
+          const edit = (on: Db) => request(toolAccessApp(on)).patch(`/api/tool-connections/${connection.id}`).send(namingInBothLists(second.id));
+          const revoke = (on: Db) => request(toolAccessApp(on)).delete(`/api/tool-connections/${connection.id}/grants/${grantId}`);
+          let inner = 0;
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => { inner = (await (outer === "the edit" ? revoke(db) : edit(db))).status; } };
+          const answer = (await (outer === "the edit" ? edit : revoke)(readingAcross(db, gap))).status;
+          landed = gap.between === null;
+          if (!landed) break;
+          const [edited, revoked] = outer === "the edit" ? [answer, inner] : [inner, answer];
+          expect({ moment: reads, edited: [200, 409].includes(edited), revoked }).toEqual({ moment: reads, edited: true, revoked: 200 });
+          const row = await connectionRow(db, connection.id);
+          const expected = edited === 200 ? second.id : connection.secretId;
+          expect({ header: row.credentialRefs[0]?.secretId, secret: row.credentialSecretRefs[0]?.secretId }).toEqual({ header: expected, secret: expected });
+          expect((await allGrants(connection.id)).filter((grant) => grant.status !== "revoked")).toEqual([]);
+          const calls = remote.toolCalls().length;
+          const called = await call();
+          expect({ refused: called.status >= 400 && called.status < 500, sent: remote.toolCalls().length - calls }).toEqual({ refused: true, sent: 0 });
+        }
+      } finally {
+        await remote.close();
+      }
+    }, 120_000);
+  });
+
   // Cognee's address is a saved value beside its key. A key goes on to the
   // tenant it was entered for: whoever names another address enters a key with it.
   describe("54: a saved address and the key that belongs to it", () => {
