@@ -556,6 +556,17 @@ export function environmentRunOrchestrator(
     // A declined claim is not a decision: the owner is observed again, and a new claim waits for a change.
     let last: string | null = null;
     let declined = false;
+    // Fork: a kept sandbox can take minutes to stop. After a few seconds the person reads that this turn waits for the last one.
+    let said = false, stopped = false;
+    const waiting = { companyId: plan.companyId, agentId: plan.agentId, runId: plan.heartbeatRunId };
+    const waitLine = async (state?: "restored" | "save_not_finished") => {
+      const { endSaidWait, ownerWaitLine, writeSaveWait } = await import("./native-runtime/owner-wait-line.fork.js");
+      if (state) return endSaidWait(db, waiting, state);
+      if (elapsed() < ownerWaitLine.afterMs) return;
+      said = true;
+      await writeSaveWait(db, waiting, "saving_last_turn");
+    };
+    const lineFailed = (error: unknown) => { logger.warn({ ...log, err: error }, "could not say that a run waits for its predecessor's sandbox"); };
     for (;;) {
       options.signal?.throwIfAborted();
       const observed = await observePredecessorStop(db, plan);
@@ -563,6 +574,7 @@ export function environmentRunOrchestrator(
       if (observed !== last) logger.info({ ...log, observed, atMs: elapsed() }, "predecessor sandbox stop observed");
       if (observed === "owned") declined = false;
       last = observed;
+      if (observed === "settled") stopped = true;
       if (observed === "superseded" || observed === "settled" || remaining <= 0) break;
       if (observed === "missed" && !declined) {
         const claim = await options.claimFence(async () => {
@@ -589,12 +601,15 @@ export function environmentRunOrchestrator(
             logger.info({ ...log, err: error }, "predecessor sandbox stop is still unconfirmed; acquiring as before");
             return false;
           });
+          stopped = confirmed;
           logger.info({ ...log, confirmed, atMs: elapsed() }, "predecessor sandbox stop settled");
         }
         break;
       }
+      if (!said) await waitLine().catch(lineFailed);
       await delay(Math.min(500, remaining), undefined, options.signal ? { signal: options.signal } : undefined);
     }
+    if (said) await waitLine(stopped ? "restored" : "save_not_finished").catch(lineFailed);
     options.signal?.throwIfAborted();
     // Selection rechecks that this lease is still the scope's newest before the arbitration counts.
     return { deadlineAt: plan.deadlineAt, leaseId: plan.leaseId };
