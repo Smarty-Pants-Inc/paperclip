@@ -61,6 +61,7 @@ describe("the fingerprint of an unchanged workspace", () => {
     ["a staged file", () => { writeFileSync(at("c.txt"), "c\n"); git("add", "c.txt"); }],
     ["a commit", () => git("commit", "-q", "--allow-empty", "-m", "second")],
     ["a new branch", () => git("branch", "other")],
+    ["a new branch called FETCH_HEAD", () => writeFileSync(at(".git/refs/heads/FETCH_HEAD"), readFileSync(at(".git/refs/heads/main")))],
     ["a Git setting", () => git("config", "core.pager", "cat")],
     ["a file called FETCH_HEAD outside of .git", () => writeFileSync(at("FETCH_HEAD"), readFileSync(at("b.txt")))],
   ])("changes with %s", (_name, act) => {
