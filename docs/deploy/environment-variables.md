@@ -243,13 +243,15 @@ Daytona snapshot for future leases.
   hidden draft overrides so the server applies the existing defaults. Tasks
   launched from a workspace or parent task keep that explicit context. Hide the two
   experimental isolation toggles separately when the operator manages them.
-- `navigation.advanced` shortens the menus: the sidebar, the settings list and
-  the agent page show what most people use, and the rest moves out of the way.
-  This key only controls UI visibility: every address still opens for whoever may
-  open it, and no API request is refused.
+- `navigation.advanced` hides the "Legacy UI" and "Classic workspace" cards in
+  Experimental settings. The standard look and workspace apply without changing
+  saved choices. It also hides the thumbs in chats, task threads and documents
+  without deleting votes. This only changes the UI.
 - `routines.addWebhook` hides the "Add webhook" button in a routine's Edit
   window. Saved webhooks stay, and can still be opened, changed and removed. This
   key only controls UI visibility: the API still adds new webhooks.
+  Both this setting and `navigation.advanced` take effect on the next page
+  load. Open tabs keep their current menus until reloaded.
 - `tasks.privacy` turns off new private work. The "Private task" choice on a
   new task, "Make private" on a task, and the private switch on an open project
   disappear, and every request that would make a task, project or channel

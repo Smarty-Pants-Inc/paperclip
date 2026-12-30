@@ -38,7 +38,6 @@ import { connectivity } from "./lib/connectivity";
 import { bindConnectivity, createAppQueryClient } from "./lib/query-client";
 import { captureQueryException } from "./lib/sentry";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
-import { startShortMenusLook } from "./lib/short-menus-look";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { startKeptPageOwnerGuard } from "./lib/kept-page-owner";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
@@ -126,8 +125,6 @@ startPersistedQueryCache(queryClient, {
 startBrowserDataOwnerGuard(queryClient);
 // Back never shows a page the browser kept in memory to somebody who has not signed in.
 startKeptPageOwnerGuard(queryClient);
-// With the short menus there is one look; see lib/short-menus-look.ts.
-startShortMenusLook(queryClient);
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
 // Begin resolving the hard-loaded route chunk immediately while access checks run.

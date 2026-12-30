@@ -3,7 +3,9 @@ import { savedShortMenus } from "./short-menus-memory";
 
 function readLegacyUi() {
   try {
-    // Fork: with the short menus there is one look, whatever this browser saved.
+    const painted = (document as Document & { paperclipUiRefresh?: boolean }).paperclipUiRefresh;
+    if (painted !== undefined) return !painted;
+    // Other entry points may not run index.html's inline script.
     if (savedShortMenus()) return true;
     return window.localStorage.getItem(DEVICE_STORAGE_KEYS.legacyUi) !== "false";
   } catch {

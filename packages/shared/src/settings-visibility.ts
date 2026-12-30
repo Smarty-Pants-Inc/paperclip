@@ -116,8 +116,9 @@ export type HideableWorkspaceSection = (typeof HIDEABLE_WORKSPACE_SECTIONS)[numb
 export const HIDEABLE_PRIVACY_SECTIONS = ["tasks.privacy"] as const;
 
 /**
- * Pages and settings that most people never open: the longer sidebar, settings
- * list and agent page. UI-only: every address still opens, and no request is refused.
+ * Hide the Legacy UI and Classic workspace cards and use the standard look
+ * and workspace. Hide thumbs in chats, task threads and documents. UI only,
+ * from the next page load: saved choices and votes are unchanged.
  */
 export const HIDEABLE_NAVIGATION_SECTIONS = ["navigation.advanced"] as const;
 

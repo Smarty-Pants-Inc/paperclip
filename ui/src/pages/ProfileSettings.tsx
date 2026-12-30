@@ -61,10 +61,12 @@ export function ProfileSettings() {
     ]);
   }, [setBreadcrumbs]);
 
+  // Reconnecting refreshes the session, even when the saved profile is
+  // unchanged. Only reset drafts when the person or saved values change.
   useEffect(() => {
     setName(null);
     setImage(null);
-  }, [sessionQuery.data]);
+  }, [sessionQuery.data?.user.id, sessionQuery.data?.user.name, sessionQuery.data?.user.image]);
 
   function syncSessionProfile(profile: CurrentUserProfile) {
     queryClient.setQueryData<AuthSession | null>(queryKeys.auth.session, (current) => {

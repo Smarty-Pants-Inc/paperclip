@@ -1,14 +1,10 @@
-import { DEVICE_STORAGE_KEYS } from "./device-storage";
+// Snapshot the same mark as index.html, not the last health response. A tab
+// keeps its workspace and open forms even if the server restarts underneath it.
+const hidden = typeof document === "undefined" ? [] :
+  document.head.querySelector<HTMLMetaElement>('meta[name="paperclip-hidden-menus"]')?.content.split(" ") ?? [];
 
-/**
- * What this browser last heard from its server about `navigation.advanced`. The look is
- * chosen while the page loads, before the server has answered, so the answer is kept here.
- * The key starts with a registered device key, so signing out keeps it. `index.html`
- * reads the same key.
- */
-export const SHORT_MENUS_KEY = `${DEVICE_STORAGE_KEYS.legacyUi}:short-menus`;
-
-/** Throws where the browser blocks storage. */
 export function savedShortMenus(): boolean {
-  return window.localStorage.getItem(SHORT_MENUS_KEY) === "true";
+  return hidden.includes("navigation.advanced");
 }
+
+export const hideAddWebhook = hidden.includes("routines.addWebhook");
