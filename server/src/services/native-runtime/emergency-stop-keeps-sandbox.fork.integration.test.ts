@@ -12,6 +12,7 @@ import { agents, companies, environmentLeases, heartbeatRuns, issueRecoveryActio
 import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { createAgentLifecycle } from "../agent-lifecycle.js";
 import { emergencyStopCompany, getCompanyStopStatus } from "../company-emergency-stop.js";
 import { registerDbPluginWorkerManager } from "../plugin-worker-registry.js";
 
@@ -30,15 +31,16 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
     "works on another server, his stop job closes his run, and nobody writes to him": { other: true, byStopJob: true, alone: true },
     "works here, and his program hangs": { stuck: true },
     "worked on a server that is gone": { other: true, cut: "killed" },
+    "worked on a server that is gone, and she holds him when she resumes the company": { other: true, cut: "killed", held: true },
     "works on a server that hangs until he is down": { other: true, cut: "hangs" },
     "is being saved on another server, which takes 48 s": { other: true, cut: "long save" },
     "works here, and the provider doesn't answer the stop for 25 s": { silent: true },
     "waits on another server, and she resumes after 5 s": { other: true, idle: true, quickResume: true },
     "is just being woken here, and the provider doesn't answer": { idle: true, waking: true },
-  } as Record<string, { byStopJob?: boolean; alone?: boolean; waking?: boolean; stuck?: boolean; sluggish?: boolean; slowHolder?: boolean; other?: boolean; idle?: boolean; cut?: "killed" | "hangs" | "long save"; silent?: boolean; quickResume?: boolean }>;
+  } as Record<string, { byStopJob?: boolean; alone?: boolean; held?: boolean; waking?: boolean; stuck?: boolean; sluggish?: boolean; slowHolder?: boolean; other?: boolean; idle?: boolean; cut?: "killed" | "hangs" | "long save"; silent?: boolean; quickResume?: boolean }>;
 
   boxIt.each(Object.keys(cases))("he %s", async where => {
-    const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish, waking, byStopJob, alone } = cases[where]!;
+    const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish, waking, byStopJob, alone, held: heldByHand } = cases[where]!;
     const t = await refusingSandboxTask(fixture);
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
@@ -174,8 +176,16 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         await t.endlessTurns(false);
       }
 
+      const lifecycle = createAgentLifecycle(t.db);
+      if (heldByHand) await lifecycle.pauseAgent(t.agentId);
       await press("emergency-resume");
       const resumed = Date.now();
+      if (heldByHand) {
+        // Longer than the claim of the dead server on his turn. Only after that are his files to be saved.
+        await forSeconds(120, () => { expect({ runners: box.runners(), stops, late }, "nobody wakes him while she holds him").toEqual({ runners: 0, stops: 1, late: [] }); });
+        expect((await t.holds()).map(hold => (hold.evidence.systemRecovery as { state?: string } | undefined)?.state), "his files wait to be saved").toContain("scheduled");
+        await lifecycle.resumeAgent(t.agentId);
+      }
       const before = stops, turnsBefore = (await t.turns()).length;
       await expect.poll(async () => (await t.db.select().from(agents).where(eq(agents.id, t.agentId)))[0]!.lifecycleState, { timeout: 120_000 }).toBe("ready");
       if (!alone) await t.say("Check May.");
@@ -210,7 +220,8 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       const month = join(t.boxes.get((await lease()).providerLeaseId!)!.outside(folder), "month.txt");
       expect(existsSync(month) && readFileSync(month, "utf8"), "the file of the first turn").toBe("March");
       const notices = await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
-      expect.soft(notices.filter(row => row.kind === "stranded_assigned_issue").map(row => row.status), "his task was put to a person").toEqual([]);
+      // Of an agent who is held himself after the Resume, the open task is put to a person. That is an older rule, and not asked here.
+      if (!heldByHand) expect.soft(notices.filter(row => row.kind === "stranded_assigned_issue").map(row => row.status), "his task was put to a person").toEqual([]);
     } finally {
       t.provider.before = undefined;
       t.provider.freezes = false;
