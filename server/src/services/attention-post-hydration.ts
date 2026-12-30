@@ -88,7 +88,7 @@ export type AttentionPresentationBundle = {
   contextByIssueId: Map<string, DeferredIssueContext>;
   pageImageMap: Map<string, AttentionDetailImage[]>;
   pagePlanDocMap: Map<string, PlanDocumentSummary>;
-  pageBlockingMap: Map<string, BlockingIssueSummary>;
+  pageBlockingMap: Awaited<ReturnType<typeof blockingIssueMap>>;
   agentNameById: Map<string, string>;
   exampleBySource: Map<string, string>;
   hasTrainable: boolean;
@@ -319,9 +319,7 @@ export async function loadAttentionPresentationBundle(params: {
     pagePlanDocIssueIds.length > 0
       ? planDocumentMap(readDb, companyId, pagePlanDocIssueIds)
       : Promise.resolve(new Map<string, PlanDocumentSummary>()),
-    pageBlockedOwnerIssueIds.length > 0
-      ? blockingIssueMap(readDb, companyId, pageBlockedOwnerIssueIds, readCondition)
-      : Promise.resolve(new Map<string, BlockingIssueSummary>()),
+    blockingIssueMap(readDb, companyId, pageBlockedOwnerIssueIds, readCondition),
     missingAgentIds.length > 0
       ? readDb
           .select({ id: agents.id, name: agents.name })
@@ -420,9 +418,11 @@ export function applyAttentionPresentationBundle(params: {
     } else {
       const blockedOwner = blockedOwnerByDedupKey.get(item.dedupKey);
       if (blockedOwner && item.detail?.kind === "blocker") {
+        const additional = bundle.pageBlockingMap.additional(blockedOwner.id);
         item.detail = {
           ...item.detail,
           blockingIssue: resolveBlockingIssue(blockedOwner, bundle.pageBlockingMap.get(blockedOwner.id)),
+          ...(additional?.length ? { additionalBlockingIssues: additional } : {}),
           images: issueImages(bundle.pageImageMap, blockedOwner.id),
         };
       } else {

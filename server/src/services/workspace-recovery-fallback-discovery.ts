@@ -163,6 +163,10 @@ export function interruptionOwnsRetiredAttach() {
         and source.error_code = 'native_continuation_requires_reconciliation'))
       and (sibling.status in ('active', 'escalated') or (sibling.status = 'cancelled'
         and sibling.evidence->>'supersedingRecoveryActionId' = ${issueRecoveryActions.id}::text
+        -- It has only just handed over: the check that follows isn't written yet. A sandbox that refuses at once makes this look that quick.
+        and not (${issueRecoveryActions.evidence} ? 'freshContinuationCheck') and sibling.updated_at > now() - interval '15 minutes')
+      or (sibling.status = 'cancelled'
+        and sibling.evidence->>'supersedingRecoveryActionId' = ${issueRecoveryActions.id}::text
         and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'
         -- A check during the save and one just after it belong to the same hand-off.
         and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' in ('saved_work_recovery_running', 'workspace_recovery_owns_restore')
