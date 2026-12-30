@@ -1,6 +1,6 @@
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
 import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, issueComments, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, issueComments, issues, issueWatchdogs, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -27,7 +27,9 @@ const VAIN_TRY_PAUSES_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
  * again (resumeIntent), a reopening by a comment, whatever carries a person's message
  * or answer, the report of the first onboarding task, and a mention of an agent who
  * isn't the task's own. A release goes through all that waits on the task, so one of
- * these keeps the others beside it going too. Chats stay out as a whole. */
+ * these keeps the others beside it going too. Chats stay out as a whole, and so does
+ * a company with a task watchdog: its review of a finished task (or of one above it)
+ * waits until no start is saved there, so closing one out late would hold it up. */
 const heldStartState = (() => {
   const wake = agentWakeupRequests;
   const reasons = sql.raw("'issue_commented', 'issue_comment_mentioned', 'issue_assigned', 'issue_blockers_resolved', 'issue_children_completed'");
@@ -45,6 +47,7 @@ const heldStartState = (() => {
       and task.id = case when own.task_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then own.task_id::uuid end
       and task.status in ('done', 'cancelled') and task.conversation_agent_id is null
       and task.origin_kind not in ('onboarding_first_task', 'chat_channel')
+      and not exists (select 1 from ${issueWatchdogs} watch where watch.company_id = ${wake.companyId} and watch.status = 'active')
       and not exists (select 1 from ${wake} line cross join lateral (select line.payload::text as body offset 0) saved
         where line.company_id = ${wake.companyId} and line.status = 'deferred_issue_execution'
           and line.payload->>'issueId' = own.task_id and ((${PLAIN_START}) is not true

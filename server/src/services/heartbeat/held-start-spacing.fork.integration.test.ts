@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+  environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueWatchdogs, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -329,6 +329,19 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     await f.end();
     await passes(1);
     expect(await f.started()).toBe(1);
+  }, 60_000);
+
+  // The watchdog's review of a finished task begins only when no start is saved there any more.
+  it("is closed out at the next pass once the way is clear where a watchdog waits to review the finished task", async () => {
+    const f = await behindProcess("an earlier run", "done"), passes = server(f.companyId);
+    await db.insert(issueWatchdogs).values({ companyId: f.companyId, issueId: f.issueId, watchdogAgentId: f.agentId });
+    const seen = (await passes(8)).releases;
+    expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
+    expect((await f.readWake()).status).toBe("deferred_issue_execution");
+    await f.end();
+    await passes(1);
+    expect((await f.readWake()).status).toBe("cancelled");
+    expect(await f.started()).toBe(0);
   }, 60_000);
 
   it("is remembered by each server for itself, and starts once", async () => {
