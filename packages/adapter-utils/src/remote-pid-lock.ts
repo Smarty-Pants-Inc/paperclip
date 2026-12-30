@@ -29,7 +29,8 @@ export function buildRemotePidLockAcquireScript(lockDirExpr: string, timeoutMess
     "    holder_dead=1",
     "  fi",
     '  if [ -n "$holder_dead" ]; then',
-    `    rm -rf ${lockDirExpr}`,
+    // Asking about the holder takes a moment. Another one can hold the lock by then: only the lock of the holder that was found dead goes.
+    `    [ "$(cat ${lockDirExpr}/pid 2>/dev/null || true)" = "$holder_pid" ] && rm -rf ${lockDirExpr}`,
     "    continue",
     "  fi",
     "  attempts=$((attempts + 1))",
