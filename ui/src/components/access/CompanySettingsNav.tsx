@@ -5,6 +5,7 @@ import { Tabs } from "@/components/ui/tabs";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { useLocation, useNavigate } from "@/lib/router";
 import { usePluginSlots } from "@/plugins/slots";
@@ -149,6 +150,7 @@ export function CompanySettingsNav() {
   const navigate = useNavigate();
   const { selectedCompanyId } = useCompany();
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const shortMenus = useShortMenus().short;
   // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the
   // tab is suppressed there rather than dead-ending.
   const isCloud = Boolean(useCloudInstance());
@@ -184,7 +186,7 @@ export function CompanySettingsNav() {
     navigate(nextTab.href);
   }
 
-  if (hiddenSettings.has("navigation.advanced")) return <ShortSettingsBack />;
+  if (shortMenus) return <ShortSettingsBack />;
 
   return (
     <Tabs value={activeTab} onValueChange={handleTabChange}>

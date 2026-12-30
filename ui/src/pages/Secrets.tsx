@@ -165,6 +165,7 @@ import {
 import type { MyUserSecretEntry } from "../api/secrets";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useShortMenus } from "@/hooks/useShortMenus";
 
 type CreateMode = "managed" | "external";
 // "value" writes a new secret value (for external references: through to the
@@ -791,7 +792,7 @@ export function Secrets() {
   }, [activeTab, hideVaultsTab, hideProposalsTab]);
   // In the short Settings this page is "Keys". Outside vaults are behind the "Server" door,
   // which opens this page with `?tab=vaults`.
-  const short = hiddenSettings.has("navigation.advanced");
+  const { short } = useShortMenus();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<SecretStatusFilter>("current");
   const [managedOpen, setManagedOpen] = useState(false);

@@ -31,7 +31,7 @@ export function ShortSettingsSidebar() {
     >
       <div data-slot="settings-sidebar-header" className="flex h-(--sz-60px) shrink-0 items-center px-3">
         <div data-slot="settings-back-group" className={`${primarySidebarStyles.group} w-full`}>
-          <SidebarNavItem to="/chats" label="Back to app" icon={ArrowLeft} />
+          <SidebarNavItem to="/" label="Back to app" icon={ArrowLeft} />
         </div>
       </div>
       <nav aria-label="Settings" data-slot="contextual-sidebar-nav" className={primarySidebarStyles.nav}>

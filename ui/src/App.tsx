@@ -45,6 +45,7 @@ import {
   shouldRedirectCompanylessRouteToOnboarding,
 } from "./lib/onboarding-route";
 import { SETTINGS_HOME_PATH } from "./lib/settings-short";
+import { savedShortMenus } from "./lib/short-menus-memory";
 import { filterHiddenInstanceSettingsPath, normalizeRememberedInstanceSettingsPath } from "./lib/instance-settings";
 import { useCloudInstance } from "./hooks/useCloudInstance";
 import { useStreamlinedUiEnabled } from "./hooks/useStreamlinedUiEnabled";
@@ -529,7 +530,7 @@ function LegacySettingsRedirect() {
   }
 
   // The short Settings opens on the person, not on the organization.
-  if (hiddenSettings.has("navigation.advanced") && /\/settings\/?$/.test(location.pathname)) {
+  if (savedShortMenus() && /\/settings\/?$/.test(location.pathname)) {
     return <Navigate to={SETTINGS_HOME_PATH} replace />;
   }
 

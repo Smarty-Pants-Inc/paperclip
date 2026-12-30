@@ -33,6 +33,7 @@ import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
@@ -58,7 +59,7 @@ export function CompanyAccess() {
   // Invites render as a tab of this page; `company.invites` hides just that
   // tab while `company.members` (the route gate) hides the whole page.
   const { hidden: hiddenSettings } = useHiddenSettings();
-  const short = hiddenSettings.has("navigation.advanced");
+  const { short } = useShortMenus();
   const hideInvitesTab = hidesCompanyPage(hiddenSettings, "company.invites");
   const requestedTab = searchParams.get("tab") === "invites" ? "invites" : "members";
   const activeTab = hideInvitesTab ? "members" : requestedTab;

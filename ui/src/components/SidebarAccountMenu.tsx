@@ -298,7 +298,7 @@ export function SidebarAccountMenu({
               <MenuAction
                 label="Settings"
                 icon={Settings}
-                href={hiddenSettings.has("navigation.advanced") ? SETTINGS_HOME_PATH : "/company/settings"}
+                href={short ? SETTINGS_HOME_PATH : "/company/settings"}
                 onClick={closeNavigationChrome}
               />
               {showStandaloneInvite && inviteHref ? (

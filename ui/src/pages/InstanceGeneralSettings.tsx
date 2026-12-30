@@ -17,6 +17,7 @@ import { ModeBadge } from "@/components/access/ModeBadge";
 import { Button } from "../components/ui/button";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { savedShortMenus } from "@/lib/short-menus-memory";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
@@ -98,7 +99,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   // The short Settings has neither feedback sharing nor a third "Sign out".
-  const shortMenus = hiddenSettings.has("navigation.advanced");
+  const shortMenus = savedShortMenus();
   const showFeedbackDataSharing = !shortMenus && !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !shortMenus && !hiddenSettings.has("instance.general.signOut");
   const showUiTheme = UI_THEMES.length > 0 && !hiddenSettings.has("instance.general.uiTheme");

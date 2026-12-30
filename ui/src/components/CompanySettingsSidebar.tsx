@@ -63,7 +63,7 @@ export function CompanySettingsSidebar() {
   const { data: plugins } = useQuery(companySettingsPluginsQueryOptions(showPlugins));
   const sidebarPlugins = (plugins ?? []).filter((plugin) => !isSandboxProviderOnly(plugin));
 
-  if (hiddenSettings.has("navigation.advanced")) return <ShortSettingsSidebar />;
+  if (short) return <ShortSettingsSidebar />;
 
   return (
     <ContextualSidebarFrame
