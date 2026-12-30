@@ -2508,7 +2508,8 @@ export function heartbeatService(
         if (preparationFailure && runOptions.nativeResumeClaim && !runOptions.nativeRestartRecovery
           && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
           const outcome = await handBackFailedResumeClaim(preparationFailure.error, runOptions.nativeResumeClaim);
-          if (outcome === "handed_back" || outcome === "not_owned") {
+          // Fork: a Stop ended the run meanwhile. Then there is nothing to hand back, and no other owner to leave it to.
+          if (outcome === "handed_back" || (outcome === "not_owned" && (await getRun(run.id))?.status !== "cancelled")) {
             nativeOwnershipHeld = true;
             return false;
           }
