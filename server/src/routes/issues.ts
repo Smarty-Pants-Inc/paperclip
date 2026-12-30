@@ -434,7 +434,7 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
-import { describeTaskCancellation, shouldWakeAssigneeForIssueComment, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
+import { describeTaskCancellation, shouldWakeAssigneeForIssueComment, waitForClosedTaskNote, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
 import { refusedTaskAwaitsPerson } from "../services/refused-task-hold.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
@@ -18364,6 +18364,7 @@ export function issueRoutes(
             validatedPatchCommentKvLabels !== undefined),
       );
       const agentCommentUpdate = Boolean(commentBody && actor.actorType === "agent");
+      let commentReused = false;
       const transactionalCommentSourceTrust = commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate
         ? patchActorSourceTrust ?? await sourceTrustForActorWrite(existing, actor)
         : undefined;
@@ -18429,6 +18430,7 @@ export function issueRoutes(
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
+                  ...(isClosed && agentCommentUpdate ? { onRunCommentReused: () => { commentReused = true; } } : {}),
                 },
                 tx,
               );
@@ -19699,17 +19701,22 @@ export function issueRoutes(
               ),
             );
         }
-      })().finally(() => settleNobodyWoken(false));
+      })().catch(err => {
+        logger.warn({ err, issueId: issue.id }, "issue update wake decision failed");
+      }).finally(() => settleNobodyWoken(false));
 
-      await queueTaskWatchdogEvaluation(issue, actor.runId);
-      const changes = issueResponse.changes ?? {};
       // The same receipt as on the comment route, for a peer's comment sent with a change of a task that had already ended.
       // A cancelled task set to done can still wake the chat that asked for it, so that change gets no receipt.
       const peerNote = comment && actor.actorType === "agent" && isClosed && isClosedIssueStatus(issue.status) &&
         (existing.status === "done" || issue.status !== "done") &&
         !isConversation(issue) && !goalCommentSteered && !commentIsFromAssigneeRun && actor.actorId !== issue.assigneeAgentId;
-      const noteStatus = (refusedResume || peerNote) && await nobodyWoken ? issue.status : null;
-      const cancellation = refusedResume ? await describeTaskCancellation(db, existing) : undefined;
+      const note = !commentReused && (refusedResume || peerNote)
+        ? waitForClosedTaskNote(nobodyWoken.then(none => none ? issue.status : null),
+            refusedResume ? describeTaskCancellation(db, existing) : undefined)
+        : null;
+      await queueTaskWatchdogEvaluation(issue, actor.runId);
+      const changes = issueResponse.changes ?? {};
+      const [noteStatus, cancellation] = (await note) ?? [null, undefined] as const;
       const canResume = issueMutationAuthorizationReason !== "allow_direct_parent_report" && Boolean(issue.assigneeAgentId);
       if (prefersMinimalIssueUpdateResponse(req)) {
         res.setHeader("Preference-Applied", "return=minimal");
@@ -23346,6 +23353,7 @@ export function issueRoutes(
       // comment is inserted would leave an orphan comment without the corresponding state change.
       let comment: Awaited<ReturnType<typeof svc.addComment>>;
       let fastResponseEnqueued = false;
+      let commentReused = false;
       if (shouldAutoApproveReviewComment) {
         const transition = applyIssueExecutionPolicyTransition({
           issue: currentIssue,
@@ -23533,6 +23541,7 @@ export function issueRoutes(
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
+          ...(isClosed && actor.actorType === "agent" ? { onRunCommentReused: () => { commentReused = true; } } : {}),
         };
         const add = (dbOrTx: Db = db) =>
           svc.addComment(
@@ -24116,9 +24125,15 @@ export function issueRoutes(
             );
         }
         return !selfComment && !goalCommentSteered && !wakeups.size ? wakeIssueSnapshot.status : null;
-      })();
+      })().catch(err => {
+        logger.warn({ err, issueId: currentIssue.id }, "comment wake decision failed; the answer carries no note receipt");
+        return null;
+      });
 
-
+      const peerNote = actor.actorType === "agent" && isClosed && !reopened && !isConversation(issue);
+      const note = !commentReused && peerNote
+        ? waitForClosedTaskNote(unwokenStatus, refusedResume ? describeTaskCancellation(db, issue) : undefined)
+        : null;
       const watchdogPromise = queueTaskWatchdogEvaluation(currentIssue, actor.runId);
       void watchdogPromise.catch(() => {});
       postCommitFanoutPromises.push(watchdogPromise);
@@ -24130,15 +24145,9 @@ export function issueRoutes(
       }
       // The swarm marker comes from the request record committed with the comment.
       const [response] = await swarmMarkersPromise;
-      const peerNote = actor.actorType === "agent" && isClosed && !reopened && !isConversation(issue);
-      // The comment is saved: an unknown wake outcome must not turn this answer into an error that the sender repeats.
-      const noteStatus = peerNote ? await unwokenStatus.catch((err) => {
-        logger.warn({ err, issueId: currentIssue.id }, "comment wake decision failed; the answer carries no note receipt");
-        return null;
-      }) : null;
+      const [noteStatus, cancellation] = (await note) ?? [null, undefined] as const;
       // Without an agent on the task, resume is refused, so it is not advised.
       const canResume = !isDirectParentReportDecision(commentAccessDecision) && Boolean(issue.assigneeAgentId);
-      const cancellation = refusedResume ? await describeTaskCancellation(db, issue) : undefined;
       res.status(201).json(withClosedTaskNoteReceipt(response, noteStatus, canResume, cancellation));
     },
   );

@@ -60,6 +60,24 @@ export async function describeTaskCancellation(db: Pick<Db, "select">,
   return `The task was cancelled by ${by} at ${at ? at.toISOString() : "an unknown time"}.`;
 }
 
+// Only the receipt can time out. The wake decision must still run to completion.
+export async function waitForClosedTaskNote(status: Promise<string | null>, cancellation?: Promise<string>) {
+  let timer!: ReturnType<typeof setTimeout>;
+  try {
+    return await Promise.race([
+      Promise.all([status, cancellation]),
+      new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), 2_000);
+      }),
+    ]);
+  } catch (err) {
+    logger.warn({ err }, "could not prepare closed task note receipt");
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Fork: the sender needs to distinguish a saved note from a request delivered to the assignee.
 // Return this on the write only; a later read cannot reconstruct the wake decision.
 export function withClosedTaskNoteReceipt<T>(comment: T, status: string | null, canResume: boolean, cancellation?: string) {
