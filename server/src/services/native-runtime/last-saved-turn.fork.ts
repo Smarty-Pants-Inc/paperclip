@@ -102,8 +102,12 @@ const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.inte
  * went back behind it, or the history store refused it. What follows counts as an ordinary start, and nobody would name the turn that is missing.
  */
 export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId, runId }: { companyId: string; agentId: string; issueId: string; runId: string }): Promise<boolean> {
-  const [before] = await db.select({ status: heartbeatRuns.status, heardNothing, wentBack: sql<boolean>`${heartbeatRuns.runnerProfileJson} ? ${LAST_SAVED_TURN_KEY}::text` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.agentId, agentId), ne(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.startedAt))).orderBy(...ranLast).limit(1);
+  // Pick the ID before opening a saved profile or checking the turn's events, in the same snapshot.
+  const latest = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.agentId, agentId),
+      ne(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.startedAt))).orderBy(...ranLast).limit(1);
+  const [before] = await db.select({ status: heartbeatRuns.status, heardNothing, wentBack: sql<boolean>`${heartbeatRuns.runnerProfileJson} ? ${LAST_SAVED_TURN_KEY}::text` })
+    .from(heartbeatRuns).where(eq(heartbeatRuns.id, latest));
   return before !== undefined && (before.heardNothing || before.status === "cancelled" && before.wentBack === true);
 }
 
