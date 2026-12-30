@@ -434,7 +434,7 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
-import { shouldWakeAssigneeForIssueComment, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
+import { describeTaskCancellation, shouldWakeAssigneeForIssueComment, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
 import { refusedTaskAwaitsPerson } from "../services/refused-task-hold.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
@@ -7916,6 +7916,10 @@ export function issueRoutes(
     return false;
   }
 
+  function cancelledTaskRefusesAgentResume(req: Request, issue: Parameters<typeof decideIssueAccess>[1]) {
+    return req.actor.type === "agent" && issue.status === "cancelled" && !isConversation(issue);
+  }
+
   async function assertExplicitResumeIntentAllowed(
     req: Request,
     res: Response,
@@ -7927,10 +7931,9 @@ export function issueRoutes(
     )
       return false;
 
-    // Structured resume intent is the sole comment surface that may revive a
-    // cancelled issue. Bare status transitions and `reopen` keep using the
-    // dedicated restore-flow guard.
-    if (issue.status === "cancelled" && options.resumeIntent !== true) {
+    // Both comment routes turn an agent's refused follow-up into a note before
+    // this gate. Never allow a missed path to turn it into a restore.
+    if (issue.status === "cancelled" && (options.resumeIntent !== true || cancelledTaskRefusesAgentResume(req, issue))) {
       res.status(409).json({
         error:
           "Cancelled issues must be restored through the dedicated restore flow",
@@ -16813,8 +16816,8 @@ export function issueRoutes(
         kvLabels: rawKvLabelsPatch,
         reviewInteractionId: requestedReviewInteractionId,
         reviewRequest,
-        reopen: reopenRequested,
-        resume: resumeRequested,
+        reopen: rawReopen,
+        resume: rawResume,
         interrupt: interruptRequested,
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
@@ -16836,6 +16839,12 @@ export function issueRoutes(
         );
       }
       const commentBody = rawCommentBody ?? rawSummaryBody;
+      const refusedResume = rawResume === true && !!commentBody && cancelledTaskRefusesAgentResume(req, existing);
+      const resumeRequested = !refusedResume && rawResume === true;
+      const reopenRequested = !refusedResume && rawReopen === true;
+      // A companion status (even an explicit todo) must not undo the cancellation.
+      // Keep the text and independent edits, such as priority, on the normal write path.
+      if (refusedResume) delete updateFields.status;
       if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
         throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
       }
@@ -17171,8 +17180,8 @@ export function issueRoutes(
         return;
       }
       if (
-        (reopenRequested === true ||
-          resumeRequested === true ||
+        (rawReopen === true ||
+          rawResume === true ||
           Array.isArray(req.body.blockedByIssueIds)) &&
         (await assertLowTrustControlPlaneDenied(
           req,
@@ -19094,7 +19103,7 @@ export function issueRoutes(
           : await addCommentAndReceipt(db);
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
-        goalCommentSteered = await steerAutomaticGoalComment(issue, actor, comment);
+        goalCommentSteered = !refusedResume && await steerAutomaticGoalComment(issue, actor, comment);
         const commentReferenceSummaryAfter =
           await issueReferencesSvc.listIssueReferenceSummary(issue.id);
         const commentReferenceDiff =
@@ -19246,6 +19255,7 @@ export function issueRoutes(
       const nobodyWoken = new Promise<boolean>((resolve) => { settleNobodyWoken = resolve; });
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
+        if (refusedResume) return settleNobodyWoken(true);
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -19697,7 +19707,8 @@ export function issueRoutes(
       const peerNote = comment && actor.actorType === "agent" && isClosed && isClosedIssueStatus(issue.status) &&
         (existing.status === "done" || issue.status !== "done") &&
         !isConversation(issue) && !goalCommentSteered && !commentIsFromAssigneeRun && actor.actorId !== issue.assigneeAgentId;
-      const noteStatus = peerNote && await nobodyWoken ? issue.status : null;
+      const noteStatus = (refusedResume || peerNote) && await nobodyWoken ? issue.status : null;
+      const cancellation = refusedResume ? await describeTaskCancellation(db, existing) : undefined;
       const canResume = issueMutationAuthorizationReason !== "allow_direct_parent_report" && Boolean(issue.assigneeAgentId);
       if (prefersMinimalIssueUpdateResponse(req)) {
         res.setHeader("Preference-Applied", "return=minimal");
@@ -19708,7 +19719,7 @@ export function issueRoutes(
           changes,
           comment,
           ...(parentAdjusted ? { parentAdjusted } : {}),
-        }, noteStatus, canResume));
+        }, noteStatus, canResume, cancellation));
         return;
       }
       const updatedChannelPath = await resolveVisibleChannelPathForIssue(req, issue);
@@ -19718,7 +19729,7 @@ export function issueRoutes(
         changes,
         comment,
         ...(parentAdjusted ? { parentAdjusted } : {}),
-      }, noteStatus, canResume));
+      }, noteStatus, canResume, cancellation));
     },
   );
 
@@ -23005,8 +23016,10 @@ export function issueRoutes(
             ),
         issueReferencesSvc.listIssueReferenceSummary(issue.id),
       ]);
-      const reopenRequested = req.body.reopen === true && !isConversation(issue);
-      const resumeRequested = req.body.resume === true && !isConversation(issue);
+      const refusedResume = req.body.resume === true && cancelledTaskRefusesAgentResume(req, issue);
+      if (refusedResume && await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return;
+      const reopenRequested = !refusedResume && req.body.reopen === true && !isConversation(issue);
+      const resumeRequested = !refusedResume && req.body.resume === true && !isConversation(issue);
       const interruptRequested = req.body.interrupt === true;
       const isClosed = isClosedIssueStatus(issue.status);
       const isBlocked = issue.status === "blocked";
@@ -23689,7 +23702,7 @@ export function issueRoutes(
           assigneeRunResult,
           revalidateRecoveryResult,
         ] = await Promise.allSettled([
-          steerAutomaticGoalComment(currentIssue, actor, comment),
+          !refusedResume && steerAutomaticGoalComment(currentIssue, actor, comment),
           issueThreadInteractionService(
             db,
           ).expireRequestConfirmationsSupersededByComment(currentIssue, comment, {
@@ -23756,6 +23769,7 @@ export function issueRoutes(
 
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
       const unwokenStatus = (async () => {
+        if (refusedResume) return "cancelled";
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -24123,7 +24137,8 @@ export function issueRoutes(
       }) : null;
       // Without an agent on the task, resume is refused, so it is not advised.
       const canResume = !isDirectParentReportDecision(commentAccessDecision) && Boolean(issue.assigneeAgentId);
-      res.status(201).json(withClosedTaskNoteReceipt(response, noteStatus, canResume));
+      const cancellation = refusedResume ? await describeTaskCancellation(db, issue) : undefined;
+      res.status(201).json(withClosedTaskNoteReceipt(response, noteStatus, canResume, cancellation));
     },
   );
 

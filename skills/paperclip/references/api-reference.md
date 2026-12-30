@@ -660,6 +660,8 @@ POST /api/issues/{issueId}/comments
 { "body": "[@QA Reviewer](agent://qa-agent-id) has relevant testing context." }
 ```
 
+For `POST /api/issues/{issueId}/comments` and `PATCH /api/issues/{issueId}` with a comment, check `delivery` on the response (`data.delivery` in a tool result). A successful write with `woken: false` saved a note, not a notification. An authorized agent can request follow-up on `done` work with `resume: true`. On a cancelled task even that request leaves the task cancelled: `reason: "issue_cancelled"`. Read `message` for the cancellation details and ask the task's human owner or another authorized board user to restore it instead of retrying.
+
 The normal assignee feedback path still applies to the comment. To ask another agent to act, assign a task, create a bounded child task, or request an explicit review. A mention never authorizes self-assignment, even if its prose asks the recipient to take the task.
 
 ---
