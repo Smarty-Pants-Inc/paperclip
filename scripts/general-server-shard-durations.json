@@ -869,6 +869,7 @@
     "server/src/__tests__/native-settled-process-release.test.ts": 12928,
     "server/src/__tests__/native-status-arbiter-corpus.fork.integration.test.ts": 12566,
     "server/src/__tests__/native-status-arbiter-corpus.test.ts": 94460,
+    "server/src/__tests__/native-status-reassessment-settled-evidence.fork.integration.test.ts": 30000,
     "server/src/__tests__/native-terminal-state-readers.test.ts": 1305,
     "server/src/__tests__/native-workspace-sync.test.ts": 2653,
     "server/src/__tests__/neon-chat-actions-and-token-gc.test.ts": 12730,
