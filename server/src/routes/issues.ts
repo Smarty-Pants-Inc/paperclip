@@ -4136,7 +4136,7 @@ export function issueRoutes(
     wakeup: (agentId, options) => heartbeat.wakeup(agentId, options),
   });
   const runnerGoals = runnerGoalService(db, {
-    enqueueOfflineControl: async ({ issueId, agentId, requestId, control }) => {
+    enqueueOfflineControl: async ({ issueId, agentId, requestId, control, personAsked }) => {
       const run = await heartbeat.wakeup(agentId, {
         source: "on_demand",
         triggerDetail: "manual",
@@ -4144,6 +4144,7 @@ export function issueRoutes(
         payload: { issueId, requestId, intent: "goal_control" },
         idempotencyKey: `goal_control:${requestId}`,
         requestedByActorType: "system",
+        personAsked,
         contextSnapshot: {
           issueId,
           taskKey: issueId,
@@ -10871,6 +10872,7 @@ export function issueRoutes(
           issue.companyId,
           issue.id,
           req.body,
+          { personAsked: req.actor.type !== "agent" },
         );
         res.status(202).json(accepted);
       } catch (error) {

@@ -248,6 +248,7 @@ export function runnerGoalService(
       agentId: string;
       requestId: string;
       control: RunnerGoalActionRequest;
+      personAsked?: boolean;
     }) => Promise<void>;
   } = {},
 ) {
@@ -512,6 +513,7 @@ export function runnerGoalService(
     companyId: string,
     issueId: string,
     request: RunnerGoalActionRequest,
+    by: { personAsked?: boolean } = {},
   ): Promise<RunnerGoalActionAccepted> {
     const binding = await readBinding(companyId, issueId, request.agentId);
     if (!binding) throw new RunnerGoalActionError("issue_not_found", "Issue not found.");
@@ -689,6 +691,7 @@ export function runnerGoalService(
           agentId: request.agentId,
           requestId: request.requestId,
           control: request,
+          ...by,
         });
       }
       await db.update(agentSessionGoalActions).set({

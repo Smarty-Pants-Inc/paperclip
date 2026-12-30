@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issues, projects, statusDecisions, userCompanyPreferences, type Db } from "@paperclipai/db";
+  heartbeatRuns, issueComments, issues, projects, statusDecisions, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../../middleware/logger.js";
@@ -13,7 +13,7 @@ import { agentDispatchLockKey, registerAgentDispatchDb } from "../agent-start-lo
 import { executionProjectionsForRuns } from "../execution-projection.js";
 import { aliasedRun, queuedRunStalledSql } from "../recovery/stalled-queued-run-sql.js";
 import { createHeartbeatQueue } from "./queue.js";
-import { runSlotMemory } from "./run-slot-priority.js";
+import { readRunsWaitingForSlot, runSlotMemory } from "./run-slot-priority.js";
 
 // Every place on the server is taken and tasks wait. A place that becomes free went to whoever had waited longest, or to
 // the agent that had just finished and had another task of its own; how important the task is did not count.
@@ -244,6 +244,169 @@ describe("a free place goes to the most important waiting task", () => {
     let last = busy!.id;
     for (let n = 0; n < 5; n++) { await s.ends(last); await s.drain(); last = s.started.at(-1)!; }
     expect(s.started).toEqual([hers, ...critical, others, medium].map(run => run.runId));
+  }, 120_000);
+
+  /** A person's word that is saved behind the run that holds the task: no run of its own, no run's number on it. */
+  async function saves(run: { agentId: string; issueId: string; runId: string }, o: { minutesAgo?: number; takenBack?: boolean; by?: "user" | "agent";
+    context?: object; payload?: object; wake?: object } = {}) {
+    await db.update(issues).set({ executionRunId: run.runId, executionLockedAt: new Date() }).where(eq(issues.id, run.issueId));
+    const say = async (deletedAt: Date | null = null) => (await db.insert(issueComments).values({ companyId: company, issueId: run.issueId,
+      authorType: "user", authorUserId: user, body: "Please look at this", deletedAt }).returning())[0]!.id;
+    const word = await say(o.takenBack ? new Date() : null), requestedAt = new Date(Date.now() - 60_000 * (o.minutesAgo ?? 1));
+    return (await db.insert(agentWakeupRequests).values({ companyId: company, agentId: run.agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_execution_deferred", status: "deferred_issue_execution", requestedByActorType: o.by ?? "user", requestedByActorId: user, requestedAt,
+      payload: { issueId: run.issueId, commentId: word, _paperclipWakeContext: { issueId: run.issueId, wakeReason: "issue_commented",
+        wakeCommentIds: [word], ...o.context }, ...o.payload }, ...o.wake }).returning())[0]!;
+  }
+
+  it.each(["comment", "card"])("starts the older run first that a person's %s waits behind, before 12 others", async word => {
+    const [busy] = await works(1), s = server(1), others = [];
+    for (let n = 0; n < 12; n++) others.push(await waits("critical"));
+    const holds = await waits("low");
+    // The server's own admission saves it: the run that waits on the task takes no new input.
+    await s.queue.enqueueWakeup(holds.agentId, { source: "automation", triggerDetail: "system", allowRunCoalescing: false,
+      reason: word === "comment" ? "issue_commented" : "interaction_resolved", requestedByActorType: "user", requestedByActorId: user,
+      payload: { issueId: holds.issueId, ...(word === "card" ? { mutation: "interaction", interactionStatus: "answered" } : {}) },
+      contextSnapshot: { issueId: holds.issueId, taskId: holds.issueId, wakeReason: word === "comment" ? "issue_commented" : "interaction_resolved" } });
+    await s.settle();
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, holds.agentId));
+    expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null, requestedByActorType: "user" });
+    await s.ends(busy!.id);
+    await s.drain();
+    expect(s.started).toEqual([holds.runId]);
+    await s.ends(holds.runId);
+    await s.drain();
+    expect(s.started).toEqual([holds.runId, others[0]!.runId]);
+  }, 120_000);
+
+  it.each(["10", ""])("starts the oldest run first that her answer waits behind, with the setting at '%s'", async value => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", value);
+    const [busy] = await works(1), s = server(1), holds = await waits("low");
+    for (let n = 0; n < 12; n++) await waits("medium");
+    await saves(holds, { context: { wakeReason: "interaction_resolved" }, payload: { mutation: "interaction" } });
+    await s.ends(busy!.id);
+    await s.drain();
+    expect(s.started).toEqual([holds.runId]);
+  }, 120_000);
+
+  it.each(["the turn it waited behind was cut", "nothing holds the task any more", "it names another agent"])(
+    "gives the waiting run her rank when %s", async why => {
+      const [busy] = await works(1), s = server(1), critical = await waits("critical"), run = await waits("low"), other = await agent();
+      await saves(run, why.startsWith("it names") ? { context: { wakeReason: "issue_comment_mentioned" }, wake: { agentId: other } }
+        : {});
+      if (why.startsWith("the turn") || why.startsWith("nothing")) await db.update(issues)
+        .set({ executionRunId: why.startsWith("the turn") ? await ended(run, false) : null }).where(eq(issues.id, run.issueId));
+      await s.ends(busy!.id);
+      await s.drain();
+      expect(s.started).toEqual([run.runId]);
+      await s.ends(run.runId);
+      await s.drain();
+      expect(s.started).toEqual([run.runId, critical.runId]);
+    }, 120_000);
+
+  it("knows a person's request that the server stores without her name", async () => {
+    const [busy] = await works(1), s = server(1), critical = await waits("critical"), joined = await waits("low"), goal = await agent();
+    // Her assignment went into a request that an agent had saved, and left only the mark.
+    await saves(joined, { by: "agent", payload: { commentId: undefined, personAskedAt: new Date(Date.now() - 20 * 60_000).toISOString() } });
+    // A goal command: the system is its requester. An agent that writes the mark itself gets nothing by it.
+    const command = async (agentId: string, personAsked: boolean) => {
+      const [task] = await db.insert(issues).values({ companyId: company, title: "Goal", status: "todo", priority: "low", assigneeAgentId: agentId }).returning();
+      await s.queue.enqueueWakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "goal_control", requestedByActorType: "system", personAsked,
+        payload: { issueId: task!.id, intent: "goal_control", personAskedAt: "2026-01-01T00:00:00Z" }, contextSnapshot: { issueId: task!.id, skipIssueComment: true } });
+      await s.settle();
+      return (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)))[0]!.id;
+    };
+    const hers = await command(goal, true), forged = await command(await agent(), false);
+    let last = busy!.id;
+    for (let n = 0; n < 4; n++) { await s.ends(last); await s.drain(); last = s.started.at(-1)!; }
+    expect(s.started).toEqual([joined.runId, hers, critical.runId, forged]);
+  }, 120_000);
+
+  it("gives another agent's waiting run her rank when her comment to the one who has the task waits behind it", async () => {
+    const run = await waits("low"), has = await agent();
+    await saves(run, { wake: { agentId: has } });
+    await db.update(issues).set({ assigneeAgentId: has }).where(eq(issues.id, run.issueId));
+    expect(await readRunsWaitingForSlot(db, { cutoff: null })).toMatchObject([{ id: run.runId, person: true }]);
+  }, 120_000);
+
+  it("counts a person's hour from her word, not from the older run it waits behind or joined", async () => {
+    const [busy] = await works(1), s = server(1), eightHours = { createdAt: new Date(Date.now() - 480 * 60_000) };
+    const behind = await waits("low", { run: eightHours }), joined = await waits("low", { run: eightHours });
+    await saves(behind, { minutesAgo: 10 });
+    // A message from outside, whose sender is no user here, joined this one.
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: joined.issueId, wakeReason: "External chat message received" } }).where(eq(heartbeatRuns.id, joined.runId));
+    await db.insert(agentWakeupRequests).values({ companyId: company, agentId: joined.agentId, source: "automation", status: "coalesced", runId: joined.runId,
+      requestedByActorType: "system", requestedByActorId: "guest", requestedAt: new Date(Date.now() - 20 * 60_000),
+      payload: { issueId: joined.issueId, mutation: "chat_message_received" } });
+    const first = await waits("low", { asked: "issue_commented", run: { createdAt: new Date(Date.now() - 30 * 60_000) } });
+    await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 30 * 60_000) }).where(eq(agentWakeupRequests.agentId, first.agentId));
+    let last = busy!.id;
+    for (let n = 0; n < 3; n++) { await s.ends(last); await s.drain(); last = s.started.at(-1)!; }
+    expect(s.started).toEqual([first, joined, behind].map(run => run.runId));
+  }, 120_000);
+
+  it("knows her word that was joined to an agent's saved request, before that request has its run and after", async () => {
+    const [busy] = await works(1), s = server(1), critical = await waits("critical");
+    const runs = [await waits("low"), await waits("low")];
+    for (const [n, run] of runs.entries()) {
+      const request = await saves(run, { by: "agent", minutesAgo: 50, wake: { coalescedCount: 1 } });
+      await db.insert(agentWakeupRequests).values({ companyId: company, agentId: run.agentId, source: "automation", status: "coalesced",
+        requestedByActorType: "user", requestedByActorId: user, requestedAt: new Date(Date.now() - 60_000 * (20 - n)),
+        payload: { issueId: run.issueId, coalescedIntoWakeupRequestId: request.id } });
+      if (n === 1) {
+        await db.update(agentWakeupRequests).set({ status: "queued", runId: run.runId }).where(eq(agentWakeupRequests.id, request.id));
+        await db.update(heartbeatRuns).set({ wakeupRequestId: request.id }).where(eq(heartbeatRuns.id, run.runId));
+      }
+    }
+    let last = busy!.id;
+    for (let n = 0; n < 3; n++) { await s.ends(last); await s.drain(); last = s.started.at(-1)!; }
+    expect(s.started).toEqual([...runs, critical].map(run => run.runId));
+  }, 120_000);
+
+  it("starts the run her answer waits behind before an agent's own next task, when that agent's turn ends", async () => {
+    const [turn] = await works(1), s = server(1), next = await waits("critical", { agentId: turn!.agentId }), holds = await waits("low");
+    await saves(holds);
+    await s.endsTurn(turn!);
+    expect(s.started).toEqual([holds.runId]);
+    await s.endsTurn(holds);
+    expect(s.started).toEqual([holds.runId, next.runId]);
+  }, 120_000);
+
+  it("gives the place to the others at once when the run her word waits behind is refused, and asks it first again", async () => {
+    const busy = await works(2), s = server(2), critical = [await waits("critical"), await waits("critical")], holds = await waits("low");
+    await saves(holds);
+    s.deps.budgets.getInvocationBlock.mockResolvedValueOnce({ scopeType: "agent", scopeId: holds.agentId, scopeName: "", reason: "settling" } as never);
+    for (const run of busy) { await s.ends(run.id); await s.drain(); }
+    expect(s.started).toEqual([critical[0]!.runId, holds.runId]);
+  }, 120_000);
+
+  it.each(["is paused", "is at its own limit"])("holds nobody up when the agent of that run %s, and starts it next afterwards", async why => {
+    const [own, ...busy] = await works(3), s = server(3), paused = why === "is paused";
+    const critical = [await waits("critical"), await waits("critical")], holds = await waits("low", { agentId: own!.agentId });
+    await saves(holds);
+    if (paused) { await s.ends(own!.id); await works(1); await db.update(agents).set({ status: "paused" }).where(eq(agents.id, own!.agentId)); }
+    await s.ends(busy[0]!.id);
+    await s.drain();
+    expect(s.started).toEqual([critical[0]!.runId]);
+    if (paused) await db.update(agents).set({ status: "idle" }).where(eq(agents.id, own!.agentId));
+    await s.ends(paused ? busy[1]!.id : own!.id);
+    await s.drain();
+    expect(s.started).toEqual([critical[0]!.runId, holds.runId]);
+  }, 120_000);
+
+  it.each(["she took it back", "its task is closed", "its agent is paused", "it waits for a budget", "an agent wrote it", "another run holds the task",
+    "it is for somebody who no longer has the task"])("gives no rank for a saved word when %s", async why => {
+    const [busy] = await works(1), s = server(1), low = await waits("low"), critical = await waits("critical"), other = await agent();
+    if (why.startsWith("she took")) await saves(low, { takenBack: true });
+    if (why.startsWith("its task")) { await saves(low); await db.update(issues).set({ status: "done" }).where(eq(issues.id, low.issueId)); }
+    if (why.startsWith("its agent")) await saves(low, { context: { wakeReason: "issue_comment_mentioned" }, wake: { agentId: await agent({ status: "paused" }) } });
+    if (why.startsWith("it waits")) await saves(low, { payload: { executionWait: { reason: "budget.blocked" } } });
+    if (why.startsWith("an agent")) await saves(low, { by: "agent" });
+    if (why.startsWith("another run")) await saves({ ...low, runId: critical.runId });
+    if (why.startsWith("it is for")) await saves(low, { wake: { agentId: other } });
+    await s.ends(busy!.id);
+    await s.drain();
+    expect(s.started).toEqual([critical.runId]);
   }, 120_000);
 
   it("asks for a person's turn again at every free place while the run before it still settles", async () => {
@@ -581,6 +744,18 @@ describe("a free place goes to the most important waiting task", () => {
     expect(now.map(run => run.id).sort()).toEqual([0, 1, 2, 3].map(n => waiting[n]!.runId).sort());
     expect(now.filter(run => run.boot === small.boot).length).toBeLessThanOrEqual(1);
   }, 180_000);
+
+  it("holds both limits on two servers, starts nothing twice, and has the run her word waits behind among the first", async () => {
+    const servers = await Promise.all([controller("1", "3"), controller("3", "3")]), critical: Awaited<ReturnType<typeof waits>>[] = [];
+    for (let n = 0; n < 5; n++) critical.push(await waits("critical"));
+    const holds = await waits("low");
+    await saves(holds);
+    await Promise.all(servers.map(one => one.send([{ companyId: company, agentId: critical[0]!.agentId }])));
+    const now = await db.select({ id: heartbeatRuns.id, boot: heartbeatRuns.controllerBootId }).from(heartbeatRuns).where(eq(heartbeatRuns.status, "running"));
+    expect(now).toHaveLength(3);
+    expect(now.map(run => run.id)).toContain(holds.runId);
+    expect(now.filter(run => run.boot === servers[0]!.boot).length).toBeLessThanOrEqual(1);
+  }, 120_000);
 
   it.each([["its task", "2"], ["what no check sees before", "3"]])("lets one start that hangs hold up only itself, on two servers, when another transaction holds %s",
     async (held, own) => {

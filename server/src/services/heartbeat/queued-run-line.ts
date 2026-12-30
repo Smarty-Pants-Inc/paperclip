@@ -4,6 +4,7 @@ import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@pa
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
+import { EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION } from "../queued-comment-delivery.js";
 import {
   OLDEST_DISPATCH_SHARE,
   PERSON_WAKE_REASONS,
@@ -136,9 +137,25 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
     where not origin_chain.direct_hit)`;
 }
 
-/** Whose turn a run goes on with: `person` when a person asked for it, at its start or in any run of it since, however often
- * it was cut; `goesOn` when it is not the turn's first run. A retry, a handover, a pause and a turn that says it is not
- * finished each leave the run before on the next one. A new turn on the task has none, so an old message makes no later turn hers. */
+/** When a person asked by this request, in milliseconds: with it, or with a word of hers that was joined to it while it
+ * waited and that she has not taken back. Null when nobody did. */
+function askedBySql(wake: string) {
+  const at = (row: string) => sql.raw(`extract(epoch from ${row}.requested_at) * 1000`), request = sql.raw(wake);
+  // A message from outside has no user of ours as its sender.
+  const byPerson = (row: SQL) => sql`(${row}.requested_by_actor_type = 'user' or ${row}.payload->>'mutation' = ${EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION})`;
+  return sql`case when ${byPerson(request)} then ${at(wake)}
+    when ${request}.payload->>'personAskedAt' is not null then extract(epoch from (${request}.payload->>'personAskedAt')::timestamptz) * 1000 when ${request}.coalesced_count > 0 then
+    (select min(${at("joined")}) from agent_wakeup_requests joined where joined.company_id = ${request}.company_id
+      and joined.payload->>'issueId' = ${request}.payload->>'issueId' and ${byPerson(sql.raw("joined"))}
+      and joined.payload->>'coalescedIntoWakeupRequestId' = ${request}.id::text
+      and not exists (select 1 from issue_comments taken where taken.deleted_at is not null
+        and taken.id = ${canonicalExecutionUuid(sql`joined.payload->>'commentId'`)})) end`;
+}
+
+/** Whose turn a run goes on with. `asked`: null, or when a person asked for it, in milliseconds; 0 when she asked for a run
+ * before it that it goes on with, however often that was cut. `goesOn`: it is not the turn's first run. A retry, a handover,
+ * a pause and a turn that says it is not finished each leave the run before on the next one. A new turn on the task has
+ * none, so an old message makes no later turn hers. */
 export function turnOriginSql(companyId: SQL, runId: SQL) {
   const before = (mark: string) => canonicalExecutionUuid(sql.raw(`mark."${mark}"`));
   const reasons = sql.join([...PERSON_WAKE_REASONS].map((reason) => sql`${reason}`), sql`, `);
@@ -154,15 +171,41 @@ export function turnOriginSql(companyId: SQL, runId: SQL) {
     from ${from} cross join lateral jsonb_to_record(case when jsonb_typeof(r.context_snapshot) = 'object' then r.context_snapshot
       else '{}'::jsonb end) as mark("previousRunId" text, "retryOfRunId" text, "parentRunId" text, "livenessContinuationSourceRunId" text,
       "interruptedRunId" text, "nativeStatusWakeIntentId" text, "wakeReason" text, "taskRetryRequestId" text)`;
-  return sql<{ person: boolean; goesOn: boolean }>`(with recursive turn(run_id, wake_id, before_id, person) as (
+  return sql<{ asked: number | null; goesOn: boolean }>`(with recursive turn(run_id, wake_id, before_id, person) as (
       ${run(sql`heartbeat_runs r`)} where r.id = ${runId}
       union ${run(sql`turn join heartbeat_runs r on r.company_id = ${companyId} and r.id = turn.before_id`)} where not turn.person)
-    select jsonb_build_object('person', exists (select 1 from turn where turn.person
-        or exists (select 1 from agent_wakeup_requests wake where wake.company_id = ${companyId} and wake.id = turn.wake_id
-          and wake.requested_by_actor_type = 'user')
-        or exists (select 1 from agent_wakeup_requests wake where wake.company_id = ${companyId} and wake.run_id = turn.run_id
-          and wake.requested_by_actor_type = 'user')),
+    select jsonb_build_object('asked', (select least(min(0) filter (where run_id <> ${runId}),
+          coalesce(min(asked) filter (where run_id = ${runId} and not marked), min(asked) filter (where run_id = ${runId}))) from (
+        select run_id, 0 as asked, true as marked from turn where person
+        union all select turn.run_id, ${askedBySql("wake")}, false from turn join agent_wakeup_requests wake on wake.company_id = ${companyId} and wake.id = turn.wake_id
+        union all select turn.run_id, ${askedBySql("wake")}, false from turn join agent_wakeup_requests wake on wake.company_id = ${companyId}
+          and wake.run_id = turn.run_id) request where asked is not null),
       'goesOn', exists (select 1 from turn where turn.run_id = ${runId} and turn.before_id is not null)))`;
+}
+
+/** When a person's word was saved behind the run that holds its task, in milliseconds: it starts as soon as that run has
+ * ended. Null when no word waits, or when it would not start then: she took it back, the task is closed, the agent it is for
+ * may not work, or it waits for a hold. The holder is the one a new request would wait behind. Read in a query of
+ * `heartbeat_runs` and its task. */
+export function savedBehindRunSql() {
+  const i = issues, words = sql.raw(`saved.payload#>'{_paperclipWakeContext,wakeCommentIds}'`);
+  return sql<number | null>`(case when ${i.status} not in ('done', 'cancelled') then
+    (select word.asked from (select min(${askedBySql("saved")}) as asked from agent_wakeup_requests saved
+      join agents reader on reader.id = saved.agent_id and reader.company_id = saved.company_id
+        and reader.lifecycle_state = 'ready' and reader.status not in ('paused', 'terminated', 'pending_approval')
+      where saved.company_id = ${i.companyId} and saved.payload->>'issueId' = ${i.id}::text
+        and saved.status = 'deferred_issue_execution' and saved.run_id is null
+        and saved.payload->'executionWait' is null and coalesce(saved.payload->>'preDispatchInputOnly', '') <> 'true'
+        and (saved.agent_id = ${i.assigneeAgentId}
+          or coalesce(saved.payload#>>'{_paperclipWakeContext,wakeReason}', saved.reason) not in ('issue_commented', 'issue_reopened_via_comment'))
+        and (coalesce(jsonb_typeof(${words}), '') <> 'array' or ${words} = '[]'::jsonb
+          or exists (select 1 from jsonb_array_elements_text(${words}) said(id)
+            join issue_comments word on word.id = ${canonicalExecutionUuid(sql`said.id`)} and word.deleted_at is null))) word
+    where word.asked is not null and ${heartbeatRuns.id} = coalesce(
+      (select held.id from heartbeat_runs held where held.id = ${i.executionRunId} and held.status in ('queued', 'running', 'scheduled_retry')),
+      (select live.id from heartbeat_runs live where live.company_id = ${i.companyId} and live.status in ('queued', 'running', 'scheduled_retry')
+        and coalesce(live.context_snapshot->>'issueId', live.context_snapshot->>'taskId') = ${i.id}::text
+        order by live.status = 'running' desc, live.created_at limit 1))) end)`;
 }
 
 export async function listPersonOriginSourceRunIds(db: Db, companyId: string, sourceRunIds: string[]) {

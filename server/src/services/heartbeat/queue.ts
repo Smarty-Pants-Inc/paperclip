@@ -4583,7 +4583,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.runDetailRetryOfRunId;
       delete payload[WAKE_DISPATCH_SLOT];
       delete payload.dependencyWait;
+      delete payload.personAskedAt;
     }
+    if (opts.personAsked) payload = { ...payload, personAskedAt: wakeRequestedAt.toISOString() };
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
         throw new HttpError(403, "Manual wake requires an authenticated user");
