@@ -556,8 +556,10 @@ export interface ComposerDraftAttachment {
   contentPath: string;
 }
 
+const MAX_DRAFT_ATTACHMENTS = 20;
+
 function draftAttachments(value: unknown): ComposerDraftAttachment[] {
-  if (!Array.isArray(value) || value.length > 20) return [];
+  if (!Array.isArray(value) || value.length > MAX_DRAFT_ATTACHMENTS) return [];
   const seen = new Set<string>();
   const result: ComposerDraftAttachment[] = [];
   for (const item of value) {
@@ -643,11 +645,11 @@ const DRAFT_UPLOAD_FINISHED = "paperclip:draft-upload-finished";
 
 /** Fork: an upload can end after the person left the page it was started on. Its file still belongs to the draft they left:
  * it is saved there, and a composer that shows this draft again by then takes it in. */
-export function addFinishedDraftUpload(draftKey: string, attachment: ComposerDraftAttachment) {
+export function addFinishedDraftUpload(draftKey: string, attachment: ComposerDraftAttachment, attemptId?: string) {
   if (draftOwnerChangedSinceRead(draftKey)) return;
   const saved = loadDraftAttachments(draftKey);
-  // A draft with more than 20 files isn't kept at all.
-  if (saved.length < 20 && !saved.some(item => item.attachmentId === attachment.attachmentId)) saveDraftAttachments(draftKey, [...saved, attachment]);
+  if (saved.length >= MAX_DRAFT_ATTACHMENTS) return;
+  if (!saved.some(item => item.attachmentId === attachment.attachmentId)) saveDraftAttachments(draftKey, [...saved, attachment], attemptId);
   window.dispatchEvent(new CustomEvent(DRAFT_UPLOAD_FINISHED, { detail: { draftKey, attachment } }));
 }
 
