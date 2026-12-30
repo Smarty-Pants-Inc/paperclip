@@ -1,6 +1,6 @@
 // Fork: a person writes to an agent. The server starts a Runner in the agent's computer, and it dies before it has taken its first
-// order. The server puts the saved conversation aside and starts another Runner for a new one; that one dies too. The run's second
-// try goes back to the saved conversation, in the same computer, which is kept from turn to turn. Real queue, worker, PostgreSQL,
+// order. Another Runner dies too, either in that try or in the run's second try. The second try goes on in the saved
+// conversation, in the same computer, which is kept from turn to turn. Real queue, worker, PostgreSQL,
 // object store, executor and Runner; only the sandbox provider and the model are stand-ins.
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -47,29 +47,35 @@ describeEmbeddedPostgres("a Runner that dies before its first order", () => {
   const secondRun = async () => (await t.runs())[1]!;
   const coordinator = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, (await secondRun()).id)))[0]!;
 
-  /** One finished turn, saved. Then her message, whose first try loses each Runner while the server waits for its first answer:
-   * the one that was to go on in the conversation, and the one that was to begin a new one. */
-  async function firstTryFalls() {
+  async function killBeforeOrder(runId: string, attempt: number, order: "run.attach" | "run.prepare") {
+    await expect.poll(async () => {
+      const journal = await loadNativeRunnerCheckpoint(t.db, { companyId: t.companyId, issueId: t.issueId, runId });
+      const orders = [...journal?.records ?? []].filter(([part]) => part.startsWith("command:")).map(([, value]) => JSON.parse(value) as { type: string; status: string });
+      return (order !== "run.attach" || orders.length === 1) && orders.some(({ type }) => type === order)
+        && orders.every(({ status }) => status === "pending") && runOnDisk() === runId && runners().length === 1;
+    }, { timeout: 90_000, message: `the server waits for ${order} in try ${attempt}` }).toBe(true);
+    expect(await coordinator()).toMatchObject({ runId, phase: "observed", attempt });
+    const live = runners();
+    expect(live).toHaveLength(1);
+    process.kill(live[0]!, "SIGKILL");
+  }
+
+  async function firstTryFalls(deaths: 1 | 2 = 2) {
     await t.say("Check March.");
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id))).map(row => row.status),
       { timeout: 30_000 }).toContain("current");
     expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ closed: 1, failed: 0 });
-    // A small change of settings keeps the conversation. But then the server may begin a new one when the old one can't be opened.
-    await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"idleTimeoutMs":500000}'::jsonb` }).where(eq(agents.id, t.agentId));
+    // With the same settings the first try uses the warm checkpoint. Change them to let it replace the
+    // conversation straight away and lose a second Runner before the run's second try.
+    if (deaths === 2) await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"idleTimeoutMs":500000}'::jsonb` }).where(eq(agents.id, t.agentId));
     // The Runner runs, and nothing that the server says reaches it: it has certainly taken no order when it dies.
     t.provider.answers = () => false;
     await t.say(WORDS);
     const ended = t.drain(), run = await secondRun();
-    for (const order of ["run.attach", "run.prepare"]) {
-      await expect.poll(async () => {
-        const journal = await loadNativeRunnerCheckpoint(t.db, { companyId: t.companyId, issueId: t.issueId, runId: run.id });
-        const orders = [...journal?.records ?? []].filter(([part]) => part.startsWith("command:")).map(([, value]) => JSON.parse(value) as { type: string; status: string });
-        return orders.some(({ type }) => type === order) && orders.every(({ status }) => status === "pending") && runOnDisk() === run.id && runners().length === 1;
-      }, { timeout: 90_000, message: `the server waits for ${order}` }).toBe(true);
-      for (const pid of runners()) process.kill(pid, "SIGKILL");
-    }
+    await killBeforeOrder(run.id, 1, "run.attach");
+    if (deaths === 2) await killBeforeOrder(run.id, 1, "run.prepare");
     await ended;
     t.provider.answers = () => true;
     const fallen = await secondRun();
@@ -77,7 +83,8 @@ describeEmbeddedPostgres("a Runner that dies before its first order", () => {
     expect(fallen.nativeSessionId).toBe(first!.nativeSessionId);
     const [aside] = await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, fallen.id),
       sql`${heartbeatRunEvents.payload}->>'span' = 'provider.session.archive_before_replacement'`));
-    expect(aside?.payload, "the first try had put the conversation aside").toMatchObject({ outcome: "ok" });
+    if (deaths === 1) expect(aside, "the first try did not replace the conversation").toBeUndefined();
+    else expect(aside?.payload, "the first try had put the conversation aside").toMatchObject({ outcome: "ok" });
     const opens = await t.opens();
     expect(opens, "the model was asked for nothing yet").toEqual([{ event: "start", thread: opens[0]!.thread }]);
     expect(await t.heard(WORDS)).toBe(0);
@@ -108,6 +115,22 @@ describeEmbeddedPostgres("a Runner that dies before its first order", () => {
     const last = (await t.drain()).at(-1)!;
     expect(last.status, last.error ?? "the turn after").toBe("succeeded");
     expect((await t.turns()).map(turn => [turn.thread, turn.before])).toEqual([[thread, 0], [thread, 1], [thread, 2]]);
+  }, 280_000);
+
+  boxIt("keeps the conversation when one Runner dies in each try of the same run", async () => {
+    const { first, thread } = await firstTryFalls(1);
+    const { id, runnerProfileJson } = await secondRun();
+    expect((await coordinator()).failureDetail).toMatchObject({ recoveryMode: "exact_checkpoint_resume" });
+    expect(runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerRecoveryPolicy: "allow_replacement_after_resume_failure" });
+    t.provider.answers = () => false;
+    const [run] = await Promise.all([
+      secondTry(),
+      killBeforeOrder(id, 2, "run.attach").finally(() => { t.provider.answers = () => true; }),
+    ]);
+    expect(run.id).toBe(id);
+    expect(await t.opens(), "the model's own conversation").toEqual([{ event: "start", thread }, { event: "resume", thread }]);
+    expect(run).toMatchObject({ nativeSessionId: first.nativeSessionId, sessionIdAfter: first.sessionIdAfter });
+    expect((await t.turns()).map(turn => [turn.thread, turn.before])).toEqual([[thread, 0], [thread, 1]]);
   }, 280_000);
 
   boxIt.each([

@@ -18635,23 +18635,33 @@ async function executePaperclipNativeSessionAttempt(
             // Fork: a Runner that never authenticated cannot have rejected Pi state.
             retryRunnerSignIn: async (failure, saved, retried) => {
               if (runnerExecution.provider.kind !== "pi_rpc" || failure.failureClass || failure.providerFailure) return false;
-              const authority = failedRunnerSignIn(failure.cause);
+              const signIn = failedRunnerSignIn(failure.cause);
+              // The monitor can report an exit before sign-in fails. Spend the second try's replacement launch
+              // on the undelivered attachment instead. The message selects the failure; only the handle proves exit.
+              const target = input.runnerExecutionTarget;
+              const exited = !signIn && !retried && attempt === 2 && runnerExitBeforeSessionOpenMessage(failure.cause)
+                && saved.providerRecoveryPolicy === "allow_replacement_after_resume_failure"
+                && (input.restartRecovery?.kind === "reattach_remote_runner" || returnsToSavedConversation)
+                && target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask
+                && target.reusableLeaseConfigured === true && target.sandboxLeaseAcquisition?.outcome === "resumed"
+                ? runnerdBackend?.exitedRunnerAuthority?.() : undefined;
+              const authority = signIn ?? exited;
               // A second unclassified launch failure (e.g. acquiring the endpoint)
               // is not a provider rejection either. Never fall through to a third launch.
               if (!authority && !retried) return false;
               if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
-              // Fork: a second try that went back to the saved conversation. Nobody waits longer for it: with this Runner gone a new
-              // conversation begins at once. While it may still run, no other one starts: the run's next try looks for it first.
-              if (returnsToSavedConversation && !retried) {
+              // Don't repeat a sign-in wait on a restored backup. While the Runner may still run, no other one starts.
+              if (returnsToSavedConversation && !retried && signIn) {
                 if (failure.runnerExitConfirmed === true) return false;
                 throw failure.cause;
               }
               const { runId, companyId } = runnerExecution.binding;
               // Fork: a second miss never gets a third start on this run.
               // A remote lease can prove stop later; defer, never infer exit.
-              const canRelaunch = !retried && failure.runnerExitConfirmed === true;
-              const remote = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox";
-              if (authority && (failure.runnerExitConfirmed === true || remote) && attempt === 1 && !input.restartRecovery && !remoteWarmRecovery
+              const canRelaunch = !retried && (exited !== undefined || failure.runnerExitConfirmed === true);
+              const remote = target?.kind === "remote" && target.transport === "sandbox";
+              const firstLaunch = attempt === 1 && !input.restartRecovery && (failure.runnerExitConfirmed === true || remote);
+              if (authority && (exited || firstLaunch) && !remoteWarmRecovery
                 && !retainedTransition && !claimedStopCleanup && saved.providerSessionId && saved.activeTurnId == null
                 && await controlPlane.provesNoRunProviderWork({ signal: AbortSignal.timeout(30_000) }).catch(() => false)
                 && await restoreUnconnectedPiAttach({ db: input.db, execution: runnerExecution, authority,
@@ -18662,11 +18672,13 @@ async function executePaperclipNativeSessionAttempt(
                 executionContext?.assertOpen();
                 if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
                 if (canRelaunch) {
+                  if (exited) await input.admitReplacementRunnerLaunch?.();
                   logger.info({ companyId, runId }, "Runner did not sign in; retrying the saved Pi session once");
                   return true;
                 }
                 piSignInWait = remote ? "await_remote_stop" : "process_exit";
               }
+              if (exited) return false; // No exact attachment to reopen; leave replacement to the existing policy.
               signInStopped = true;
               if (authority) throw failure.cause;
               throw new Error("Runner could not restart the saved Pi conversation after sign-in failed.", { cause: failure.cause });
@@ -24536,6 +24548,7 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
   providerAdmissionPersisted?(signal?: AbortSignal): Promise<void>;
   providerAdmissionRequired?(): boolean;
   providerTurnNeverIssued?(): boolean;
+  exitedRunnerAuthority?(): DurablePrpControlPlane | undefined;
   prepareRetryInput?(execution: NativeExecutionInput, liveSession?: ReturnType<NativeSession["identity"]>): Promise<NativeExecutionInput>;
   warmAttachState?: WarmAttachReusableState;
 };
@@ -28002,6 +28015,7 @@ async function createRunnerdBackendWithinSessionClaim(
       : undefined;
 
   const inheritControllerNetworkSettings = !(await hostProcessesRestricted());
+  let remoteLaunch: RunnerProcessHandle | undefined;
   const remoteProcessLauncher =
     remoteTarget && remoteCommandRunner && remoteBinary && remoteStateDirectory
       ? createRemoteRunnerProcessLauncher({
@@ -28743,7 +28757,10 @@ async function createRunnerdBackendWithinSessionClaim(
                 : undefined,
             prepareExternalRunnerState,
             archiveExternalRunnerState,
-            runnerProcessLauncher: remoteProcessLauncher,
+            runnerProcessLauncher: remoteProcessLauncher && (spec => {
+              remoteLaunch = remoteProcessLauncher(spec);
+              return remoteLaunch;
+            }),
             adoptExistingRunner: adoptedProcess,
             // #24487 part (1): the gone predecessor is relaunched only to be suspended and saved.
             withdrawOwedRunnerClose: exitedIdlePredecessor !== null,
@@ -28774,6 +28791,7 @@ async function createRunnerdBackendWithinSessionClaim(
             return targetPath;
           },
           beforeConnect: async (_identity, authority) => {
+            remoteLaunch = undefined;
             runnerControlPlane = authority;
             await input.remoteWarmRecovery?.revalidate();
             if (stagedRecovery && authority.store.state.stagedRunAttachment) {
@@ -28890,6 +28908,8 @@ async function createRunnerdBackendWithinSessionClaim(
     get dynamicTools() { return replacementBackend?.dynamicTools ?? dynamicTools; },
     bindManagedSession: (session, options) => replacementBackend
       ? replacementBackend.bindManagedSession(session, options) : wrapManagedSession(session),
+    // A staging failure also reports confirmed exit, but has no launched PID. An adopted Runner has no handle here.
+    exitedRunnerAuthority: () => remoteLaunch?.child.pid && remoteLaunch.isExitConfirmed?.() ? runnerControlPlane : undefined,
     providerTurnNeverIssued: () => replacementBackend?.providerTurnNeverIssued
       ? replacementBackend.providerTurnNeverIssued()
       : runnerControlPlane !== undefined && runnerdStateHasNoProviderTurn(runnerControlPlane.store.state as unknown as Record<string, unknown>),
