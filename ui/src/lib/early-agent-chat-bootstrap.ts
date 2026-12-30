@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { classifyError } from "@/api/errors";
+import { loadTaskChatInteractionCard } from "@/components/task-chat/interaction-card-chunk";
 import { hasUnverifiedSession } from "@/lib/cached-session";
 import { refKey } from "@/lib/issue-alias-cache";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
@@ -213,6 +214,9 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     }
     adopted.payload = raw;
     const chat = raw.chat ?? null;
+    // The first frame of a chat with cards waits for their code. Start it while the
+    // page is still starting, not once the thread mounts.
+    if (raw.bootstrap?.interactions?.length) void loadTaskChatInteractionCard().catch(() => undefined);
     if (chat && raw.bootstrap?.issue?.id === chat.id && raw.bootstrap.issue.companyId === raw.companyId) {
       seedIssueBootstrap(queryClient, raw.companyId, raw.bootstrap, startedAt, raw.userId);
     }
