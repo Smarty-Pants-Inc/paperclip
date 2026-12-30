@@ -66,7 +66,8 @@ for (const [code, started, previous] of [
           retry.click(),
         ]);
         expect(response.request().postDataJSON()).toMatchObject({ observedRunId: failed ? run.id : prior.id });
-        expect(await json(response)).toMatchObject({ accepted: true, stale: false });
+        expect(response.ok()).toBe(true);
+        expect(await response.json()).toMatchObject({ accepted: true, stale: false });
       } else {
         await expect(retry).toHaveCount(0);
         if (code === "chat_completion_superseded") await expect(notice).toHaveCount(0);
