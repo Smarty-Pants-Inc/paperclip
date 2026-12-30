@@ -104,6 +104,7 @@ import { withRecoveryContext } from "../../../services/recovery/status-only-cont
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  HANDED_ON_FOR,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
@@ -113,6 +114,7 @@ import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, spli
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
 import { remainingChatInput } from "./answered-chat-input.fork.js";
+import { handedOnWordsAreDue, NOT_ON_THEIR_ACCESS, worksOnTheirAccess } from "./hand-over.fork.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -409,6 +411,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+              handedOnWordsAreDue(run), // Fork
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
               onlyWakeIds ? inArray(agentWakeupRequests.id, onlyWakeIds.length ? [...onlyWakeIds] : [""]) : undefined,
@@ -425,6 +428,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // Fork: words that came with the task start only if this person's own access still carries the turn. They stay on the task.
+        if (row.payload?.[HANDED_ON_FOR] && !row.payload.queuedCommentInterrupt && !await worksOnTheirAccess(tx, issueId, row)) {
+          await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId, reason: NOT_ON_THEIR_ACCESS, now: new Date() });
+          continue;
+        }
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
@@ -1636,6 +1644,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
               or coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%')`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
+            sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is null`, // Fork: these words have a turn of their own.
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,

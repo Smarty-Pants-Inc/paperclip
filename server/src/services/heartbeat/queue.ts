@@ -198,6 +198,7 @@ import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  HANDED_ON_FOR,
   queuedCommentIdsFromWakePayload,
   returnedWakeCardClose,
   queuedCommentIdsFromRunContext,
@@ -286,7 +287,7 @@ import { classifyRunAttemptTrigger, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
-import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
+import { handOverWaitingStarts, hasRetainedExternalChatRetry, isForTheHolder, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, wordsWaitBehindTheStart, worksOnTheirAccess, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
@@ -5638,6 +5639,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
             }
+            // Fork: as in the release drain. A person's own "send now" works on the access of whoever pressed it.
+            if (pending.payload?.[HANDED_ON_FOR] && !opts.queuedCommentInterruptId && !await worksOnTheirAccess(tx as unknown as Db, issueId, pending)) {
+              await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), error: NOT_ON_THEIR_ACCESS }).where(eq(agentWakeupRequests.id, pending.id));
+              return { kind: "skipped" as const };
+            }
             // Fork: by-id workers can race the task-wide drain. Only the
             // reauthorized live review may take this reserved dispatch slot.
             const selected = await pendingHeldReview(tx as unknown as Db, agent.companyId, issueId, agentId);
@@ -5945,6 +5951,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             return { kind: "skipped" as const };
           }
+
+          // Fork: a person wrote to this task's holder, and the task was handed on before this start was saved. Whoever holds it now hears them.
+          if (issue.assigneeAgentId !== agentId && isForTheHolder(opts.requestedByActorType, payload) && !isConversation(issue) &&
+              !durableRequest && !executionWaitRequestId && !taskRetryActorId && !opts.issueStateGuard) {
+            await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason, payload: { ...payload, issueId: issue.id },
+              status: "cancelled", error: KEPT_FOR_NEXT_HOLDER, requestedByActorType: "user", requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
+            if (issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, fromAgentId: null, toAgentId: issue.assigneeAgentId });
+            return { kind: "deferred" as const };
+          }
+          // Fork: the hand-over's own start goes before the words that came with the task.
+          if (source === "assignment" && issue.assigneeAgentId === agentId) await wordsWaitBehindTheStart(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId });
 
           // Fork: recheck late comments, not confirmations or answers sharing
           // the issue_commented reason. Mention-only wakes already exit above.

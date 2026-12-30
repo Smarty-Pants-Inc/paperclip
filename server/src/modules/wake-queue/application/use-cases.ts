@@ -616,7 +616,9 @@ async function promoteDeferredWake(
     requestedByActorId: workingCandidate.requestedByActorId,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
-    existingRunResponsibleUserId: run.responsibleUserId,
+    // Fork: a hand-over's start works for whoever answers for the task, not for whoever the former holder worked for last.
+    existingRunResponsibleUserId: workingCandidate.agentId !== run.agentId && ["issue_assigned", "issue_handed_off"].includes(String(workingCandidate.wakeReason))
+      ? null : run.responsibleUserId,
   });
   if (!responsibleUserId) {
     throw new WakeQueueApplicationError(

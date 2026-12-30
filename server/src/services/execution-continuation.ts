@@ -23,6 +23,7 @@ import { readTaskRetryIntent } from "./task-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { HANDED_ON_FOR } from "../lib/queued-comment-context.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
@@ -378,6 +379,11 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.createdAt),
       asc(issueThreadInteractions.id),
     );
+  // Fork: an answer that came along with the task has a turn of its own, on the access of whoever gave it. Until then no other turn carries it.
+  const waiting = interactions.length === 0 ? [] : await db.select({ id: sql<string>`${agentWakeupRequests.payload}->>'interactionId'` }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
+  const told = interactions.filter(row => !waiting.some(({ id }) => id === row.id));
   const triggerInteraction = interactions.find(
     (row) => row.id === input.context.interactionId,
   );
@@ -940,11 +946,11 @@ export async function buildExecutionContinuation(input: {
     objective: noRequestLeft ? NO_REQUEST_LEFT : latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
     messages,
-    humanResponses: interactions.flatMap(row => {
+    humanResponses: told.flatMap(row => {
       const response = projectHumanInteractionResponse(row);
       return response ? [response] : [];
     }),
-    interactionOutcomes: [...interactions
+    interactionOutcomes: [...told
       .filter((row) => row.status !== "pending")
       .map((row) => ({
         id: row.id,
