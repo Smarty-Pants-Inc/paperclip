@@ -754,10 +754,12 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
         `unexpected Seq Scan on activity_log in single-issue inputFactsForIssues under ${mode}`,
       ).toBe(false);
       const factsBuffers = (factsPlan["Shared Hit Blocks"] ?? 0) + (factsPlan["Shared Read Blocks"] ?? 0);
+      // Fork: the query takes one field out of large entries, so the database unpacks them here, where the plan counts it.
+      // Before, it read the same pages while it sent the rows, where the plan doesn't. Measured 326 to 376.
       expect(
         factsBuffers,
-        `expected indexed activity_log reads (< 350 buffers vs 3,400+ Seq Scan) in single-issue inputFactsForIssues under ${mode}, got ${factsBuffers}`,
-      ).toBeLessThan(350);
+        `expected indexed activity_log reads (< 430 buffers vs 3,400+ Seq Scan) in single-issue inputFactsForIssues under ${mode}, got ${factsBuffers}`,
+      ).toBeLessThan(430);
     }
 
     // Also verify multi-issue inputFactsForIssues avoids Seq Scan on activity_log under force_generic_plan.
