@@ -4,10 +4,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, like, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatConversations, chatEndpoints, chatMessageLinks, chatPublications, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRelations, issues, issueThreadInteractions, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRelations, issues, issueThreadInteractions, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { enqueueChatRunLifecycleMilestones } from "../services/chat-run-publications.js";
 import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issue-interaction-sweep.js";
 import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { projectNativeRuntimeRequest } from "../services/native-runtime/native-question-bridge.js";
@@ -426,10 +428,10 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     return all.filter(one => !one.key.startsWith(`interaction:${id}:`) && !one.key.startsWith(`interaction-resolution:${id}:`));
   };
 
-  it.each([["on a task that an outside chat is connected with", false], ["in a chat that a voice call is connected with", true]] as const)(
-    "started here and answered on the page by a signed-in person, %s: the answer is heard once, and nothing that its turn says goes to the outside chat", async (_where, conversation) => {
+  it.each([["on a task that an outside chat is connected with", false, "session"], ["in a chat that a voice call is connected with", true, "session"], ["who came through the cloud's sign-in, on a task that an outside chat is connected with", false, "cloud_tenant"]] as const)(
+    "started here and answered on the page by a signed-in person, %s: the answer is heard once, and nothing that its turn says goes to the outside chat", async (_where, conversation, as) => {
     const { f, id } = await askedInBoth(conversation);
-    await answerAs(f, id, "session");
+    await answerAs(f, id, as);
     await heardOnce(f);
     expect(await sentOutside(f, id), await f.dump()).toEqual([]);
   }, 180_000);
@@ -475,21 +477,93 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
       durableChatRequest: createDurableChatWakeupRequest({ id: randomUUID(), companyId, agentId, issueId, commentId, requestedByActorType: "user", requestedByActorId: userId, requestedAt: new Date(), authorize: async () => {} }) });
   };
 
-  it.each((["the agent is busy with another task", "a turn of this task is at work"] as const).flatMap(busy => [[busy, "the answer waits first, then somebody writes in the outside chat"], [busy, "the outside message waits first, then the answer comes"]] as const))(
-    "%s, and %s: each has a turn of its own; the answer's words stay here, and the person outside gets their reply", async (busy, order) => {
-    const { f, id, ...at } = await askedInBoth(false), go = Promise.withResolvers<void>();
-    await t.db().update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agentId));
-    await t.db().update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
-    let atWork = false;
-    const contexts: Array<Record<string, unknown>> = [];
+  /** The person's account in the outside chat is linked: what they write on the task's page is shown there too, and the reply to it goes there. */
+  const linkPerson = async (f: Chat, at: { endpointId: string }) => {
+    await instanceSettingsService(t.db()).updateExperimental({ enableChatConnectors: true });
+    const account = { companyId: f.companyId, provider: "slack" as const, providerAccountId: `garden-${at.endpointId}` };
+    await t.db().update(chatEndpoints).set({ providerAccountId: account.providerAccountId }).where(eq(chatEndpoints.id, at.endpointId));
+    const [principal] = await t.db().insert(chatExternalPrincipals).values({ ...account, externalId: "robin" }).returning();
+    await t.db().insert(chatIdentityLinks).values({ companyId: f.companyId, endpointId: at.endpointId, principalId: principal!.id, paperclipUserId: f.userId, status: "linked", confirmedAt: new Date() });
+  };
+  /** The person writes on the task's page: through the real route, which shows it in the outside chat as well and wakes the agent. */
+  const writeHere = async (f: Chat, body: string) => {
+    const response = await t.person("session").post(`/api/issues/${f.issueId}/comments`).send({ body });
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
+    const [shown] = await t.db().select().from(chatPublications).where(and(eq(chatPublications.issueId, f.issueId), eq(chatPublications.commentId, response.body.id)));
+    expect(shown?.idempotencyKey, "the comment is shown in the outside chat").toContain("board-comment:");
+    return response.body.id as string;
+  };
+  /** The agent's words that go to the outside chat, and whatever else is saved for it there beside the person's own words. */
+  const wordsOutside = async (f: Chat, id: string) => (await sentOutside(f, id)).filter(one => !one.key.startsWith("board-comment:")).map(one => (one.payload as { text: string }).text);
+
+  /** The server's own worker takes up the answers whose delivery is still to be made. */
+  const deliverSaved = () => questionResponseDeliveryService(t.db(), { heartbeat: t.heartbeat() }).sweepPending();
+  type Place = { endpointId: string; conversationId: string };
+  /** Two ways in which a person's words start a turn whose reply goes to the outside chat. */
+  const WRITERS = {
+    "somebody writes in the outside chat": { words: "how many beds are there?", write: writeOutside },
+    "the person writes on the page, which is shown there": { words: "How many beds are there?", write: async (f: Chat, _at: Place) => { await writeHere(f, "How many beds are there?"); } },
+  } as const;
+  type Writer = keyof typeof WRITERS;
+  const writers = Object.keys(WRITERS) as Writer[];
+  /** Turns whose words tell them apart: "Two beds." to the message, "Blue it is." when it's given the answer, whichever way that comes, and "Going on." otherwise. */
+  const tellThemApart = (f: Chat, id: string, writer: Writer, options: { first?: (turn: Turn) => Promise<boolean>; look?: boolean } = {}) => {
+    const seen: Array<{ message: boolean; answer: boolean; stays: unknown }> = [];
     t.play(async turn => {
+      if (await options.first?.(turn)) return;
       const [run] = await t.db().select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turn.runId)), context = run!.context!;
-      if (turn.number === 2) { atWork = true; await go.promise; await turn.final("Watered."); await turn.finish("Watered."); return; }
-      contexts.push(context);
-      if (context.source === "chat:slack") await turn.look(); // It sees the answer there, and in the task's history.
-      const words = context.source === "chat:slack" ? "Two beds." : context.interactionId === id ? "Blue it is." : "Nothing else.";
+      const message = context.interactionId !== id && turn.opening.includes(WRITERS[writer].words) && !seen.some(one => one.message);
+      const answer = turn.opening.includes(`"interactionResponses":[{"interactionId":"${id}"`) || ((context.firstTurnQueuedInput as { interactionIds?: string[] } | undefined)?.interactionIds?.includes(id) ?? false);
+      seen.push({ message, answer, stays: context.answerStaysHere ?? null });
+      if (message && options.look) await turn.look(); // It sees the answer there, and in the task's history.
+      const words = [message ? "Two beds." : "", answer ? "Blue it is." : ""].filter(Boolean).join(" ") || "Going on.";
       await turn.final(words); await turn.finish(words);
     });
+    return seen;
+  };
+  const open = async (f: Chat) => { await t.db().update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId)); };
+  /** Each has had a turn of its own; the answer's words have stayed here, and the reply to the message has gone out. */
+  const eachItsOwn = async (f: Chat, id: string, seen: ReturnType<typeof tellThemApart>) => {
+    await until("both to be answered", async () => (await f.replies()).some(reply => reply.includes("Blue it is.")) && (await f.replies()).some(reply => reply.includes("Two beds.")), f);
+    await f.ended();
+    expect(seen.filter(one => one.message || one.answer).sort((a, b) => Number(a.answer) - Number(b.answer)), await f.dump()).toEqual([{ message: true, answer: false, stays: null }, { message: false, answer: true, stays: true }]);
+    expect((await wordsOutside(f, id)).filter(words => /beds|Blue/.test(words)), await f.dump()).toEqual(["Two beds."]);
+    expect({ waiting: await f.waiting(), left: await toBeDelivered(f) }, await f.dump()).toEqual({ waiting: 0, left: false });
+  };
+
+  it.each(["by a comment on the page, which is shown in the outside chat", "by a message there is no comment of"] as const)(
+    "the turn that asked was started %s: the answer's turn and the one that goes on from it say nothing outside, and the reply to the comment itself goes out as before", async started => {
+    const f = await t.chat(false), at = await connectOutsideChat(f);
+    await linkPerson(f, at);
+    t.play(async turn => {
+      if (turn.opening.includes(ORDER) && !(await f.cards()).length) { await turn.card("questions", QUESTION); return; }
+      const answered = (await f.cards()).some(one => one.status === "answered"), goesOn = answered && !(await f.replies()).includes("Blue it is.");
+      const words = goesOn ? "Blue it is." : answered ? "The gardener paints." : "Fine.";
+      await turn.final(words); if (goesOn) await turn.goOn(words); else await turn.finish(words);
+    });
+    await writeHere(f, "How are the beds?");
+    await f.reply("Fine."); await f.ended();
+    if (started.startsWith("by a comment")) await writeHere(f, ORDER); else { await open(f); await f.send(ORDER); }
+    await until("the question to stand", async () => (await f.cards()).length === 1, f);
+    await f.ended();
+    const { id } = await card(f);
+    await answerHere(f);
+    await f.reply("Blue it is."); await f.ended();
+    await t.heartbeat().dispatchPendingNativeStatusWakeups();
+    await f.reply("The gardener paints."); await f.ended();
+    expect({ given: (await given(f)).length, out: await wordsOutside(f, id), runs: await bad(f) }, await f.dump()).toEqual({ given: 1, out: ["Fine."], runs: [] });
+  }, 180_000);
+
+  // Without one: a comment on the page while a turn of the task works is put into that turn, as before.
+  it.each(writers.flatMap(writer => (["the agent is busy with another task", "a turn of this task is at work"] as const).flatMap(busy => [[busy, "the answer waits first, then", writer], [busy, "the answer comes after", writer]] as const))
+    .filter(([busy, order, writer]) => !(busy === "a turn of this task is at work" && order === "the answer comes after" && writer === "the person writes on the page, which is shown there")))(
+    "%s, and %s %s: each has a turn of its own; the answer's words stay here, and the reply to the message goes there", async (busy, order, writer) => {
+    const { f, id, ...at } = await askedInBoth(false), go = Promise.withResolvers<void>();
+    await linkPerson(f, at);
+    await t.db().update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.agentId));
+    await open(f);
+    let atWork = false;
+    const seen = tellThemApart(f, id, writer, { look: true, first: async turn => { if (turn.number !== 2) return false; atWork = true; await go.promise; await turn.final("Watered."); await turn.finish("Watered."); return true; } });
     if (busy === "a turn of this task is at work") await f.send("Please water the beds.");
     else {
       const [other] = await t.db().insert(issues).values({ companyId: f.companyId, title: "Water the beds", status: "in_progress", assigneeAgentId: f.agentId, responsibleUserId: f.userId }).returning();
@@ -497,27 +571,70 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     }
     try {
       await until("the agent to be at work", async () => atWork, f);
-      if (order.startsWith("the answer")) { await answerAs(f, id, "session"); await writeOutside(f, at); }
-      else { await writeOutside(f, at); await answerAs(f, id, "session"); }
+      if (order.startsWith("the answer waits")) { await answerAs(f, id, "session"); await WRITERS[writer].write(f, at); }
+      else { await WRITERS[writer].write(f, at); await answerAs(f, id, "session"); }
     } finally { go.resolve(); }
-    await until("both to be answered", async () => (await f.replies()).includes("Blue it is.") && (await f.replies()).includes("Two beds."), f);
-    await f.ended();
-    expect(contexts.map(context => [context.source, context.interactionId ?? null, context.answerStaysHere ?? null]).sort(), await f.dump()).toEqual([["chat:slack", null, null], ["issue.interaction.respond", id, true]]);
-    expect((await sentOutside(f, id)).filter(one => one.key.startsWith("comment:")).map(one => (one.payload as { text: string }).text), await f.dump()).toEqual(["Two beds."]);
+    await eachItsOwn(f, id, seen);
     expect(await bad(f)).toEqual([]);
   }, 180_000);
 
-  it("a Stop holds an answer that stays here, and the same person then writes in the outside chat: they get their reply there, and the answer comes with their next message here", async () => {
+  it.each(writers)("%s, that turn goes on in another one, and there the agent looks at its card just after the answer has come: what it says goes there, and the answer has a turn of its own, here", async writer => {
     const { f, id, ...at } = await askedInBoth(false), go = Promise.withResolvers<void>();
-    await t.db().update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
-    let atWork = false;
+    await linkPerson(f, at);
+    await open(f);
+    let goesOn = "";
+    const seen = tellThemApart(f, id, writer, { first: async turn => {
+      if (turn.opening.includes(WRITERS[writer].words) && !goesOn) { goesOn = "queued"; await turn.final("Let me count."); await turn.goOn("Let me count."); return true; }
+      if (goesOn !== "queued") return false;
+      goesOn = "at work"; await go.promise; await turn.look();
+      await turn.final("Three beds."); await turn.finish("Three beds."); return true;
+    } });
+    await WRITERS[writer].write(f, at);
+    await f.reply("Let me count.");
+    await until("the turn that goes on to be at work", async () => { await t.heartbeat().dispatchPendingNativeStatusWakeups(); return goesOn === "at work"; }, f);
+    try { await answerAs(f, id, "session"); } finally { go.resolve(); }
+    await f.reply("Three beds."); await f.ended();
+    await deliverSaved();
+    await until("the answer to be brought", async () => (await f.replies()).includes("Blue it is."), f);
+    await f.ended();
+    expect({ answered: seen.filter(one => one.answer), out: await wordsOutside(f, id), waiting: await f.waiting(), runs: await bad(f) }, await f.dump())
+      .toEqual({ answered: [{ message: false, answer: true, stays: true }], out: ["Let me count.", "Three beds."], waiting: 0, runs: [] });
+  }, 180_000);
+
+  it("a yes to a permission card that is shown in the outside chat starts a turn, and there the agent looks at its question just after the answer has come: the answer has a turn of its own, here", async () => {
+    const { f, id, ...at } = await askedInBoth(false), go = Promise.withResolvers<void>();
+    await linkPerson(f, at);
+    await open(f);
+    let permission = "", atWork = false;
+    const seen: boolean[] = [];
     t.play(async turn => {
-      if (turn.number === 2) { atWork = true; await go.promise; await turn.final("Watered."); await turn.finish("Watered."); return; }
-      const [run] = await t.db().select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, turn.runId)), context = run!.context!;
-      const brought = (context.firstTurnQueuedInput as { interactionIds?: string[] } | undefined)?.interactionIds?.includes(id) ?? false;
-      const words = `${context.source === "chat:slack" ? "Two beds." : "Going on."}${brought ? " Blue it is." : ""}`;
+      if (!permission) { await turn.card("confirmation", "Dig the north bed?", {}, made => { permission = made.id; }); return; }
+      if (!atWork) { atWork = true; await go.promise; await turn.look(); await turn.final("I have dug."); await turn.finish("I have dug."); return; }
+      const answer = turn.opening.includes(`"interactionResponses":[{"interactionId":"${id}"`); seen.push(answer);
+      const words = answer ? "Blue it is." : "Going on.";
       await turn.final(words); await turn.finish(words);
     });
+    await writeHere(f, "Dig the north bed once I say yes.");
+    await until("the permission card", async () => Boolean(permission), f);
+    await f.ended();
+    const yes = await t.person("session").post(`/api/issues/${f.issueId}/interactions/${permission}/accept`).send({});
+    expect(yes.status, JSON.stringify(yes.body)).toBe(200);
+    await until("the turn of the yes to be at work", async () => atWork, f);
+    try { await answerAs(f, id, "session"); } finally { go.resolve(); }
+    await f.reply("I have dug."); await f.ended();
+    await deliverSaved();
+    await until("the answer to be brought", async () => (await f.replies()).includes("Blue it is."), f);
+    await f.ended();
+    // The permission card itself is shown there, as before.
+    expect({ answered: seen.filter(Boolean).length, out: (await wordsOutside(f, id)).filter(words => !words.startsWith("Dig the north bed?")), waiting: await f.waiting(), runs: await bad(f) }, await f.dump()).toEqual({ answered: 1, out: ["I have dug."], waiting: 0, runs: [] });
+  }, 180_000);
+
+  it.each(writers)("a Stop holds an answer that stays here, and then %s: the reply to that goes there, and the answer has a turn of its own, here", async writer => {
+    const { f, id, ...at } = await askedInBoth(false), go = Promise.withResolvers<void>();
+    await linkPerson(f, at);
+    await open(f);
+    let atWork = false;
+    const seen = tellThemApart(f, id, writer, { first: async turn => { if (turn.number !== 2) return false; atWork = true; await go.promise; await turn.final("Watered."); await turn.finish("Watered."); return true; } });
     const held = async () => (await t.db().select({ status: issueQuestionResponseDeliveries.status }).from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, id)))[0]!;
     await f.send("Please water the beds.");
     try {
@@ -530,17 +647,122 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     } finally { go.resolve(); }
     await until("the Stop to hold the answer", async () => (await held()).status === "held", f);
     await f.ended();
-    await t.db().update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
-    await writeOutside(f, at);
-    await until("the person outside to have their reply", async () => (await f.replies()).some(reply => reply.startsWith("Two beds.")), f);
+    await open(f);
+    await WRITERS[writer].write(f, at);
+    await until("the reply to the message", async () => (await f.replies()).some(reply => reply.startsWith("Two beds.")), f);
+    await deliverSaved();
+    await eachItsOwn(f, id, seen);
+  }, 180_000);
+
+  /** The real Runner's host records that nothing of a start that fell is left; without it nothing later starts on the task. */
+  const stoppedForGood = async (f: Chat) => {
+    const [fell] = await t.db().select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "failed")));
+    await appendHeartbeatRunEvent(t.db(), { companyId: f.companyId, agentId: f.agentId, runId: fell!.id, eventType: "native.local_process_stopped", stream: "system", level: "info", message: "Stopped.", payload: {} });
+  };
+
+  it.each(writers)("the answer's own start fails, and then %s: the reply to that goes there, and the answer has a turn of its own, here", async writer => {
+    const { f, id, ...at } = await askedInBoth(false);
+    await linkPerson(f, at);
+    const seen = tellThemApart(f, id, writer);
+    t.refuseStarts(1);
+    await answerAs(f, id, "session");
+    await until("the answer's start to be refused", async () => (await bad(f)).length === 1, f);
     await f.ended();
-    expect((await held()).status, await f.dump()).toBe("held");
-    // A person's message opens a finished task again.
-    await t.db().update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
-    await f.send("Go on, please.");
-    await until("the answer to be brought", async () => (await f.replies()).includes("Going on. Blue it is."), f);
+    await stoppedForGood(f);
+    expect((await given(f)).length, await f.dump()).toBe(0);
+    await open(f);
+    await WRITERS[writer].write(f, at);
+    await until("the reply to the message", async () => (await f.replies()).some(reply => reply.startsWith("Two beds.")), f);
+    await deliverSaved();
+    await eachItsOwn(f, id, seen);
+  }, 180_000);
+
+  /** Presses "answer now" on the message that waits behind the turn at work, over the route of the page. */
+  const answerNow = async (f: Chat, runId: string) => {
+    const queue = (await t.person("session").get(`/api/issues/${f.issueId}/queued-comments`)).body as { queueId: string; revision: string; entries: Array<{ comment: { id: string; chatDeliveryIntent?: { revision: string } | null } }> };
+    const [waits] = queue.entries, revision = waits?.comment.chatDeliveryIntent?.revision;
+    return t.person("session").post(`/api/issues/${f.issueId}/queued-comments/interrupt`).send({ queueId: queue.queueId, revision: queue.revision, targetRunId: runId, ...(revision ? { target: { commentId: waits!.comment.id, revision, targetRunId: runId } } : {}) });
+  };
+  /** The run's own words for how it began, as the server saves them: this one says no source. */
+  const withoutSource = async (runId: string) => {
+    const [run] = await t.db().select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run!.context!.source ?? null, JSON.stringify(run!.context)).toBeNull();
+  };
+  /** A start as the server's own services make it. */
+  const serverStarts = (reason: string, more: Record<string, unknown> = {}, by: "system" | "user" = "system") => async (f: Chat) => { await t.heartbeat().wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason,
+    requestedByActorType: by, requestedByActorId: by === "user" ? f.userId : "server", payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: reason, ...more } }); };
+
+  it.each([
+    ["\"answer now\" on a message that waits, in a chat that a voice call is connected with", true, async (f: Chat) => {
+      await f.send("Water the beds.");
+      await until("the turn to work", async () => t.turns().length === 1, f);
+      await f.send(ORDER, { mode: "queue", runId: t.turns()[0]!.runId, revision: randomUUID(), state: "pending" });
+      const pressed = await answerNow(f, t.turns()[0]!.runId);
+      expect(pressed.status, JSON.stringify(pressed.body)).toBe(200);
+    }],
+    ["\"run now\" on the agent", false, async (f: Chat) => {
+      const pressed = await t.person("session").post(`/api/agents/${f.agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual", payload: { issueId: f.issueId } });
+      expect(pressed.status, JSON.stringify(pressed.body)).toBe(202);
+    }],
+    ["a Retry of a turn that was started here", false, async (f: Chat) => {
+      t.refuseStarts(1);
+      await f.send(ORDER);
+      await until("the first start to be refused", async () => (await bad(f)).length === 1, f);
+      await f.ended();
+      await stoppedForGood(f);
+      const pressed = await t.person("session").post(`/api/issues/${f.issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: (await t.db().select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId)))[0]!.id });
+      expect(pressed.status, JSON.stringify(pressed.body)).toBeLessThan(300);
+      await t.heartbeat().resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    }],
+    ["their own answer by the one-line route", false, async (f: Chat) => {
+      const [earlier] = await t.db().insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, kind: "ask_user_questions", continuationPolicy: "wake_assignee", createdByUserId: f.userId, addresseeUserId: f.userId,
+        payload: { version: 1, questions: [{ id: "q1", prompt: "Shall we begin?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } as never }).returning();
+      const response = await t.person("session").post(`/api/issues/${f.issueId}/approve`).send({ interactionId: earlier!.id, answer: "Yes" });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    }],
+    ["a post that a person had scheduled", false, serverStarts("scheduled_monitor", { scheduleId: randomUUID() }, "user")],
+    ["another agent's request to unblock the task", false, serverStarts("issue_unblock_requested")],
+  ] as const)("the turn that asked was started here by %s, and says no source: the answer from the page is heard once, and nothing that its turn says goes outside", async (_how, conversation, start) => {
+    const f = await t.chat(conversation), at = await connectOutsideChat(f, conversation ? "speko" : "slack");
+    t.play(async turn => {
+      if (conversation && turn.number === 1) { await turn.read(); return; }
+      if (!(await asks(f)).length) { await turn.card("questions", QUESTION); return; }
+      await later(turn, conversation);
+    });
+    await start(f);
+    await until("the question to stand", async () => (await asks(f)).length === 1, f);
+    await until("the turn that asked to end", async () => (await t.db().select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, t.turns().at(-1)!.runId)))[0]!.status === "succeeded", f);
+    await withoutSource(t.turns().at(-1)!.runId);
+    const { id } = await card(f);
+    expect((await t.db().select().from(chatPublications).where(eq(chatPublications.idempotencyKey, `interaction:${id}:${at.endpointId}`))).length, "the question is published there").toBe(1);
+    await answerHere(f);
+    await until("the answer to be brought", async () => (await given(f)).length > 0, f);
+    await until("its turn to end", async () => (await f.waiting()) === 0 && t.heartbeat().getTaskDrainStatus().quiescent, f);
+    // Its own start isn't refused. Without that, another turn that is still owed here can bring it, and hide the fault.
+    const refused = (await bad(f)).filter(run => run.code === "setup_failed").length;
+    expect({ given: (await given(f)).length, refused, out: (await sentOutside(f, id)).filter(one => one.key.startsWith("comment:")) }, await f.dump()).toEqual({ given: 1, refused: 0, out: [] });
+  }, 180_000);
+
+  it.each(["by an email", "by \"answer now\" on an email that waits"] as const)("the turn that asked was started %s, and says no source either: it isn't taken for one that was started here, so the answer's turn is refused, as before", async how => {
+    const f = await t.chat(false), at = await connectOutsideChat(f), now = how !== "by an email";
+    t.play(async turn => {
+      if (now && turn.number === 1) { await turn.read(); return; }
+      if (!(await f.cards()).length) { await turn.card("questions", QUESTION); return; }
+      await later(turn, false);
+    });
+    if (now) { await f.send("Water the beds."); await until("the turn to work", async () => t.turns().length === 1, f); }
+    // As the server lets an email in (email-channels.ts).
+    const mail = await issueService(t.db()).addComment(f.issueId, "Which colour would you like?", {}, { authorType: "system" });
+    await t.db().insert(chatMessageLinks).values({ companyId: f.companyId, ...at, commentId: mail.id, providerMessageId: `mail-${mail.id}`, direction: "inbound" });
+    await t.heartbeat().wakeup(f.agentId, { source: "automation", triggerDetail: "callback", reason: "email_received", requestedByActorType: "system", requestedByActorId: "agentmail", payload: { issueId: f.issueId, commentId: mail.id },
+      contextSnapshot: { issueId: f.issueId, wakeCommentId: mail.id, emailEndpointId: at.endpointId }, allowRunCoalescing: false });
+    if (now) { const pressed = await answerNow(f, t.turns()[0]!.runId); expect(pressed.status, JSON.stringify(pressed.body)).toBe(200); }
+    await until("the question to stand", async () => (await f.cards()).length === 1, f);
     await f.ended();
-    expect((await sentOutside(f, id)).filter(one => one.key.startsWith("comment:")).map(one => (one.payload as { text: string }).text), await f.dump()).toEqual(["Two beds."]);
+    await withoutSource(t.turns().at(-1)!.runId);
+    await answerHere(f);
+    await until("the answer's turn to be refused", async () => (await bad(f)).some(run => run.code === "setup_failed"), f);
+    expect((await given(f)).length, await f.dump()).toBe(0);
   }, 180_000);
 
   it("another run comes up on the task from an outside chat only after the question: the turn has been told that it goes on and isn't ended at a later step; the answer cuts it off, as known, and the next turn hears it once and is told that steps may be missing", async () => {

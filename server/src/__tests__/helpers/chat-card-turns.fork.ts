@@ -52,6 +52,8 @@ export type Turn = {
   liveQuestionTakenOver(title: string): Promise<void>;
   /** Hands in a report that waits for the answer to this card of its own. */
   waitFor(cardId: string, summary: string): Promise<void>;
+  /** Hands in a report that it isn't done yet and goes on in a turn of its own. */
+  goOn(summary: string): Promise<void>;
   /** Lists the task's cards through the API, as an agent looks whether the person has answered. */
   look(): Promise<void>;
   /** Hands in the turn's report itself, as the agent does with its finish tool on a task. */
@@ -172,6 +174,13 @@ export function chatCardTurns({ alone = false } = {}) {
               evidence: [{ ref }], verification: [], attentionRequests: [], artifacts: [], continuation: { kind: "response_wake", summary: "Go on with the answer.", idempotencyKey: `wait:${cardId}` } });
             await handled();
           },
+          goOn: async summary => {
+            const contract = (JSON.parse(text) as { completionContract: { revision: string; criteria: Array<{ id: string }> } }).completionContract;
+            emit("run.result.proposed", { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary, completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false,
+              criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [] })), remainingWork: [{ description: "The rest.", blocksCompletion: true }] },
+              evidence: [], verification: [], attentionRequests: [], artifacts: [], continuation: { kind: "same_agent", summary: "Do the rest.", idempotencyKey: `go-on:${turnId}` } });
+            await handled();
+          },
           look: () => tool(`${turnId}:look`, async () => {
             const response = await api().get(`/api/issues/${identity.issueId}/interactions`);
             if (response.status !== 200) throw new Error(`HTTP ${response.status}: ${JSON.stringify(response.body)}`);
@@ -279,8 +288,8 @@ export function chatCardTurns({ alone = false } = {}) {
   }, 60_000);
   afterEach(async () => { resetProcessRunAdmissionForTests(); await leave(); vi.unstubAllEnvs(); }, 60_000);
 
-  /** The person through the real routes: at a server without sign-in, signed in at the page, or with a key of theirs. */
-  const person = (as: "local_implicit" | "session" | "board_key" = "local_implicit") => {
+  /** The person through the real routes: at a server without sign-in, signed in at the page, here or through the cloud, or with a key of theirs. */
+  const person = (as: "local_implicit" | "session" | "board_key" | "cloud_tenant" = "local_implicit") => {
     const app = express();
     app.use(withoutMarksInAnswers, express.json(), (req, _res, next) => {
       (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [environment.current.companyId], source: as, isInstanceAdmin: true, ...(as === "session" ? { sessionId: "signed-in" } : {}) };

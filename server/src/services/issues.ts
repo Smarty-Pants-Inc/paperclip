@@ -1483,13 +1483,14 @@ export async function resolveChatOriginPublicationBindings(
       readStringFromRecord(snapshot, "taskId");
     if (snapshotIssueId && snapshotIssueId !== issueId) return [];
 
+    // Ours: a person has answered here what a turn that was started here had asked. That the question stood in an outside chat as well doesn't send the reply there,
+    // nor does the comment that had started the turn that asked, though it was shown there: this run names it, too.
+    if (answerStaysHere(snapshot)) return [];
     const boardBindings = await slackBoardReplyBindings(dbOrTx, {
       companyId, issueId, agentId: lineageAgentId!,
       commentIds: readChatWakeCommentIds(snapshot), userId: run.responsibleUserId,
     });
     if (boardBindings.length) return boardBindings;
-    // Ours: a person has answered here what a turn that was started here had asked. That the question stood in an outside chat as well doesn't send the reply there.
-    if (answerStaysHere(snapshot)) return [];
 
     // A native runner can emit its continuation immediately after the durable
     // `request.resolve` command is queued, before the delivery worker records

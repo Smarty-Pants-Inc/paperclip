@@ -27,7 +27,7 @@ import {
   steeredOpeningInstruction,
   steeringDeliveryIsUncertain,
 } from "../../../services/queued-comment-steering.js";
-import { answerStaysHere, STAYS_HERE } from "../../../services/outside-chat-answers.fork.js";
+import { answerStaysHere, shownOutside, STAYS_HERE } from "../../../services/outside-chat-answers.fork.js";
 import { rejectOwnPlace } from "../../../services/open-steering-acceptance.fork.js";
 import { acceptSteeredIdentity, isStillCallersPlace, keepsSteeredPlace, PendingSteeredIdentityError, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
@@ -559,6 +559,8 @@ export async function findAutomaticSteeringHead(
       ? await parkedInCurrentSession(executor, issue, wake, ordered.map(comment => comment.id)) : null;
     if (parkedCurrent && parkedCurrent.size === 0) continue;
     if (issue.conversationAgentId && await heldFromRun(executor, activeRun, wake)) return null;
+    // Ours: what this turn says stays here (outside-chat-answers.fork.ts). A comment that is shown in the outside chat has a turn of its own, so that its reply goes there.
+    if (mode === "automatic" && answerStaysHere(activeRun.contextSnapshot) && await shownOutside(executor, issue.companyId, ordered.map(comment => comment.id))) continue;
     if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = mode === "manual"
       ? activeRun.createdAt.getTime() : await chatSteeringBoundary(executor, issue, activeRun);
     if (pauseSaved(wake)) {

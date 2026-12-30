@@ -35,7 +35,7 @@ import { nativeSha256 } from "./native-runtime/canonical.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
-import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { mayBeBroughtBy, outsideChatOfAnswer, STAYS_HERE } from "./outside-chat-answers.fork.js";
 import { reopenForAnswer } from "./question-answer-reopens.fork.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -746,6 +746,20 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
   }
 }
 
+/**
+ * Ours: these answers stay here (outside-chat-answers.fork.ts), and a turn whose words go to an outside chat would have taken them along: their person has written
+ * after a Stop had held them, or their own start had failed. Each has a turn of its own instead: its delivery begins anew, as if the person had just answered.
+ */
+async function giveOwnTurn(tx: Store, scope: Scope, interactionIds: string[]) {
+  if (!interactionIds.length) return;
+  const rows = await tx.update(delivery).set({ status: "pending", deliveryMode: null, heldAt: null, targetRunId: null, targetTurnId: null, authorizingReceiptId: null,
+    acknowledgedAt: null, errorCount: 0, attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(scope), inArray(delivery.interactionId, interactionIds), inArray(delivery.status, ["held", "fallback_queued"]))).returning();
+  for (const row of rows) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), error: "The answer's delivery began anew" })
+    .where(and(projection(row), inArray(agentWakeupRequests.status, [...DURABLE_WAKE_REQUEST_STATUSES])));
+  if (rows.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+}
+
 async function reserve(tx: Store, target: Target, userId: string, receiptId: string, commentId?: string, steerTurnId?: string,
   options: { treeResumeFromRunId?: string } = {}) {
   const treeResumeFrom = options.treeResumeFromRunId;
@@ -791,14 +805,16 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
   // A first turn is authorized by its wake. A live steer is authorized by
   // one specific Send within a possibly batched wake: that comment is also
   // the provider's correlation id, never the whole batch.
+  const theirs = and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId),
+    inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
+    lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
+      and ${issues.companyId} = ${target.companyId} and ${issues.assigneeAgentId} = ${target.agentId})`);
   const rows = await tx.update(delivery).set({ status: "reserved", targetRunId: target.runId, targetTurnId: steerTurnId ?? null,
     authorizingReceiptId: steerTurnId ? commentId : receiptId, deliveryMode: steerTurnId ? "steered" : "coalesced",
     attemptCount: nextGeneration, updatedAt: new Date() })
-    .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId),
-      inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
-      lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issueThreadInteractions} where ${cardScope} and ${mayBeBroughtBy(sql`${target.runId}::uuid`)})`,
-      sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
-        and ${issues.companyId} = ${target.companyId} and ${issues.assigneeAgentId} = ${target.agentId})`)).returning();
+    .where(and(theirs, sql`exists (select 1 from ${issueThreadInteractions} where ${cardScope} and ${mayBeBroughtBy(sql`${target.runId}::uuid`)})`)).returning();
+  const notHere = await tx.select({ id: delivery.interactionId }).from(delivery).where(theirs);
+  await giveOwnTurn(tx, target, notHere.map(row => row.id));
   if (steerTurnId) return rows.map(row => row.interactionId);
   return projectRun(tx, target, rows);
 }
@@ -1077,7 +1093,7 @@ async function accept(tx: Store, event: Evidence) {
   } else await settleSteers(tx, event, turnId);
 }
 
-export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, steer, refuseSteer, resetConversation };
+export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, steer, refuseSteer, resetConversation, giveOwnTurn };
 
 /**
  * Ours: an answer that went to the agent by a wake is read and masked again by the run that wake starts, in its preparation
