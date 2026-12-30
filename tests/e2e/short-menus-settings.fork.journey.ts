@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
-  expect, test, type APIRequestContext, type Browser, type BrowserContextOptions, type Page, type PlaywrightWorkerArgs,
+  expect, test, type APIRequestContext, type Browser, type BrowserContext, type BrowserContextOptions, type Page, type PlaywrightWorkerArgs,
 } from "@playwright/test";
 import { claimServer, firstPerson, restartableApp } from "./short-menus-server";
 
@@ -76,10 +76,21 @@ async function company(playwright: PlaywrightWorkerArgs["playwright"], origin: s
   return { id: created.id as string, prefix: created.issuePrefix as string };
 }
 
+// Each person gets a browser of their own, filmed. They are closed after the test, also
+// after a failed one, which is when the film is saved.
+const opened: BrowserContext[] = [];
 async function visit(browser: Browser, who: Who, size: BrowserContextOptions) {
-  const context = await browser.newContext({ ...size, storageState: await people[who].request.storageState() });
+  const context = await browser.newContext({
+    ...size,
+    storageState: await people[who].request.storageState(),
+    recordVideo: { dir: test.info().outputPath("film"), size: size.viewport! },
+  });
+  opened.push(context);
   return context.newPage();
 }
+test.afterEach(async () => {
+  await Promise.all(opened.splice(0).map((context) => context.close()));
+});
 
 let pictures = 0;
 async function picture(page: Page, name: string) {
