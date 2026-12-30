@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { nativeHarnessBackups, heartbeatRuns, issues, issueComments, runIdentityContexts, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { conversationIdentityPredicate } from "../heartbeat/conversation-keep-rule.fork.js";
-import { modelFamily, sameModelProvider } from "../heartbeat/model-route.fork.js";
+import { answeredByAskedProvider, sameModelProvider } from "../heartbeat/model-route.fork.js";
 import { witnessedConversation } from "../heartbeat/session-continuity.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { lastDeliveredTurnAt, lastWorkedAt } from "./native-run-order.fork.js";
@@ -110,12 +110,12 @@ const accountAndModel = sql`r.context_snapshot#>>'{aiConnection,sessionIdentity}
   r.runner_profile_json#>>'{nativeExecutionInput,provider,model}' model, r.runner_profile_json#>>'{providerResponseModel,name}' answered`;
 type AccountAndModel = { account: string | null; model: string | null; answered: string | null };
 
-/** One login and one provider. What a record does not name counts as another one. A gateway can also answer with another provider's model,
- * and an answer whose name does not say whose it is counts as one. */
+/** One login and one provider. What a record does not name counts as another one. A gateway can also answer with another provider's model:
+ * where either run's record names the model that answered, it has to be one of the asked model's provider. */
 function sameAccountAndProvider(earlier: AccountAndModel, current: AccountAndModel): boolean {
   if (!current.account || !current.model || earlier.account !== current.account || !earlier.model
     || !sameModelProvider(earlier.model, current.model)) return false;
-  return !modelFamily(current.model) || !earlier.answered || sameModelProvider(earlier.answered, current.model);
+  return [earlier, current].every(run => !run.answered || answeredByAskedProvider(run.model!, run.answered));
 }
 
 /** Use the admission, not the clock at tool call time or the detached continuity write.

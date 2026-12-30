@@ -474,24 +474,42 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(row.contextSnapshot).not.toHaveProperty("aiConnection");
   }, 120_000);
 
-  // A connection can answer the name of one provider's model with another provider's. The provider reports which one it was.
-  it.each([["another provider's model", "claude-sample", "not_yours"], ["a model whose name does not say its provider", "sample-dated", "not_yours"],
-    ["a model of the same provider", "gpt-sample-dated", "no_backup"]])(
-    "after a turn that %s answered, a new conversation is told of the earlier one only if that was the same provider's", async (_, answer, code) => {
-      const t = await seed({ model: "gateway/gpt-sample" });
-      await connect(t);
-      t.gate.answers = () => answer;
-      const first = await t.run();
-      expectStarted(first, t.first);
-      expect((await t.runs())[0]!.runnerProfileJson).toMatchObject({ providerResponseModel: { name: answer } });
-      await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
-      const next = await t.run(), caller = { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: next.row.id };
-      expectNewConversation(first, next, t.first);
-      // This provider seals no copy. So the reader's answer tells whether the session counts as the agent's own, and the opening says the same.
-      const read = await readPreviousSession(t.db, caller, {}, async () => ({ type: "agent" }) as never);
-      expect(read).toMatchObject({ outcome: "failed", code });
-      expect(next.turn!.message.includes("No previous session is available to this run."), "told that there is none").toBe(code === "not_yours");
-    }, 120_000);
+  // A connection can answer the name of one provider's model with another provider's. The provider reports for each run which one it was, or nothing.
+  it.each([
+    ["another provider's model answered the earlier turn", "gpt-sample", "claude-sample", null, "not_yours"],
+    ["a model whose name does not say its provider answered the earlier turn", "gpt-sample", "sample-dated", null, "not_yours"],
+    ["another provider's model answers the turn that asks", "gpt-sample", "gpt-sample-dated", "claude-sample", "not_yours"],
+    ["only the turn that asks names a model, and it is another provider's", "gpt-sample", null, "claude-sample", "not_yours"],
+    ["the same for a Claude name", "claude-sample", null, "gpt-sample", "not_yours"],
+    ["models of the same provider answered both", "gpt-sample", "gpt-sample-dated", "gpt-sample-dated", "no_backup"],
+    ["a Claude model answered a Gemini name", "gemini-sample", "claude-sample", null, "not_yours"],
+    ["a DeepSeek model answered a Gemini name", "gemini-sample", "deepseek-sample", null, "not_yours"],
+    ["a Claude model answers a Gemini name in the turn that asks", "gemini-sample", null, "claude-sample", "not_yours"],
+    ["the model of a Gemini name answered under its dated name", "gemini-sample", "gemini-sample-dated", "gemini-sample-dated", "no_backup"],
+    ["a name that any provider's model can answer goes on after the asked one", "claude", "claude-fable-5-dd-sample", null, "not_yours"],
+  ] as const)("a new conversation counts the earlier one as its own only where no answer is known to be another provider's: %s", async (_, asked, earlier, asking, code) => {
+    const t = await seed({ model: `gateway/${asked}` });
+    await connect(t);
+    const report = async (answer: string | null, run: number) => {
+      const { runnerProfileJson } = (await t.runs())[run]!;
+      expect((runnerProfileJson?.nativeExecutionInput as { provider: { model: string } }).provider.model).toBe(`paperclip/gateway/${asked}`);
+      expect((runnerProfileJson?.providerResponseModel as { name: string } | undefined)?.name ?? null).toBe(answer);
+    };
+    t.gate.answers = () => earlier;
+    const first = await t.run();
+    expectStarted(first, t.first);
+    await report(earlier, 0);
+    await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+    t.gate.answers = () => asking;
+    const next = await t.run(), caller = { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: next.row.id };
+    expectNewConversation(first, next, t.first);
+    await report(asking, 1);
+    // This provider seals no copy. So the reader's answer tells whether the session counts as the agent's own.
+    const read = await readPreviousSession(t.db, caller, {}, async () => ({ type: "agent" }) as never);
+    expect(read).toMatchObject({ outcome: "failed", code });
+    // The opening says the same, as far as it can: no model has answered the new conversation yet.
+    expect(next.turn!.message.includes("No previous session is available to this run."), "told that there is none").toBe(code === "not_yours" && asking === null);
+  }, 120_000);
 
   it("a conversation lost only when the program starts: the message is answered in a new one, and nobody is told that a turn was not saved", async () => {
     const t = await seed({ warm: true });

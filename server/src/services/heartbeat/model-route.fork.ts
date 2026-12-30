@@ -24,3 +24,11 @@ export function sameModelProvider(before: string, after: string): boolean {
   const family = modelFamily(after);
   return family === null ? before === after : modelFamily(before) === family;
 }
+
+/** Whether the model that answered is one of the asked model's provider. Where the asked name does not say whose it is, only that very name
+ * counts, or a longer one that goes on after it with a `-`, as a dated name does. The route is no part of what a provider reports. */
+export function answeredByAskedProvider(asked: string, answered: string): boolean {
+  if (modelFamily(asked)) return sameModelProvider(answered, asked);
+  const own = (name: string) => name.slice(name.lastIndexOf("/") + 1);
+  return !ANSWERED_BY_ANY.test(answered) && `${own(answered)}-`.startsWith(`${own(asked)}-`);
+}

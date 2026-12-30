@@ -1199,8 +1199,8 @@ process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => proces
   it.each([
     ["auto", "example/auto", "example/auto"],
     ["auto with a level", "example/auto(high)", "example/auto(high)"],
-    ["such a name for both runs", "example/claude-fable-5-dd-otua", "example/claude-fable-5-dd-otua"],
-    ["such a name after a Claude model", "example/claude-sample", "example/claude-fable-5-dd-elpmas-tpg"],
+    ["such a name for both runs", "example/claude-fable-5-dd-sample", "example/claude-fable-5-dd-sample"],
+    ["such a name after a Claude model", "example/claude-sample", "example/claude-fable-5-dd-sample"],
   ])("no offer and no read where another provider's model can answer the name: %s", async (_, before, after) => {
     const c = await company();
     await c.move({ model: before });
@@ -1216,7 +1216,7 @@ process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => proces
     expect(await callReader(c, next)).toEqual(notYours);
   }, CASE_MS);
 
-  it("no offer and no read after a refused turn and a move to another provider", async () => {
+  it("no offer and no read after a failed turn and a move to another provider", async () => {
     const c = await company();
     await writeFile(join(root, "refuses"), "");
     await c.comment("Check the first span.");
