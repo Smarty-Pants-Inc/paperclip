@@ -206,6 +206,7 @@ export async function observeCrossIssueInfluence(
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
         agentId: heartbeatRuns.agentId,
+        status: heartbeatRuns.status,
         responsibleUserId: heartbeatRuns.responsibleUserId,
         // Every key readRunSourceIssueId reads.
         contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "taskId"]),
@@ -226,6 +227,11 @@ export async function observeCrossIssueInfluence(
       run.agentId !== input.agentId
     ) {
       throw issueWriteRunContextUnavailableError();
+    }
+    // API-key callers choose x-paperclip-run-id freely. Only a run that is still
+    // queued or running may authorize writes; a finished run's id must not.
+    if (run.status !== "queued" && run.status !== "running") {
+      throw crossIssueInfluenceRunContextError();
     }
 
     // An unscoped run (timer heartbeat with no checked-out issue) has no source

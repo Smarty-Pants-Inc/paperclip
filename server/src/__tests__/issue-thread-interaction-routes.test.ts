@@ -141,6 +141,7 @@ const mockDbTransaction = vi.hoisted(() => vi.fn(async (callback: (tx: unknown) 
                   id: run.runId ?? null,
                   companyId: run.companyId ?? null,
                   agentId: run.agentId ?? null,
+                  status: "running",
                   responsibleUserId: run.responsibleUserId ?? null,
                   contextSnapshot: { issueId: mockCrossIssueInfluence.sourceIssueId },
                 }]
