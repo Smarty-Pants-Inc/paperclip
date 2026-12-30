@@ -14454,6 +14454,10 @@ async function performNativeCancellation(
           throw error;
         }
       }
+      // Fork: a cancelled run leaves no warm session, so nobody takes its bridge up again. End it now, while the sandbox is
+      // up for certain. A model that hangs keeps the execution for a minute; by then the run's lease is gone, which looks like
+      // a run lost to another controller, and that one's bridge is left alone. And a late command would wake a stopped sandbox.
+      void execution?.githubAccess?.stop({ preserveLaunchers: nativeRunsDetachingForRestart.has(runId) });
     }
     if (!options) return dispatched;
 
