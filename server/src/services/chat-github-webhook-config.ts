@@ -164,6 +164,14 @@ function timestamp(value: unknown): string {
   return value;
 }
 
+/** Whether two of GitHub's times are the same in the places both have. One may be given with fewer places than the other. */
+export function sameGitHubTime(left: string, right: string): boolean {
+  const [leftSecond, leftFraction = ""] = left.slice(0, -1).split(".");
+  const [rightSecond, rightFraction = ""] = right.slice(0, -1).split(".");
+  const places = Math.min(leftFraction.length, rightFraction.length);
+  return leftSecond === rightSecond && leftFraction.slice(0, places) === rightFraction.slice(0, places);
+}
+
 function optionalTimestamp(value: unknown): string | null {
   return value === undefined || value === null ? null : timestamp(value);
 }
