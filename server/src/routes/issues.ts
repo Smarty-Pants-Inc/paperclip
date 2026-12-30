@@ -6656,7 +6656,7 @@ export function issueRoutes(
         },
       });
     }
-    return true;
+    return ownership.checkoutRunId === null ? "unowned" as const : true;
   }
 
   async function assertFreshTaskWatchdogSourceMutation(
@@ -16731,6 +16731,9 @@ export function issueRoutes(
         );
         return;
       }
+      const existingRelations = Array.isArray(req.body.blockedByIssueIds)
+        ? await svc.getRelationSummaries(existing.id)
+        : null;
       const commentOnlyUpdate = Boolean(req.body.comment || req.body.summary) && Object.keys(req.body).every(key =>
         ["comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
       const issueMutationAccess = commentOnlyUpdate ? await assertAgentIssueCommentAllowed(req, res, existing) : await assertAgentIssueMutationAllowed(
@@ -16760,9 +16763,6 @@ export function issueRoutes(
         );
       const titleOrDescriptionChanged =
         req.body.title !== undefined || req.body.description !== undefined;
-      const existingRelations = Array.isArray(req.body.blockedByIssueIds)
-        ? await svc.getRelationSummaries(existing.id)
-        : null;
       const {
         comment: rawCommentBody,
         summary: rawSummaryBody,
@@ -18138,6 +18138,13 @@ export function issueRoutes(
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
+        ...(issueMutationAccess === "unowned" ? {
+          expectedUnownedFields: {
+            ...Object.fromEntries(Object.keys(updateFields).map(field => [field, existing[field as keyof typeof existing]])),
+            ...(rawKvLabelsPatch !== undefined ? { kvLabels: existing.kvLabels } : {}),
+            ...(existingRelations ? { blockedByIssueIds: existingRelations.blockedBy.map(row => row.id) } : {}),
+          },
+        } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
