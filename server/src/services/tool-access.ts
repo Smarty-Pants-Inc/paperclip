@@ -44,7 +44,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertCredentialListsAgree, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, assertSignInWritesOwnSecrets, changedCredentialPaths, connectionOwnRefs, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, keepRefsTakenOff, lockGrantsAddedMeanwhile, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { alignChangedCredentialRefs, alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertCredentialListsAgree, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, assertSignInWritesOwnSecrets, changedCredentialPaths, connectionOwnRefs, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, grantChangesUnderAnotherPolicy, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, keepRefsTakenOff, lockGrantsAddedMeanwhile, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -6077,7 +6077,11 @@ export function toolAccessService(
           ? await alignSharedCredentialRefs(database, existing.companyId, requestedCredentials,
             input.credentialSecretRefs !== undefined ? "credentialSecretRefs" : "credentialRefs", current.credentialSecretRefs,
             current.credentialRefs)
-          : requestedCredentials;
+          // Under another policy a list sent alone still speaks for both at the paths it changes.
+          : existing.transport !== "chat_sdk" && (input.credentialRefs === undefined || input.credentialSecretRefs === undefined)
+            ? await alignChangedCredentialRefs(database, existing.companyId, current, requestedCredentials,
+              input.credentialSecretRefs !== undefined ? "credentialSecretRefs" : "credentialRefs")
+            : requestedCredentials;
         // Another secret at a path where the connection's own sign-in token is named is refused.
         assertSignInTokenRefsKept(current.credentialSecretRefs, credentials.credentialSecretRefs);
         // Nor does the sign-in get a secret to write into that something else uses.
@@ -6142,6 +6146,8 @@ export function toolAccessService(
             const rows = await write(tx);
             if (grantFollowsCredentials)
               await reconcileDefaultOrganizationGrant(tx, rows[0]!, changedCredentialPaths(lockedCredentials.credentialSecretRefs, rows[0]!.credentialSecretRefs));
+            else if (credentialEdit)
+              await reconcileDefaultOrganizationGrant(tx, rows[0]!, await grantChangesUnderAnotherPolicy(tx, existing.companyId, lockedCredentials, rows[0]!), connectionOwnRefs(lockedCredentials));
             if (credentialEdit)
               await keepRefsTakenOff(tx, rows[0]!, connectionOwnRefs(lockedCredentials), connectionOwnRefs(rows[0]!));
             await syncCredentialBindings(rows[0]!, [], tx);

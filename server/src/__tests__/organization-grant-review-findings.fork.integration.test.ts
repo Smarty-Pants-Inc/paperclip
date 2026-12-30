@@ -3993,6 +3993,141 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     });
   });
 
+  // The shared grant is read under two policies only. An edit that names a key
+  // under another one brings the grant along, so a later change of the policy
+  // alone finds that key there. Such a change itself writes no key.
+  describe("65: a key that an edit names under another policy, and the policy changed back", () => {
+    const from = ["shared", "per_user_with_fallback"] as const, by = ["per_user", "per_agent"] as const;
+    const sends = {
+      "both lists": namingInBothLists,
+      "the headers only": (secretId: string) => ({ credentialRefs: [headerRef(secretId)] }),
+      "the list of secrets only": (secretId: string) => ({ credentialSecretRefs: [secretRef(secretId)] }),
+    } as const;
+    const keysNamed = async (connectionId: string) => {
+      const row = await connectionRow(db, connectionId);
+      return { headers: row.credentialRefs.map((ref) => ref.secretId), secrets: row.credentialSecretRefs.map((ref) => ref.secretId), grant: (await defaultOrganizationGrant(db, connectionId)).credentialSecretRefs.map((ref) => ref.secretId) };
+    };
+    const edit = async (connectionId: string, body: Record<string, unknown>) => {
+      const answer = await patchConnection(db, connectionId, body);
+      expect(answer.status, JSON.stringify(answer.body?.details ?? answer.body?.error ?? null)).toBe(200);
+    };
+
+    it.each(from.flatMap((policy) => by.flatMap((other) => (Object.keys(sends) as Array<keyof typeof sends>).flatMap((sent) => (["in one edit", "in two edits"] as const).map((steps) => [policy, other, sent, steps] as const)))))("(%s, %s, %s, %s) every reader takes the new key, and Remove finds the earlier one", async (policy, other, sent, steps) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await connectionWithOwnKey(company.id, remote.url, policy);
+        const value = synthetic(), second = await createSecretThroughRoute(db, company.id, value);
+        if (steps === "in two edits") await edit(connection.id, { credentialPolicy: other });
+        await edit(connection.id, { ...(steps === "in one edit" ? { credentialPolicy: other } : {}), ...sends[sent](second.id) });
+        await edit(connection.id, { credentialPolicy: policy });
+        expect(await keysNamed(connection.id)).toEqual({ headers: [second.id], secrets: [second.id], grant: [second.id] });
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: value });
+        await expectHealthSendsWith(connection.id, remote, { authorization: value });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: value });
+        await removeThroughRoute(connection.id);
+        expect(await ownKeysLeft(company.id)).toEqual([]);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(by)("(%s) of two headers, the one an edit replaced there and the one the way back replaces both go out new", async (other) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const values = [synthetic(), synthetic(), synthetic(), synthetic()];
+        const ids = await Promise.all(values.map(async (value) => (await createSecretThroughRoute(db, company.id, value)).id));
+        const two = (first: string, second: string) => ({ credentialRefs: [headerRef(first), headerRef(second, EXTRA_HEADER_PATH, "X-Extra-Key", null)], credentialSecretRefs: [secretRef(first), secretRef(second, EXTRA_HEADER_PATH)] });
+        const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...two(ids[0]!, ids[1]!) });
+        await edit(connection.id, { credentialPolicy: other, ...two(ids[2]!, ids[1]!) });
+        await edit(connection.id, { credentialPolicy: "shared", ...two(ids[2]!, ids[3]!) });
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: values[2], extra: values[3] });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: values[2], extra: values[3] });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(by)("(%s) a key an edit takes off there is off the shared grant too, and a revoked grant stays revoked with what it had", async (other) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const [first, second] = [await createSecretThroughRoute(db, company.id, synthetic()), await createSecretThroughRoute(db, company.id, synthetic())];
+        const taken = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...namingInBothLists(first.id) });
+        await edit(taken.id, { credentialPolicy: other, ...KEY_OFF });
+        await edit(taken.id, { credentialPolicy: "shared" });
+        expect(await keysNamed(taken.id)).toEqual({ headers: [], secrets: [], grant: [] });
+        const revoked = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...namingInBothLists(first.id) });
+        const { id: grantId } = await defaultOrganizationGrant(db, revoked.id);
+        expect((await request(toolAccessApp(db)).delete(`/api/tool-connections/${revoked.id}/grants/${grantId}`)).status).toBe(200);
+        await edit(revoked.id, { credentialPolicy: other, ...namingInBothLists(second.id) });
+        await edit(revoked.id, { credentialPolicy: "shared" });
+        expect((await allGrants(revoked.id)).filter((grant) => grant.id === grantId || grant.status === "active"))
+          .toEqual([expect.objectContaining({ id: grantId, status: "revoked", credentialSecretRefs: [expect.objectContaining({ secretId: first.id })] })]);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    // Somebody's own app, for which the company has added an installation with a key of its own.
+    async function ownAppWithInstallation(companyId: string, url: string, installationRefs: ReturnType<typeof secretRef>[]) {
+      const own = await request(toolAccessApp(db)).post(`/api/companies/${companyId}/tools/apps/connect`).send({ link: url, name: `Own ${randomUUID()}`, grantKind: "user", credentialValues: { [HEADER_PATH]: synthetic() } });
+      expect(own.status, JSON.stringify(own.body?.error ?? null)).toBe(201);
+      const connectionId = own.body.connectionId as string;
+      const finished = await request(toolAccessApp(db)).post(`/api/companies/${companyId}/tools/apps/${connectionId}/finish`)
+        .send({ enabledCatalogEntryIds: own.body.catalog.map((entry: { id: string }) => entry.id), askFirstCatalogEntryIds: [], access: "all_agents" });
+      expect(finished.status, JSON.stringify(finished.body?.error ?? null)).toBe(200);
+      expect((await connectionRow(db, connectionId)).credentialPolicy).toBe("per_user");
+      const added = await request(toolAccessApp(db)).post(`/api/tool-connections/${connectionId}/grants/installations`).send({ isDefault: true, credentialSecretRefs: installationRefs });
+      expect(added.status, JSON.stringify(added.body?.error ?? null)).toBe(201);
+      return connectionId;
+    }
+
+    it("a change of the policy alone leaves an installation its own key, and a person's own key off the shared grant", async () => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const value = synthetic(), key = await createSecretThroughRoute(db, company.id, value);
+        const connectionId = await ownAppWithInstallation(company.id, remote.url, [secretRef(key.id)]);
+        await edit(connectionId, { credentialPolicy: "per_user_with_fallback" });
+        await expectCallSucceedsWith(db, company.id, connectionId, remote, { authorization: value });
+        const shared = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...namingInBothLists(key.id) });
+        await edit(shared.id, { credentialPolicy: "per_user" });
+        await reconnect(db, shared.id, { [HEADER_PATH]: synthetic() });
+        await edit(shared.id, { credentialPolicy: "shared" });
+        expect((await keysNamed(shared.id)).grant).toEqual([key.id]);
+        await expectCallSucceedsWith(db, company.id, shared.id, remote, { authorization: value });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("an edit there that takes a header off, or names a person's own secret, leaves an installation the keys it has", async () => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const key = await createSecretThroughRoute(db, company.id, synthetic()), replaced = await createSecretThroughRoute(db, company.id, synthetic());
+        const own = await createPersonalSecret(db, company.id, synthetic());
+        const connectionId = await ownAppWithInstallation(company.id, remote.url, [secretRef(key.id, EXTRA_HEADER_PATH), secretRef(own.id, "headers.x-own-key")]);
+        const grantRefs = async () => (await defaultOrganizationGrant(db, connectionId)).credentialSecretRefs.map((ref) => ref.secretId);
+        const extra = (secretId: string) => headerRef(secretId, EXTRA_HEADER_PATH, "X-Extra-Key", null);
+        await edit(connectionId, { credentialRefs: [extra(own.id)] });
+        expect(await grantRefs()).toEqual([key.id, own.id]);
+        await edit(connectionId, KEY_OFF);
+        expect(await grantRefs()).toEqual([key.id, own.id]);
+        // A key named where the installation has none stays off it.
+        await edit(connectionId, { credentialRefs: [headerRef(replaced.id)] });
+        expect(await grantRefs()).toEqual([key.id, own.id]);
+        // A company key named there takes the place, whatever else the installation names.
+        await edit(connectionId, { credentialRefs: [extra(replaced.id)] });
+        expect(await grantRefs()).toEqual([replaced.id, own.id]);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
   // Cognee's address is a saved value beside its key. A key goes on to the
   // tenant it was entered for: whoever names another address enters a key with it.
   describe("54: a saved address and the key that belongs to it", () => {

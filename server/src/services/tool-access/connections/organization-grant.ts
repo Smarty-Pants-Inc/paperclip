@@ -57,6 +57,8 @@ function samePath(configPath: string) {
   return connectionCredentialConfigPath({ name: configPath });
 }
 
+const versionOf = (version: unknown) => String(version ?? "latest");
+
 /** What a binding takes from a secret ref besides its secret and version. */
 function bindingFields(ref: ToolCredentialSecretRef) {
   return JSON.stringify([ref.label ?? null, ref.required ?? true, ref.projectionClass ?? null, ref.projectionAllowlistKey ?? null]);
@@ -162,22 +164,36 @@ export async function assertDefaultOrganizationGrantKeeps(
  * transaction rolls back. It never creates an active grant and never
  * reactivates a revoked one. What the grant no longer names stays on the
  * connection's revoked grant (`keepRefsTakenOff`).
+ *
+ * Under another policy nobody's calls read this grant, but a later change of
+ * the policy alone lets them, so an edit that names a key brings it along
+ * (`grantChangesUnderAnotherPolicy`), only where the grant names one already:
+ * such a connection's keys stay off the company's grant. The grant may be an
+ * installation with keys of its own: a key the edit takes off goes only where
+ * the grant named the same one, as `previous`, the connection's refs before
+ * the edit, tells, and nothing is refused for what else the grant names.
  */
 export async function reconcileDefaultOrganizationGrant(
   dbClient: ToolAccessMutationDb & Pick<Db, "transaction">,
   connection: typeof toolConnections.$inferSelect,
   changes: ReadonlyMap<string, ToolCredentialSecretRef | null>,
+  previous: ToolCredentialSecretRef[] = [],
 ) {
-  if (!grantFollowsConnection(connection) || changes.size === 0) return null;
+  if (changes.size === 0) return null;
+  const follows = grantFollowsConnection(connection);
   const active = activeDefaultOrganizationGrantWhere(connection);
   return dbClient.transaction(async (tx) => {
     const [existing] = await tx.select().from(connectionGrants).where(active).limit(1).for("update");
     if (!existing) return null;
     // The grant takes these refs for the address the caller's transaction wrote or locked.
     await lockConnectionAddress(tx, connection);
-    const keyed = new Map([...changes].map(([path, ref]) => [samePath(path), ref]));
+    const comesAlong = (path: string, ref: ToolCredentialSecretRef | null) => existing.credentialSecretRefs.some((held) => samePath(held.configPath) === path
+      && (ref !== null || previous.some((before) => before.secretId === held.secretId && samePath(before.configPath) === path)));
+    const keyed = new Map([...changes].map(([path, ref]) => [samePath(path), ref] as const)
+      .filter(([path, ref]) => follows || comesAlong(path, ref)));
+    if (keyed.size === 0) return existing;
     const credentialSecretRefs = mergeGrantPaths(existing.credentialSecretRefs, keyed);
-    await assertOrganizationGrantRefs(tx, connection.companyId, credentialSecretRefs);
+    if (follows) await assertOrganizationGrantRefs(tx, connection.companyId, credentialSecretRefs);
     const [updated] = await tx
       .update(connectionGrants)
       .set({ credentialSecretRefs, updatedAt: new Date() })
@@ -215,6 +231,58 @@ export function connectionOwnRefs(
   return [...connection.credentialSecretRefs, ...connection.credentialRefs.map((ref) => ({
     secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath: connectionCredentialConfigPath(ref), required: false,
   }))];
+}
+
+type CredentialLists = Pick<typeof toolConnections.$inferSelect, "credentialRefs" | "credentialSecretRefs">;
+
+/** `changedCredentialPaths`, but only where another secret or version is named, or none any longer. */
+function changedKeys(before: ToolCredentialSecretRef[], after: ToolCredentialSecretRef[]) {
+  return new Map([...changedCredentialPaths(before, after)].filter(([path, ref]) => !ref || !before.some((held) =>
+    samePath(held.configPath) === path && held.secretId === ref.secretId && versionOf(held.versionSelector) === versionOf(ref.versionSelector))));
+}
+
+/**
+ * What an edit of a per_user or per_agent connection changes for its default
+ * organization grant: each path at which either list now names another company
+ * secret or version, with its ref, and each path neither names any longer,
+ * with null. A person's own secret never goes there.
+ */
+export async function grantChangesUnderAnotherPolicy(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  before: CredentialLists,
+  after: CredentialLists,
+): Promise<Map<string, ToolCredentialSecretRef | null>> {
+  const byPath = (lists: CredentialLists) => new Map([
+    ...lists.credentialRefs.filter((ref) => ref.placement === "header" || ref.placement === "url").map((ref): ToolCredentialSecretRef => ({
+      secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath: connectionCredentialConfigPath(ref), required: true,
+    })),
+    ...lists.credentialSecretRefs,
+  ].map((ref) => [samePath(ref.configPath), ref]));
+  const changes = changedKeys([...byPath(before).values()], [...byPath(after).values()]);
+  const companyScoped = await companyScopedSecretIds(dbClient, companyId, [...changes.values()].flatMap((ref) => ref ? [ref.secretId] : []));
+  return new Map([...changes].filter(([, ref]) => !ref || companyScoped.has(ref.secretId)));
+}
+
+/**
+ * The same edit's lists. Where it names another secret in one list only, the
+ * other list goes along at that path, if it names a secret there. Every other
+ * path stays as the edit leaves it, and no ref is added.
+ */
+export async function alignChangedCredentialRefs(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  current: CredentialLists,
+  requested: CredentialLists,
+  chosen: keyof SharedCredentialRefs,
+): Promise<SharedCredentialRefs> {
+  const chosenRefs = (lists: CredentialLists) => connectionOwnRefs({ credentialRefs: [], credentialSecretRefs: [], [chosen]: lists[chosen] });
+  const changed = changedKeys(chosenRefs(current), chosenRefs(requested));
+  const aligned = await alignSharedCredentialRefs(dbClient, companyId, requested, chosen, current.credentialSecretRefs, current.credentialRefs);
+  return {
+    credentialRefs: requested.credentialRefs.map((ref, index) => changed.get(connectionCredentialConfigPath(ref)) ? aligned.credentialRefs[index]! : ref),
+    credentialSecretRefs: requested.credentialSecretRefs.map((ref, index) => changed.get(samePath(ref.configPath)) ? aligned.credentialSecretRefs[index]! : ref),
+  };
 }
 
 /**
@@ -413,8 +481,6 @@ export async function assertSignInWritesOwnSecrets(
     });
   }
 }
-
-const versionOf = (version: unknown) => String(version ?? "latest");
 
 /**
  * An edit that sends both lists asks for both. Where they name another secret
