@@ -1867,7 +1867,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       prefetchedDependencyReadinessResult,
       prefetchedIssueContextResult,
     ] = await Promise.allSettled([
-      recheckQueuedRunInteractions(db, run),
+      recheckQueuedRunInteractions(db, run, { patient: !slots }),
       prefetchedAgent ? Promise.resolve(prefetchedAgent) : getAgent(run.agentId),
       !run.startedAt ? slackMentionAllowsRunStart(db, run) : Promise.resolve(true),
       prefetchedAgent
@@ -1915,7 +1915,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       initialIssueId ? getIssueExecutionContext(run.companyId, initialIssueId) : Promise.resolve(null),
     ]);
 
-    if (interactionDeliveryResult.status === "rejected") throw interactionDeliveryResult.reason;
+    if (interactionDeliveryResult.status === "rejected") {
+      if (!slots || !isExternalChatWaitAuthorizationContention(interactionDeliveryResult.reason)) throw interactionDeliveryResult.reason;
+      logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, reason: "sender_row_held" },
+        "claimQueuedRun: queued run kept queued while somebody holds what its last permission check needs");
+      slots.refused = "agent";
+      return null;
+    }
     const interactionDelivery = interactionDeliveryResult.value;
     if (interactionDelivery.run.status !== "queued") return null;
     run = { ...run, contextSnapshot: interactionDelivery.run.contextSnapshot,

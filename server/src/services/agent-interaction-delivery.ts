@@ -435,7 +435,9 @@ const queuedRunWakes = (db: Executor, run: Run) => db.select(INTERACTION_WAKE_CO
 const queuedRunCommentIds = (run: Run, wakes: Wake[]) => [...new Set([...commentIds(run.contextSnapshot), ...wakes.flatMap(wake =>
   [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
 
-export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
+/** With `patient: false` it decides nothing and fails (55P03) when somebody holds a row it needs, for example the row of the
+ * agent that sent the work, for longer than a moment. What it decides, and on what, is the same either way. */
+export async function recheckQueuedRunInteractions(db: Db, run: Run, { patient = true }: { patient?: boolean } = {}): Promise<{
   run: Run; denied: boolean; denials: Record<string, unknown>;
 }> {
   if (run.status !== "queued") return { run, denied: false, denials: {} };
@@ -445,6 +447,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     companyId: run.companyId, issueId, commentIds: queuedRunCommentIds(run, await queuedRunWakes(db, run)),
   }) : new Set<string>();
   return db.transaction(async tx => {
+    if (!patient) await tx.execute(sql`select set_config('lock_timeout', '50ms', true)`);
     const [issue] = issueId ? await tx.select({ status: issues.status }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update") : [];
     const wakes = await queuedRunWakes(tx, run).for("update");
