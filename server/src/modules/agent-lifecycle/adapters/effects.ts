@@ -27,6 +27,8 @@ export interface LifecycleEffects {
   recordStatus(db: Db, companyId: string, agentId: string, before: string, after: string): Promise<void>;
   clearPrimary(db: Db, companyId: string, agentId: string): Promise<unknown>;
   resolveApprovedHireRunner(db: Db, companyId: string, payload: Record<string, unknown>, pending?: AgentHireRecord | null): Promise<Record<string, unknown>>;
+  /** Finishing a setup draft can make it a person's main agent, which changes its tasks. Asked before any agent is locked. */
+  lockDraftTasks(db: Db, companyId: string, agentId: string): Promise<unknown>;
   prepareHire(db: Db, companyId: string, data: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData>;
   initializeHire(db: Db, agent: AgentHireRecord, options?: CreateAgentOptions): Promise<void>;
   /** A headless agent skips the hire path, but still owns the per-agent state

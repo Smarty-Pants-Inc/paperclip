@@ -22,6 +22,8 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
     set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
     setWhere: eq(userCompanyPreferences.primaryAgentInitialized, false),
   }).returning();
+  // A saved draft can hold tasks before its hire is finished. The hire has locked them before the agent.
+  if (row) await settingsForNewMainAgent(db, companyId, agentId);
   if (row) await persistActivity(db, {
     companyId, actorType: "user", actorId: userId, action: "primary_agent.initialized",
     entityType: "user_preference", entityId: userId,

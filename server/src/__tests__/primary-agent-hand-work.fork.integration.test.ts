@@ -1027,7 +1027,8 @@ describe("handing one-time work to another person's main agent", () => {
       expect(await savedSettings(id)).toEqual({ adapterConfig: chosen });
       const entries = await server.db.select({ details: activityLog.details }).from(activityLog)
         .where(and(eq(activityLog.entityId, id), eq(activityLog.action, "issue.earlier_settings_removed")));
-      expect(entries).toEqual([{ details: { message: "settings of an earlier agent were taken off", assigneeAgentId: main,
+      expect(entries).toEqual([{ details: { assigneeAgentId: main,
+        message: "The settings chosen for this task were taken off, because a person's main agent has it now. Please choose them again if you still want them.",
         fields: [...Object.keys(extra).map((name) => `adapterConfig.${name}`), "useProjectWorkspace"].sort(),
         settings: { adapterConfig: extra, useProjectWorkspace: true } } }]);
     }
@@ -1219,6 +1220,55 @@ describe("handing one-time work to another person's main agent", () => {
       const lines = await server.db.select().from(activityLog).where(and(eq(activityLog.entityId, open.id), eq(activityLog.action, "issue.earlier_settings_removed")));
       expect(lines).toMatchObject([{ actorType: "system" }]);
       expect(JSON.stringify(lines)).not.toContain(person);
+    });
+
+    /** A person's saved draft of an agent, and the request that finishes the hire. */
+    async function draftOf(person: string) {
+      await server.db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: person, permissionKey: "agents:create" });
+      const id = randomUUID(), agent = { name: `Draft ${id}`, adapterType: "paperclip_runner", adapterConfig: { provider: "codex", ...chosen } };
+      await observed(await humanCall(person, "POST", `/companies/${companyId}/agents`, { ...agent, setupId: id }), 201);
+      return { id, finish: () => humanCall(person, "POST", `/companies/${companyId}/agent-hires`, { ...agent, setupAgentId: id }) };
+    }
+    const mainAgentOf = async (person: string) =>
+      (await observed(await humanCall(person, "GET", `/companies/${companyId}/primary-agent/me`), 200)).primaryAgentId;
+
+    it.each(["their first agent", "one more agent"])("decides on the settings of a draft's tasks when a person finishes its hire: %s", async which => {
+      const all = settings({ ...chosen, ...extra }, { useProjectWorkspace: true });
+      const person = await member("New owner"), earlier = which === "one more agent" ? await agentOf(person) : null;
+      if (earlier) await observed(await humanCall(person, "PUT", `/companies/${companyId}/primary-agent/me`, { primaryAgentId: earlier }), 200);
+      const draft = await draftOf(person);
+      const open = await task(personP), closed = await task(personP);
+      await observed(await humanCall(personP, "PATCH", `/issues/${open.id}`, { assigneeAgentId: draft.id, ...all }), 200);
+      await observed(await callH("PATCH", `/issues/${closed.id}`, all), 200);
+      await observed(await humanCall(personP, "POST", `/issues/${closed.id}/assign`, { assigneeAgentId: draft.id }), 200);
+      await observed(await humanCall(personP, "PATCH", `/issues/${closed.id}`, { status: "done" }), 200);
+      await observed(await draft.finish(), 201);
+      expect(await mainAgentOf(person)).toBe(earlier ?? draft.id);
+      for (const { id } of [open, closed]) {
+        expect(await observed(await callH("GET", `/issues/${id}`), 200)).toMatchObject({ assigneeAgentId: draft.id, status: id === open.id ? "todo" : "done" });
+        if (!earlier) await expectEarlierSettingsOff(id, draft.id);
+        else {
+          expect(await savedSettings(id)).toEqual(all.assigneeAdapterOverrides);
+          expect(await server.db.select().from(activityLog).where(and(eq(activityLog.entityId, id), eq(activityLog.action, "issue.earlier_settings_removed")))).toEqual([]);
+        }
+      }
+    });
+
+    it("finishes the hire of a draft while a write holds its task and then takes the agent", async () => {
+      const person = await member("New owner"), draft = await draftOf(person), existing = await task(personP, draft.id);
+      await observed(await callH("PATCH", `/issues/${existing.id}`, settings({ ...chosen, ...extra }, { useProjectWorkspace: true })), 200);
+      let hired = false, hiring: Promise<Response> | undefined;
+      await server.db.transaction(async (tx) => {
+        const [session] = await tx.execute(sql`select pg_backend_pid() as pid`);
+        await tx.update(issues).set({ title: "Edited" }).where(eq(issues.id, existing.id));
+        hiring = draft.finish().finally(() => { hired = true; });
+        await waitForBlocker(server.db, Number(session!.pid), 0, () => hired);
+        await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, draft.id)).for("key share");
+      }).finally(() => hiring);
+      await observed(await hiring!, 201);
+      expect(await mainAgentOf(person)).toBe(draft.id);
+      expect(await observed(await callH("GET", `/issues/${existing.id}`), 200)).toMatchObject({ title: "Edited", assigneeAgentId: draft.id });
+      await expectEarlierSettingsOff(existing.id, draft.id);
     });
 
     it.each(["a move", "a choice of a main agent"])("keeps what comes off a task readable in its activity: %s", async how => {

@@ -136,8 +136,8 @@ test("a task moved to its owner's main agent keeps its model, and the open page 
     await expect(property(page, "Model")).toHaveText("Override · sample-model");
 
     await page.getByRole("tab", { name: "Activity", exact: true }).click();
-    await expect(page.getByText(`Settings of an earlier agent were taken off: adapterConfig.chrome: true, adapterConfig.env: ${JSON.stringify(env)}`,
-      { exact: true })).toBeVisible();
+    await expect(page.getByText("The settings chosen for this task were taken off, because a person's main agent has it now. Please choose them again if you still want them. "
+      + `adapterConfig.chrome: true, adapterConfig.env: ${JSON.stringify(env)}`, { exact: true })).toBeVisible();
     await page.screenshot({ path: info.outputPath("activity.png") });
     expect(await org.saved(issue.id)).toMatchObject({ assigneeAgentId: mainAgent.id });
     expect((await org.saved(issue.id)).assigneeAdapterOverrides).toEqual({ adapterConfig: { model: "sample-model" } });

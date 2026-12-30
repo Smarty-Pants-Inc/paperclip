@@ -155,7 +155,8 @@ async function takeOffOtherSettings(tx: DbOrTx, input: {
     entityId: task.id,
     // What stood there stays readable, so that a person can put it back. The log masks values by the names of their
     // fields, so they keep the shape they had on the task.
-    details: { message: "settings of an earlier agent were taken off", fields: [...others.keys()].sort(), settings: rest, assigneeAgentId: agentId },
+    details: { message: "The settings chosen for this task were taken off, because a person's main agent has it now. Please choose them again if you still want them.",
+      fields: [...others.keys()].sort(), settings: rest, assigneeAgentId: agentId },
   });
   return { assigneeAdapterOverrides: Object.keys(modelAndLevel).length > 0 ? { adapterConfig: modelAndLevel } : null };
 }
