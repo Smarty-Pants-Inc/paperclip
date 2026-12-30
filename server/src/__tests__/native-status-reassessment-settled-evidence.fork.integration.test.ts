@@ -102,6 +102,31 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.came()).toEqual([f.runId]);
   });
 
+  it.each([
+    ["legacy check", { verificationAssessments: [{ claimStatus: "pass" }] }],
+    ["legacy criterion", { criterionAssessments: [{ claimStatus: "met" }] }],
+    ["null check", { verificationAssessments: [{ claimStatus: null, evidenceRef: null }] }],
+    ["null criterion", { criterionAssessments: [{ claimStatus: null }] }],
+    ["partial criterion reference", { criterionAssessments: [{ evidenceRefs: [{ reasonCode: "unsupported_evidence_reference" }] }] }],
+    ["partial check reference", { verificationAssessments: [{ evidenceRef: { reasonCode: "unsupported_evidence_reference" } }] }],
+    ["old check shape", { verificationAssessments: { claimStatus: "failed" } }],
+    ["array in place of a flag", { allCriteriaSatisfied: [true] }],
+    ["array in place of a word", { verificationAssessments: [{ claimStatus: ["failed"] }] }],
+  ] as const)("decides again after approval with an uncertain assessment: %s", async (_name, assessment) => {
+    const f = await turn(() => ({}), { assessment });
+    await f.change("approved");
+    const work = nativeStatusReassessmentWork(db);
+    const candidates = await work.load({ companyId, issueId: f.issueId });
+    expect(candidates.map(row => row.id)).toEqual([f.runId]);
+    await work.check(candidates[0]!);
+    const decisions = await db.select({ status: statusDecisions.toStatus }).from(statusDecisions)
+      .where(eq(statusDecisions.runId, f.runId));
+    expect(decisions).toHaveLength(2);
+    expect(decisions).toContainEqual({ status: "done" });
+    const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId));
+    expect(task?.status).toBe("done");
+  });
+
   it("still reads such a turn when the task's status has changed", async () => {
     const f = await turn(() => ({ verification: [] }), { status: "blocked" });
     await f.change("approved");
