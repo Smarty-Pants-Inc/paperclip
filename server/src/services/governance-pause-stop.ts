@@ -39,6 +39,12 @@ export function isRunCutByPause(run: { status: string; errorCode?: string | null
     && (isGovernancePauseStop(run) || run.errorCode === "company_emergency_stop");
 }
 
+/** The company's STOP ended this run, whichever server carried it out. */
+export function isCompanyEmergencyStop(run: { status: string; errorCode?: string | null; resultJson?: Record<string, unknown> | null }): boolean {
+  return run.status === "cancelled" && (run.errorCode === "company_emergency_stop"
+    || isGovernancePauseStop(run) && record(run.resultJson?.pauseStop).companyPauseReason === "emergency_stop");
+}
+
 /** A person's manual pause, and no other hold: the pause route's own stop, or the lifecycle stop
  * of a pause whose recorded holds are exactly `manual`. A budget or company pause continues the
  * runs it stopped through its own owner (budget-resume-continuation.ts, the saved-work sweep). */
