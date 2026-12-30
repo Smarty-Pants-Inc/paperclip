@@ -1,9 +1,8 @@
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
-import { and, asc, eq, gt, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, agents, companies, issueComments, issues, type Db } from "@paperclipai/db";
+import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, issueComments, issues, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { processExists } from "../controller-process-identity.js";
 import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
@@ -19,59 +18,40 @@ type NativeIntentOptions = DeferredExecutionScope & {
 const VAIN_TRIES = 3;
 const VAIN_TRY_PAUSES_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
 
-/** What decides whether a saved start can go: while it reads the same, another
- * try ends as the last one did. Null, so tried at every pass, for whatever a
- * person waits for (their request, answer, Retry or interrupt, a wake that
- * carries their message, or one beside their saved request on the same task)
- * and for a wait on another gate than execution recovery. With it the task's
- * last runs: only this server knows whether it still works on an ended one, and
- * only a look at this machine whether its process still lives.
- * Many writers of a hold, a lease or a completion record leave updated_at alone,
- * and other code reads that time, so what was written counts here: every write of
- * the last two, and a hold's content without the marks that a waiting hold's own
- * checks renew. */
-type LastRun = [id: string, version: string | null, leased: boolean | null, pid: number | null, group: number | null];
+/** What a start on hold is remembered by: its own content and its task's row, and
+ * only while the task is done or cancelled and a release could do no more than close
+ * the start out. Null for every other start, which is tried at every pass.
+ * PLAIN_START lists what may pause; a kind that isn't in it keeps being tried. Left
+ * out because a release can begin them while the closed task's row stands still, as
+ * soon as what they wait behind is gone: an agent's message sent to take the task up
+ * again (resumeIntent), a reopening by a comment, whatever carries a person's message
+ * or answer, the report of the first onboarding task, and a mention of an agent who
+ * isn't the task's own. A release goes through all that waits on the task, so one of
+ * these keeps the others beside it going too. Chats stay out as a whole. */
 const heldStartState = (() => {
-  const wake = agentWakeupRequests, task = sql`saved.task`;
-  // PostgreSQL unpacks the payload at each use, which can be once for every row it compares: so use it once, first.
-  const saved = sql`select body, issue_id, case when issue_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then issue_id::uuid end as task
-    from (select ${wake.payload}::text as body, ${wake.payload}->>'issueId' as issue_id) payload`;
-  const latest = (table: string, column: string, on: SQL) =>
-    sql`(select max(t.${sql.identifier(column)}) from ${sql.identifier(table)} t where t.company_id = ${wake.companyId} and ${on})`;
-  const written = (table: string) => sql`(select md5(string_agg(t.xmin::text, ',' ORDER BY t.xmin::text)) from ${sql.identifier(table)} t
-        where t.company_id = ${wake.companyId} and t.issue_id = ${task})`;
-  // Named once here as well: each use of the evidence unpacks it.
-  const renewed = ["freshContinuationCheck,checks", "freshContinuationCheck,checkedAt", "freshContinuationCheck,nextCheckAt", "freshContinuationCheck,progressAt",
-    "retainedSourceFallbackCheck,checks", "retainedSourceFallbackCheck,checkedAt", "retainedSourceFallbackCheck,nextCheckAt", "systemRecoveryActiveAt",
-    "continuationDeliveryAttemptedAt", "continuationDeliveryRetryAt", "continuationDeliveryAgentWaits"];
-  const holds = sql`(select md5(string_agg(concat_ws('|', t.id, t.updated_at, t.status, t.outcome,
-          t.evidence ${sql.raw(renewed.map(path => `#- '{${path}}'`).join(" "))}), ',' ORDER BY t.id))
-        from issue_recovery_actions t where t.company_id = ${wake.companyId} and t.source_issue_id = ${task})`;
-  const state = sql`(with saved as materialized (${saved}) select case when ${wake.requestedByActorType} in ('agent', 'system')
-      and coalesce(${wake.idempotencyKey}, '') not like 'chat-inbound:%' and coalesce(${wake.reason}, '') <> 'task_retry'
-      and coalesce(${wake.payload}->>'mutation', '') not in ('interaction', 'annotation_reaction')
-      and ${wake.payload}->'queuedCommentInterrupt' is null
-      and coalesce(${wake.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
-      and not exists (select 1 from ${wake} other where other.company_id = ${wake.companyId}
-        and other.status = 'deferred_issue_execution' and other.payload->>'issueId' = saved.issue_id
-        and (other.requested_by_actor_type is distinct from 'agent' and other.requested_by_actor_type is distinct from 'system'
-          or other.idempotency_key like 'chat-inbound:%'))
-      and not exists (select 1 from ${issueComments} c where c.company_id = ${wake.companyId} and c.issue_id = ${task}
-        and c.author_user_id is not null and position(c.id::text in saved.body) > 0)
-    then jsonb_build_array(concat_ws('|', md5(saved.body),
-      (select i.xmin::text from ${issues} i where i.company_id = ${wake.companyId} and i.id = ${task}),
-      (select concat_ws(',', a.status, a.lifecycle_state, md5(a.runtime_config::text)) from ${agents} a where a.company_id = ${wake.companyId} and a.id = ${wake.agentId}),
-      (select co.status from ${companies} co where co.id = ${wake.companyId}),
-      ${holds},
-      ${latest("issue_comments", "created_at", sql`t.issue_id = ${task}`)},
-      ${written("environment_leases")},
-      ${written("native_run_finalizations")},
-      ${latest("issue_tree_holds", "updated_at", sql`true`)}),
-      (select jsonb_agg(jsonb_build_array(r.id, r.version, r.leased, r.process_pid, r.process_group_id)) from (
-        select t.id, case when t.finished_at is not null then t.xmin::text end as version, t.controller_lease_expires_at > now() as leased, t.process_pid, t.process_group_id
-        from heartbeat_runs t where t.company_id = ${wake.companyId} and t.issue_id = ${task} ORDER BY t.created_at DESC LIMIT 20) r)) end from saved)`;
+  const wake = agentWakeupRequests;
+  const reasons = sql.raw("'issue_commented', 'issue_comment_mentioned', 'issue_assigned', 'issue_blockers_resolved', 'issue_children_completed'");
+  const PLAIN_START = sql`line.requested_by_actor_type in ('agent', 'system') and line.agent_id = task.assignee_agent_id
+        and line.reason in (${reasons}, 'issue_execution_deferred')
+        and coalesce(line.payload#>>'{_paperclipWakeContext,wakeReason}', line.reason) in (${reasons})
+        and coalesce(line.payload->>'mutation', 'comment') in ('comment', 'update', 'create', 'create_child', 'blocker_done')
+        and coalesce(line.payload#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
+        and line.payload#>'{_paperclipWakeContext,resumeIntent}' is null and line.payload->'queuedCommentInterrupt' is null
+        and line.payload->'preDispatchInputOnly' is null and coalesce(line.idempotency_key, '') not like 'chat-inbound:%'`;
+  // PostgreSQL unpacks a payload at each use, which can be once for every comment it is compared with: so once, first.
+  const state = sql`(select concat_ws('|', task.xmin, own.content)
+    from (select ${wake.payload}->>'issueId' as task_id, md5(${wake.payload}::text) as content offset 0) own, ${issues} task
+    where task.company_id = ${wake.companyId}
+      and task.id = case when own.task_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then own.task_id::uuid end
+      and task.status in ('done', 'cancelled') and task.conversation_agent_id is null
+      and task.origin_kind not in ('onboarding_first_task', 'chat_channel')
+      and not exists (select 1 from ${wake} line cross join lateral (select line.payload::text as body offset 0) saved
+        where line.company_id = ${wake.companyId} and line.status = 'deferred_issue_execution'
+          and line.payload->>'issueId' = own.task_id and ((${PLAIN_START}) is not true
+            or exists (select 1 from ${issueComments} said where said.company_id = ${wake.companyId} and said.issue_id = task.id
+              and said.author_user_id is not null and position(said.id::text in saved.body) > 0))))`;
   // Nested once: a select from one table drops the table's name from the columns of its own fields.
-  return sql<[string, LastRun[] | null] | null>`${state}`;
+  return sql<string | null>`${state}`;
 })();
 
 export function registerDeferredReceiptWork(
@@ -83,7 +63,6 @@ export function registerDeferredReceiptWork(
     createNativeBatch(): (scope: NativeIntentOptions) => Promise<unknown>;
     schedulingSuppressed(): Promise<boolean>;
     subscribeRefresh?(refresh: () => void): () => void;
-    worksOn?(runId: string): boolean;
   },
   canRun: () => boolean,
 ) {
@@ -234,9 +213,7 @@ export function registerDeferredReceiptWork(
                 ? current.updatedAt.getTime() + 30_000 : null;
           const due = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
-          const mayStillWork = ([id, version, , pid, group]: LastRun) => version !== null
-            && (owner.worksOn?.(id) || pid !== null && processExists(pid) || group !== null && processExists(-group));
-          state = current.held && !current.held[1]?.some(mayStillWork) ? JSON.stringify(current.held) : null;
+          state = current.held;
           const last = vain.get(memoryKey(entry));
           if (last && last.state === state && last.until > Date.now()) return { ...entry, dueAt: last.until, immediate: false };
         }

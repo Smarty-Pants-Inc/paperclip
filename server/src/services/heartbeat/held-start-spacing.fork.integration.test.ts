@@ -10,9 +10,9 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { currentProcessSpaceHash } from "../controller-process-identity.js";
-import { recordFreshContinuationCheck, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { heartbeatService } from "../heartbeat.js";
 import { readProcessStartedAt } from "../hot-restart.js";
+import { issueService } from "../issues.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 
 type Coordinator = ReturnType<typeof createDeliveryWorkCoordinator>;
@@ -74,11 +74,16 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
         ...(hold ? { executionWait: { reason: "execution_recovery", recoveryActionId: hold.id } } : {}),
         _paperclipWakeContext: { issueId, taskId: issueId, wakeReason: "issue_commented", wakeCommentId: id, wakeCommentIds: [id] } } }).returning())[0]!;
     const wake = await start(person, commentId);
+    /** The saved start, with other marks in what it carries. */
+    const rewrite = (change: { agentId?: string; context: Record<string, unknown> }) => db.update(agentWakeupRequests).set({
+      ...(change.agentId ? { agentId: change.agentId } : {}), payload: { ...wake.payload,
+        _paperclipWakeContext: { ...wake.payload!._paperclipWakeContext as Record<string, unknown>, ...change.context } } })
+      .where(eq(agentWakeupRequests.id, wake.id));
     const readWake = async (id = wake.id) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
     const newRuns = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId)));
     const settleHold = () => db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(),
       updatedAt: new Date() }).where(eq(issueRecoveryActions.id, hold!.id));
-    return { companyId, agentId, issueId, runId, userId, wake, hold, comment, start, readWake, newRuns, settleHold };
+    return { companyId, agentId, issueId, runId, userId, wake, hold, comment, start, rewrite, readWake, newRuns, settleHold };
   }
 
   /** One server's registered worker, one pass at a time, each 31 seconds after the last and after a hint for the whole company. */
@@ -107,12 +112,14 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
   }
   const none = (count: number) => Array<number>(count).fill(0);
 
-  it.each([["hold", "done", 2], ["queue", "done", 1], ["hold", "blocked", 2], ["queue", "blocked", 1]] as const)(
+  it.each([["hold", "done", 2], ["queue", "done", 1], ["queue", "cancelled", 1]] as const)(
     "is tried three times, then after 5, 15 and 30 minutes: behind a %s, task %s", async (behind, status, each) => {
     const f = await seed({ behind, run: "stopped", status }), passes = server(f.companyId);
     const seen = await passes(12);
     console.info(`statements a pass (${behind}, ${status}):`, seen.statements.join(" "));
     expect(seen.releases).toEqual([each, each, each, ...none(9)]);
+    // After the tries: the two reads of the waiting starts and one comparison.
+    expect(seen.statements.slice(3)).toEqual(Array(9).fill(3));
     // A pass that skips the start leaves its row alone.
     const waiting = await f.readWake();
     expect(waiting).toMatchObject({ status: "deferred_issue_execution", runId: null });
@@ -124,68 +131,58 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     expect(await f.newRuns()).toEqual([]);
   }, 120_000);
 
-  it.each(["the hold", "the task", "the agent", "a comment", "the start itself", "a hint that names it", "its run", "its run's lease"])(
-    "is tried at the very next pass after a change: %s", async change => {
-    const f = await seed({ behind: "hold", run: "stopped", status: "blocked" }), passes = server(f.companyId);
-    // The database's own clock ends a lease, so this one ends in real time.
-    const leaseEnds = vi.getRealSystemTime() + 4_000;
-    if (change === "its run's lease") await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(leaseEnds) }).where(eq(heartbeatRuns.id, f.runId));
-    expect((await passes(6)).releases).toEqual([2, 2, 2, 0, 0, 0]);
-    if (change === "its run") await db.update(heartbeatRuns).set({ errorCode: "changed" }).where(eq(heartbeatRuns.id, f.runId));
-    if (change === "its run's lease") await new Promise(done => setTimeout(done, leaseEnds + 200 - vi.getRealSystemTime()));
-    if (change === "the hold") await f.settleHold();
-    if (change === "the task") await db.update(issues).set({ priority: "high" }).where(eq(issues.id, f.issueId));
-    if (change === "the agent") await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
-    if (change === "a comment") await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, body: "More",
-      authorType: "agent", authorAgentId: f.agentId, createdAt: new Date() });
+  it.each(["the task", "the start itself", "a hint that names it", "a person's message beside it"])(
+    "is tried at the very next pass after a change, on a closed task: %s", async change => {
+    const f = await seed({ behind: "queue", run: "stopped", status: "done" }), passes = server(f.companyId);
+    expect((await passes(6)).releases).toEqual([1, 1, 1, 0, 0, 0]);
+    if (change === "the task") await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
     if (change === "the start itself") await db.update(agentWakeupRequests).set({ payload: { ...f.wake.payload, note: "changed" } })
       .where(eq(agentWakeupRequests.id, f.wake.id));
+    if (change.startsWith("a person")) { const id = randomUUID(); await f.comment(id, true); await f.start(true, id); }
     const [next] = (await passes(1, change === "a hint that names it" ? { requestId: f.wake.id } : {})).releases;
     expect(next).toBeGreaterThan(0);
   }, 60_000);
 
-  /** What the look reads and its writers change without its updated_at. */
-  async function seedWritten() {
-    const f = await seed({ behind: "hold", run: "stopped", status: "blocked" }), at = new Date(Date.now() - 3_600_000);
-    const primaryId = randomUUID();
-    await db.update(issueRecoveryActions).set({ evidence: { ...f.hold!.evidence, coalescedIntoRecoveryActionId: primaryId,
-      continuationDelivery: "coalesced" } }).where(eq(issueRecoveryActions.id, f.hold!.id));
+  /** What a start can wait behind, and the marks its writers renew. */
+  async function seedWritten(status: string) {
+    const f = await seed({ behind: "hold", run: "stopped", status }), at = new Date(Date.now() - 3_600_000);
     await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.runId, status: "released",
       provider: "local", cleanupStatus: "success", releasedAt: at, metadata: { runnerTaskLease: true }, createdAt: at, updatedAt: at });
     const [older] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded", runtimeMode: "native", issueId: f.issueId,
       nativeIssueId: f.issueId, responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId }, createdAt: new Date(+at - 60_000), finishedAt: at }).returning();
     await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: older!.id, phase: "committed", createdAt: at, updatedAt: at });
-    const times = async () => [...await db.select({ at: issueRecoveryActions.updatedAt }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)),
-      ...await db.select({ at: environmentLeases.updatedAt }).from(environmentLeases).where(eq(environmentLeases.issueId, f.issueId)),
-      ...await db.select({ at: nativeRunFinalizations.updatedAt }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.issueId, f.issueId))];
-    const check = (reason: string) => recordFreshContinuationCheck(db, { companyId: f.companyId, actionId: f.hold!.id },
-      { kind: "exact_recovery_pending", reason, retryAt: new Date(Date.now() + 60_000), progressAt: Date.now() }, new Date());
-    return { ...f, primaryId, times, check };
+    /** The agent goes on with its other work, and everything beside the closed task's own row is written. */
+    const around = async (pass: number) => {
+      await db.update(agents).set({ status: pass % 2 ? "idle" : "running" }).where(eq(agents.id, f.agentId));
+      await db.update(issueRecoveryActions).set({ evidence: { ...f.hold!.evidence, systemRecoveryActiveAt: pass }, updatedAt: new Date() })
+        .where(eq(issueRecoveryActions.id, f.hold!.id));
+      await db.update(environmentLeases).set({ metadata: { runnerTaskLease: true, pass } }).where(eq(environmentLeases.issueId, f.issueId));
+      await db.update(nativeRunFinalizations).set({ failureDetail: { pass } }).where(eq(nativeRunFinalizations.issueId, f.issueId));
+      await db.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    };
+    return { ...f, around };
   }
 
-  it.each(["a check of the hold with another answer", "the hold's delivery", "a stop recorded on the sandbox lease", "a detail of the completion record"])(
-    "is tried at the very next pass after a change that sets no time: %s", async change => {
-    const f = await seedWritten(), passes = server(f.companyId), before = await f.times();
-    expect((await passes(6)).releases.map(count => count > 0)).toEqual([true, true, true, false, false, false]);
-    if (change.startsWith("a check")) await f.check("saved_work_recovery_running");
-    if (change.startsWith("the hold")) await settleCoalescedFreshContinuationHolds(db, { companyId: f.companyId, primaryId: f.primaryId, delivery: "invalidated" });
-    if (change.startsWith("a stop")) await db.update(environmentLeases).set({ metadata: { runnerTaskLease: true, runnerTaskExecutionStopped: true } })
-      .where(eq(environmentLeases.issueId, f.issueId));
-    if (change.startsWith("a detail")) await db.update(nativeRunFinalizations).set({ failureDetail: { warmSessionClosed: true } })
-      .where(eq(nativeRunFinalizations.issueId, f.issueId));
-    expect(await f.times()).toEqual(before);
-    expect((await passes(1)).releases[0]).toBeGreaterThan(0);
+  it("keeps its pause on a closed task while its agent works on something else and all beside the task changes", async () => {
+    const f = await seedWritten("done"), passes = server(f.companyId), tries = [], statements = [];
+    for (let pass = 0; pass < 10; pass++) { await f.around(pass); const seen = await passes(1); tries.push(seen.releases[0]! > 0); statements.push(seen.statements[0]); }
+    expect(tries).toEqual([true, true, true, ...Array(7).fill(false)]);
+    expect(statements.slice(3)).toEqual(Array(7).fill(3));
   }, 60_000);
 
-  it("keeps its pause while a check of the hold only renews its own marks", async () => {
-    const f = await seedWritten(), passes = server(f.companyId);
-    await f.check("saved_work_recovery_running");
-    const tries = [];
-    for (let pass = 0; pass < 8; pass++) { await f.check("saved_work_recovery_running"); tries.push((await passes(1)).releases[0]! > 0); }
-    expect(tries).toEqual([true, true, true, false, false, false, false, false]);
+  it.each([["hold", "todo"], ["hold", "in_progress"], ["hold", "in_review"], ["hold", "blocked"], ["queue", "todo"], ["queue", "blocked"]] as const)(
+    "is tried at every pass on an open task: behind a %s, task %s", async (behind, status) => {
+    const f = behind === "hold" ? await seedWritten(status) : await seed({ behind, run: "stopped", status }), passes = server(f.companyId);
+    // A run this server still works on, and one it doesn't, are the same here.
+    adapterExecutionControls.set(f.runId, {} as never);
+    const seen = (await passes(6)).releases;
+    adapterExecutionControls.delete(f.runId);
+    seen.push(...(await passes(6)).releases);
+    expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
+    expect(new Set(seen).size).toBe(1);
   }, 60_000);
 
-  it.each(["person", "agent"] as const)("starts at the next pass once its hold settles, four minutes into the pause: from a %s", async from => {
+  it.each(["person", "agent"] as const)("starts at the next pass once its hold settles, four minutes into the wait: from a %s", async from => {
     const f = await seed({ behind: "hold", run: from === "person" ? "failed" : "succeeded", from, hold: "active" }), passes = server(f.companyId);
     await passes(3 + 8);
     expect(await f.newRuns()).toEqual([]);
@@ -196,15 +193,39 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     expect(await f.newRuns()).toHaveLength(1);
   }, 60_000);
 
+  it("starts at the next pass once a lease that names only its run is given back", async () => {
+    const f = await seed({ behind: "queue", run: "succeeded" }), passes = server(f.companyId), at = new Date(Date.now() - 3_600_000);
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: null, heartbeatRunId: f.runId, status: "active",
+      provider: "local", createdAt: at, updatedAt: at }).returning();
+    const seen = (await passes(8)).releases;
+    expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
+    expect(await f.newRuns()).toEqual([]);
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date(), updatedAt: new Date() })
+      .where(eq(environmentLeases.id, lease!.id));
+    await passes(1);
+    expect((await f.newRuns()).map(run => run.wakeupRequestId)).toEqual([f.wake.id]);
+  }, 60_000);
+
+  it("starts at the next pass once the lease of an interrupted preparation runs out by the clock", async () => {
+    const f = await seed({ behind: "queue", run: "failed" }), passes = server(f.companyId);
+    // Out between the eighth pass and the ninth; nothing is written then.
+    await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted", executionStage: "preparing",
+      issueId: null, runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } }, resultJson: {},
+      controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(Date.now() + 8.5 * 31_000) }).where(eq(heartbeatRuns.id, f.runId));
+    const seen = (await passes(8)).releases;
+    expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
+    expect(await f.newRuns()).toEqual([]);
+    await passes(1);
+    expect((await f.newRuns()).map(run => run.wakeupRequestId)).toEqual([f.wake.id]);
+  }, 60_000);
+
   it.each(["a person's own request", "an agent's start that carries a person's message", "an agent's start beside a person's request"])(
-    "is tried at every pass while a person waits for it: %s", async kind => {
+    "is tried at every pass while a person waits for it, on a closed task: %s", async kind => {
     const own = kind.startsWith("a person"), f = await seed({ behind: "queue", run: "stopped", status: "done", from: own ? "person" : "agent" });
     const passes = server(f.companyId), id = randomUUID();
     if (kind.includes("carries")) {
       await f.comment(id, true);
-      const context = f.wake.payload!._paperclipWakeContext as Record<string, unknown>;
-      await db.update(agentWakeupRequests).set({ payload: { ...f.wake.payload, _paperclipWakeContext: { ...context, wakeCommentIds: [f.wake.payload!.commentId, id] } } })
-        .where(eq(agentWakeupRequests.id, f.wake.id));
+      await f.rewrite({ context: { wakeCommentIds: [f.wake.payload!.commentId, id] } });
     }
     if (kind.includes("beside")) { await f.comment(id, true); await f.start(true, id); }
     const seen = (await passes(8)).releases;
@@ -212,39 +233,30 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     expect(new Set(seen).size).toBe(1);
   }, 60_000);
 
-  it("reads the holds of a task with many of them cheaply", async () => {
-    const f = await seed({ behind: "hold", run: "stopped", status: "done" }), pass = server(f.companyId), at = new Date(Date.now() - 3_600_000);
-    await db.insert(issueRecoveryActions).values(Array.from({ length: 50 }, (_, index) => ({ companyId: f.companyId, sourceIssueId: f.issueId,
-      kind: "active_run_watchdog", status: "resolved", outcome: "restored", ownerType: "board", cause: "legacy_execution_requires_reconciliation",
-      fingerprint: `old-${index}`, nextAction: "Settle it.", evidence: { runId: randomUUID(), text: Array.from({ length: 160 }, () => randomUUID()).join(" ") },
-      resolvedAt: at, createdAt: at, updatedAt: at })));
+  /** Reads the comparison of one pass back with its plan: how many pages it touched. */
+  async function pagesOfALook(f: Awaited<ReturnType<typeof seed>>) {
     let look: { query: string; params: unknown[] } | undefined;
-    await pass(1, {}, (query, params) => { if (query.includes("concat_ws") && params.includes(f.wake.id)) look = { query, params: [...params] }; });
+    await server(f.companyId)(1, {}, (query, params) => { if (query.includes("concat_ws") && params.includes(f.wake.id)) look = { query, params: [...params] }; });
     const [plan] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${look!.query}`, look!.params as never[]);
-    const { Plan, "Execution Time": took } = plan!["QUERY PLAN"][0], pages = Plan["Shared Hit Blocks"] + Plan["Shared Read Blocks"];
-    console.info("pages and ms a look, 50 holds of 6 kB:", pages, took);
-    // Unpacking each hold once, not once for each part of it that is compared.
-    expect(pages).toBeLessThan(300);
-  }, 60_000);
+    const { Plan } = plan!["QUERY PLAN"][0];
+    return Plan["Shared Hit Blocks"] + Plan["Shared Read Blocks"];
+  }
 
-  it("unpacks a long saved start once, however many comments of people its task has", async () => {
-    const f = await seed({ behind: "queue", run: "stopped", status: "done" }), pass = server(f.companyId);
+  it.each([["done", 300], ["todo", 60]] as const)("reads little for a long saved start, however many comments of people its task has: task %s", async (status, most) => {
+    const f = await seed({ behind: "queue", run: "stopped", status });
     await db.insert(issueComments).values(Array.from({ length: 400 }, () => ({ companyId: f.companyId, issueId: f.issueId, body: "Note",
       authorType: "user" as const, authorUserId: f.userId })));
     await db.update(agentWakeupRequests).set({ payload: { ...f.wake.payload, text: Array.from({ length: 800 }, () => randomUUID()).join(" ") } })
       .where(eq(agentWakeupRequests.id, f.wake.id));
-    let look: { query: string; params: unknown[] } | undefined;
-    await pass(1, {}, (query, params) => { if (query.includes("concat_ws") && params.includes(f.wake.id)) look = { query, params: [...params] }; });
-    const [plan] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${look!.query}`, look!.params as never[]);
-    const { Plan } = plan!["QUERY PLAN"][0], pages = Plan["Shared Hit Blocks"] + Plan["Shared Read Blocks"];
-    console.info("pages a look:", pages);
+    const pages = await pagesOfALook(f);
+    console.info(`pages a look (${status}):`, pages);
     // One unpacking of this start is about 10 pages; one for each comment were 2,091 here.
-    expect(pages).toBeLessThan(300);
+    expect(pages).toBeLessThan(most);
   }, 60_000);
 
   /** A start on hold only because the process of an ended run may still work, on this machine. */
-  async function behindProcess(which: "its last run" | "an earlier run") {
-    const f = await seed({ behind: "queue", run: which === "its last run" ? "failed" : "succeeded" });
+  async function behindProcess(which: "its last run" | "an earlier run", status?: string) {
+    const f = await seed({ behind: "queue", run: which === "its last run" ? "failed" : "succeeded", status });
     const child = spawn("sleep", ["600"], { detached: true, stdio: "ignore" });
     children.push(child);
     await once(child, "spawn");
@@ -261,7 +273,7 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
   it.each(["its last run", "an earlier run"] as const)("starts at the next pass once the process it waits for has ended: of %s", async which => {
     const f = await behindProcess(which), passes = server(f.companyId);
     const seen = (await passes(8)).releases;
-    console.info(`releases a pass behind a process of ${which}:`, seen.join(" "));
+    expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
     expect(await f.started()).toBe(0);
     await f.end();
     await passes(1);
@@ -277,16 +289,50 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     expect(await f.started()).toBe(1);
   }, 60_000);
 
-  it("is tried at every pass while this server still works on an ended run of its task", async () => {
-    const f = await seed({ behind: "queue", run: "stopped", status: "done" }), passes = server(f.companyId);
-    adapterExecutionControls.set(f.runId, {} as never);
-    expect((await passes(6)).releases).toEqual([1, 1, 1, 1, 1, 1]);
-    adapterExecutionControls.delete(f.runId);
-    expect((await passes(5)).releases).toEqual([1, 1, 1, 0, 0]);
+  it.each(["person", "agent"] as const)("goes on at the next pass once a %s has reopened its closed task", async by => {
+    const f = await behindProcess("an earlier run", "done"), passes = server(f.companyId);
+    expect((await passes(6)).releases.map(count => count > 0)).toEqual([true, true, true, false, false, false]);
+    await issueService(db).update(f.issueId, { status: "todo", ...(by === "person" ? { actorUserId: f.userId } : { actorAgentId: f.agentId }) });
+    expect((await passes(1)).releases[0]).toBeGreaterThan(0);
+    expect(await f.started()).toBe(0);
+    await f.end();
+    await passes(1);
+    expect(await f.started()).toBe(1);
+  }, 60_000);
+
+  // Each of these begins a run although nobody touches the closed task's row, so none may be left to a pause.
+  it.each(["an agent's message to take it up again", "a reopening by a comment", "a person's message", "the report of a finished first task",
+    "a mention of another agent"])("starts from a closed task at the next pass once the way is clear: %s", async kind => {
+    const f = await behindProcess("an earlier run", "done"), passes = server(f.companyId);
+    if (kind.includes("again")) await f.rewrite({ context: { resumeIntent: true } });
+    if (kind.includes("reopening")) await f.rewrite({ context: { wakeReason: "issue_reopened_via_comment" } });
+    if (kind.includes("person")) await db.update(issueComments).set({ authorType: "user", authorAgentId: null, authorUserId: f.userId })
+      .where(eq(issueComments.issueId, f.issueId));
+    if (kind.includes("mention")) {
+      const [other] = await db.insert(agents).values({ companyId: f.companyId, name: "Other", status: "idle", adapterType: "process",
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).returning();
+      await f.rewrite({ agentId: other!.id, context: { wakeReason: "issue_comment_mentioned" } });
+    }
+    if (kind.includes("report")) {
+      const [child] = await db.insert(issues).values({ companyId: f.companyId, title: "Part", status: "done", parentId: f.issueId,
+        assigneeAgentId: f.agentId, responsibleUserId: f.userId }).returning();
+      await db.update(issues).set({ originKind: "onboarding_first_task" }).where(eq(issues.id, f.issueId));
+      await db.update(agentWakeupRequests).set({ requestedByActorType: "system", reason: "issue_children_completed", payload: { issueId: f.issueId,
+        _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_children_completed", completedChildIssueId: child!.id } } })
+        .where(eq(agentWakeupRequests.id, f.wake.id));
+    }
+    const row = () => db.execute(sql`select xmin::text from issues where id = ${f.issueId}`), before = await row();
+    const seen = (await passes(8)).releases;
+    expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
+    expect(await f.started()).toBe(0);
+    expect(await row()).toEqual(before);
+    await f.end();
+    await passes(1);
+    expect(await f.started()).toBe(1);
   }, 60_000);
 
   it("is remembered by each server for itself, and starts once", async () => {
-    const f = await seed({ behind: "queue", run: "stopped", status: "blocked" });
+    const f = await seed({ behind: "queue", run: "stopped", status: "done" });
     const [first, second] = [server(f.companyId), server(f.companyId)];
     expect((await first(4)).releases).toEqual([1, 1, 1, 0]);
     expect((await second(4)).releases).toEqual([1, 1, 1, 0]);
