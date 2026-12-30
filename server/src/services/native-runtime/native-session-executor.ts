@@ -1504,8 +1504,12 @@ export function warmIdleCloseRetryDelayMs(retry: number): number {
     : Math.min(backoffStartMs * 2 ** Math.min(retry - WARM_IDLE_CLOSE_MAX_RETRIES, 16), backoffMaxMs);
 }
 
+/** Fork: tar saw a file change, go or shrink while it packed a sandbox's folder, and nothing worse (its exit code 1). */
+const CHECKPOINT_SOURCE_CHANGED = "runner_remote_checkpoint_snapshot_failed: source_changed";
+
 /** The server's own backup-path failure codes. No other failure text is logged by the close paths below. */
 const WARM_CLOSE_FAILURE_CODES = new Set([
+  CHECKPOINT_SOURCE_CHANGED,
   "native_harness_archive_invalid", "native_harness_backup_entry_limit", "native_harness_backup_size_mismatch",
   "native_harness_backup_source_changed", "native_harness_backup_unsupported_entry", "native_harness_storage_owner_missing",
   "native_harness_storage_size_mismatch", "native_harness_storage_owner_superseded", "native_runner_checkpoint_owner_lost",
@@ -22008,6 +22012,10 @@ function assertSafeExtractedCheckpoint(root: string): void {
 
 const REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS = 3;
 const REMOTE_CHECKPOINT_CAPTURE_RETRY_MS = 1_000;
+/** Fork: how long a save waits before it is taken anew because files changed under it. In a sandbox that was just woken each file
+ * gets its exact time back at its first read, which tar takes for a change: the second pack is mostly clean, the third always was. */
+const CHANGED_SOURCE_WAITS_MS = [2_000, 5_000];
+const TAR_SOURCE_CHANGED = /: (?:file changed as we read it|File removed before we read it|File shrank by \d+ bytes?; padding with zeros)$/m;
 const TRANSIENT_REMOTE_READ_MESSAGE = /\b(?:ECONNRESET|EPIPE|ETIMEDOUT|ECONNREFUSED|socket hang up|fetch failed|no response returned)\b/;
 /** `provider_state_unreadable` refusals whose underlying read was a dropped
  * connection. The refusal keeps its message for every other caller; only the
@@ -22103,6 +22111,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   mode: number;
   excludeEntries?: readonly string[];
   providerSnapshot?: boolean;
+  snapshotTimeoutMs?: number;
 }): Promise<void> {
   if (
     !(await remoteRunnerPathExists({
@@ -22145,7 +22154,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'`,
         ],
         bypassSession: true,
-        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+        timeoutMs: input.snapshotTimeoutMs ?? REMOTE_RUNNER_STAGE_TIMEOUT_MS,
       });
       if (snapshotResult.exitCode !== 0 || snapshotResult.timedOut) {
         // A partial copy would hold sandbox disk that the next save needs.
@@ -22159,7 +22168,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         ) {
           const first = snapshotResult.stderr.split("\n", 1)[0] ?? "";
           const reason = snapshotResult.timedOut ? "timeout"
-            : first.includes("file changed as we read it") ? "source_changed"
+            : snapshotResult.exitCode === 1 && TAR_SOURCE_CHANGED.test(snapshotResult.stderr) ? "source_changed"
             : first.includes("Permission denied") ? "permission_denied"
             : first.includes("Read-only file system") ? "read_only" : "unknown";
           throw new Error(`runner_remote_checkpoint_snapshot_failed: ${reason}`);
@@ -27170,6 +27179,9 @@ async function createRunnerdBackendWithinSessionClaim(
   let idleArchiveCut: { acknowledged: number; identity: string;
     history: { normalizedSessionId: string; providerSessionId: string; prefix?: SavedPiTurn["prefix"] } } | undefined;
   let loggedIdleSavePath = false;
+  // Fork: the waits one run's saves have left, and until when. Whoever closes a session repeats a failed close: that must not
+  // multiply them. All packs together get the time that one pack may take.
+  let changedSource: { runId: string; waitsMs: number[]; until: number } | undefined;
   const idleIdentity = (runner: Record<string, unknown>, provider: Record<string, unknown>) =>
     canonicalJson({ runner: REMOTE_RUNNER_IDENTITY_FIELDS.map(key => runner[key]), provider });
   const persistRemoteRunnerCheckpoint = async (
@@ -27314,6 +27326,7 @@ async function createRunnerdBackendWithinSessionClaim(
               let handedOver = false;
               let lostDownload: Error | undefined;
               let livePrefix: SavedPiTurn["prefix"] | undefined;
+              let repeatUntil: number | undefined;
               const captureSettledState = async (attempt = 1) => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
@@ -27385,6 +27398,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     targetPath,
                     mode: 0o700,
                     excludeEntries: remoteHarnessBackupExcludeEntries(directory),
+                    snapshotTimeoutMs: repeatUntil && Math.max(1, repeatUntil - Date.now()),
                     // After the idle writer has exited, let Boat archive the runner tree once.
                     // A preliminary tar can fail as restored files hydrate on first read.
                     // The live and copied journal comparisons below still fence the save.
@@ -27455,9 +27469,33 @@ async function createRunnerdBackendWithinSessionClaim(
                 }
                 return verified.providerSessionIdentity;
               };
+              // Fork: never one folder again beside another from the try before: the whole save, its journals too, is taken anew.
+              const captureUnchangedState = async (attempt: number) => {
+                const runId = warm?.runId ?? runCtx.execution.binding.runId;
+                if (changedSource?.runId !== runId || Date.now() >= changedSource.until) {
+                  changedSource = { runId, waitsMs: [...CHANGED_SOURCE_WAITS_MS], until: Date.now() + REMOTE_RUNNER_STAGE_TIMEOUT_MS };
+                }
+                for (const { waitsMs, until } = changedSource; ; attempt++) {
+                  try {
+                    const identity = await captureSettledState(attempt);
+                    changedSource = undefined;
+                    return identity;
+                  } catch (error) {
+                    const changed = error instanceof Error && error.message === CHECKPOINT_SOURCE_CHANGED;
+                    const waitMs = changed && Date.now() + waitsMs[0]! < until ? waitsMs.shift() : undefined;
+                    if (waitMs === undefined) throw error;
+                    await Promise.resolve(runCtx.onLog?.("stderr",
+                      `[paperclip-runner] a file changed while the conversation was saved; saving all of it again in ${waitMs / 1_000} s\n`)).catch(() => undefined);
+                    // Not ended by the run's own signal: after a Stop it is this save that keeps the conversation.
+                    await delay(waitMs);
+                    if (backupOwner) await assertNativeHarnessBackupOwner(input.db, backupOwner);
+                    repeatUntil = until;
+                  }
+                }
+              };
               try {
                 const providerSessionIdentity = await retryTransientRemoteCheckpointRead(
-                  captureSettledState,
+                  captureUnchangedState,
                   (attempt, attempts) => runCtx.onLog?.(
                     "stderr",
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
