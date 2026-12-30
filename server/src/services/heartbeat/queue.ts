@@ -69,7 +69,7 @@ import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTas
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
-import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
+import { carrySavedStarts, isPersonsStart, refusedTaskAwaitsPerson, saveStartForPerson } from "../refused-task-hold.fork.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
@@ -5946,12 +5946,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
-          // Fork: recheck late comments, not confirmations or answers sharing
-          // the issue_commented reason. Mention-only wakes already exit above.
-          if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
-              [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
-              await policyRefusalBlocksAgentComment(tx, issue)) {
-            return { kind: "skipped" as const };
+          // Fork: only a person continues a task the provider refused. Any other start waits here for that person's turn.
+          // A recovery continuation keeps its own record and asks again.
+          if (issue.assigneeAgentId === agentId && !durableRequest &&
+              !isPersonsStart(opts.requestedByActorType, reason, enrichedContextSnapshot.wakeReason) &&
+              await refusedTaskAwaitsPerson(tx, issue)) {
+            if (executionWaitRequestId || executionReconciliationWake) return { kind: "deferred" as const };
+            await saveStartForPerson(tx as unknown as Db, {
+              ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason,
+              payload: withQueuedCommentIdsInWakePayload({ ...payload, issueId: issue.id, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot },
+                [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), ...(wakeCommentId ? [wakeCommentId] : [])])]),
+              requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+              idempotencyKey: opts.idempotencyKey ?? null,
+            });
+            onReceiptSaved?.();
+            return { kind: "deferred" as const, admitted: true };
           }
 
           // Completion can settle the conversation while admission is outside
@@ -7858,6 +7867,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          if (opts.requestedByActorType === "user" && issue.assigneeAgentId === agentId && !issue.conversationAgentId)
+            await carrySavedStarts(tx as unknown as Db, newRun, issue.id);
           if (runContext.preTurnRetrySession != null) {
             // The receiver ID exists now. No child may inherit this run's writer.
             await tx.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot},
