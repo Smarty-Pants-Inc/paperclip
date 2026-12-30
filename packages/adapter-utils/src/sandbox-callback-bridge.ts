@@ -14,6 +14,7 @@ import {
   type SandboxCallbackBridgeBody,
 } from "./sandbox-callback-bridge-body.js";
 import type { BridgeBodyReservation } from "./http2-bridge-server.js";
+import { PAPERCLIP_RUNNER_INGRESS_PORT } from "./runner-connectivity.js";
 
 import {
   runWithoutActiveStep,
@@ -53,6 +54,8 @@ function requestChangesNothing(text: string): boolean {
   }
 }
 const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
+/** Fork: how often the system is asked for a port before the bridge gives up on one that is not the Runner's. */
+export const BRIDGE_PORT_MAX_ASKS = 10;
 // A `BridgeBodyReservation` owner (`http2-bridge-server.ts`) now bounds the
 // process-wide total of live request and response body bytes at
 // `HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES` (1 GiB), so this per-body limit can
@@ -2802,12 +2805,25 @@ async function runFileGateway() {
       process.exit(1);
     }
   });
-  server.listen(port, host, async () => {
-    clearInterval(bindKeepalive);
+  // Fork: asked for any free port, the system now and then gives the Runner's own, and then no Runner can start here.
+  // Give it back and ask again. Looking first would not do: the system can give it right after the look.
+  let portAsks = 1;
+  const onListening = async () => {
     const address = server.address();
     if (!address || typeof address === "string") {
+      clearInterval(bindKeepalive);
       throw new Error("Bridge server did not expose a TCP address.");
     }
+    if (port === 0 && address.port === ${PAPERCLIP_RUNNER_INGRESS_PORT}) {
+      if (portAsks >= ${BRIDGE_PORT_MAX_ASKS}) {
+        process.stderr.write("[paperclip-bridge] the system gave the Runner's port " + address.port + " each of " + portAsks + " times; the bridge does not start\\n");
+        process.exit(1);
+      }
+      portAsks += 1;
+      server.close(() => server.listen(port, host, onListening));
+      return;
+    }
+    clearInterval(bindKeepalive);
     const ready = {
       pid: process.pid,
       host,
@@ -2821,7 +2837,8 @@ async function runFileGateway() {
     // The readiness file is on disk, so the host will adopt this process.
     // From here on an uncaught fault must not kill the listener.
     gatewayReady = true;
-  });
+  };
+  server.listen(port, host, onListening);
 }
 
 // ---------------------------------------------------------------------------

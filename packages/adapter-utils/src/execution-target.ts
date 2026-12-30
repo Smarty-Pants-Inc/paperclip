@@ -38,6 +38,7 @@ export type {
   SandboxAdditionalSource,
 } from "./sandbox-managed-runtime.js";
 import {
+  BRIDGE_PORT_MAX_ASKS,
   createCommandManagedSandboxCallbackBridgeQueueClient,
   createSandboxCallbackBridgeAsset,
   createSandboxCallbackBridgeToken,
@@ -98,7 +99,7 @@ import {
 } from "./acpx-engine/startup-timing.js";
 import type { RuntimeProgressSink, RuntimeStatusSink } from "./runtime-progress.js";
 import type { LocalProcessSandboxOptions } from "./local-process-sandbox.js";
-import type { RunnerIngressEndpoint } from "./runner-connectivity.js";
+import { PAPERCLIP_RUNNER_INGRESS_PORT, type RunnerIngressEndpoint } from "./runner-connectivity.js";
 
 export type { RuntimeProgressSink } from "./runtime-progress.js";
 
@@ -3957,9 +3958,9 @@ const DEFAULT_DUPLEX_CLEANUP_BUDGET_MS = 2_000;
  * chose, then closes the listener. The number is very likely free when the
  * gateway binds it a moment later. The gateway binds exactly this port or exits
  * nonzero, so a taken port fails closed to the file bridge and never steers the
- * endpoint.
+ * endpoint. Fork: the Runner's own port is not taken either, however often the system gives it.
  */
-async function reserveHostAssignedLoopbackPort(): Promise<number> {
+async function reserveHostAssignedLoopbackPort(asks = BRIDGE_PORT_MAX_ASKS): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const probe = net.createServer();
     probe.once("error", reject);
@@ -3970,7 +3971,11 @@ async function reserveHostAssignedLoopbackPort(): Promise<number> {
         return;
       }
       const reserved = address.port;
-      probe.close(() => resolve(reserved));
+      probe.close(() => {
+        if (reserved !== PAPERCLIP_RUNNER_INGRESS_PORT) resolve(reserved);
+        else if (asks > 1) resolve(reserveHostAssignedLoopbackPort(asks - 1));
+        else reject(new Error(`The system gave the Runner's port ${reserved} each time; the duplex gateway does not start.`));
+      });
     });
   });
 }
