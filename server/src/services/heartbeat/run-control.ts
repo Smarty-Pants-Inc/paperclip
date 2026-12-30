@@ -35,6 +35,7 @@ import {
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
+import { firstPreparedSandboxLease } from "../native-runtime/native-workspace-finalization-state.js";
 import { settleStoppedSshWorkspace } from "../native-runtime/stopped-ssh-workspace.js";
 import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
@@ -979,10 +980,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const runnerNeverLaunched = async () => neverLaunched ??= leaseOwnerRun?.runtimeMode === "native"
       && isHeartbeatRunTerminalStatus(status) && await nativeRunNeverLaunchedRunner(db, input.runId, input.companyId);
     const defer = (reason: string) => deferEnvironmentLeaseRelease(input, reason, providerResourceDisposition);
+    // Even without a launch, the first remote folder needs the unchanged proof or a save.
+    if (cancelledRun?.runtimeMode === "legacy" && status === "cancelled" && !cancelledRun.runtimeModeResolvedAt
+      && await firstPreparedSandboxLease(db, cancelledRun)) {
+      // The preparer settles the folder after giving up its controller lease.
+      providerResourceDisposition = "stop_and_retain";
+    }
     if (cancelledRun?.runtimeMode === "native" && status === "cancelled"
       && (readNativeWorkspaceSyncReference(cancelledRun.runnerProfileJson?.nativeWorkspaceSync)?.state === "prepared"
         || parseObject(cancelledRun.runnerProfileJson?.remoteWorkspace).state === "prepared")
-      && !nativeRunHasNoWorkspaceAccess(cancelledRun) && !await runnerNeverLaunched()) {
+      && !nativeRunHasNoWorkspaceAccess(cancelledRun) && (!await runnerNeverLaunched() || await firstPreparedSandboxLease(db, cancelledRun))) {
       let deferral: string | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
