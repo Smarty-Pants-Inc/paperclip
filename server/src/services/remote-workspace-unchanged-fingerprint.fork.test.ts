@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,6 +43,20 @@ describe("the fingerprint of an unchanged workspace", () => {
   ])("tells that the tree moved while a capture ran, after %s", (_name, act) => {
     const before = look(); act(); const after = look();
     expect(after.whole).not.toBe(before.whole); expect(after.digest).toBe(before.digest);
+  });
+
+  it.runIf(process.platform === "linux")("sees a file that a program has mapped for writing, and no other mapping", async () => {
+    const mapped = () => execFileSync(process.execPath, ["-e",
+      `const fs=require("node:fs/promises"),path=require("node:path");${CAPTURE_FINGERPRINT};mappedForWriting(process.argv[1]).then(r=>process.stdout.write(String(r)));`,
+      root]).toString();
+    for (const [access, expected] of [["ACCESS_WRITE", "true"], ["ACCESS_READ", "false"], ["ACCESS_COPY", "false"]]) {
+      const program = spawn("python3", ["-c", `import mmap,sys\nf=open(sys.argv[1],"r+b");m=mmap.mmap(f.fileno(),0,access=mmap.${access});print("ready",flush=True);sys.stdin.read()`,
+        at("b.txt")], { stdio: ["pipe", "pipe", "inherit"] });
+      await once(program.stdout, "data");
+      expect(mapped()).toBe(expected);
+      program.stdin.end(); await once(program, "exit");
+    }
+    expect(mapped()).toBe("false");
   });
 
   it("gives the same whole digest while nothing happens", () => {
