@@ -9,7 +9,7 @@ import { userStopBoundaryAt } from "./run-cancellation.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
@@ -413,6 +413,15 @@ function admitTaskRetry(input: TaskRetryRequest) {
       typeof startupFence === "object" && startupFence !== null && !Array.isArray(startupFence);
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
+      // A stalled run belongs to the agent that stopped. Retry cannot hand its conversation to the new owner.
+      if (issue.assigneeAgentId && input.observedRunId && !input.initiatedBy) {
+        const [stalled] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
+          eq(heartbeatRuns.id, input.observedRunId), ne(heartbeatRuns.agentId, issue.assigneeAgentId),
+          sql`${heartbeatRuns.resultJson} ? 'stallTurnStop'`));
+        if (stalled) throw conflict("This run belongs to another agent. Send a message to the current assignee instead.",
+          { code: "stalled_run_owner_changed" });
+      }
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
     // A Retry is not a new message from the owner. A hand-back keeps the

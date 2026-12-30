@@ -150,6 +150,8 @@ import { serverRestartBudgetSpent } from "../execution-recovery-attempt.js";
 import type { CancelRunOptions } from "./run-control.js";
 import { requestRestartInterruptedTurnRetry } from "./restart-interrupted-turn.js";
 import { isYieldingRunStarts, RUN_START_YIELD_RECHECK_MS } from "../run-start-handover.js";
+import { finishLeftStalledStop } from "../stalled-turn.fork.js";
+import { STALLED_STOP_LEFT } from "../native-runtime/kept-restart-source.fork.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRetries = ReturnType<typeof createHeartbeatRetries>;
@@ -239,7 +241,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   acknowledgeRemoteStop: (runId: string, companyId: string) => Promise<void>;
   resumeRemoteStopComments: (run: HeartbeatRun) => Promise<void>;
   dispatchPendingNativeStatusWakeups: () => Promise<unknown>;
-  cancelRunInternal: (runId: string, reason?: string, options?: Pick<CancelRunOptions, "resultJson" | "expectedStatus" | "errorCode">) => Promise<unknown>;
+  cancelRunInternal: (runId: string, reason?: string, options?: CancelRunOptions) => Promise<unknown>;
   startNextQueuedRunForAgent: (agentId: string) => Promise<unknown>;
 }
 
@@ -1153,6 +1155,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         // would wait on that same row and defeat the non-blocking startup scan.
         if (disposition.kind === "awaiting_evidence" && disposition.reason === "recovery_rows_busy") continue;
         if (disposition.kind === "blocked" && disposition.transitionUnchanged) continue;
+        // Fork: a stalled run whose server went in the middle of the watchdog's stop. Its claim gave up the dead lease; end it here.
+        if (disposition.kind === "blocked" && disposition.reason === STALLED_STOP_LEFT) {
+          const left = await getRun(disposition.runId).catch(() => null);
+          if (!left || !await finishLeftStalledStop(db, cancelRunInternal, { companyId: left.companyId, runId: left.id }))
+            scheduleNativeSessionResumeDispatch(disposition.runId, new Date(Date.now() + 30_000), "restart");
+          continue;
+        }
         // Claims are already committed and must still dispatch, so one failed
         // audit write cannot stop the rest of the batch.
         const auditFailed = (error: unknown) => {

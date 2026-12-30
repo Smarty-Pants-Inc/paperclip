@@ -918,6 +918,61 @@ fn acpx_context_usage(payload: &Value) -> Option<Value> {
     Some(json!({"usedTokens": used.round() as u64, "windowTokens": window.round() as u64}))
 }
 
+/// Only output from an open root command is progress. Its text stays out of
+/// the journal. A provider process ends with its Runner, so the clock is local.
+#[derive(Default)]
+pub(crate) struct CodexCommandOutput {
+    turn: Option<String>,
+    open: std::collections::BTreeMap<String, Option<std::time::Instant>>,
+}
+
+impl CodexCommandOutput {
+    pub(crate) fn observe(
+        &mut self,
+        method: &str,
+        params: &Value,
+        turn: &str,
+    ) -> Option<NormalizedProviderEvent> {
+        if self.turn.as_deref() != Some(turn) {
+            self.open.clear();
+            self.turn = Some(turn.to_owned());
+        }
+        let item = &params["item"];
+        match method {
+            "item/started" if item["type"] == "commandExecution" => {
+                let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+                self.open.entry(id.to_owned()).or_default();
+            }
+            "item/completed" => {
+                self.open.remove(item["id"].as_str()?);
+            }
+            "item/commandExecution/outputDelta" => {
+                let id = params["itemId"].as_str()?;
+                let last = self.open.get_mut(id)?;
+                if params["delta"].as_str()?.is_empty()
+                    || last.is_some_and(|time| time.elapsed().as_secs() < 60)
+                {
+                    return None;
+                }
+                *last = Some(std::time::Instant::now());
+                return Some(NormalizedProviderEvent {
+                    event_type: "tool.execution.progressed".to_owned(),
+                    priority: EventPriority::P2,
+                    payload: json!({
+                        "schema": "paperclip.tool.execution.v1",
+                        "executionId": stable_id(id, "codex-item"),
+                        "transport": "process", "operation": "execute", "status": "running",
+                        "progress": "Command produced output",
+                        "output": null, "outputBytes": 0, "outputDigest": null, "outputTruncated": false,
+                    }),
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 /// Converts Codex app-server notifications into provider-neutral PRP events.
 /// Provider-native envelopes are consumed here and never cross the PRP boundary.
 fn provider_performance_spans(params: &Value) -> Vec<Value> {

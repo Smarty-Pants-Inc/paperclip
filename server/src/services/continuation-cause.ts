@@ -42,6 +42,8 @@ import {
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.
   "cancelled", "operator_cancelled", "operator_interrupted", "issue_cancelled", "issue_paused", "agent_paused",
+  // Fork: a stalled run's conversation is held for a person's message. The system never starts it afresh.
+  "run_stalled",
   // A credential, secret or access the person must share.
   "configuration_incomplete", "slack_configuration_incomplete", "signing_secret_unconfigured",
   "user_secret_missing", "user_secret_definition_missing", "user_secret_definition_inactive",

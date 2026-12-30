@@ -392,6 +392,7 @@ import {
 import { readLimitFromEnv } from "./env-limits.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 import { PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX } from "./primary-agent-message-key.js";
+import { assertNoAgentOpensStallHold } from "./stalled-turn.fork.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -14194,6 +14195,11 @@ export function issueService(db: Db) {
             ...(issueData.description !== undefined && issueData.description !== receiptExisting.description ? [issueData.description ?? ""] : []),
           ], lock: true,
         });
+        // Fork: only a person hands on a task that a stall holds.
+        if ((patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
+          || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId)) {
+          await assertNoAgentOpensStallHold(tx, actorAgentId, receiptExisting);
+        }
         if (patch.assigneeAgentId !== undefined || patch.assigneeUserId !== undefined) {
           await assertAgentInteraction(tx as unknown as Db, {
             companyId: receiptExisting.companyId, actorAgentId, operation: "assign", issueId: id,
@@ -15316,7 +15322,7 @@ export function issueService(db: Db) {
       expectedStatuses: string[],
       checkoutRunId: string | null,
       options: {
-        blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        blockedState?: { lastStatusDecisionId: string | null; statusVersion: number };
         /** Fork: only while the status is still the one that was read. */
         statusVersion?: number;
         continuationState?: { lastStatusDecisionId: string | null; statusVersion: number; status?: string };
@@ -15519,7 +15525,7 @@ export function issueService(db: Db) {
               options.statusVersion === undefined ? undefined : eq(issues.statusVersion, options.statusVersion),
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
-                and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
+                and(sql`${issues.lastStatusDecisionId} is not distinct from ${options.blockedState.lastStatusDecisionId}`,
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
               ) : undefined,
               or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),
@@ -15911,6 +15917,8 @@ export function issueService(db: Db) {
         ) {
           throw conflict("Only assignee can release issue");
         }
+        // Fork: without an assignee nobody would know the stall's hold any more.
+        await assertNoAgentOpensStallHold(tx, actorAgentId, existing);
         if (
           actorAgentId &&
           existing.status === "in_progress" &&

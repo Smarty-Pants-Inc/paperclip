@@ -41,6 +41,7 @@ import {
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { assertNoAgentOpensStallHold } from "./stalled-turn.fork.js";
 
 function hasActiveWork(issue: {
   claimTokenHash: string | null;
@@ -164,6 +165,7 @@ export async function assignTask(
     if (!issue) {
       throw notFound("Issue not found");
     }
+    await assertNoAgentOpensStallHold(tx, actor.agentId, issue);
 
     const { channel: targetChannel } = await assertIssueChannelScopeAccess(
       tx,
@@ -377,6 +379,7 @@ export async function handoffTask(
     if (!issue) {
       throw notFound("Issue not found");
     }
+    await assertNoAgentOpensStallHold(tx, actor.agentId, issue);
 
     const { channel: sourceChannel } = await assertIssueChannelScopeAccess(
       tx,
@@ -890,6 +893,7 @@ export async function reopenTask(
     if (!issue) {
       throw notFound("Issue not found");
     }
+    await assertNoAgentOpensStallHold(tx, actor.agentId, issue);
 
     const { channel: targetChannel } = await assertIssueChannelScopeAccess(
       tx,

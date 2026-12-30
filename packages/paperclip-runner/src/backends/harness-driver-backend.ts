@@ -621,6 +621,10 @@ class HarnessNativeSession implements NativeSession {
     await this.#session.detachControllerForRestart();
   }
 
+  setCommandOutputPolicy(record: (turnId: string) => Promise<boolean>): void {
+    this.#session.setCommandOutputPolicy?.(record);
+  }
+
   async *events(): AsyncIterable<PrpEvent> {
     this.#assertProtocolIntegrity();
     let sourceInstanceId: string | null = null;

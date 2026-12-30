@@ -472,6 +472,11 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
         return;
       }
       const canonicalPayload = record(params.payload);
+      // The Runner samples root command output. Decide before emit assigns a sequence number:
+      // dropping an already numbered event would leave a gap on recovery.
+      if (params.eventType === "tool.execution.progressed" && canonicalPayload.transport === "process"
+        && canonicalPayload.progress === "Command produced output" && canonicalPayload.output === null
+        && (!turnId || !await state.recordCommandOutput?.(turnId))) return;
       if (params.eventType === "auth.credentials.updated") {
         if (!isPrpAuthCredentialsUpdated(canonicalPayload)) {
           state.failProtocol("credential_update_invalid", "Invalid credential update notification.");

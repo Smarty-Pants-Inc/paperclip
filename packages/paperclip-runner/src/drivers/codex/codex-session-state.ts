@@ -140,6 +140,12 @@ class AsyncQueue<T> implements AsyncIterable<T> {
 const MAX_BOUNDARY_SNAPSHOTS = 8;
 
 export abstract class CodexSessionState {
+  recordCommandOutput?: (turnId: string) => Promise<boolean>;
+
+  setCommandOutputPolicy(record: (turnId: string) => Promise<boolean>): void {
+    this.recordCommandOutput = record;
+  }
+
   readonly transport: CodexAppServerTransport;
   runId: string;
   readonly normalizedSessionId: string;

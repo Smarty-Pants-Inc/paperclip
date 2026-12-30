@@ -1,6 +1,7 @@
 import { cameAfter } from "./native-run-order.fork.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
+import { leftInStalledStop, STALLED_STOP_LEFT } from "./kept-restart-source.fork.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
@@ -2283,6 +2284,15 @@ export async function claimNativeRestartRecoveries(input: {
             : unverifiableLapsedController ? { retryAt: new Date(Math.max(now.getTime() + 1_000,
               unverifiedWaitEndsAt ?? now.getTime() + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS)) } : {}),
         } as const;
+      }
+
+      // Fork: nobody presses the watchdog's own stop again, and a run with that stop on record gets no new executor. Its
+      // controller is gone, so its lease goes too, and the caller ends the run. A remote run keeps its own way to a proven stop.
+      if (!remoteProcess && leftInStalledStop(row.run)) {
+        // `updated_at` stays the old owner's last sign of life, by which other processes declare it gone.
+        await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: row.coordinator.updatedAt })
+          .where(and(eq(nativeRunFinalizations.runId, row.run.id), eq(nativeRunFinalizations.companyId, row.run.companyId)));
+        return { kind: "blocked", runId: row.run.id, reason: STALLED_STOP_LEFT } as const;
       }
 
       // Only the classic remote path stages attachments. After the owner is
