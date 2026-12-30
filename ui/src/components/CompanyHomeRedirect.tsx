@@ -1,4 +1,4 @@
-import { Navigate } from "@/lib/router";
+import { Navigate, useLocation } from "@/lib/router";
 import { QueryErrorState } from "@/components/QueryView";
 import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
 
@@ -11,7 +11,9 @@ import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
  */
 export function CompanyHomeRedirect() {
   const { path, loaded, error, retry } = useCompanyHomePath();
+  const location = useLocation();
   if (error) return <QueryErrorState error={error} size="page" action="load your settings" onRetry={retry} />;
   if (!loaded) return null;
-  return <Navigate to={path} replace />;
+  // A second arrival at the same address is a new entry and must forward again.
+  return <Navigate key={location.key} to={path} replace />;
 }

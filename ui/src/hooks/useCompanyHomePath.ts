@@ -1,15 +1,23 @@
-import { DASHBOARD_HOME_PATH, resolveCompanyHomePath, type CompanyHomePath } from "@/lib/company-home";
+import { DASHBOARD_HOME_PATH, RESPONSIBILITIES_HOME_PATH, resolveCompanyHomePath, type CompanyHomePath } from "@/lib/company-home";
+import { useOwnAgentHome } from "./useOwnAgentHome";
 import { useResponsibilitiesEnabled } from "./useResponsibilitiesEnabled";
 
 /**
- * The company-relative home path (`/dashboard` or `/responsibilities`).
+ * The company-relative home path (`/dashboard`, `/responsibilities`, or with the short
+ * menus the chat with the person's own main agent). It is the one of `companyId`, or else of
+ * the company in the address, or else of the selected one.
  *
- * `path` falls back to Dashboard while the flag loads so links always have a
- * target; redirects should wait for `loaded` (or use `CompanyHomeRedirect`)
- * to avoid landing on Dashboard and then jumping to Responsibilities.
+ * Links keep the saved Responsibilities target while it is checked.
+ * Redirects wait for `loaded` (or use `CompanyHomeRedirect`).
  */
-export function useCompanyHomePath(): { path: CompanyHomePath; loaded: boolean; error: unknown; retry: () => void } {
-  const flag = useResponsibilitiesEnabled();
-  const resolved = resolveCompanyHomePath(flag);
-  return { path: resolved ?? DASHBOARD_HOME_PATH, loaded: resolved !== null, error: flag.error, retry: flag.retry };
+export function useCompanyHomePath(companyId?: string | null): { path: CompanyHomePath; loaded: boolean; error: unknown; retry: () => void } {
+  const flag = useResponsibilitiesEnabled({ forHome: true });
+  const own = useOwnAgentHome(companyId, flag.loaded && !flag.enabled);
+  const resolved = resolveCompanyHomePath(flag, own);
+  return {
+    path: resolved ?? (flag.enabled ? RESPONSIBILITIES_HOME_PATH : DASHBOARD_HOME_PATH),
+    loaded: resolved !== null,
+    error: flag.error ?? own?.error ?? null,
+    retry: () => { flag.retry(); own?.retry(); },
+  };
 }

@@ -22,6 +22,7 @@ import { SIDEBAR_SCROLL_RESET_STATE } from "@/lib/navigation-scroll";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useShortNavigation } from "@/hooks/useShortNavigation";
 import { usePluginSlots } from "@/plugins/slots";
 import {
   companySettingsJoinsBadgeQueryOptions,
@@ -46,6 +47,7 @@ function isSandboxProviderOnly(plugin: PluginRecord): boolean {
 export function CompanySettingsSidebar() {
   const { selectedCompanyId } = useCompany();
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const short = useShortNavigation();
   const showPage = (pageKey: string) => !hiddenSettings.has(pageKey);
   const showPlugins = showPage("instance.plugins");
   // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the
@@ -72,7 +74,8 @@ export function CompanySettingsSidebar() {
         className="flex h-(--sz-60px) shrink-0 items-center px-3"
       >
         <div data-slot="settings-back-group" className={`${primarySidebarStyles.group} w-full`}>
-          <SidebarNavItem to="/chats" label="Back to app" icon={ArrowLeft} />
+          {/* With the short menus the bare address opens the person's home. */}
+          <SidebarNavItem to={short ? "/" : "/chats"} label="Back to app" icon={ArrowLeft} />
         </div>
       </div>
       <nav

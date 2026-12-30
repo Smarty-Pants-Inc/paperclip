@@ -41,6 +41,7 @@ import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
+import { useShortNavigation } from "../hooks/useShortNavigation";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
 import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
@@ -185,6 +186,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const navigationType = useNavigationType();
   const { enabled: classicStreamlinedUiEnabled } = useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, userId: workspacePreferenceUserId } = useCoordinatorWorkspaceEnabled();
+  const shortNavigation = useShortNavigation();
   useBrowserTimeZoneSync(selectedCompanyId, workspacePreferenceUserId);
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
   const shellRoute = classifyShellRoute(location.pathname, companyPrefix);
@@ -464,7 +466,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         dedupeKey: `archived-company-bounce:${matchedCompany.id}`,
       });
       setSelectedCompanyId(bounce.id, { source: "route_sync" });
-      navigate(`/${bounce.issuePrefix}/dashboard`, { replace: true });
+      navigate(`/${bounce.issuePrefix}${shortNavigation ? "" : "/dashboard"}`, { replace: true });
       return;
     }
 
@@ -489,6 +491,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     selectionSource,
     selectedCompanyId,
     setSelectedCompanyId,
+    shortNavigation,
   ]);
 
   const togglePanel = togglePanelVisible;

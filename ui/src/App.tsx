@@ -661,7 +661,7 @@ export function OnboardingRoutePage() {
 function CompanyRootRedirect() {
   const { companies, selectedCompany, loading } = useCompany();
   const location = useLocation();
-  const home = useCompanyHomePath();
+  const home = useCompanyHomePath((selectedCompany ?? companies[0])?.id ?? null);
 
   if (!loading && home.error) {
     return <QueryErrorState error={home.error} size="page" action="load your settings" onRetry={home.retry} />;
