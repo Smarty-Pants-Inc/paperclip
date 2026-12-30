@@ -75,10 +75,17 @@ export async function projectEnvironmentOptions(db: Db, companyId: string, actor
   groups.sort((a, b) => a.environments[0].name.localeCompare(b.environments[0].name));
   const defaultAvailable = preferred && groups.some(group => group.environments.some(environment => environment.id === preferred.id));
   const defaultEnvironmentId = defaultAvailable ? preferred!.id : groups.length === 1 ? groups[0].environments[0].id : null;
+  // Only managed sandboxes may run agents, and this company never had one: there is nothing to select or repair.
+  // The project then starts without storage of its own, as it does on an ordinary sandbox. An environment that exists
+  // but is archived or broken stays an error: storage is chosen once, so an outage must not decide it.
+  const neverSetUp = !defaultEnvironmentId && managedOnly && !forcedKubernetes && !(await svc.list()).some(environment => {
+    const owners = bindings.filter(binding => binding.environmentId === environment.id);
+    return environment.driver !== "local" && (!owners.length || owners.some(binding => binding.companyId === companyId));
+  });
   return {
     groups,
     defaultEnvironmentId,
-    error: !defaultEnvironmentId && (preferredEnvironmentId || forcedKubernetes || managedOnly || environments.length > 0)
+    error: !defaultEnvironmentId && !neverSetUp && (preferredEnvironmentId || forcedKubernetes || managedOnly || environments.length > 0)
       ? "The default environment cannot use project workspace storage. Select an available environment or repair the default environment configuration."
       : null,
   };
