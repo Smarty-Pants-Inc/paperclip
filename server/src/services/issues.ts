@@ -11666,7 +11666,7 @@ export function issueService(db: Db) {
       };
     },
 
-    createChild: async (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
+    createChild: (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
       const childDb = childTx as unknown as Db;
       const parent = await childDb
         .select()
@@ -11757,13 +11757,11 @@ export function issueService(db: Db) {
       // boundary; create() then resolves the target project's own workspaces.
       const childProjectId = issueData.projectId ?? parent.projectId;
       const childInheritsParentProject = childProjectId === parent.projectId;
-      const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
-      ).enableIsolatedWorkspaces;
       const inheritedProjectWorkspaceId =
         issueData.projectWorkspaceId === undefined && childInheritsParentProject
           ? (parent.projectWorkspaceId ?? null)
           : null;
+      const isolatedWorkspacesEnabled = await instanceSettings.getChildWorkspaceDecision(childTx);
       const hasExplicitStorageWorkspaceOverride =
         issueData.workspaceSelection !== undefined ||
         issueData.projectWorkspaceId != null ||
@@ -11869,7 +11867,7 @@ export function issueService(db: Db) {
             }
           : {}),
         skipExecutionWorkspaceInheritance: true,
-      });
+      }, childDb, isolatedWorkspacesEnabled);
 
       if (blockParentUntilDone) {
         await childDb.transaction(async tx => {
@@ -12317,6 +12315,7 @@ export function issueService(db: Db) {
       companyId: string,
       data: IssueCreateInput,
       dbOrTx: Db | DbTransaction = db,
+      childWorkspaceDecision?: boolean,
     ) => {
       const pluginOrigin = currentPluginInteractionOrigin();
       if (pluginOrigin) data = { ...data, createdByAgentId: pluginOrigin.agentId,
@@ -12370,7 +12369,7 @@ export function issueService(db: Db) {
       issueData.title = resolvedTitle;
       const { sandboxSize, ...workspaceSettings } = issueData.executionWorkspaceSettings ?? {};
       if (sandboxSize !== undefined) issueData.executionWorkspaceSettings = Object.keys(workspaceSettings).length ? workspaceSettings : undefined;
-      const isolatedWorkspacesEnabled = (
+      const isolatedWorkspacesEnabled = childWorkspaceDecision ?? (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (!isolatedWorkspacesEnabled) {
