@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, type Db } from "@paperclipai/db";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
-import { personMessageWakeRequestSql } from "./person-own-wake.js";
+import { carriesPersonMessageSql } from "./person-wake-notices.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 
 /**
@@ -17,17 +17,6 @@ const arrivedWhilePausingSql = sql`exists (select 1 from ${agents}
     and ${agentWakeupRequests.createdAt} >= ${agents.pausedAt}
     and not (coalesce(${agents.lifecycleOperation}->'pauseCause'->'holds', '[]'::jsonb) ? 'company_archived')
     and not (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) ? 'company_archived'))`;
-
-/**
- * A person's message (person-own-wake.ts, the rule the pause's other saves share, which excludes a run's
- * saved input) naming the comment (or chat receipt) it carries.
- */
-const carriesPersonMessageSql = sql`(${personMessageWakeRequestSql} and (
-  coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
-  or coalesce(jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') = 'array'
-    then ${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' end), 0) > 0
-  or coalesce(${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeCommentId}', ${agentWakeupRequests.payload}->>'wakeCommentId',
-    ${agentWakeupRequests.payload}->>'commentId') is not null))`;
 
 /**
  * The lifted pause sends only the task assignee's saved messages (heartbeat/queue.ts), the same condition
