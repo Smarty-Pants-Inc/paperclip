@@ -8070,7 +8070,15 @@ export function recoveryService(
       // newer terminal status. Do not test claim ownership using the old status.
       const owner = originalOwner ? { ...originalOwner,
         status: runStatusById.get(originalOwner.id) ?? originalOwner.status } : undefined;
+      const taskClosed = issue.status === "done" || issue.status === "cancelled";
       if (owner && isExplicitContinuationRetryClaim(issue, owner)) {
+        // The server still finishing this run plans its next start itself, then
+        // re-enters this policy. Settling first gives up the task before that.
+        const settlingUntil = taskClosed ? null : await terminalRunSettlingUntil(issue.companyId, owner.id, owner);
+        if (settlingUntil) {
+          opts?.onDeferredDeadline?.(settlingUntil.getTime());
+          continue;
+        }
         // A terminal row can still own cleanup and a pending bounded retry.
         // Re-enter the same policy rather than erasing its exact-owner proof.
         // That policy handles pending cleanup, newer input, and final denial.
@@ -8083,7 +8091,6 @@ export function recoveryService(
       ) {
         continue;
       }
-      const taskClosed = issue.status === "done" || issue.status === "cancelled";
       if (!taskClosed && [issue.checkoutRunId, issue.executionRunId]
         .some(runId => runId !== null && pendingResumeRunIds.has(runId))) {
         continue;
