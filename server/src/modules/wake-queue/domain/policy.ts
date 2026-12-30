@@ -179,11 +179,14 @@ export type DeferredWakePauseHoldFacts = {
 export type DeferredWakeOutcomeFacts = {
   agent: DeferredWakeAgentFacts;
   pauseHold: DeferredWakePauseHoldFacts;
+  /** True when the wake carries a person's message (the shared carriesPersonMessageSql rule). */
+  carriesPersonMessage?: boolean;
 };
 
 export type DeferredWakeOutcomeDecision =
   | { kind: "fail_not_invokable" }
   | { kind: "defer_agent_pause" }
+  | { kind: "defer_person_pause_hold" }
   | { kind: "cancel_pause_hold" }
   | { kind: "promote" };
 
@@ -214,6 +217,7 @@ export function decideWakeOutcome(facts: DeferredWakeOutcomeFacts): DeferredWake
   }
 
   if (pauseHold.activePauseHold && !pauseHold.treeHoldInteractionWake) {
+    if (facts.carriesPersonMessage) return { kind: "defer_person_pause_hold" };
     return { kind: "cancel_pause_hold" };
   }
 
