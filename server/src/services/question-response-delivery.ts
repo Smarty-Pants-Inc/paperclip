@@ -916,12 +916,13 @@ async function steer(tx: Store, target: Target, wake: typeof agentWakeupRequests
 }
 
 /** A proven refusal leaves this Send eligible to take its answers in the
- * successor. Never use this for a timeout or an ambiguous transport error. */
-async function refuseSteer(tx: Store, scope: Scope, runId: string, commentId: string, turnId: string) {
+ * successor. Never use this for a timeout or an ambiguous transport error.
+ * Without a turn: whichever turn they were reserved for. */
+async function refuseSteer(tx: Store, scope: Scope, runId: string, commentId: string, turnId?: string) {
   await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null, authorizingReceiptId: null,
     attemptCount: nextGeneration, updatedAt: new Date() }).where(and(scoped(scope), owed,
     eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, runId),
-    eq(delivery.targetTurnId, turnId), eq(delivery.authorizingReceiptId, commentId)));
+    turnId === undefined ? undefined : eq(delivery.targetTurnId, turnId), eq(delivery.authorizingReceiptId, commentId)));
 }
 
 async function settle(tx: Store, run: { companyId: string; runId: string }, turnId: string, interactionId: string, generation: number) {

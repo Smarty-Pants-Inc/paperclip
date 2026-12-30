@@ -6,6 +6,7 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { decryptNativeRunnerCheckpointParts, loadNativeRunnerCheckpointHeader } from "./native-runtime/native-runner-checkpoint.js";
 import { automaticSteeringSends } from "./native-runtime/native-steering-delivery.js";
+import { answerCustody } from "./question-response-delivery.js";
 import { acceptSteeredIdentity, isSamePlace, isStillCallersPlace, lockIdentityTask, onRecordAsSent, placedByCaller, placeVersion, rejectSteeredIdentity, runOwner,
   storedSteeringAcknowledgement, type ReservedPlace, type RunIdentityContext } from "./run-identity.js";
 
@@ -122,6 +123,15 @@ async function settle(db: Db, { binding, context, mark }: OpenAcceptance, write:
   });
 }
 
+/**
+ * Whoever ends the message's place also gives back, in the same step, the person's stopped answers that it carried: its sender leaves them
+ * alone once the place is no longer its own. A refusal in the journal holds for every send of the message in this run. The Runner takes it once.
+ */
+async function endPlace(tx: Tx, { binding, context, messageId }: OpenAcceptance) {
+  await rejectSteeredIdentity(tx, context);
+  await answerCustody.refuseSteer(tx, binding, binding.runId, messageId);
+}
+
 /** The Runner has the message. The receipt is the one its sender would have written: whoever reads it settles the queue. The run's log checks each event against its contract. */
 async function confirm(db: Db, open: OpenAcceptance, turnId: string) {
   const { binding, sessionId, context, messageId } = open;
@@ -164,7 +174,7 @@ async function attemptOf(db: Db, { binding, messageId }: OpenAcceptance): Promis
 
 /** The message was never sent: it is an ordinary saved message again, and the run stays with its person. Only this attempt is taken back. */
 async function giveBack(db: Db, open: OpenAcceptance, attempt: Attempt) {
-  const { binding, context, messageId } = open;
+  const { binding, messageId } = open;
   return settle(db, open, async tx => {
     const ofRun = and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId));
     const reservation = sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${messageId}::text`;
@@ -175,7 +185,7 @@ async function giveBack(db: Db, open: OpenAcceptance, attempt: Attempt) {
     const sends = automaticSteeringSends(run?.result), taken = (send: (typeof sends)[number]) => send.state === "pending" && attempt.sends.includes(send.attemptId);
     if (sends.some(taken)) await tx.update(heartbeatRuns).set({ resultJson: { ...run!.result,
       automaticSteeringSends: sends.map(send => taken(send) ? { ...send, state: "rejected" as const } : send) } }).where(ofRun);
-    await rejectSteeredIdentity(tx, context);
+    await endPlace(tx, open);
   });
 }
 
@@ -190,7 +200,7 @@ async function settleFromJournal(db: Db, open: OpenAcceptance): Promise<boolean>
   const settled = steer.state === "accepted" ? await confirm(db, open, steer.turnId)
     : steer.state === "not_sent" ? await giveBack(db, open, attempt)
       // The record of the send stays: this turn is not asked twice, and the message is delivered after this run.
-      : await settle(db, open, tx => rejectSteeredIdentity(tx, open.context));
+      : await settle(db, open, tx => endPlace(tx, open));
   if (settled) logger.info({ runId: open.binding.runId, messageId: open.messageId, outcome: steer.state },
     "settled a steered message that the run's earlier owner left unconfirmed");
   return false;
@@ -200,7 +210,7 @@ async function settleFromJournal(db: Db, open: OpenAcceptance): Promise<boolean>
 export async function settleFailedAcceptance(db: Db, runId: string): Promise<boolean> {
   const open = await openAcceptance(db, runId);
   if (!open || (await journaledSteer(db, open)).state !== "refused") return false;
-  if (!await settle(db, open, tx => rejectSteeredIdentity(tx, open.context))) return false;
+  if (!await settle(db, open, tx => endPlace(tx, open))) return false;
   logger.info({ runId, messageId: open.messageId }, "a steered message ended with an error of the Runner; the run stays with its person");
   return true;
 }
@@ -218,7 +228,7 @@ export async function giveUpPlace(db: Db, context: RunIdentityContext, sent = fa
     if (open?.context.id !== context.id) return;
     found = open.mark;
     const { state } = await journaledSteer(db, open);
-    if (state === "refused") await settle(db, open, tx => rejectSteeredIdentity(tx, context));
+    if (state === "refused") await settle(db, open, tx => endPlace(tx, open));
     if (state !== "not_sent") return;
   }
   await db.transaction(async tx => {
