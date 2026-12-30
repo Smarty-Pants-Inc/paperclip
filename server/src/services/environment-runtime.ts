@@ -328,6 +328,7 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { peerWarmCloseHoldEnds, WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
+import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, stopWaitsOnEmergencyStop } from "./own-sandbox-stop.fork.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
@@ -5357,6 +5358,7 @@ export function environmentRuntimeService(
       cancelActiveWork?: boolean,
       releaseOptions?: { respectCleanupDeadlines?: boolean },
     ): Promise<EnvironmentRuntimeLeaseRecord[]> {
+      if (await stopWaitsOnEmergencyStop(db, heartbeatRunId)) return [];
       const leaseRows = await db
         .select()
         .from(environmentLeases)
@@ -5525,7 +5527,8 @@ export function environmentRuntimeService(
                 }
               }
             }
-            const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot);
+            const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot)
+              ?? await prepareHoldersEmergencyStop(db, leaseSnapshot.id);
             if (!prepared) continue;
             leaseSnapshot = toEnvironmentLeaseSnapshot(prepared);
             preparedStopAttemptId = prepared.metadata?.pendingCleanupAttemptId;
@@ -6139,6 +6142,7 @@ export function environmentRuntimeService(
     async realizeWorkspace(
       input: EnvironmentDriverRealizeWorkspaceInput,
     ): Promise<PluginEnvironmentRealizeWorkspaceResult> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.realizeWorkspace) {
         throw new Error(`Environment driver "${driver.driver}" does not support workspace realization.`);
@@ -6151,6 +6155,7 @@ export function environmentRuntimeService(
     },
 
     async execute(input: EnvironmentDriverExecuteInput): Promise<PluginEnvironmentExecuteResult> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.execute) {
         throw new Error(`Environment driver "${driver.driver}" does not support command execution.`);
@@ -6184,6 +6189,7 @@ export function environmentRuntimeService(
     },
 
     async syncIn(input: EnvironmentDriverSyncInput): Promise<PluginEnvironmentSyncResult> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.syncIn) {
         throw new Error(`Environment driver "${driver.driver}" does not support native file sync.`);
@@ -6192,6 +6198,7 @@ export function environmentRuntimeService(
     },
 
     async syncOut(input: EnvironmentDriverSyncInput): Promise<PluginEnvironmentSyncResult> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.syncOut) {
         throw new Error(`Environment driver "${driver.driver}" does not support native file sync.`);
@@ -6202,6 +6209,7 @@ export function environmentRuntimeService(
     async openDuplexChannel(
       input: EnvironmentDriverOpenDuplexChannelInput,
     ): Promise<CommandManagedDuplexChannel> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.openDuplexChannel) {
         throw new Error(`Environment driver "${driver.driver}" does not support duplex channels.`);
@@ -6223,6 +6231,7 @@ export function environmentRuntimeService(
     async getRunnerIngressEndpoint(
       input: EnvironmentDriverRunnerIngressInput,
     ): Promise<RunnerIngressEndpoint> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(
         getLeaseDriverKey(input.lease, input.environment),
       );

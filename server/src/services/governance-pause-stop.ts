@@ -13,9 +13,14 @@ export const AGENT_PAUSE_STOP_REASON = "Cancelled due to agent pause";
 export const AGENT_TERMINATED_STOP_REASON =
   "Cancelled because the agent was terminated or became invalid-org-chain under a terminated manager";
 export const COMPANY_ARCHIVED_STOP_REASON = "Cancelled because the company was archived";
+/** Fork: the company's Emergency STOP. What the person wrote can follow after a colon. */
+export const EMERGENCY_STOP_REASON = "Cancelled by company Emergency STOP";
 
 const GOVERNANCE_PAUSE_STOP_REASONS: ReadonlySet<string> = new Set([
-  AGENT_LIFECYCLE_STOP_REASON, BUDGET_PAUSE_STOP_REASON, AGENT_PAUSE_STOP_REASON]);
+  AGENT_LIFECYCLE_STOP_REASON, BUDGET_PAUSE_STOP_REASON, AGENT_PAUSE_STOP_REASON,
+  // Fork: with another reason the task's release took the turn's row from the server that was still ending the agent. That
+  // server then left his program running for a next owner.
+  EMERGENCY_STOP_REASON]);
 
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -23,8 +28,8 @@ const record = (value: unknown): Record<string, unknown> =>
 export function isGovernancePauseStop(run: { status: string; resultJson?: Record<string, unknown> | null }): boolean {
   if (run.status !== "cancelled") return false;
   const cancellation = record(run.resultJson?.cancellation);
-  if (record(cancellation.initiator).type !== "system" || cancellation.expected !== true
-    || typeof cancellation.reason !== "string" || !GOVERNANCE_PAUSE_STOP_REASONS.has(cancellation.reason)) return false;
+  if (record(cancellation.initiator).type !== "system" || cancellation.expected !== true || typeof cancellation.reason !== "string"
+    || !GOVERNANCE_PAUSE_STOP_REASONS.has(cancellation.reason) && !cancellation.reason.startsWith(`${EMERGENCY_STOP_REASON}: `)) return false;
   // Termination and cleanup issue the same lifecycle stop reason. Only the
   // pausing path records pauseStop, so require it for that reason.
   return cancellation.reason !== AGENT_LIFECYCLE_STOP_REASON
