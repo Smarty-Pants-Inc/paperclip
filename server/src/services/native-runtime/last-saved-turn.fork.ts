@@ -3,7 +3,7 @@
 // everything that follows (the journal, the save, the messages the agent is shown) is chosen from there. The checks that open a
 // save are the same as for any other: when they refuse it, the start does what it did before.
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, desc, eq, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
@@ -19,6 +19,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 import { heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { scopedRunnerdStateRoot } from "./native-session-executor.js";
 
@@ -184,6 +185,12 @@ async function upSince(target: AdapterExecutionTarget | null | undefined): Promi
   return uptime?.exitCode === 0 && !uptime.timedOut && /^\d+(\.\d+)?\s/.test(uptime.stdout) ? asked - Number.parseFloat(uptime.stdout) * 1000 : Number.NaN;
 }
 
+/** Every Runner recorded in this sandbox was started on another boot than the present one, so all of them and what they started have ended. */
+async function onAnotherBoot(target: AdapterExecutionTarget | null | undefined): Promise<boolean> {
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return false;
+  return sandboxRunnersEndedByNewBoot(target.runner, posix.join(target.remoteCwd, ".paperclip-runtime", "paperclip-runner"));
+}
+
 /** How long a start waits until the disk is whole, and how often it asks. */
 const DISK_WAIT_MS = 60_000, DISK_LOOK_EVERY_MS = 3_000;
 /** The provider names no restart, and "loading" can't be believed then: while the sandbox answers, it has this long to load its files. 5.8 GB took 67 s (December 30, 2026). */
@@ -211,7 +218,8 @@ async function restartedWithEveryFile({ lease, environment, target, inspect, sig
     if (!named && !restarted) {
       const up = await upSince(target);
       if (Number.isNaN(up) && ++unseen < 3) { await delay(DISK_LOOK_EVERY_MS, undefined, { signal }); continue; }
-      if (!(up > turnBegan)) return false;
+      // A provider can hand out a machine that already ran before the turn began. Then the boot's own ID says whether it is a new one.
+      if (!(up > turnBegan) && !await onAnotherBoot(target)) return false;
       restarted = true;
     }
     unseen = 0;
