@@ -6899,7 +6899,7 @@ export function IssueChatThread({
           </IssueChatErrorBoundary>
 
           {showComposer && composerAccessory ? (
-            <div data-testid="issue-chat-composer-accessory" className="mb-2">
+            <div data-testid="issue-chat-composer-accessory" className="mb-2 empty:hidden">
               {composerAccessory}
             </div>
           ) : null}
