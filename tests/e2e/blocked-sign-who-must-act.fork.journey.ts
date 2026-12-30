@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -404,5 +405,289 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
 
     // End the runs that this journey started, the queued one first.
     for (const task of [of("04b"), worked, of("13")]) await patch(task, { status: "cancelled" });
+  });
+}
+
+// Cases that a card, its agent and a dependency that still saves its files decide. Each is one task in a second
+// company, made through the person's and the agents' own requests; only the recovery is written into the database.
+const NEXT = {
+  "14 blocked, another agent was refused its question": RED_ANSWER,
+  "15 blocked, a question to an agent that cannot run": RED_ANSWER,
+  "16 blocked, a question its agent can still answer": BLUE,
+  "17 in review, a question its agent can still answer": VIOLET,
+  "18 the board owns it and its done blocker still saves": BLUE,
+  "19 in review, a question that a plain comment ends": RED_ANSWER,
+  "20 in review, a card only a person may decide, to an agent": RED_APPROVAL,
+  "21 the board owns it and a question is open": RED_ANSWER,
+  "22 in review, the newer of two same asks was answered": VIOLET,
+  "23 a recovery behind a card its agent can answer": RED_RECOVERY,
+} as const;
+type NextName = keyof typeof NEXT;
+const SAVED_SIGN = `red · Person: ${VENUE}`;
+
+async function seedNext(request: APIRequestContext, dir: string) {
+  const company = await json(await request.post("/api/companies", { data: { name: `Cards ${Date.now()}` } }));
+  const release = path.join(dir, "let-the-run-end");
+  const repo = path.join(dir, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
+  git("init", "-b", "main");
+  fs.writeFileSync(path.join(repo, "plan.md"), "Spring event\n");
+  git("add", "plan.md");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Plan");
+  await json(await request.patch("/api/instance/settings/experimental", { data: { enableIsolatedWorkspaces: true } }));
+  const project = await json(await request.post(`/api/companies/${company.id}/projects`, { data: {
+    name: "Autumn event",
+    executionWorkspacePolicy: { enabled: true, defaultMode: "isolated_workspace", workspaceStrategy: { type: "git_worktree" } },
+    workspace: { name: "plans", cwd: repo, isPrimary: true },
+  } }));
+  const agent = async (name: string, script: string, wakeOnDemand: boolean) =>
+    json(await request.post(`/api/companies/${company.id}/agents`, { data: {
+      name,
+      adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", script], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand, maxConcurrentRuns: 1 } },
+    } }));
+  const stays = "setInterval(() => {}, 1000)";
+  // Paperclip never starts a run for these two, so a card that waits for one of them stays with it.
+  const quiet = await agent("Quiet one", "", false);
+  const owner = await agent("Owner of the work", "", false);
+  // Paperclip does start this one, and refuses it a card on a task that another agent holds.
+  const helper = await agent("Helper", "", true);
+  // This one is asked while it can run and is paused afterwards. No run is ever started for it, so nothing refuses it.
+  const paused = await agent("Paused one", "", false);
+  const asker = [await agent("First asker", stays, true), await agent("Second asker", stays, true)];
+  const saver = await agent("Saving one",
+    `const fs = require("node:fs"); setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0); }, 200)`, true);
+
+  const create = async (title: string, data: object = {}) => json(await request.post(`/api/companies/${company.id}/issues`,
+    { data: { title, status: "todo", projectId: project.id, ...data } }));
+  const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+  const card = async (task: { id: string }, data: object, headers?: Record<string, string>) =>
+    json(await request.post(`/api/issues/${task.id}/interactions`, { data, headers }));
+  const liveRun = async (task: { id: string }) => {
+    let id = "";
+    await expect.poll(async () => {
+      const runs = await json(await request.get(`/api/issues/${task.id}/live-runs`));
+      id = runs.find((run: { status: string }) => run.status === "running")?.id ?? "";
+      return id;
+    }, { timeout: 90_000 }).not.toBe("");
+    return id;
+  };
+  /** The headers of an agent's own request: its key and the run that it is working in. */
+  const as = async (who: { id: string }) => {
+    const work = await create("An asker's own task", { projectId: null });
+    await patch(work, { assigneeAgentId: who.id });
+    const run = await liveRun(work);
+    const key = await json(await request.post(`/api/agents/${who.id}/keys`, { data: { name: "journey" } }));
+    return { headers: { Authorization: `Bearer ${key.token}`, "x-paperclip-run-id": run }, work, run };
+  };
+  const ask = (addresseeAgentId: string) => ({ ...QUESTION, addresseeAgentId });
+  const confirm = { kind: "request_confirmation", continuationPolicy: "none", resolverPolicy: "human_only",
+    payload: { version: 1, prompt: "Publish the programme?" } };
+
+  const tasks = {} as Record<NextName, Task>;
+  for (const title of Object.keys(NEXT) as NextName[]) tasks[title] = await create(title);
+  const of = (prefix: string) => tasks[(Object.keys(NEXT) as NextName[]).find((name) => name.startsWith(`${prefix} `))!];
+
+  await patch(of("14"), { assigneeAgentId: owner.id });
+  const refused = await card(of("14"), ask(helper.id));
+  await patch(of("14"), { status: "blocked" });
+  await expect.poll(async () => (await json(await request.get(`/api/companies/${company.id}/heartbeat-runs?agentId=${helper.id}`)))
+    .map((run: { status: string; errorCode: string | null }) => `${run.status} ${run.errorCode}`), { timeout: 90_000 })
+    .toContain("cancelled interaction_addressee_cannot_run");
+
+  await patch(of("15"), { assigneeAgentId: owner.id });
+  await card(of("15"), ask(paused.id));
+  await patch(of("15"), { status: "blocked" });
+  await json(await request.post(`/api/agents/${paused.id}/pause`, { data: {} }));
+  await patch(of("16"), { assigneeAgentId: quiet.id });
+  await card(of("16"), ask(quiet.id));
+  await patch(of("16"), { status: "blocked" });
+  await patch(of("17"), { assigneeAgentId: quiet.id, status: "in_review" });
+  await card(of("17"), ask(quiet.id));
+
+  // The blocker's run holds its workspace until the release file exists; the blocker is marked done while it holds.
+  const blocker = await create("Draw the floor plan");
+  await patch(blocker, { assigneeAgentId: saver.id });
+  const savingRun = await liveRun(blocker);
+  await expect.poll(async () => (await json(await request.get(`/api/heartbeat-runs/${savingRun}/workspace-operations`)))
+    .map((operation: { phase: string }) => operation.phase), { timeout: 90_000 }).toContain("worktree_prepare");
+  await patch(of("18"), { status: "blocked", blockedByIssueIds: [blocker.id], unblockDescriptor: { owner: "board", action: VENUE } });
+  const saverKey = await json(await request.post(`/api/agents/${saver.id}/keys`, { data: { name: "journey" } }));
+  await json(await request.fetch(`/api/issues/${blocker.id}`, { method: "PATCH", data: { status: "done" },
+    headers: { Authorization: `Bearer ${saverKey.token}`, "x-paperclip-run-id": savingRun } }));
+
+  await card(of("19"), QUESTION);
+  await patch(of("19"), { status: "in_review" });
+  await card(of("20"), { ...confirm, payload: { version: 1, prompt: "Send the invitations?" }, addresseeAgentId: quiet.id });
+  await patch(of("20"), { status: "in_review" });
+  await patch(of("21"), { status: "blocked", unblockDescriptor: { owner: "board", action: VENUE } });
+  await card(of("21"), QUESTION);
+
+  const [one, two] = [await as(asker[0]), await as(asker[1])];
+  const older = await card(of("22"), confirm, one.headers);
+  const newer = await card(of("22"), confirm, two.headers);
+  await patch(of("22"), { status: "in_review" });
+  await json(await request.post(`/api/issues/${of("22").id}/interactions/${newer.id}/accept`, { data: {} }));
+  const asks = await json(await request.get(`/api/issues/${of("22").id}/interactions`));
+  expect(asks.find((row: any) => row.id === older.id)?.status, "the older ask is still open").toBe("pending");
+
+  await patch(of("23"), { assigneeAgentId: quiet.id });
+  await card(of("23"), ask(quiet.id));
+  await patch(of("23"), { status: "blocked" });
+  // No request of a person makes a recovery: Paperclip opens it. It is written in as in the cases above.
+  const sql = await database();
+  try {
+    await sql`insert into issue_recovery_actions
+      (company_id, source_issue_id, kind, status, owner_type, cause, fingerprint, evidence, next_action)
+      values (${company.id}, ${of("23").id}, 'stranded_assigned_issue', 'active', 'board', 'stranded_assigned_issue',
+        ${randomUUID()}, ${sql.json({})}, 'Choose how this goes on.')`;
+  } finally {
+    await sql.end();
+  }
+  const state = {
+    refusedCard: refused.id,
+    olderAsk: (await json(await request.get(`/api/issues/${of("22").id}/interactions`))).map((row: any) => `${row.status}`),
+    blockerWhileSaving: {
+      status: (await json(await request.get(`/api/issues/${blocker.id}`))).status,
+      run: (await json(await request.get(`/api/heartbeat-runs/${savingRun}`))).status,
+      operations: (await json(await request.get(`/api/heartbeat-runs/${savingRun}/workspace-operations`)))
+        .map((operation: any) => `${operation.phase} ${operation.status}`),
+    },
+  };
+  const finish = async () => {
+    fs.writeFileSync(release, "");
+    await expect.poll(async () => (await json(await request.get(`/api/heartbeat-runs/${savingRun}/workspace-operations`)))
+      .map((operation: any) => `${operation.phase} ${operation.status}`), { timeout: 90_000 }).toContain("workspace_finalize succeeded");
+  };
+  return { company, project, tasks, of, patch, card, create, state, finish, askers: [one, two] };
+}
+
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`cards, their agents and a blocker that still saves decide who must act (${device})`, async ({ page, context, request }, info) => {
+    test.setTimeout(900_000);
+    const phone = device === "phone";
+    await page.setViewportSize(viewport);
+    const { company, project, tasks, of, patch, create, state, finish, askers } = await seedNext(request, info.outputDir);
+    const all = Object.values(tasks);
+    const prefix = company.issuePrefix;
+    const seen: Record<string, Partial<Record<NextName, string>>> = { "task page": {}, recents: {}, "project list": {}, board: {} };
+
+    for (const task of all) {
+      await page.goto(`/${prefix}/issues/${task.identifier}`);
+      await expect(page.getByText(task.title).first()).toBeVisible({ timeout: 60_000 });
+      await expect.poll(async () => (await json(await request.get(`/api/companies/${company.id}/recent-tasks/me`)))
+        .entries.map((entry: { issueId: string }) => entry.issueId), { timeout: 60_000 }).toContain(task.id);
+      seen["task page"]![task.title as NextName] = await pageSign(page).catch(() => "no sign");
+      await picture(page, info, `${device}-next-page-${task.title.slice(0, 2)}`);
+    }
+    const rows = async (scope: Locator) => {
+      const signs: Partial<Record<NextName, string>> = {};
+      for (const task of all) signs[task.title as NextName] = await sign(rowSign(scope, task)).catch(() => "no sign");
+      return signs;
+    };
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await page.getByRole("button", { name: "List view" }).first().click();
+    await expect(main(page).getByText(of("23").title).first()).toBeVisible({ timeout: 60_000 });
+    seen["project list"] = await rows(main(page));
+    await picture(page, info, `${device}-next-list`);
+    await openRecents(page, phone);
+    seen.recents = await rows(recents(page));
+    await picture(page, info, `${device}-next-recents`);
+    if (phone) await page.keyboard.press("Escape");
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await page.getByRole("button", { name: "Board view" }).first().click();
+    await expect(main(page).getByText(of("23").title).first()).toBeVisible({ timeout: 60_000 });
+    const more = main(page).getByRole("button", { name: /show \d+ more/i });
+    while (await more.first().isVisible()) await more.first().click();
+    seen.board = await rows(main(page));
+    await picture(page, info, `${device}-next-board`);
+
+    const api = async (url: string) => json(await request.get(url));
+    const answer = (row: Record<string, any> | undefined) => !row ? "no row"
+      : !("actionRequired" in row) ? "field left out" : row.actionRequired?.action ?? "null";
+    const byId = (list: any[]) => new Map(list.map((row) => [row.id, row]));
+    const readFeeds = async () => {
+      const list = `/api/companies/${company.id}/issues?projectId=${project.id}&limit=200`;
+      const follower = await create("Hold the fair", { projectId: null, blockedByIssueIds: all.map((task) => task.id) });
+      const collections: Record<string, Map<string, any>> = {
+        "list (full)": byId(await api(list)),
+        "list index": byId(await api(`${list}&view=index`)),
+        summaries: byId(await api(`/api/companies/${company.id}/issues/summaries?ids=${all.map((task) => task.id).join(",")}`)),
+        search: byId((await api(`/api/companies/${company.id}/search?q=${encodeURIComponent("review")}&limit=50`)).results
+          .flatMap((result: any) => result.issue ? [result.issue] : [])),
+        "blocker pills": byId((await api(`/api/issues/${follower.id}`)).blockedBy),
+      };
+      for (const word of ["blocked", "board", "recovery"]) {
+        for (const result of (await api(`/api/companies/${company.id}/search?q=${word}&limit=50`)).results) {
+          if (result.issue) collections.search!.set(result.issue.id, result.issue);
+        }
+      }
+      const feeds: Record<string, Record<string, string>> = {};
+      for (const task of all) {
+        feeds[task.title] = { "task read": answer(await api(`/api/issues/${task.id}`)) };
+        for (const [name, found] of Object.entries(collections)) feeds[task.title]![name] = answer(found.get(task.id));
+      }
+      await patch(follower, { blockedByIssueIds: [], status: "cancelled" });
+      return feeds;
+    };
+    const wanted = (value: string) => value.startsWith("red · Person: ") ? value.slice("red · Person: ".length) : "null";
+    const feeds = await readFeeds();
+    fs.writeFileSync(info.outputPath(`${device}-next-signs.json`), JSON.stringify({ expected: NEXT, state, seen, feeds }, null, 2));
+    for (const [screen, signs] of Object.entries(seen)) expect.soft(signs, `${screen}, ${device}`).toEqual(NEXT);
+    for (const task of all) {
+      expect.soft(feeds[task.title], `feeds of ${task.title}`).toEqual(Object.fromEntries(
+        Object.keys(feeds[task.title]!).map((name) => [name, wanted(NEXT[task.title as NextName])])));
+    }
+
+    // A person's plain comment ends the open question: Search and another task's "Blocked by" follow without a reload.
+    const waiter = await create("Print the badges", { projectId: null });
+    await patch(waiter, { status: "blocked", blockedByIssueIds: [of("19").id] });
+    const search = await context.newPage();
+    await search.setViewportSize(viewport);
+    await openLive(search, `/${prefix}/search?q=${encodeURIComponent("plain comment ends")}`);
+    await openLive(page, `/${prefix}/issues/${waiter.identifier}`);
+    await openProperties(page);
+    const inSearch = () => sign(rowSign(main(search), of("19"))).catch(() => "no sign");
+    const inBlockedBy = () => sign(rowSign(page.locator("[data-property-row]"), of("19"))).catch(() => "no sign");
+    const live: Record<string, string> = {};
+    await expect.soft.poll(inSearch, { message: "search before the comment", timeout: 30_000 }).toBe(RED_ANSWER);
+    await expect.soft.poll(inBlockedBy, { message: "blocked by before the comment", timeout: 30_000 }).toBe(RED_ANSWER);
+    live["search before"] = await inSearch();
+    live["blocked by before"] = await inBlockedBy();
+    await picture(search, info, `${device}-next-search-before`);
+    await picture(page, info, `${device}-next-blocked-by-before`);
+    await search.evaluate(() => { (window as any).__notReloaded = true; });
+    await page.evaluate(() => { (window as any).__notReloaded = true; });
+    await json(await request.post(`/api/issues/${of("19").id}/comments`, { data: { body: "Let me think about this first." } }));
+    await expect.soft.poll(inSearch, { message: "search after the comment", timeout: 30_000 }).toBe(VIOLET);
+    await expect.soft.poll(inBlockedBy, { message: "blocked by after the comment", timeout: 30_000 }).toBe(VIOLET);
+    live["search after"] = await inSearch();
+    live["blocked by after"] = await inBlockedBy();
+    live["task read after"] = answer(await api(`/api/issues/${of("19").id}`));
+    await picture(search, info, `${device}-next-search-after`);
+    await picture(page, info, `${device}-next-blocked-by-after`);
+    expect(await search.evaluate(() => (window as any).__notReloaded), "search was not reloaded").toBe(true);
+    expect(await page.evaluate(() => (window as any).__notReloaded), "the task page was not reloaded").toBe(true);
+    await search.close();
+
+    // The blocker's run ends and its files are saved: now the board's own step is the next one.
+    await finish();
+    live["18 task read, saved"] = answer(await api(`/api/issues/${of("18").id}`));
+    await page.goto(`/${prefix}/issues/${of("18").identifier}`);
+    await expect.soft.poll(() => pageSign(page), { message: "task page after the save", timeout: 30_000 }).toBe(SAVED_SIGN);
+    live["18 task page, saved"] = await pageSign(page);
+    await picture(page, info, `${device}-next-saved-page`);
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await page.getByRole("button", { name: "List view" }).first().click();
+    await expect.soft.poll(() => sign(rowSign(main(page), of("18"))), { message: "project list after the save", timeout: 30_000 })
+      .toBe(SAVED_SIGN);
+    live["18 project list, saved"] = await sign(rowSign(main(page), of("18")));
+    await picture(page, info, `${device}-next-saved-list`);
+    fs.writeFileSync(info.outputPath(`${device}-next-live.json`), JSON.stringify(live, null, 2));
+
+    for (const each of askers) await patch(each.work, { status: "cancelled" });
+    await json(await request.patch("/api/instance/settings/experimental", { data: { enableIsolatedWorkspaces: false } }));
   });
 }
