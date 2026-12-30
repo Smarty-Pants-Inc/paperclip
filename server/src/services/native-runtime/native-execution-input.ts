@@ -3,7 +3,7 @@ import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt, fitsShortTurn, leftOutMessagesNote, newestInShortTurn } from "./native-continuation.js";
 import { openingHistory, openingHistoryReceipt, type OpeningHistory, type OpeningHistoryReceipt } from "./opening-history-receipt.js";
-import { recoveryRevisions, type RecoveryForms } from "./native-wake-receipt.fork.js";
+import type { RecoveryPlan, RecoveryForms } from "./native-wake-receipt.fork.js";
 import { nativeSha256 } from "./canonical.js";
 import type {
   NativeAcpxAgent,
@@ -69,6 +69,7 @@ export interface BuildNativeExecutionInput {
     history: OpeningHistoryReceipt) => void;
   /** Fork: hears why a resumed session's previous turn gave no compact one (native-continuation.ts). */
   onLongWake?: (reason: string) => void;
+  recoveries?: RecoveryPlan;
   onOpeningRecoveries?: (forms: RecoveryForms) => void;
   onOpeningHumanResponses?: (prompt: string, responses: Record<"bootstrap" | "resume", Record<string, string>>) => void;
   companyId: string;
@@ -337,11 +338,13 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   // Fork: after a turn that was cut, the saved conversation can be older than that turn, and the turn can have acted. The
   // full framing tells the conversation everything again and says so (resumeAcceptedTurn above).
   if (input.resumeAcceptedTurn) input.onLongWake?.("last_turn_cut");
+  let shortRecoveries: ExecutionContinuationEnvelope["recoveryOutcomes"];
   const continuationPrompt = input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan"
     ? input.resumeAcceptedTurn ? null : buildNativeContinuationPrompt({
         wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
         previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
         allowExternalChat: true, issue: input.issue, onLong: input.onLongWake,
+        recoveries: input.recoveries, onRecoveries: shown => { shortRecoveries = shown; },
       }) : undefined;
   // Fork: without a form of its own, the kept conversation gets the bootstrap: it says what the conversation saw before.
   const seenBefore = normalizePaperclipWakePayload(wakePayload)?.executionContinuation?.resumeDelta;
@@ -521,14 +524,13 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     input.onDeliveredContinuationMessages(prepared.task.prompt, delivered, bootstrapDelivered,
       openingHistoryReceipt(history, bootstrapHistory));
   }
-  if (input.onOpeningRecoveries) {
-    const revisions = (value: ExecutionContinuationEnvelope | null) => recoveryRevisions(value?.recoveryOutcomes);
-    const bootstrap = revisions(renderedContinuation);
-    // A short delta contains each whole decision not already proved delivered. Its
-    // post-turn set therefore covers the source, not just the additions.
-    const resume = continuationPrompt ? revisions(normalizePaperclipWakePayload(wakePayload)?.executionContinuation ?? null)
-      : resumedTaskPrompt ? revisions(resumedContinuation) : bootstrap;
-    input.onOpeningRecoveries({ bootstrap, resume });
+  if (input.onOpeningRecoveries && input.recoveries) {
+    const { proof } = input.recoveries;
+    const bounded = (value: ExecutionContinuationEnvelope | null) => proof(value?.recoveryOutcomes);
+    const bootstrap = bounded(renderedContinuation);
+    const resume = continuationPrompt ? proof(shortRecoveries)
+      : resumedTaskPrompt ? bounded(resumedContinuation) : bootstrap;
+    input.onOpeningRecoveries({ bootstrap, resume, compact: !!continuationPrompt });
   }
   if (input.onOpeningHumanResponses) {
     const resumePrompt = (prepared as { continuationPrompt?: string | null }).continuationPrompt;

@@ -4596,6 +4596,7 @@ export function heartbeatService(
             issueContext,
             context,
             executionContinuation,
+            nativeRecoveries: preparedTaskAndEnvironment.taskContext.nativeRecoveries,
             safeWakeComments,
             safeWakeCommentContext,
             paperclipWakePayload,

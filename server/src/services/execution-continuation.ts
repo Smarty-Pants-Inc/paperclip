@@ -16,7 +16,8 @@ import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
-import { knownRecoveries } from "./native-runtime/native-wake-receipt.fork.js";
+import { nativeSha256 } from "./native-runtime/canonical.js";
+import type { RecoverySnapshot } from "./native-runtime/native-wake-receipt.fork.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
@@ -76,15 +77,9 @@ function compactOversizedRecoveryOutcome(entry: RecoveryOutcomeEntry): RecoveryO
 }
 
 function selectBoundedRecoveryOutcomes(
-  reconciliations: Array<{ id: string; evidence: Record<string, unknown> }>,
+  entries: RecoveryOutcomeEntry[],
   priorityRunIds: Set<string>,
 ): RecoveryOutcomeEntry[] {
-  const entries: RecoveryOutcomeEntry[] = reconciliations
-    .filter((row) => row.evidence.executionReconciliation)
-    .map((row) => ({
-      recoveryActionId: row.id,
-      decision: row.evidence.executionReconciliation,
-    }));
   if (entries.length === 0) return [];
 
   const priorityIndices: number[] = [];
@@ -350,6 +345,7 @@ export async function buildExecutionContinuation(input: {
   prospectiveTaskStatus?: "todo";
   /** Native-only preparation metadata, never serialized into the model prompt. */
   onNativeReadState?: (state: NativeContinuationReadState) => void;
+  onNativeRecoveries?: (snapshot: RecoverySnapshot) => void;
 }): Promise<ExecutionContinuationEnvelope> {
   const { db, companyId, issueId } = input;
   const [issue] = await db
@@ -1094,17 +1090,26 @@ export async function buildExecutionContinuation(input: {
   const priorityRecoveryRunIds = new Set(
     [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
   );
-  const recoveryOutcomes = selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds);
-  if (resumeDelta) {
-    // The native builder also requires turn.accepted on this exact base run. A control's
-    // receipt can carry earlier proof but never credits its own unsent snapshot.
-    if (sameGeneration && accepted && previousRun?.status === "succeeded" && !previousCut) {
-      const known = knownRecoveries(previousProfile.nativeWake);
-      if (known) resumeDelta.knownRecoveryRevisions = known;
-    }
-    if (reconciliations.filter(row => row.evidence.executionReconciliation).length !== recoveryOutcomes.length) {
-      resumeDelta.recoveryOutcomesIncomplete = true;
-    }
+  const entries: RecoveryOutcomeEntry[] = reconciliations
+    .filter((row) => row.evidence.executionReconciliation)
+    .map((row) => ({
+      recoveryActionId: row.id,
+      decision: row.evidence.executionReconciliation,
+    }));
+  const recoveryOutcomes = selectBoundedRecoveryOutcomes(entries, priorityRecoveryRunIds);
+  if (input.onNativeRecoveries) {
+    // Hash before either size limit. Only the selected entries go into the wake;
+    // the rest of this inventory travels in memory to the native input builder.
+    const revisions = new Map(entries.map(entry => [entry.recoveryActionId, nativeSha256(entry)]));
+    input.onNativeRecoveries({
+      all: [...revisions.values()],
+      selected: recoveryOutcomes.map(entry => revisions.get(entry.recoveryActionId)!),
+      baseRunId: input.previousContextRunId,
+      previous: sameGeneration && previousRun ? {
+        receipt: previousProfile.nativeWake,
+        succeeded: !!accepted && previousRun.status === "succeeded" && !previousCut,
+      } : undefined,
+    });
   }
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),

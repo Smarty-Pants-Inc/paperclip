@@ -23,36 +23,112 @@ export function longWakeLabel(value: unknown) {
 
 type Outcomes = NonNullable<ExecutionContinuationEnvelope["recoveryOutcomes"]>;
 
-export function incompleteDecision({ decision }: Outcomes[number]) {
+// One key per current decision, including those outside the window of eight. A
+// different provider projection must not spend the old projection's receipt.
+type Credit = "new" | "settled" | "told" | { told: string };
+type Ledger = Record<string, Credit>;
+export type RecoverySnapshot = {
+  all: string[];
+  selected: string[];
+  baseRunId?: string | null;
+  previous?: { receipt: unknown; succeeded: boolean };
+};
+export type RecoveryForms = { bootstrap: Ledger; resume: Ledger; compact: boolean };
+export type NativeWakeReceipt = {
+  reason: string | null;
+  before: Ledger;
+  prepared?: RecoveryForms;
+  sent?: "fresh" | "long" | "short";
+};
+
+function incomplete({ decision }: Outcomes[number]) {
   const data = parseObject(decision);
   return data.outcomeEvidenceOmitted === true || data.resultOmitted === true;
 }
 
-// Include the action id AND decision: a correction under the same id is new evidence.
-// Hash the provider projection, never compare timestamps or infer delivery from a snapshot.
-export function recoveryRevisions(outcomes: Outcomes = []) {
-  return outcomes.filter(entry => !incompleteDecision(entry)).map(nativeSha256);
+const digest = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+function validLedger(value: unknown): value is Ledger {
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    Object.entries(value).every(([key, credit]) => digest(key) && (credit === "new" || credit === "settled"
+      || credit === "told" || digest(parseObject(credit).told)));
 }
 
-export type RecoveryForms = { bootstrap: string[]; resume: string[] };
-export type NativeWakeReceipt = {
-  reason: string | null;
-  prepared?: RecoveryForms;
-  delivered: string[] | null;
-};
-
-export function knownRecoveries(receipt: unknown): string[] | undefined {
-  const revisions = parseObject(receipt).delivered;
-  return Array.isArray(revisions) && revisions.every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value))
-    ? revisions : undefined;
+// A failed turn can carry earlier proof but cannot add to it. Only a new
+// conversation discards that proof. Controls have no prepared task opening.
+function knownRecoveries(receipt: unknown, succeeded: boolean): Ledger | undefined {
+  const saved = parseObject(receipt);
+  const { before, sent } = saved;
+  if (!validLedger(before)) return undefined;
+  if (!succeeded) return sent === "fresh" ? {} : before;
+  if (!saved.prepared) return before;
+  if (sent !== "fresh" && sent !== "long" && sent !== "short") return undefined;
+  const prepared = parseObject(saved.prepared);
+  const shown = sent === "short" ? prepared.resume : prepared.bootstrap;
+  if (typeof prepared.compact !== "boolean" || !validLedger(shown)) return undefined;
+  const known = { ...before };
+  // A long opening settles its entire snapshot. A resumed full framing with
+  // delta history also has the long renderer's bounded evidence section.
+  if (sent !== "short" || !prepared.compact) {
+    for (const key of Object.keys(known)) {
+      if (sent === "fresh" || known[key] === "new") known[key] = "settled";
+    }
+  }
+  return Object.assign(known, shown);
 }
 
-// Only the opening the Runner actually sent counts. If this write is lost, the next
-// turn sees null (unknown), not the prepared list. Acceptance is checked separately.
-export async function recordRecoveryDelivery(db: Db, binding: { companyId: string; runId: string }, form: "bootstrap" | "resume") {
+export function recoveryPlan(snapshot: RecoverySnapshot | undefined, base: { id: string; submitted: boolean } | null, outcomes: Outcomes) {
+  // turn.started can establish the generation without proving acceptance.
+  // In that case retain the ledger before that run, never the opening it attempted.
+  const previous = base && snapshot?.baseRunId === base.id ? snapshot.previous : undefined;
+  const prior = previous && knownRecoveries(previous.receipt, previous.succeeded && base?.submitted === true);
+  const before: Ledger = {};
+  const missing = new Set<string>();
+  for (const key of snapshot?.all ?? []) {
+    before[key] = prior?.[key] ?? "new";
+    if (before[key] === "new") missing.add(key);
+  }
+
+  const required: Outcomes = [], waiting: Outcomes = [];
+  const byProjection = new Map<string, string>();
+  // The selected keys follow the same order as the bounded snapshot, even
+  // when a decision itself had to be replaced by a reference.
+  const aligned = outcomes.length === (snapshot?.selected.length ?? 0);
+  if (snapshot && aligned) outcomes.forEach((entry, index) => {
+    if (incomplete(entry)) return;
+    const key = snapshot.selected[index]!;
+    const revision = nativeSha256(entry);
+    byProjection.set(revision, key);
+    missing.delete(key);
+    const credit = before[key];
+    if (credit === "new") required.push(entry);
+    else {
+      const told = credit === "told" ? key : typeof credit === "object" ? credit.told : undefined;
+      if (told !== revision) waiting.push(entry);
+    }
+  });
+  const reason = !aligned || (!prior && snapshot?.all.length) ? "recovery_unproven"
+    : missing.size ? "recovery_too_large" : null;
+
+  // Only whole entries in this particular rendering add proof. In particular
+  // the short turn may defer some or all of the waiting list for space.
+  const proof = (shown: Outcomes = []) => {
+    const told: Ledger = {};
+    for (const entry of shown) {
+      if (incomplete(entry)) continue;
+      const revision = nativeSha256(entry), key = byProjection.get(revision);
+      if (key) told[key] = key === revision ? "told" : { told: revision };
+    }
+    return told;
+  };
+  return { before, required, waiting, reason, proof };
+}
+export type RecoveryPlan = ReturnType<typeof recoveryPlan>;
+
+// Keep the selected form, not another copy of the ledger. Acceptance and
+// successful completion are checked when the next wake consumes this receipt.
+export async function recordRecoveryDelivery(db: Db, binding: { companyId: string; runId: string }, form: "fresh" | "long" | "short") {
   await db.update(heartbeatRuns).set({
-    runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWake,delivered}',
-      ${heartbeatRuns.runnerProfileJson} #> array['nativeWake','prepared',${form}::text])`,
+    runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWake,sent}', to_jsonb(${form}::text))`,
   }).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
-    sql`jsonb_typeof(${heartbeatRuns.runnerProfileJson} #> array['nativeWake','prepared',${form}::text]) = 'array'`));
+    sql`${heartbeatRuns.runnerProfileJson} #> '{nativeWake,prepared}' is not null`));
 }

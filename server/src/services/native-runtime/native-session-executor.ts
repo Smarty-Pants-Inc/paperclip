@@ -16745,7 +16745,7 @@ async function executePaperclipNativeSessionAttempt(
   // controller. Neither submitted a task opening. Observe the actual start instead.
   const onTaskOpeningSent = async (form: "fresh" | "long" | "short") => {
     if (input.nativeWake?.prepared) {
-      await recordRecoveryDelivery(input.db, input.execution.binding, form === "short" ? "resume" : "bootstrap")
+      await recordRecoveryDelivery(input.db, input.execution.binding, form)
         .catch(() => undefined);
     }
     if (form !== "long" || !input.nativeWake?.reason) return;

@@ -35,7 +35,7 @@ import {
 } from "../native-runtime/native-review-participant.js";
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
-import { longWakeLabel, type NativeWakeReceipt, type RecoveryForms } from "../native-runtime/native-wake-receipt.fork.js";
+import { longWakeLabel, recoveryPlan, type NativeWakeReceipt, type RecoveryForms, type RecoverySnapshot } from "../native-runtime/native-wake-receipt.fork.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
 import { OPENING_HISTORY_KEY, type OpeningHistoryReceipt } from "../native-runtime/opening-history-receipt.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
@@ -236,6 +236,7 @@ export interface HeartbeatRuntimeSelectionInput {
     issueContext: IssueContext;
     context: Record<string, unknown>;
     executionContinuation: Awaited<ReturnType<typeof buildExecutionContinuation>> | null;
+    nativeRecoveries?: RecoverySnapshot;
     safeWakeComments: Parameters<typeof nativeCompletionRequestsWithSources>[0];
     safeWakeCommentContext: { id: string; body: string } | null;
     paperclipWakePayload: Awaited<ReturnType<typeof buildPaperclipWakePayload>>;
@@ -1302,8 +1303,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
               wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
             let longWakeReason = nativeReviewRequest ? "review_request" : executionMode === "plan" ? "planning_turn" : "unknown";
-            let forms: RecoveryForms = { bootstrap: [], resume: [] };
+            const recoveries = recoveryPlan(input.task.nativeRecoveries,
+              resumedSession && previousNativeRun ? { id: previousNativeRun.id, submitted: previousTurnSubmitted } : null,
+              normalizePaperclipWakePayload(maskedWake)?.executionContinuation?.recoveryOutcomes ?? []);
+            let forms: RecoveryForms | undefined;
             const built = buildNativeExecutionInput({
+              recoveries,
               onOpeningRecoveries: value => { forms = value; },
               onLongWake: reason => { longWakeReason = reason; },
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap, history) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap, history }),
@@ -1372,17 +1377,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             });
             deliveredAssignmentDigestByPrompt.set(built.task.prompt, nativeAssignmentDigestToRecord({ context, assignmentDigest,
               previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null }));
-            const delta = normalizePaperclipWakePayload(maskedWake)?.executionContinuation?.resumeDelta;
-            const carried = previousTurnSubmitted && delta && delta.baseRunId === previousNativeRun?.id
-              ? delta.knownRecoveryRevisions ?? null : null;
-            // A control never submits the prepared opening. For an ordinary run,
-            // only record nonempty revisions as delivered after the actual send.
-            wakeByPrompt.set(built.task.prompt, submitsNoTaskOpening(context)
-              ? { reason: null, delivered: carried }
-              : {
-                  reason: resumedSession && context.conversationMode !== true ? longWakeLabel(longWakeReason) : null,
-                  ...(forms.bootstrap.length || forms.resume.length ? { prepared: forms, delivered: null } : { delivered: [] }),
-                });
+            // No new credit for a control. On failure the preceding proof is
+            // still available separately from this run's attempted delivery.
+            const control = submitsNoTaskOpening(context);
+            wakeByPrompt.set(built.task.prompt, {
+              reason: !control && resumedSession && context.conversationMode !== true ? longWakeLabel(longWakeReason) : null,
+              before: recoveries.before,
+              ...(!control && Object.keys(recoveries.before).length ? { prepared: forms } : {}),
+            });
             return built;
       };
       const backendDescriptor = await measureRunPhase("runtime_selection.provider_discovery", () => describeRunnerdNativeSessionBackend(buildExecution({

@@ -192,17 +192,141 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect((await expectNextShort(t, first, "And the trucks.")).turn!.message).not.toContain(caution);
   }, 120_000);
 
-  it("a decision too large for the continuation gets the long form, not a silent receipt", async () => {
-    const { t, first } = await started();
-    const id = await decision(t, first, "Very long evidence. ".repeat(3_000));
-    for (const body of ["Count again.", "And the doors."]) {
-      const ran = await say(t, body);
-      expectSameConversation(first, ran);
-      expect(short(ran)).toBeNull();
-      expect(ran.turn!.message).toContain(id);
-      expect(ran.turn!.message).toContain("outcomeEvidenceOmitted");
-      expect(await reasons(t, ran)).toEqual(["recovery_too_large"]);
+  // Measure the saved JSON entry, before the runner's extra escaping. Each old
+  // decision has its own marker so the assertions follow the text, not just its id.
+  async function oldDecisions(t: Seeded, count: number, bytes: number) {
+    const entries = [];
+    for (let i = 0; i < count; i++) {
+      const id = randomUUID(), resolvedAt = new Date(Date.UTC(2020, 0, 1, 0, i));
+      const reconciliation = { runId: randomUUID(), actorId: "fresh-continuation", providerStopped: true,
+        providerStopProof: "isolated", actionOutcome: "mixed", outcomeEvidence: "", recordedAt: resolvedAt.toISOString() };
+      const overhead = Buffer.byteLength(JSON.stringify({ recoveryActionId: id, decision: reconciliation }));
+      reconciliation.outcomeEvidence = ("Receipt " + i + ": ").padEnd(bytes - overhead, "x");
+      entries.push({ id, text: reconciliation.outcomeEvidence });
+      await t.db.insert(issueRecoveryActions).values({ id, companyId: t.companyId, sourceIssueId: t.issueId,
+        kind: "run_recovery", status: "resolved", outcome: "restored", ownerType: "system", cause: "native_session_interrupted",
+        fingerprint: id, nextAction: "None", resolvedAt, evidence: { executionReconciliation: reconciliation } });
     }
+    return entries;
+  }
+
+  async function expectEvidence(t: Seeded, ran: Ran, ...ids: string[]) {
+    const events = await expectShort(t, ran);
+    const outcomes = events.untrustedEvidence?.recoveryOutcomes ?? [];
+    expect(outcomes.map((entry: { recoveryActionId: string }) => entry.recoveryActionId)).toEqual(ids);
+    expect(await reasons(t, ran)).toEqual([]);
+  }
+
+  it.each([[1, 32_200, 0], [1, 31_000, 0], [8, 3_900, 7], [8, 3_000, 8], [9, 600, 8]] as const)(
+    "%i older decisions of %i bytes: the opening shows %i; only missing whole evidence follows", async (count, bytes, shown) => {
+      let entries: Awaited<ReturnType<typeof oldDecisions>> = [];
+      const { t, first } = await started({}, async t => { entries = await oldDecisions(t, count, bytes); });
+      const missing = entries.filter(entry => !first.turn!.message.includes(entry.text));
+      expect(count - missing.length).toBe(shown);
+      // The oldest of nine is outside the saved eight, not an available whole decision.
+      const owed = count > 8 ? [] : missing;
+      const second = await expectNextShort(t, first, "Now the red ones.");
+      await expectEvidence(t, second, ...owed.map(entry => entry.id));
+      for (const entry of owed) expect(second.turn!.message).toContain(entry.text);
+      await expectEvidence(t, await expectNextShort(t, first, "And the doors."));
+      if (count === 9) {
+        const fourth = await expectNextShort(t, first, "And the windows.");
+        await expectEvidence(t, fourth);
+        const tenth = await decision(t, fourth);
+        const fifth = await expectNextShort(t, first, "And the trucks.");
+        await expectEvidence(t, fifth, tenth);
+        expect(fifth.turn!.message).toContain(caution);
+        await expectEvidence(t, await expectNextShort(t, first, "And the shelves."));
+        // The untold ninth entry comes into the window. The next to re-enter
+        // was already told in the opening, even though it spent two turns out.
+        for (const [index, entry] of entries.slice(0, 2).entries()) {
+          await t.db.update(issueRecoveryActions).set({ resolvedAt: new Date() })
+            .where(eq(issueRecoveryActions.id, entry.id));
+          const moved = await expectNextShort(t, first, "Check receipt " + index);
+          await expectEvidence(t, moved, ...(index === 0 ? [entry.id] : []));
+        }
+      }
+    }, 120_000);
+
+  it("a turn without acceptance cannot erase earlier proof when the forced long opening has only a stub", async () => {
+    const { t, first } = await started({}, t => oldDecisions(t, 1, 32_200));
+    const marker = "Receipt 0: ";
+    expect((await expectNextShort(t, first, "Count again.")).turn!.message).toContain(marker);
+    t.gate.accepts = false;
+    const unaccepted = await say(t, "Check the doors.");
+    t.gate.accepts = true;
+    expect(unaccepted.turn!.message).not.toContain(marker);
+    const forced = await say(t, "Check the windows.");
+    expect(await reasons(t, forced)).toEqual(["previous_run_sent_no_turn"]);
+    expect(forced.turn!.message).not.toContain(marker);
+    await expectEvidence(t, await expectNextShort(t, first, "And the shelves."));
+  }, 120_000);
+
+  it("a new decision outside the eight settles once; changing it under the same id is new", async () => {
+    const { t, first } = await started({}, t => oldDecisions(t, 8, 600));
+    const id = await decision(t, first);
+    // A backfilled decision sorts behind the eight. Neither timestamp nor list length changes on correction.
+    await t.db.update(issueRecoveryActions).set({ resolvedAt: new Date(0),
+      evidence: { executionReconciliation: { actionOutcome: "mixed", outcomeEvidence: caution } } })
+      .where(eq(issueRecoveryActions.id, id));
+    for (const body of ["Count again.", "Check the correction."]) {
+      const next = await say(t, body);
+      expectSameConversation(first, next);
+      expect(await reasons(t, next)).toEqual(["recovery_too_large"]);
+      expect(next.turn!.message).not.toContain(id);
+      await expectEvidence(t, await expectNextShort(t, first, "And the doors."));
+      if (body === "Count again.") await t.db.update(issueRecoveryActions).set({
+        evidence: { executionReconciliation: { actionOutcome: "sent", outcomeEvidence: "The warehouse confirmed." } },
+      }).where(eq(issueRecoveryActions.id, id));
+    }
+  }, 120_000);
+
+  it("a 60,000-byte decision settles on the first long wake; a later small one comes alone", async () => {
+    const { t, first } = await started();
+    const id = await decision(t, first, "x".repeat(60_000));
+    const second = await say(t, "Count again.");
+    expectSameConversation(first, second);
+    expect(short(second)).toBeNull();
+    expect(second.turn!.message).toContain(id);
+    expect(second.turn!.message).toContain("outcomeEvidenceOmitted");
+    expect(await reasons(t, second)).toEqual(["recovery_too_large"]);
+    const third = await expectNextShort(t, first, "And the doors.");
+    await expectEvidence(t, third);
+    const small = await decision(t, third);
+    await expectEvidence(t, await expectNextShort(t, first, "Count the trucks."), small);
+    await expectEvidence(t, await expectNextShort(t, first, "Count the shelves."));
+  }, 120_000);
+
+  it("settled evidence gives way to a large new message, then comes whole once", async () => {
+    const { t, first } = await started({}, t => oldDecisions(t, 1, 32_200));
+    const marker = "Receipt 0: ";
+    expect(first.turn!.message).not.toContain(marker);
+    const small = await decision(t, first);
+    const body = "Count the following: " + "a".repeat(230_000);
+    const second = await expectNextShort(t, first, body);
+    await expectEvidence(t, second, small);
+    expect(second.turn!.message).not.toContain(marker);
+    const third = await expectNextShort(t, first, "And the doors.");
+    expect(third.turn!.message).toContain(marker);
+    expect(third.turn!.message).not.toContain(small);
+    await expectEvidence(t, await expectNextShort(t, first, "And the shelves."));
+  }, 120_000);
+
+  it.each([false, true])("failure keeps earlier proof and owes only its own additions (new decision: %s)", async added => {
+    const { t, first } = await started();
+    const old = await decision(t, first);
+    const second = await expectNextShort(t, first, "Count again.");
+    await expectEvidence(t, second, old);
+    const extra = added ? await decision(t, second, "The truck has not left.") : null;
+    t.gate.refuses = () => "The provider declined this turn.";
+    const failed = await t.message("And the doors.");
+    delete t.gate.refuses;
+    expect(failed!.row.status).toBe("failed");
+    await expectEvidence(t, failed!, ...(extra ? [extra] : []));
+    const next = await say(t, "And the trucks.");
+    expectSameConversation(first, next);
+    await expectEvidence(t, next, ...(extra ? [extra] : []));
+    await expectEvidence(t, await say(t, "And the shelves."));
   }, 120_000);
 
   it.each([

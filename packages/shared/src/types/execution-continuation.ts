@@ -57,10 +57,6 @@ export interface ExecutionContinuationEnvelope {
     owedMessageIds?: string[];
     /** Ours: the session was told of every message outside this delta, so the delta holds only what is new to it. */
     historyAccounted?: true;
-    /** Server-only: whole recovery decisions the accepted conversation received. Absent means unknown. */
-    knownRecoveryRevisions?: string[];
-    /** The bounded snapshot could not represent every decision. */
-    recoveryOutcomesIncomplete?: true;
     /** Ours: messages of this delta that an earlier turn showed the session cut, at this revision. True when the session
      * was told a message since that was written later. */
     shownCut?: Record<string, boolean>;

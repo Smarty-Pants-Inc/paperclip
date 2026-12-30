@@ -3,8 +3,7 @@ import { asString, isPaperclipAssignmentRefusal, isPaperclipExternalChatContract
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, cutTurnNotes, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { incompleteDecision } from "./native-wake-receipt.fork.js";
-import { nativeSha256 } from "./canonical.js";
+import type { RecoveryPlan } from "./native-wake-receipt.fork.js";
 import { answerUnknown, isHeldBack, isPersonMessage, leftOutUnanswered, messagesOwedWhole } from "./opening-history-receipt.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
@@ -147,6 +146,8 @@ export function buildNativeContinuationPrompt(input: {
   previousGitHubReviewConfigurationKeys?: readonly string[];
   /** Fork: hears why the session gets the full framing. */
   onLong?: (reason: string) => void;
+  recoveries?: RecoveryPlan;
+  onRecoveries?: (shown: NonNullable<ExecutionContinuationEnvelope["recoveryOutcomes"]>) => void;
 }): string | null {
   const long = (reason: string) => { input.onLong?.(reason); return null; };
   const wake = normalizePaperclipWakePayload(input.wakePayload);
@@ -247,17 +248,18 @@ export function buildNativeContinuationPrompt(input: {
     || continuation.priorWorkspace || continuation.recoveredFiles?.length || wake.treeHoldInteraction
     || wake.carriedCommentIds?.length)) return long("wake_details");
 
-  const recoveries = continuation.recoveryOutcomes ?? [];
-  if (delta.recoveryOutcomesIncomplete || recoveries.some(incompleteDecision)) return long("recovery_too_large");
-  const known = delta.knownRecoveryRevisions;
-  if (recoveries.length && !Array.isArray(known)) return long("recovery_unproven");
-  const fresh = recoveries.filter(entry => !known?.includes(nativeSha256(entry)));
+  if (input.recoveries?.reason) return long(input.recoveries.reason);
+  if (!input.recoveries && continuation.recoveryOutcomes?.length) return long("recovery_unproven");
+  const { required = [], waiting = [] } = input.recoveries ?? {};
+  const evidence = (shown: typeof required) => ({
+    untrustedEvidence: {
+      warning: PAPERCLIP_UNTRUSTED_EVIDENCE_WARNING,
+      recoveryOutcomes: JSON.parse(paperclipContinuationJson(shown)),
+    },
+  });
   const events = {
     ...(continuation.unresolvedInteractionIds?.length ? { unresolvedInteractionIds: continuation.unresolvedInteractionIds } : {}),
-    ...(fresh.length ? { untrustedEvidence: {
-      warning: PAPERCLIP_UNTRUSTED_EVIDENCE_WARNING,
-      recoveryOutcomes: JSON.parse(paperclipContinuationJson(fresh)),
-    } } : {}),
+    ...(required.length ? evidence(required) : {}),
     ...(agentInstructionsUpdate ? { agentInstructionsUpdate } : {}),
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
@@ -322,7 +324,7 @@ export function buildNativeContinuationPrompt(input: {
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
   // Fork: what only the full framing told before. Beside it nothing is cut or left out.
-  const tellsMore = newlyShort || fresh.length > 0;
+  const tellsMore = newlyShort || required.length > 0;
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return long("nothing_new");
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
@@ -331,6 +333,23 @@ export function buildNativeContinuationPrompt(input: {
     // Fork: what the turn does with new messages that don't fit in it together (boundDeltaMessages).
     ...(shortened ? { messagesNote: shortened === 1 ? "1 earlier message is shortened here; it follows whole."
       : `${shortened} earlier messages are shortened here; they follow whole.` } : {}) });
+  // Pack settled-but-unseen entries only after fixing the rest of the turn,
+  // including any message cuts. They can never displace news or force a long
+  // prompt. Record only the entries in the final text, not the attempts.
+  const finish = (prompt: string) => {
+    const shown = [...required];
+    if (waiting.length) {
+      const base = JSON.parse(prompt);
+      for (const entry of waiting) {
+        const candidate = JSON.stringify({ ...base, ...evidence([...shown, entry]) });
+        if (commandBytes(candidate) > NATIVE_CONTINUATION_PROMPT_MAX_BYTES) continue;
+        prompt = candidate;
+        shown.push(entry);
+      }
+    }
+    input.onRecoveries?.(shown);
+    return prompt;
+  };
   const compact = render(events.messages);
   // One turn travels in a ~510 KiB PRP command. A delta too large for it uses
   // the bootstrap prompt instead, whose continuation history is bounded. The
@@ -344,15 +363,16 @@ export function buildNativeContinuationPrompt(input: {
       ...(wake.unresolvedBlockerSummaries.length ? { unresolvedBlockers: wake.unresolvedBlockerSummaries.map(paperclipBlockerLabel) } : {}),
       ...(wake.checkedOutByHarness && !externalChat ? { checkout: PAPERCLIP_HARNESS_CHECKOUT_LINE } : {}),
     });
-    if (commandBytes(said) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return said;
-    return tellsMore ? long("too_large") : compact;
+    if (commandBytes(said) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return finish(said);
+    return tellsMore ? long("too_large") : finish(compact);
   }
   // Fork: when the conversation knows of everything else, the long form would only tell it the same history again, and
   // cut these same messages. The short turn cuts them instead. A delta that still holds history it was never told of
   // (an older server's receipt) takes the long form, once.
   if (!delta.historyAccounted || externalChat || tellsMore) return long(externalChat || tellsMore ? "too_large" : "history_not_accounted");
   const owedWhole = messagesOwedWhole(continuation!);
-  return boundDeltaMessages(events.messages, { render, wakeCommentIds: new Set(wake.commentIds),
+  const bounded = boundDeltaMessages(events.messages, { render, wakeCommentIds: new Set(wake.commentIds),
     makesRoom: (message) => isPersonMessage(message) || !!continuation?.originCommentIds?.includes(message.id),
-    followsWhole: (message) => owedWhole(message) && fitsShortTurn(message), issueId: continuation?.issueId ?? wake.issue?.id ?? "" }) ?? long("too_large");
+    followsWhole: (message) => owedWhole(message) && fitsShortTurn(message), issueId: continuation?.issueId ?? wake.issue?.id ?? "" });
+  return bounded ? finish(bounded) : long("too_large");
 }
