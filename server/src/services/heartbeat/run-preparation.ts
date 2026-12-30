@@ -3207,6 +3207,8 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
+    // Fork: other agents' answers that waited until a person continued a refused task (refused-task-hold.fork.ts).
+    ...(Array.isArray(input.contextSnapshot.savedInteractionIds) ? { savedInteractionIds: input.contextSnapshot.savedInteractionIds } : {}),
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
