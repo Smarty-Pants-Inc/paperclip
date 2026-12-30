@@ -6900,6 +6900,24 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     };
   }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
     nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId]);
+  // Fork: a message that this person's Stop gave back and no input box took (it was stopped on another device or the agent's page) still
+  // stands in the thread like a sent one. One line says that it wasn't read, until a later start or the person's Retry takes it up.
+  const notReadBeforeStop = useSameEntries(useMemo(() => new Set((linkedRuns ?? []).flatMap(stopped => {
+    const stop = stopped.resultJson?.personStop as { userId?: unknown } | undefined;
+    if (!currentUserId || stop?.userId !== currentUserId) return [];
+    // The server's own repeat of the stopped start isn't asked for by anybody.
+    const later = (linkedRuns as (typeof stopped & { retriedBy?: { kind: string } | null })[]).filter(run =>
+      toMs(run.createdAt) > toMs(stopped.createdAt) && (!run.retryOfRunId || run.retriedBy?.kind === "person"));
+    return (stopReturnedByRun.get(stopped.runId) ?? []).filter(id => {
+      const comment = commentsById.get(id);
+      return comment && !comment.deletedAt && comment.authorUserId === currentUserId && !restoredHere.has(id) && !inputHeardPoints.has(id) &&
+        toMs(comment.updatedAt) <= Math.max(toMs(comment.createdAt), personStopPressedAtMs(stopped)) &&
+        !later.some(run => run.retriedBy?.kind === "person" || run.wakeCommentId === id || run.wakeCommentIds?.includes(id));
+    });
+  })), [linkedRuns, currentUserId, stopReturnedByRun, commentsById, restoredHere, inputHeardPoints]));
+  const messageActions = useMemo(() => !notReadBeforeStop.size ? ownMessageActions : (item: TaskChatMessageItem) => !notReadBeforeStop.has(item.id)
+    ? ownMessageActions?.(item) ?? null : { always: <span data-testid="task-chat-not-read" className="px-1 text-(length:--text-micro) text-muted-foreground">
+      Not read before you stopped. Send it again if you still want it.</span> }, [notReadBeforeStop, ownMessageActions]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&
@@ -6924,7 +6942,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <TaskChatNewestMessage.Provider value={commentItems.findLast(item => item.kind === "message" && !item.optimistic)?.id}>
-    <TaskChatQueuedLabel.Provider value={queuedLabelFor}><TaskChatOwnMessageActions.Provider value={ownMessageActions}>
+    <TaskChatQueuedLabel.Provider value={queuedLabelFor}><TaskChatOwnMessageActions.Provider value={messageActions}>
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <TaskChatSeenCardsContext.Provider value={seenCards}>
