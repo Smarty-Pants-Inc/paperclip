@@ -10,9 +10,13 @@ test.use({ serviceWorkers: "block", trace: "retain-on-failure", viewport: { widt
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
 
-// The thread opens by itself after 15 s, whatever is missing, and then says so in the same frame. A chat that opens
-// with this notice while a read is held did not open because of its reply. This tells the two apart on a slow machine.
-const OPENED_BY_LIMIT = "Some task history is still loading.";
+// performance.now() in the page starts at navigation, before the thread starts
+// INITIAL_HISTORY_REVEAL_TIMEOUT_MS and before we wait for plugins. The loading
+// notice alone is unreliable: it disappears offline and during recovery.
+function expectReplyBeforeLimit(at: number) {
+  expect(at, `Reply observed ${Math.round(at)} ms after navigation; cannot tell whether the reply or the 15 s history timeout opened the chat`)
+    .toBeLessThan(15_000);
+}
 
 async function boardUserId(request: APIRequestContext): Promise<string> {
   const me = await json(await request.get("/api/cli-auth/me"));
@@ -160,23 +164,20 @@ test("a chat whose newest person message has a visible reply reveals it before t
       await held;
       await route.continue();
     });
-    await page.addInitScript(({ replyId, notice }) => {
-      const check = () => {
-        const node = document.getElementById(`comment-${replyId}`);
-        const rect = node?.getBoundingClientRect();
-        if (node && rect && rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== "hidden") {
-          (window as unknown as { firstShown?: object }).firstShown = { at: Math.round(performance.now()), byLimit: document.body.innerText.includes(notice) };
-        } else requestAnimationFrame(check);
-      };
-      requestAnimationFrame(check);
-    }, { replyId: newestReply.id, notice: OPENED_BY_LIMIT });
     await page.goto(f.route);
     await expect.poll(() => heldCount, { timeout: 30_000 }).toBeGreaterThan(0);
-    // The read stays held until the reply is on the page.
-    await page.waitForFunction(() => "firstShown" in window, undefined, { timeout: 30_000 });
-    const first = await page.evaluate(() => (window as unknown as { firstShown: { at: number; byLimit: boolean } }).firstShown);
-    console.log(`answered-reply first=${JSON.stringify(first)} requestCommentRuns=${heldCount}`);
-    expect(first.byLimit, "the chat must open because of its reply, not because the 15 s limit ended").toBe(false);
+    // A visible comment can still contain an empty or hidden answer.
+    const answer = page.locator(`#comment-${newestReply.id}`).getByText(newestReply.body, { exact: true });
+    await expect(answer, "the newest reply text must be visible while runs are held").toBeVisible({ timeout: 30_000 });
+    await expect(answer).toBeInViewport();
+    const shown = await answer.evaluate((node) => ({
+      at: performance.now(),
+      readable: node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }),
+      text: (node as HTMLElement).innerText,
+    }));
+    expectReplyBeforeLimit(shown.at);
+    expect(shown.readable).toBe(true);
+    expect(shown.text).toBe(newestReply.body);
   } finally {
     release();
     await f.restore();
@@ -196,14 +197,14 @@ test("the first reply frame has a usable composer and a stable position with a p
     const runsStarted = page.waitForRequest(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/);
     await page.route(/\/api\/plugins$/, async (route) => { await plugins; await route.continue(); });
     await page.route(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/, async (route) => { await runs; await route.continue(); });
-    await page.addInitScript(({ id, notice }) => {
+    await page.addInitScript((id) => {
       const visible = (node: Element | null) => {
         if (!node) return false;
         const rect = node.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight &&
           getComputedStyle(node).visibility !== "hidden";
       };
-      type Frame = { at: number; top: number; editable: boolean; question: boolean; byLimit: boolean };
+      type Frame = { at: number; top: number; editable: boolean; question: boolean };
       const w = window as unknown as { firstReply?: Frame; laterReply?: Frame };
       const sample = () => {
         const reply = document.getElementById(`comment-${id}`);
@@ -214,7 +215,6 @@ test("the first reply frame has a usable composer and a stable position with a p
             at: performance.now(), top: reply.getBoundingClientRect().top,
             editable: !!editor && visible(editor) && editor.isContentEditable && !editor.closest('[inert],[aria-disabled="true"],[aria-hidden="true"]'),
             question: visible(dock?.querySelector('[data-testid="task-chat-composer-takeover"]') ?? null),
-            byLimit: document.body.innerText.includes(notice),
           };
           w.firstReply ??= frame;
           if (frame.at - w.firstReply.at >= 1_000) { w.laterReply = frame; return; }
@@ -222,7 +222,7 @@ test("the first reply frame has a usable composer and a stable position with a p
         requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
-    }, { id: reply.id, notice: OPENED_BY_LIMIT });
+    }, reply.id);
     await page.goto(f.route);
     await Promise.all([pluginsStarted, runsStarted]);
     // The real availability check can finish later than the saved transcript.
@@ -234,12 +234,12 @@ test("the first reply frame has a usable composer and a stable position with a p
     releaseRuns();
     await page.waitForFunction(() => "laterReply" in window);
     const [first, later] = await page.evaluate(() => {
-      type Frame = { at: number; top: number; editable: boolean; question: boolean; byLimit: boolean };
+      type Frame = { at: number; top: number; editable: boolean; question: boolean };
       const w = window as unknown as { firstReply: Frame; laterReply: Frame };
       return [w.firstReply, w.laterReply] as const;
     });
     console.log(`reply-before-availability=${early} first=${JSON.stringify(first)} later=${JSON.stringify(later)}`);
-    expect(first.byLimit, "the chat must open because of its reply, not because the 15 s limit ended").toBe(false);
+    expectReplyBeforeLimit(first.at);
     expect(first.editable).toBe(true);
     expect(first.question).toBe(true);
     expect(later.top).toBe(first.top);
@@ -268,7 +268,7 @@ test("a visible reply on a still-running turn has the warm status row on the fir
       await held;
       await route.continue();
     });
-    await page.addInitScript(({ replyId, run, notice }) => {
+    await page.addInitScript(({ replyId, run }) => {
       const visible = (node: Element | null) => {
         if (!node) return false;
         const rect = node.getBoundingClientRect();
@@ -278,8 +278,8 @@ test("a visible reply on a still-running turn has the warm status row on the fir
       const frame = () => {
         const status = document.querySelector('[data-testid="task-chat-status-line"]');
         return {
+          at: performance.now(),
           reply: visible(document.getElementById(`comment-${replyId}`)),
-          byLimit: document.body.innerText.includes(notice),
           status: status && visible(status) ? {
             state: status.getAttribute("data-state"),
             label: status.querySelector('[role="status"]')?.textContent,
@@ -294,16 +294,17 @@ test("a visible reply on a still-running turn has the warm status row on the fir
         else requestAnimationFrame(sample);
       };
       requestAnimationFrame(sample);
-    }, { replyId: reply.id, run: runId, notice: OPENED_BY_LIMIT });
-    const coldResponse = page.waitForResponse(requestRuns);
+    }, { replyId: reply.id, run: runId });
     await page.goto(f.route);
-    await expect.poll(() => intercepted).toBe(true);
+    await expect.poll(() => intercepted, { timeout: 30_000 }).toBe(true);
     // The read stays held until the chat is open.
     await page.waitForFunction(() => "firstChatFrame" in window, undefined, { timeout: 30_000 });
+    const first = await page.evaluate(() => (window as unknown as { firstChatFrame: { at: number; reply: boolean; status: unknown } }).firstChatFrame);
+    expectReplyBeforeLimit(first.at);
+    const coldResponse = page.waitForResponse(requestRuns);
     release();
     expect((await coldResponse).ok()).toBe(true);
     await expect(page.getByText(reply.body, { exact: true })).toBeVisible();
-    const first = await page.evaluate(() => (window as unknown as { firstChatFrame: { reply: boolean; byLimit: boolean; status: unknown } }).firstChatFrame);
 
     const warmResponse = page.waitForResponse(requestRuns);
     await page.reload();
@@ -313,7 +314,6 @@ test("a visible reply on a still-running turn has the warm status row on the fir
     const warm = await page.evaluate(() => (window as unknown as { currentChatFrame: () => { reply: boolean; status: unknown } }).currentChatFrame());
     expect((await json(await request.get(`/api/heartbeat-runs/${runId}`))).status).toBe("running");
     console.log(`running-reply first=${JSON.stringify(first)} warm=${JSON.stringify(warm)}`);
-    expect(first.byLimit, "the chat must open because of its reply, not because the 15 s limit ended").toBe(false);
     expect(first.status, "the first frame must show this run's status").toMatchObject({ state: "working", thisRun: true });
     expect(warm.reply).toBe(true);
     expect(first.reply).toBe(true);
