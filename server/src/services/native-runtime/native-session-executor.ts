@@ -17578,6 +17578,7 @@ async function executePaperclipNativeSessionAttempt(
           },
         }
       : input.execution;
+  let runnerdBackend: ManagedRunnerdBackend | null = null;
   try {
     if (preTurnRetrySession != null) {
       await assertPreTurnRetrySession(input.db, input.execution.binding, preTurnRetrySession, await controlPlane.loadSessionCheckpoint());
@@ -18190,7 +18191,6 @@ async function executePaperclipNativeSessionAttempt(
         dynamicTools,
       };
     };
-    let runnerdBackend: ManagedRunnerdBackend | null = null;
     if (input.useRunnerd && input.backend === undefined) {
       try {
         // The warm-attach fast path needs no remote warm recovery, so the
@@ -19544,7 +19544,12 @@ async function executePaperclipNativeSessionAttempt(
       }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
         eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'sandboxDiskFull')`))
         .catch(() => undefined);
-      const startupFailure = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
+      const classifiedStartupFailure = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
+      // Fork: a conversation kept once can't be opened. This start ends as an interrupted one, so the next begins anew by itself.
+      const keptOnceRefused = record(preTurnRetrySession).keptOnce === true && turnStartedAtMs === null
+        && (classifiedStartupFailure === NATIVE_CHECKPOINT_RESUME_REFUSED || classifiedStartupFailure === "native_event_replay_conflict")
+        && findNativeCheckpointResumeRefusal(error) !== null;
+      const startupFailure = keptOnceRefused ? "native_session_interrupted" as const : classifiedStartupFailure;
       // The Runner may refuse run.attach without a typed provider failure. This is the one
       // authorized attempt, not an interrupted turn to retry or a request for a fresh provider.
       const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && (
@@ -19619,7 +19624,7 @@ async function executePaperclipNativeSessionAttempt(
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
       const disposition = signInStopped
         ? { phase: "terminal_failure" as const, failureCode: "runner_ingress_startup_failed" as const, nextAttemptAt: null }
-        : configurationTurnTimedOut
+        : configurationTurnTimedOut || keptOnceRefused
         ? { phase: "terminal_failure" as const, failureCode: "native_session_interrupted" as const, nextAttemptAt: null }
         : nativeUnansweredRunnerReplacementDisposition(nativeSessionFailureDisposition(
         attempt,
@@ -19748,7 +19753,8 @@ async function executePaperclipNativeSessionAttempt(
         error instanceof Error ? error.message : String(error),
       ).slice(0, 2_000);
       const turnStartRefusal = sourceFailureCode === NATIVE_TURN_START_REFUSED ? nativeTurnStartRefusalMessage(error) : null;
-      const message = turnStartRefusal ?? nativeStartupFailureMessage(sourceFailureCode,
+      const message = keptOnceRefused ? "The saved conversation could not be opened. The next start begins a new one."
+        : turnStartRefusal ?? nativeStartupFailureMessage(sourceFailureCode,
         redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
       // The stderr tail keeps the error that ended the attempt for diagnostics.
       const sanitizedStderrTail = originalMessage.slice(-4_096);
@@ -19876,11 +19882,18 @@ async function executePaperclipNativeSessionAttempt(
         // Fork: remote startup can fail during registration itself, before
         // recoverSession returns. An undelivered journal grants a wait only;
         // the worker still needs this lease's stop before starting a run.
-        const beforeFirstTurn = sourceFailureCode !== "runner_remote_provider_verification_unavailable"
+        const unusedStart = sourceFailureCode !== "runner_remote_provider_verification_unavailable"
           && attempt === 1 && startupAtFailure && !startupAtFailure.sessionPublished && !startupAtFailure.providerWorkMayPrecede
           && !input.restartRecovery && !scheduledResumeContinuation && !activeAtFailure && !startupUnsettled
-          && !existingWarmSession && !remoteWarmRecovery && turnStartedAtMs === null
+          && turnStartedAtMs === null
           && !runBeforeWrite?.resultJson?.firstTurnDispatchCommitted && !recoveryEvidence.providerEventsExist;
+        const beforeFirstTurn = unusedStart && !existingWarmSession && !remoteWarmRecovery;
+        // Fork: with a Runner of the turn before still about, only this shows that the start had asked nobody for anything:
+        // the backend is the one way to a Runner, building it launches none, and it was never built.
+        const noRunnerAskedFor = unusedStart && !beforeFirstTurn && runnerdBackend === null
+          && input.useRunnerd === true && input.backend === undefined && controllerGeneration === 1 && phase === "terminal_failure"
+          && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
+          && !input.runnerExecutionTarget.runnerTask && sourceFailureCode === "native_session_interrupted";
         if (!piSignInWait && beforeFirstTurn && phase === "terminal_failure" && failureCode === "runner_ingress_startup_failed"
           && input.execution.provider.kind === "pi_rpc" && input.runnerExecutionTarget?.kind === "remote"
           && input.runnerExecutionTarget.transport === "sandbox" && failedRunnerSignIn(error)
@@ -19923,6 +19936,7 @@ async function executePaperclipNativeSessionAttempt(
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
                 ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
+                ...(keptOnceRefused ? { nativeExactResumeRefusal: { originalFailureCode: classifiedStartupFailure, refusal: message } } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
@@ -20042,6 +20056,7 @@ async function executePaperclipNativeSessionAttempt(
               // its own exists. Record the actual startup boundary, not a guess from its error.
               ...(beforeFirstTurn && !updatedRun.resultJson?.firstTurnDispatchCommitted
                 ? { beforeFirstTurn: true, transferRetryAfterMs: transferRetryAfterMs(error) } : {}),
+              ...(noRunnerAskedFor ? { beforeFirstTurn: true, noRunnerAskedFor: true } : {}),
               // Restart recovery relaunches a remote runner for this retry only
               // with this proof that the failed runner is gone.
               ...(recoveryEvidence.recoveryMode === "bootstrap_retry" && nativeRunnerExitConfirmed(error)
