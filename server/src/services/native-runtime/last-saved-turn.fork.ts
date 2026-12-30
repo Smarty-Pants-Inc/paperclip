@@ -60,6 +60,8 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
     .orderBy(...ranLast).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
   const earlier = runs.filter(run => run.id !== session.currentRunId), newest = earlier.find(run => run.id === session.newestRunId);
   if (!newest) return null;
+  // An agent whose Runner ends after each turn reads the cut turn's own journal before any save, and that is refused in the sandbox that started again.
+  if (session.cut && record(record(record(record(newest.profile).nativeExecutionInput).session).lifecyclePolicy).mode !== "warm") return null;
   const copies = await copiesOfThisServer(record(newest.profile));
   const at = earlier.findIndex(run => run.save !== null || copies.includes(run.id)), saved = earlier[at];
   // A start that went back and was refused saves the place that it went back to. What was missing there still is.

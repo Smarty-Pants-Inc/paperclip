@@ -98,7 +98,7 @@ import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-co
 import { chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN_CARD, displayOnlyDecision, findCommentaryBeforeOwnCard } from "../chat-prose-beside-card.js";
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
-import { onlyAfterUnfinishedRun } from "../native-runtime/last-saved-turn-pin.fork.js";
+import { conversationsGoBack, onlyAfterUnfinishedRun } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -2386,7 +2386,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false))
             // Fork: nobody asked for the new conversation, and this start opened none. The next start may still go back to the last saved turn.
-            || Boolean(taskKey && !goalCheckpointSession.current && onlyAfterUnfinishedRun(parseObject(livenessRun.contextSnapshot))
+            || Boolean(conversationsGoBack() && taskKey && !goalCheckpointSession.current && onlyAfterUnfinishedRun(parseObject(livenessRun.contextSnapshot))
               && !openedNativeSession(livenessRun, agent));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun
           // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
