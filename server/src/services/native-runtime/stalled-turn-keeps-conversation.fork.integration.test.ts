@@ -8,7 +8,7 @@ import { and, asc, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, controllerInstances, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
+import { activityLog, agentWakeupRequests, agents, approvals, authUsers, channels, companies, companyMemberships, completionContracts, controllerInstances, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
   instanceSettings, issueApprovals, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, principalPermissionGrants, statusDecisions, workspaceOperations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, processAlive, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
@@ -20,11 +20,14 @@ import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
+import { headlessChannelsSchemasRoutes } from "../../routes/headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.js";
 import { instanceSettingsRoutes } from "../../routes/instance-settings.js";
 import { NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, newStandardAgentGrantScope } from "../../lib/agent-permissions.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { heartbeatService } from "../heartbeat.js";
+import { withPluginInteractionOrigin } from "../plugin-interaction-context.js";
+import { buildHostServices } from "../plugin-host-services.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { confirmedStop, detachNativeSessionsForRestart, restoreRemoteSuspendedRunnerCheckpoint, scopedRunnerdStateRoot, verifyStoppedNativeSessionForAutomaticReplacement } from "./native-session-executor.js";
@@ -42,7 +45,7 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../h
 
 /** What an agent could do to a held task instead of its person. */
 const OPENINGS = ["gives it to itself", "gives it to a person", "uses its reassign tool", "assigns it by the short route", "hands it off as to do", "reopens it",
-  "hands on its own", "lets go of its own"] as const;
+  "hands on its own", "lets go of its own", "gives it to itself with a label", "sets it to do with a label", "uses a plugin's tool"] as const;
 
 // Fork suite. A turn that makes no progress is interrupted by the platform's own watchdog, and its task keeps its
 // conversation. Real heartbeat, queue admission, watchdog worker, runnerd, PRP and run completion; the provider command
@@ -240,6 +243,7 @@ child.on('exit', code => process.exit(code ?? 0));
           isInstanceAdmin: req.path.startsWith("/api/instance/") }) as never;
       next();
     });
+    app.use("/api", headlessChannelsSchemasRoutes(db, { heartbeat })); // First, as in the product (app.ts): it answers the short form of the issue routes.
     app.use("/api", agentRoutes(db));
     app.use("/api", instanceSettingsRoutes(db));
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
@@ -336,10 +340,15 @@ child.on('exit', code => process.exit(code ?? 0));
               reason: "I take it on.", idempotencyKey: "handover" } } as never)
             .then(() => ({ status: 200, error: "" }), (error: { status?: number; message: string }) => ({ status: error.status ?? 500, error: error.message }));
         }
+        if (way === "uses a plugin's tool") return await withPluginInteractionOrigin({ companyId, agentId: id, runId: run!.id },
+          () => plugin().issues.update({ companyId, issueId, patch: { assigneeAgentId: other } }))
+          .then(() => ({ status: 200, error: "" }), (error: { status?: number; message: string }) => ({ status: error.status ?? 500, error: error.message }));
         const sent = way === "gives it to a person" ? request(app).patch(url).send({ assigneeAgentId: null, assigneeUserId: blake })
           : way === "assigns it by the short route" ? request(app).post(`${url}/assign`).send({ assigneeAgentId: other })
           : way === "hands it off as to do" ? request(app).post(`${url}/handoff`).send({ assignee: other })
           : way === "reopens it" ? request(app).post(`${url}/reopen`).send({})
+          : way === "gives it to itself with a label" ? request(app).patch(url).send({ assigneeAgentId: other, labels: { area: "north" } })
+          : way === "sets it to do with a label" ? request(app).patch(url).send({ status: "todo", labels: { area: "north" } })
           : way === "lets go of its own" ? request(app).post(`${url}/release`).send({})
           : request(app).patch(url).send({ assigneeAgentId: other });
         const response = await sent.set({ "x-agent": id, "x-run": run!.id });
@@ -349,6 +358,15 @@ child.on('exit', code => process.exit(code ?? 0));
         await db.update(issues).set({ status: "done", executionRunId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, mine!.id)));
       }
     });
+    /** What a plugin's worker may ask of this server. */
+    const plugin = () => buildHostServices(db, "test-plugin", "test-plugin", { forPlugin: () => ({ emit: () => undefined, subscribe: () => undefined, clear: () => undefined }) } as never);
+    /** Another agent that can work on the task. */
+    async function builder() {
+      const id = randomUUID();
+      await db.insert(agents).values({ id, companyId, name: "Builder", role: "engineer", status: "active", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+      return id;
+    }
     /** Another agent's comment on the task, with the wake that the comment route gives the assignee. */
     async function agentComment(body: string) {
       const authorId = await colleague();
@@ -496,7 +514,7 @@ child.on('exit', code => process.exit(code ?? 0));
     return { app, db, ofRun, ofTask, ofCoordinator, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, read,
       /** The provider's own conversation, as the task's first run saved it. */
       thread: (first?.runnerProfileJson?.sessionCheckpoint as { sessionId: string } | undefined)?.sessionId, issue, eventsOf, comment, commentOnPage, onPage, move, stop, hold, opened,
-      openTurn, quiet, workers, agentComment, asAgent, openHold, channelComment, stateDirectories, startServer, serverGoes, serverComes, setting, delivered, tool, toolEvents, say, endTurn, newSessionLine, working, handBack: (ids: string[]) => writeFile(returned, JSON.stringify(ids)),
+      openTurn, quiet, workers, agentComment, builder, plugin, asAgent, openHold, channelComment, stateDirectories, startServer, serverGoes, serverComes, setting, delivered, tool, toolEvents, say, endTurn, newSessionLine, working, handBack: (ids: string[]) => writeFile(returned, JSON.stringify(ids)),
       falling: (on: boolean) => on ? writeFile(falls, "") : rm(falls, { force: true }),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
@@ -1226,6 +1244,85 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(await t.delivered(back.id)).toEqual([resumed]);
       expect(await t.delivered(message.id)).toEqual([]);
     });
+
+  /** The task belongs to another agent: nothing holds it any more, nothing on it names the first agent's conversation, and that agent has it going, in
+   * a conversation of its own. What waited for the first agent starts nothing. */
+  async function expectHandedOver(t: Task, other: string, before: number, waitingId?: string) {
+    expect(await activeHolds(t)).toEqual([]);
+    const page = await request(t.app).get(`/api/issues/${t.issueId}`).set("x-person", t.blake);
+    expect(JSON.stringify(page.body)).not.toContain("A message from Avery continues it.");
+    expect(await t.issue()).toMatchObject({ assigneeAgentId: other, unblockDescriptor: null });
+    const ofOther = () => t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.agentId, other)));
+    t.working.push(t.drain());
+    await waitForCondition("the new agent has worked on the task", async () => (await ofOther()).some(run => run.status === "succeeded"), 30_000);
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    const started = await ofOther();
+    expect(started).toMatchObject([{ status: "succeeded", sessionIdBefore: null }]);
+    expect(started[0]!.nativeSessionId).not.toBe(t.first.nativeSessionId);
+    expect((await t.opens()).filter(call => call.startsWith("thread/")).at(-1)).toBe("thread/start:-");
+    expect(await t.runs()).toHaveLength(before);
+    expect(await t.issue()).toMatchObject({ status: "done", assigneeAgentId: other, unblockDescriptor: null, blockedTransitionAt: null });
+    if (waitingId) {
+      expect([...await t.delivered(waitingId), ...queuedCommentIdsFromRunContext(started[0]!.contextSnapshot)]).toEqual([]);
+      expect((await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, t.companyId),
+        sql`${agentWakeupRequests.payload}::text like ${`%${waitingId}%`}`))).map(wake => wake.status)).toEqual(["cancelled"]);
+    }
+  }
+  // The page's own change is the measure for the other roads.
+  for (const kind of ["a cancelled stall", "two stalls in a row"] as const)
+    for (const road of ["the page", "the assign route", "the handoff route", "the page's short form", "a plugin", "a channel's pool"] as const)
+      scenario(`a person hands on a task held after ${kind} by ${road}: the first agent's hold ends, and the new agent works in its own conversation`, async () => {
+        const t = await task(), other = await t.builder(), url = `/api/issues/${t.issueId}`;
+        if (road === "a channel's pool") {
+          const [channel] = await t.db.insert(channels).values({ companyId: t.companyId, path: "north", createdByUserId: t.avery,
+            queueConfig: { managedPool: { agentId: other, maxConcurrency: 1 } } }).returning();
+          await t.db.update(issues).set({ channelId: channel!.id }).where(t.ofTask);
+        }
+        let waiting: string | undefined;
+        if (kind === "a cancelled stall") waiting = (await heldTask(t, { waiting: "And May." })).waiting!.id;
+        else await expectHeldBy(t, (await stalledOnce(t)).second, "The run before it stalled too");
+        const before = (await t.runs()).length;
+        await t.onPage(async () => {
+          if (road === "a plugin") {
+            await t.plugin().issues.update({ companyId: t.companyId, issueId: t.issueId, patch: { assigneeAgentId: other } });
+            await t.plugin().issues.requestWakeup({ companyId: t.companyId, issueId: t.issueId });
+            return;
+          }
+          const sent = road === "the page" ? request(t.app).patch(url).send({ assigneeAgentId: other })
+            : road === "the assign route" ? request(t.app).post(`${url}/assign`).send({ assigneeAgentId: other })
+            : road === "the handoff route" ? request(t.app).post(`${url}/handoff`).send({ assignee: other })
+            // Without an assignee it goes to the pool of its channel.
+            : road === "a channel's pool" ? request(t.app).post(`${url}/handoff`).send({ unassign: true })
+            : request(t.app).patch(url).send({ assigneeAgentId: other, labels: { area: "north" } });
+          const response = await sent.set("x-person", t.avery);
+          expect(response.status, JSON.stringify(response.body)).toBe(200);
+        });
+        await expectHandedOver(t, other, before, waiting);
+      });
+
+  scenario("a person's handoff of a held task to nobody new sets it going with its own agent, as the page's change to To do does", async () => {
+    const t = await task();
+    const { waiting } = await heldTask(t, { waiting: "And May." });
+    await t.onPage(async () => expect((await request(t.app).post(`/api/issues/${t.issueId}/handoff`).set("x-person", t.avery).send({})).status).toBe(200));
+    expect(await activeHolds(t)).toEqual([]);
+    await t.hold();
+    t.working.push(t.drain());
+    const next = await t.opened("the task's own agent works again");
+    await expectSameConversation(t, next);
+    expect(await t.delivered(waiting!.id)).toEqual([next]);
+  });
+
+  scenario("a held task that a person took from its agent and checks out for another one goes on with that one", async () => {
+    const t = await task(), other = await t.builder(), url = `/api/issues/${t.issueId}`;
+    const { waiting } = await heldTask(t, { waiting: "And May." });
+    await t.onPage(async () => {
+      for (const sent of [request(t.app).patch(url).send({ assigneeAgentId: null }), request(t.app).post(`${url}/checkout`).send({ agentId: other, expectedStatuses: ["blocked"] })]) {
+        const response = await sent.set("x-person", t.avery);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+      }
+    });
+    await expectHandedOver(t, other, 2, waiting!.id);
+  });
 
   /** Written, not lived: what the system leaves when it has put back the files of a stopped run whose box is kept. It is a second
    * record of the same run, settled at once, and it still counts as a hold (its fields are those of a round with a real Pi). */

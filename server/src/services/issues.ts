@@ -392,7 +392,7 @@ import {
 import { readLimitFromEnv } from "./env-limits.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 import { PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX } from "./primary-agent-message-key.js";
-import { assertNoAgentOpensStallHold } from "./stalled-turn.fork.js";
+import { assertNoAgentOpensStallHold, endStallHoldAtHandover } from "./stalled-turn.fork.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -14560,6 +14560,7 @@ export function issueService(db: Db) {
             const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
             await invalidateReassignedCrash(tx as unknown as Db, receiptExisting.companyId, id, receiptExisting.assigneeAgentId);
           }
+          await endStallHoldAtHandover(tx, receiptExisting, patch.assigneeAgentId); // Fork: another agent's stall holds nobody.
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
           // Keep the requester attribution for audit; cancellation revokes its use.
@@ -15534,6 +15535,8 @@ export function issueService(db: Db) {
           )
           .returning()
           .then((rows) => rows[0] ?? null);
+        // Fork: a task that a person took from a stalled agent can come here with that agent's hold.
+        if (row) await endStallHoldAtHandover(tx, row, agentId, Boolean(options.actorUserId));
         if (row && claimedResponsibleUserId !== undefined) {
           await ensurePreviousResponsibleUserAccessGrant(tx, row, checkoutPrevious, {
             userId: options.actorUserId ?? null,

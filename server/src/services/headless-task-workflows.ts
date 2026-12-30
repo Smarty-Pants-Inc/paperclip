@@ -41,7 +41,7 @@ import {
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
-import { assertNoAgentOpensStallHold } from "./stalled-turn.fork.js";
+import { assertNoAgentOpensStallHold, handOnStalledTask } from "./stalled-turn.fork.js";
 
 function hasActiveWork(issue: {
   claimTokenHash: string | null;
@@ -88,7 +88,7 @@ function assertNoReservedKeys(keys: string[]): void {
   }
 }
 
-async function wakeAssignedAgent(
+export async function wakeAssignedAgent(
   heartbeat: ReturnType<typeof heartbeatService> | undefined,
   opts: {
     issueId: string;
@@ -205,6 +205,10 @@ export async function assignTask(
       ? "todo"
       : (issue.status as IssueStatus);
 
+    // Fork: a task that a stall holds changes hands as on the page. Its status stays until the new agent starts.
+    const handedOn = resolvedAgentId !== issue.assigneeAgentId
+      && await handOnStalledTask(db, tx, issue, { agentId: resolvedAgentId, movedOn: false, actorUserId: actor.userId });
+
     if (clearingLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
@@ -304,6 +308,7 @@ export async function assignTask(
       events,
       resolvedAgentId,
       nextStatus,
+      handedOn,
       channelId: updated!.channelId,
       channelPath: targetChannel?.path ?? null,
     };
@@ -315,7 +320,7 @@ export async function assignTask(
 
   if (
     committed.resolvedAgentId &&
-    (committed.nextStatus === "todo" || committed.nextStatus === "in_progress")
+    (committed.nextStatus === "todo" || committed.nextStatus === "in_progress" || (committed.handedOn && committed.nextStatus === "blocked"))
   ) {
     await wakeAssignedAgent(opts?.heartbeat, {
       issueId: committed.view.id,
@@ -486,6 +491,8 @@ export async function handoffTask(
 
     const nextStatus: IssueStatus = input.status ?? "todo";
     const now = new Date();
+    // Fork: a task that a stall holds changes hands as on the page.
+    const handedOn = await handOnStalledTask(db, tx, issue, { agentId: nextAssigneeAgentId, movedOn: nextStatus === "todo", actorUserId: actor.userId });
     if (hadActiveLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
@@ -513,6 +520,7 @@ export async function handoffTask(
       .update(issues)
       .set({
         status: nextStatus,
+        ...(handedOn ? { unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null } : {}),
         channelId: finalChannel ? finalChannel.id : issue.channelId,
         ...(labelsChanged ? { kvLabels: nextKvLabels } : {}),
         assigneeAgentId: nextAssigneeAgentId,

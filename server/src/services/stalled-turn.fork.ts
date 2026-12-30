@@ -12,11 +12,11 @@
 // goes on from there.
 import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, authUsers, heartbeatRunEvents, heartbeatRuns, heartbeatRunWatchdogDecisions, issueComments, issueRecoveryActions, issues,
-  issueThreadInteractions, nativeRunFinalizations, statusDecisions, type Db } from "@paperclipai/db";
+  issueThreadInteractions, nativeRunFinalizations, statusDecisions, afterTransactionCommit, type Db } from "@paperclipai/db";
 import { readStalledTurnProgress, stalledTurnDueAt, type StalledTurnLimits, type StopStalledRun } from "../modules/active-run-watchdog/index.js";
 import { conflict } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityAfterCommit, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { executionRetryAccounting, type ExecutionRetryAccounting } from "./execution-recovery-attempt.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
@@ -39,6 +39,7 @@ import { requestedRunCancellation, type RunCancellation } from "./run-cancellati
 import { returnSteeredToOwnReceipt, wakeCarrying, withoutEarlierRuns } from "./person-stop-before-turn.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 import { isTransientLockContention, retryTransientLockContention } from "./transient-lock-contention.js";
+import type { IssuePostCommitAction } from "./issues.js";
 
 /** The task waits with its conversation saved: one message goes on in it. */
 export const STALLED_CONVERSATION_KEPT = "stalled_conversation_kept";
@@ -653,6 +654,68 @@ export async function assertNoAgentOpensStallHold(tx: Pick<Db, "select">, actorA
   const nextAction = hold?.nextAction ?? await heldAfterSecondStall(tx, issue.companyId, issue.id);
   if (nextAction) throw conflict(`Issue stays blocked until its execution recovery hold is released. ${nextAction}`,
     { issueId: issue.id, cause: STALLED_CONVERSATION_KEPT, nextAction });
+}
+
+type Task = typeof issues.$inferSelect;
+
+/** The same for a road that takes several changes at once. An agent may close the held task; whatever else sets it going is refused. */
+export async function assertNoAgentChangeOpensStallHold(tx: Pick<Db, "select">, actorAgentId: string | null | undefined, task: Task,
+  change: Partial<Pick<Task, "assigneeAgentId" | "assigneeUserId" | "status">>): Promise<void> {
+  const changes = (field: keyof typeof change) => change[field] !== undefined && change[field] !== task[field];
+  if (changes("assigneeAgentId") || changes("assigneeUserId") || (changes("status") && !["done", "cancelled"].includes(change.status!)))
+    await assertNoAgentOpensStallHold(tx, actorAgentId, task);
+}
+
+/**
+ * A stall's hold belongs to the agent that stalled, so it ends when another agent gets the task, by whatever road. So does what a second
+ * stall wrote on the task itself: it names the first agent's saved conversation. With `movedOn` a person also set the task going again,
+ * and then the hold ends for its own agent too. Call it in the transaction of the change, with the task's row locked.
+ */
+export async function endStallHoldAtHandover(tx: Tx, task: Pick<Task, "id" | "companyId" | "status">, nextAgentId: string | null | undefined,
+  movedOn = false): Promise<void> {
+  if (!nextAgentId) return;
+  const [hold] = await tx.select({ id: issueRecoveryActions.id, agentId: issueRecoveryActions.returnOwnerAgentId }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
+    inArray(issueRecoveryActions.status, ["active", "escalated"]), inArray(issueRecoveryActions.cause, [...STALL_HOLD_CAUSES]),
+    movedOn ? undefined : sql`${issueRecoveryActions.returnOwnerAgentId} is distinct from ${nextAgentId}`)).limit(1);
+  if (hold) {
+    const resolutionNote = hold.agentId === nextAgentId ? "A person set the task going again." : "The task was given to another agent.";
+    await issueRecoveryActionService(tx as unknown as Db).resolveActiveForIssue({ companyId: task.companyId, sourceIssueId: task.id, actionId: hold.id,
+      status: "cancelled", outcome: "cancelled", resolutionNote }, tx);
+    await logActivityAfterCommit(tx, { companyId: task.companyId, actorType: "system", actorId: "recovery", action: "issue.recovery_action_resolved",
+      entityType: "issue", entityId: task.id, details: { recoveryActionId: hold.id, recoveryActionStatus: "cancelled", outcome: "cancelled", resolutionNote, source: "handover" } });
+  }
+  if (task.status === "blocked") await tx.update(issues).set({ unblockDescriptor: null }).where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id),
+    sql`exists (select 1 from status_decisions held join heartbeat_runs stalled on stalled.company_id = held.company_id and stalled.id = held.run_id
+      where held.company_id = ${task.companyId} and held.issue_id = ${task.id} and held.id = "issues"."last_status_decision_id"
+        and held.reason_code = ${STALLED_CONVERSATION_KEPT} and stalled.agent_id is distinct from ${nextAgentId})`));
+}
+
+/**
+ * The roads that write a task's assignee themselves (the headless routes) hand on a held task as the page does: through the common change
+ * of the assignee (issues.ts), which ends the hold and takes back what waited for the first agent. True when a stall held the task.
+ */
+export async function handOnStalledTask(db: Db, tx: Tx, task: Task, next: { agentId: string | null; movedOn: boolean; actorUserId?: string | null }): Promise<boolean> {
+  const [held] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, task.companyId),
+    eq(issueRecoveryActions.sourceIssueId, task.id), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    inArray(issueRecoveryActions.cause, [...STALL_HOLD_CAUSES]))).limit(1);
+  const [stalledTwice] = held || task.status !== "blocked" || !task.lastStatusDecisionId ? [] : await tx.select({ id: statusDecisions.id }).from(statusDecisions)
+    .where(and(eq(statusDecisions.companyId, task.companyId), eq(statusDecisions.issueId, task.id), eq(statusDecisions.id, task.lastStatusDecisionId),
+      eq(statusDecisions.reasonCode, STALLED_CONVERSATION_KEPT))).limit(1);
+  if (!held && !stalledTwice) return false;
+  if (next.agentId !== task.assigneeAgentId) {
+    const { executeIssuePostCommitActions, issueService } = await import("./issues.js");
+    const publications: ActivityPublication[] = [], actions: IssuePostCommitAction[] = [];
+    await issueService(db).update(task.id, { companyGuard: task.companyId, assigneeAgentId: next.agentId, ...(next.agentId ? { assigneeUserId: null } : {}),
+      actorUserId: next.actorUserId ?? null }, tx, publications, actions);
+    afterTransactionCommit(() => {
+      publications.forEach(publishActivity);
+      void executeIssuePostCommitActions(db, actions).catch((error: unknown) =>
+        logger.warn({ issueId: task.id, errorName: stallErrorName(error) }, "stalled task: what follows its handover did not run"));
+    });
+  }
+  if (next.movedOn) await endStallHoldAtHandover(tx, task, next.agentId, true);
+  return true;
 }
 
 /** Whether the task has a run newer than the stalled one: then the work goes on already, and the owed run is not started. */
