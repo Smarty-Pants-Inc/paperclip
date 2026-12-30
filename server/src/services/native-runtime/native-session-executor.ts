@@ -238,6 +238,7 @@ import { besideNewPackLimitMs, isKeptSandbox, packCheckLimitMs, packReplacementL
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
+import { leaveSilentBox } from "./silent-box.fork.js";
 import { endSaidWait, writeSaveWait, type SaveWaitState } from "./owner-wait-line.fork.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
@@ -15666,6 +15667,7 @@ async function executePaperclipNativeSessionAttempt(
       || '{"beforeFirstTurn":true,"providerEventsExist":false,"savedConversationUntouched":true,"replacementDenied":"saved_conversation_untouched"}'::jsonb` }).where(and(
       eq(nativeRunFinalizations.runId, input.execution.binding.runId), eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
       eq(nativeRunFinalizations.attempt, 0), eq(nativeRunFinalizations.controllerGeneration, 0), isNull(nativeRunFinalizations.leaseOwner)))
+      .then(() => leaveSilentBox(input.db, input.execution.binding, input.runnerExecutionTarget?.kind === "remote" ? input.runnerExecutionTarget.leaseId : null))
       .catch(err => logger.warn({ err, runId: input.execution.binding.runId }, "could not record that the saved conversation was not touched"));
     throw error;
   };
@@ -22001,7 +22003,7 @@ export function isBoatCommandUnconfirmedReason(reason: string | undefined): bool
 
 /** Fork: how long the second read may take after one without an answer. A computer that is slow now needs more time, not the same again. */
 const REREAD_LIMIT_MS = 30_000;
-const BOX_COMMAND_UNANSWERED = /^(?:Boat API call failed \((?:unavailable|408|5\d\d)\)|runner_remote_state_unavailable: exit=(?:null\b|\S+ timedOut=true))/;
+const BOX_COMMAND_UNANSWERED = /^(?:Boat API call failed \((?:unavailable|408|5\d\d)\)|runner_remote_state_unavailable: exit=(?:null\b|\S+ timedOut=true)|runner_harness_state_mismatch: state_read_unanswered$)/;
 /** Fork: a command in the box ended without an answer: nobody could confirm it, the provider's own server did not respond, the line
  * broke, or it was cut off. That says nothing about what the box holds. Only an exit code does. */
 function boxGaveNoAnswer(error: unknown): boolean {
@@ -28696,6 +28698,9 @@ async function createRunnerdBackendWithinSessionClaim(
           if (repeated) return { ...result, repeatedProviderCrash: true as const };
         }
         if (!result.recovered && transientResumeProviderStateReadFailure) {
+          if (boxGaveNoAnswer(transientResumeProviderStateReadFailure)) await leaveSilentBox(input.db, input.execution.binding, // Fork
+            input.runnerExecutionTarget?.kind === "remote" ? input.runnerExecutionTarget.leaseId : null)
+            .catch(err => logger.warn({ err, runId: input.execution.binding.runId }, "could not ask for another computer"));
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });
         }
         // An unsent attachment admitted after its retired Runner's exit is never replaced: any failure before its first

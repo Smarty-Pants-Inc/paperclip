@@ -3,9 +3,9 @@
 // again by itself. Real queue, PostgreSQL, executor and Runner; the provider is a stand-in at its plug-in RPC edge.
 import { randomUUID } from "node:crypto";
 import { readdir, rm } from "node:fs/promises";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -122,6 +122,17 @@ describeEmbeddedPostgres("a look at the saved conversation that gets no answer",
       await nextStart();
     }
     await expectSameConversation(falls);
+  }, 300_000);
+
+  boxIt("goes on in the same conversation in another computer when this one never answers again", async () => {
+    const [silent] = t.boxes.keys();
+    instead = (_look, box) => box === silent ? UNSURE : undefined;
+    await expectFall();
+    await nextStart();
+    await nextStart();
+    await expectSameConversation(2);
+    const last = (await t.runs()).at(-1)!;
+    expect((await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, last.id)))[0]!.providerLeaseId).not.toBe(silent);
   }, 300_000);
 
   boxIt.each(["at once", "when his files are saved"])("goes on in the same conversation when the person presses Retry after the fall %s", async when => {
