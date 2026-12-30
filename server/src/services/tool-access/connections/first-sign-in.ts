@@ -57,14 +57,16 @@ export function connectionAwaitsFirstSignIn(connection: ConnectionRow, grants: G
     && !connectionHasOAuthCredential(connection, grants);
 }
 
+/** Returns the connection as it stands under the lock: the credentials a sign-in's result is merged into. */
 export async function lockConnectionForSignIn(
   tx: ToolAccessMutationDb,
-  connection: Pick<ConnectionRow, "id" | "companyId" | "config">,
-) {
+  connection: ConnectionRow,
+): Promise<ConnectionRow> {
   const locked = await lockConnectionAddress(tx, connection);
   if (locked && connectionRemovedOrSignInCancelled(locked)) {
     throw conflict("This sign-in was cancelled. Start the connection again.", { code: SIGN_IN_CANCELLED });
   }
+  return locked ?? connection;
 }
 
 type Dependencies = {

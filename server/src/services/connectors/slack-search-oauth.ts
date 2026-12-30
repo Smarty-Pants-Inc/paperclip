@@ -734,7 +734,8 @@ export function slackSearchOAuthService(
               eq(toolOauthStates.subjectUserId, userId),
             ),
           );
-        await syncConnectionCredentialBindings(tx, row.connection);
+        const [connection] = await tx.select().from(toolConnections).where(eq(toolConnections.id, row.connection.id));
+        await syncConnectionCredentialBindings(tx, connection ?? row.connection);
       });
       await logActivity(db, {
         companyId,

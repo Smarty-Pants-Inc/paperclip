@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import {
   companySecretBindings,
   companySecretProposals,
   companySecrets,
+  companySecretVersions,
   connectionGrants,
   createDb,
   heartbeatRuns,
@@ -33,6 +34,7 @@ import {
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
+import { accessRoutes } from "../routes/access.js";
 import { environmentRoutes } from "../routes/environments.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
@@ -41,6 +43,8 @@ import { createToolGatewayService } from "../services/tool-gateway.js";
 import { setPluginConnectorWorkers } from "../services/plugin-connector-runtime.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { secretService } from "../services/secrets.js";
+import { toolAccessService } from "../services/tool-access.js";
+import { backfillLegacyToolOAuthTokens } from "../services/tool-oauth-legacy-backfill.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1741,13 +1745,14 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
 
   // A local OAuth server with dynamic client registration and a public client
   // (no client secret), whose MCP endpoint answers only the token it issued.
-  async function startOAuthMcpServer(hooks: { onRefresh?: () => Promise<unknown>; onMcp?: () => Promise<unknown>; tool?: string } = {}) {
+  async function startOAuthMcpServer(hooks: { onRefresh?: () => Promise<unknown>; onMcp?: () => Promise<unknown>; endSignIn?: () => boolean; tool?: string } = {}) {
     const accessToken = synthetic();
     const refreshedToken = synthetic();
     let refused = false;
     let refreshes = 0;
     let receivedRefreshedToken = false;
     const authorizations: string[] = [];
+    const received: RecordedRequest["headers"][] = [];
     const receivedRefreshTokens: string[] = [];
     const refreshToken = synthetic();
     let origin = "";
@@ -1786,11 +1791,16 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           }
           refreshes += 1;
           receivedRefreshTokens.push(new URLSearchParams(body).get("refresh_token") ?? "");
+          if (hooks.endSignIn?.()) {
+            json({ error: "invalid_grant" }, 400);
+            return;
+          }
           void Promise.resolve(hooks.onRefresh?.()).then(() => issue(refreshedToken), () => json({ error: "server_error" }, 500));
           return;
         }
         if (path === "/mcp") {
           authorizations.push(String(req.headers.authorization ?? null));
+          received.push(req.headers);
           await hooks.onMcp?.();
           if (req.headers.authorization === `Bearer ${refreshedToken}`) receivedRefreshedToken = true;
           else if (refused || req.headers.authorization !== `Bearer ${accessToken}`) {
@@ -1826,6 +1836,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       refreshes: () => refreshes,
       receivedRefreshedToken: () => receivedRefreshedToken,
       authorizations: () => [...authorizations],
+      received: () => [...received],
       close: () => new Promise<void>((resolve, reject) => {
         server.closeAllConnections();
         server.close((error) => (error ? reject(error) : resolve()));
@@ -4433,5 +4444,507 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         await remote.close();
       }
     });
+  });
+
+  // A connection's own sign-in, its renewal, the registration of its client and
+  // the sharing of a personal sign-in each read the connection, ask a service,
+  // and then write lists of keys. Another header's key may be replaced
+  // meanwhile. Wherever that lands, the connection, its shared grant and the
+  // next call go on with the new key and with the token the sign-in just got.
+  describe("61: another header's key that is replaced while the connection's own sign-in writes", () => {
+    const EXTRA_HEADER = "x-extra-key";
+    type Provider = Awaited<ReturnType<typeof startOAuthMcpServer>>;
+    type Write = "a reconnect" | "an edit";
+    const extraKey = <T extends { configPath?: string; name?: string; secretId: string }>(refs: T[]) =>
+      refs.find((ref) => (ref.configPath ?? ref.name) === EXTRA_HEADER_PATH)?.secretId;
+
+    // Signs in to the app, and lets every agent use it.
+    async function signedIn(companyId: string, provider: Provider, grantKind: "organization" | "user" = "organization") {
+      const app = toolAccessApp(db);
+      const connected = await request(app).post(`/api/companies/${companyId}/tools/apps/connect`)
+        .send({ link: `${provider.origin}/mcp`, name: `Signed in ${randomUUID()}`, grantKind });
+      expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+      const connectionId = connected.body.connectionId as string;
+      const completed = await answerSignIn(app, provider, connected.body.auth.startUrl);
+      expect(completed.status, JSON.stringify(completed.body?.error ?? null)).toBe(200);
+      if (grantKind === "organization") await finish(companyId, connectionId, completed.body.catalog);
+      return connectionId;
+    }
+    const answerSignIn = (app: express.Express, provider: Provider, startUrl: string) => request(app).get("/api/tools/oauth/callback")
+      .query({ state: new URL(startUrl).searchParams.get("state"), code: "synthetic-code", iss: provider.origin });
+    async function finish(companyId: string, connectionId: string, catalog: Array<{ id: string }>) {
+      const finished = await request(toolAccessApp(db)).post(`/api/companies/${companyId}/tools/apps/${connectionId}/finish`)
+        .send({ enabledCatalogEntryIds: catalog.map((entry) => entry.id), askFirstCatalogEntryIds: [], access: "all_agents" });
+      expect(finished.status, JSON.stringify(finished.body?.error ?? null)).toBe(200);
+    }
+    async function startSignIn(app: express.Express, connectionId: string, asCurrentUser = false) {
+      const started = await request(app).post(`/api/tools/oauth/${connectionId}/start`).send(asCurrentUser ? { asCurrentUser } : {});
+      return { status: started.status, error: started.body?.error, url: (started.body.authorizationUrl ?? started.body.startUrl) as string };
+    }
+
+    // Puts a second header on the connection, whose key a person made by hand.
+    async function addExtraHeader(companyId: string, connectionId: string) {
+      const { id } = await createSecretThroughRoute(db, companyId, synthetic());
+      const row = await connectionRow(db, connectionId);
+      const added = await patchConnection(db, connectionId, {
+        credentialRefs: [...row.credentialRefs, headerRef(id, EXTRA_HEADER_PATH, EXTRA_HEADER, null)],
+        credentialSecretRefs: [...row.credentialSecretRefs, secretRef(id, EXTRA_HEADER_PATH)],
+      });
+      expect(added.status, JSON.stringify(added.body?.error ?? null)).toBe(200);
+    }
+
+    // Starts the write that replaces that key, and waits until it is stored.
+    // What a reconnect does after that, its checks of the app, may wait for the
+    // sign-in it met, so its answer is read later.
+    async function replaceExtraKey(write: Write, companyId: string, connectionId: string) {
+      const value = synthetic();
+      const row = await connectionRow(db, connectionId);
+      const earlier = extraKey(row.credentialSecretRefs);
+      let answer: Promise<request.Response>;
+      if (write === "a reconnect") answer = Promise.resolve(reconnectRequest(db, connectionId, { [EXTRA_HEADER_PATH]: value }));
+      else {
+        const { id } = await createSecretThroughRoute(db, companyId, value);
+        const swap = <T extends { secretId: string }>(refs: T[]) => refs.map((ref) => ref.secretId === earlier ? { ...ref, secretId: id } : ref);
+        answer = Promise.resolve(patchConnection(db, connectionId, { credentialRefs: swap(row.credentialRefs), credentialSecretRefs: swap(row.credentialSecretRefs) }));
+      }
+      let settled = false;
+      const done = () => { settled = true; };
+      answer.then(done, done);
+      while (!settled && extraKey((await connectionRow(db, connectionId)).credentialSecretRefs) === earlier) await new Promise((resolve) => setImmediate(resolve));
+      return { value, status: async () => (await answer).status };
+    }
+
+    async function expire(connectionId: string) {
+      const past = new Date(Date.now() - 3_600_000).toISOString();
+      const setExpiry = (name: string) => sql`jsonb_set(${sql.raw(name)}, '{oauth,expiresAt}', ${JSON.stringify(past)}::jsonb)`;
+      await db.update(toolConnections).set({ config: setExpiry("config"), transportConfig: setExpiry("transport_config") }).where(eq(toolConnections.id, connectionId));
+      await db.update(connectionGrants).set({ providerTenant: sql`jsonb_set(provider_tenant, '{oauth,accessTokenExpiresAt}', ${JSON.stringify(past)}::jsonb)` })
+        .where(and(eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.status, "active")));
+    }
+
+    // Which key each list names now: the value just entered, or another one.
+    async function keysNow(companyId: string, connectionId: string, entered: string) {
+      const read = async (secretId: string | undefined) => secretId === undefined ? "none"
+        : await secretService(db).resolveSecretValue(companyId, secretId, "latest") === entered ? "the new key" : "another key";
+      const row = await connectionRow(db, connectionId);
+      const [grant] = await db.select().from(connectionGrants).where(and(
+        eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.kind, "organization"), eq(connectionGrants.isDefault, true)));
+      return {
+        header: await read(extraKey(row.credentialRefs)), secret: await read(extraKey(row.credentialSecretRefs)),
+        ...(grant ? { sharedGrant: await read(extraKey(grant.credentialSecretRefs)) } : {}),
+      };
+    }
+    const sent = (provider: Provider, entered: string, token: string) => provider.received().map((headers) => ({
+      token: headers.authorization === `Bearer ${token}` ? "its token" : "another token", key: headers[EXTRA_HEADER] === entered ? "the new key" : "another key",
+    })).at(-1);
+    const EVERYWHERE = { header: "the new key", secret: "the new key", sharedGrant: "the new key" };
+    const ITS_OWN = { token: "its token", key: "the new key" };
+    const renewingGateway = () => ({ gatewayOptions: { oauthGrantRefresher: (input: Parameters<ReturnType<typeof toolAccessService>["refreshOAuthGrantCredentials"]>[0]) =>
+      toolAccessService(db).refreshOAuthGrantCredentials(input) } });
+    async function expectAgentCallCarries(companyId: string, connectionId: string, provider: Provider, entered: string, token: string) {
+      const answer = await (await prepareAgentCall(db, companyId, connectionId, db, renewingGateway()))({});
+      expect(answer.status, JSON.stringify(answer.body?.error ?? null)).toBe(200);
+      expect(sent(provider, entered, token)).toEqual(ITS_OWN);
+    }
+
+    type Case = { companyId: string; connectionId: string; provider: Provider; providerSays: { signInEnded: boolean } };
+    type Road = {
+      grantKind?: "user"; writes?: Write[];
+      before?: (at: Case) => Promise<unknown>;
+      run: (at: Case, app: express.Express, prepared: unknown) => PromiseLike<{ status: number }>;
+      answers: number[]; after: (at: Case, entered: string) => Promise<void>;
+    };
+    const healthCheck = ({ connectionId }: Case, app: express.Express) => request(app).post(`/api/tool-connections/${connectionId}/health-check`).send({});
+    const revokeSharedGrant = async ({ connectionId }: Case) => {
+      const shared = await defaultOrganizationGrant(db, connectionId);
+      expect((await request(toolAccessApp(db)).delete(`/api/tool-connections/${connectionId}/grants/${shared.id}`)).status).toBe(200);
+    };
+    const signInAgain = async ({ connectionId, provider }: Case) => {
+      const app = toolAccessApp(db);
+      const answer = await answerSignIn(app, provider, (await startSignIn(app, connectionId)).url);
+      expect(answer.status, JSON.stringify(answer.body?.error ?? null)).toBe(200);
+    };
+    const shareWith = (grantKind: "organization" | "user") => ({ companyId, connectionId }: Case, app: express.Express) =>
+      request(app).post(`/api/companies/${companyId}/tools/apps/${connectionId}/finalize-oauth-access`).send({ grantKind });
+    const callCarries = (token: "accessToken" | "refreshedToken") => async (at: Case, entered: string) => {
+      expect(await keysNow(at.companyId, at.connectionId, entered)).toEqual(EVERYWHERE);
+      await expectAgentCallCarries(at.companyId, at.connectionId, at.provider, entered, at.provider[token]);
+    };
+    const roads: Record<string, Road> = {
+      "a check renews the sign-in": {
+        before: (at) => expire(at.connectionId), run: healthCheck, answers: [200], after: callCarries("refreshedToken"),
+      },
+      "a check finds that the sign-in has ended": {
+        before: async (at) => { await expire(at.connectionId); at.providerSays.signInEnded = true; }, run: healthCheck, answers: [422, 502],
+        after: async (at, entered) => {
+          // An edit brings only an active shared grant into line. One whose sign-in has ended gets the key with the next sign-in.
+          expect(await keysNow(at.companyId, at.connectionId, entered)).toMatchObject({ header: "the new key", secret: "the new key" });
+          expect((await connectionRow(db, at.connectionId)).credentialSecretRefs.map((ref) => ref.configPath)).toEqual([EXTRA_HEADER_PATH]);
+          await signInAgain(at);
+          await callCarries("accessToken")(at, entered);
+        },
+      },
+      "a check renews the connection's own sign-in, its shared grant revoked": {
+        before: async (at) => { await revokeSharedGrant(at); await expire(at.connectionId); }, run: healthCheck, answers: [200],
+        after: async (at, entered) => {
+          expect(await keysNow(at.companyId, at.connectionId, entered)).toEqual({ header: "the new key", secret: "the new key" });
+          expect((await healthCheck(at, toolAccessApp(db))).status).toBe(200);
+          expect(sent(at.provider, entered, at.provider.refreshedToken)).toEqual(ITS_OWN);
+        },
+      },
+      "a check finds that the connection's own sign-in has ended, its shared grant revoked": {
+        before: async (at) => { await revokeSharedGrant(at); await expire(at.connectionId); at.providerSays.signInEnded = true; }, run: healthCheck, answers: [422, 502],
+        after: async (at, entered) => {
+          expect(await keysNow(at.companyId, at.connectionId, entered)).toEqual({ header: "the new key", secret: "the new key" });
+          await signInAgain(at);
+          await callCarries("accessToken")(at, entered);
+        },
+      },
+      "somebody signs in again": {
+        before: async (at) => (await startSignIn(toolAccessApp(db), at.connectionId)).url,
+        run: (at, app, startUrl) => answerSignIn(app, at.provider, startUrl as string), answers: [200], after: callCarries("accessToken"),
+      },
+      "a person signs in again": {
+        grantKind: "user", writes: ["an edit"], before: async (at) => (await startSignIn(toolAccessApp(db), at.connectionId, true)).url,
+        run: (at, app, startUrl) => answerSignIn(app, at.provider, startUrl as string), answers: [200],
+        after: async (at, entered) => {
+          expect(await keysNow(at.companyId, at.connectionId, entered)).toEqual({ header: "the new key", secret: "the new key" });
+        },
+      },
+      "a client is registered for the next sign-in": {
+        run: (at, app) => startSignIn(app, at.connectionId), answers: [200], after: callCarries("accessToken"),
+      },
+      "a person shares the sign-in": {
+        grantKind: "user", writes: ["an edit"], run: shareWith("organization"), answers: [200],
+        after: async (at, entered) => {
+          await finish(at.companyId, at.connectionId, (await request(toolAccessApp(db)).get(`/api/tool-connections/${at.connectionId}/catalog`)).body.catalog);
+          await callCarries("accessToken")(at, entered);
+        },
+      },
+      "a person keeps the sign-in": {
+        grantKind: "user", writes: ["an edit"], run: shareWith("user"), answers: [200],
+        after: async (at, entered) => {
+          expect(await keysNow(at.companyId, at.connectionId, entered)).toEqual({ header: "the new key", secret: "the new key" });
+        },
+      },
+    };
+
+    async function signedInCase(companyId: string, road: Road): Promise<Case & { close: () => Promise<void> }> {
+      const providerSays = { signInEnded: false };
+      const provider = await startOAuthMcpServer({ endSignIn: () => providerSays.signInEnded });
+      const connectionId = await signedIn(companyId, provider, road.grantKind);
+      await addExtraHeader(companyId, connectionId);
+      return { companyId, connectionId, provider, providerSays, close: provider.close };
+    }
+
+    it.each(Object.entries(roads).flatMap(([name, road]) => (road.writes ?? (["a reconnect", "an edit"] as const)).map((write) => [name, write] as const)))("(%s) wherever in it %s lands, both are stored", async (name, write) => {
+      const road = roads[name]!;
+      const company = await companyWithManager();
+      for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+        const at = await signedInCase(company.id, road);
+        try {
+          const prepared = await road.before?.(at);
+          let written: Awaited<ReturnType<typeof replaceExtraKey>> | null = null;
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => { written = await replaceExtraKey(write, company.id, at.connectionId); } };
+          const answer = await road.run(at, toolAccessApp(readingAcross(db, gap)), prepared);
+          landed = gap.between === null;
+          if (!landed) break;
+          const { value, status } = written!;
+          expect({ moment: reads, road: road.answers.includes(answer.status) ? "as it should" : answer.status, write: [200, 422, 502].includes(await status()) })
+            .toEqual({ moment: reads, road: "as it should", write: true });
+          await road.after(at, value);
+        } finally {
+          await at.close();
+        }
+      }
+    }, 240_000);
+
+    // The other way round: the sign-in is renewed inside the write that replaces the key.
+    it.each((["a check renews the sign-in", "a check renews the connection's own sign-in, its shared grant revoked"] as const)
+      .flatMap((name) => (["a reconnect", "an edit"] as const).map((write) => [write, name] as const)))("(%s) wherever in it %s, both are stored", async (write, name) => {
+      const road = roads[name]!;
+      const company = await companyWithManager();
+      for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+        const at = await signedInCase(company.id, road);
+        try {
+          await road.before?.(at);
+          const value = synthetic();
+          const { id } = await createSecretThroughRoute(db, company.id, value);
+          const row = await connectionRow(db, at.connectionId);
+          const swap = <T extends { secretId: string }>(refs: T[]) => refs.map((ref) => ref.secretId === extraKey(row.credentialSecretRefs) ? { ...ref, secretId: id } : ref);
+          let renewed = 0, stored = false;
+          // Once its key is stored, a reconnect checks the app, and renews the sign-in itself.
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => {
+            stored = extraKey((await connectionRow(db, at.connectionId)).credentialSecretRefs) !== extraKey(row.credentialSecretRefs);
+            if (!stored) renewed = (await road.run(at, toolAccessApp(db), undefined)).status;
+          } };
+          const app = toolAccessApp(readingAcross(db, gap));
+          const answer = write === "a reconnect"
+            ? await request(app).post(`/api/tool-connections/${at.connectionId}/reconnect`).send({ credentialValues: { [EXTRA_HEADER_PATH]: value } })
+            : await request(app).patch(`/api/tool-connections/${at.connectionId}`).send({ credentialRefs: swap(row.credentialRefs), credentialSecretRefs: swap(row.credentialSecretRefs) });
+          landed = gap.between === null && !stored;
+          if (!landed) break;
+          expect({ moment: reads, renewed, write: answer.status }).toEqual({ moment: reads, renewed: 200, write: 200 });
+          await road.after(at, value);
+        } finally {
+          await at.close();
+        }
+      }
+    }, 240_000);
+
+    it("a person's two first sign-ins that return at once both succeed, on one grant", async () => {
+      const company = await companyWithManager();
+      const provider = await startOAuthMcpServer();
+      try {
+        const app = toolAccessApp(db);
+        const connected = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`).send({ link: `${provider.origin}/mcp`, name: `Twice ${randomUUID()}`, grantKind: "user" });
+        expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+        const connectionId = connected.body.connectionId as string;
+        const second = await startSignIn(app, connectionId, true);
+        expect(second.status, second.error).toBe(200);
+        const answers = await inLockOrder<request.Response>(connectionId, [() => answerSignIn(app, provider, connected.body.auth.startUrl), () => answerSignIn(app, provider, second.url)]);
+        expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
+        expect((await allGrants(connectionId)).filter((grant) => grant.kind === "user")).toEqual([expect.objectContaining({ status: "active" })]);
+      } finally {
+        await provider.close();
+      }
+    }, 60_000);
+
+    // An edit that read the connection while the renewal was under way, and is
+    // stored after it, leaves the connection with the renewed sign-in.
+    it.each(["another key", "a new name only"] as const)("an edit (%s) that began during a renewal of the connection's own sign-in and ends after it keeps the renewed sign-in", async (change) => {
+      const company = await companyWithManager();
+      let onRefresh: (() => Promise<void>) | null = null;
+      const provider = await startOAuthMcpServer({ onRefresh: async () => onRefresh?.() });
+      try {
+        const connectionId = await signedIn(company.id, provider);
+        await addExtraHeader(company.id, connectionId);
+        const at: Case = { companyId: company.id, connectionId, provider, providerSays: { signInEnded: false } };
+        await revokeSharedGrant(at);
+        await expire(connectionId);
+        const value = synthetic();
+        const { id } = await createSecretThroughRoute(db, company.id, value);
+        const row = await connectionRow(db, connectionId);
+        const swap = <T extends { secretId: string }>(refs: T[]) => refs.map((ref) => ref.secretId === extraKey(row.credentialSecretRefs) ? { ...ref, secretId: id } : ref);
+        let answerRenewal = () => {};
+        const asked = new Promise<void>((resolve) => { onRefresh = () => new Promise<void>((answer) => { answerRenewal = answer; resolve(); }); });
+        const renewal = Promise.resolve(healthCheck(at, toolAccessApp(db)));
+        await asked;
+        const gap: Gap = { reader: "edit", copied: false, between: async () => { answerRenewal(); expect((await renewal).status).toBe(200); } };
+        const edited = await request(toolAccessApp(readingAcross(db, gap))).patch(`/api/tool-connections/${connectionId}`)
+          .send(change === "another key" ? { credentialRefs: swap(row.credentialRefs), credentialSecretRefs: swap(row.credentialSecretRefs) } : { name: `Renamed ${randomUUID()}` });
+        expect(edited.status, JSON.stringify(edited.body?.error ?? null)).toBe(200);
+        expect(gap.between).toBeNull();
+        const checked = await healthCheck(at, toolAccessApp(db));
+        expect(checked.status, JSON.stringify(checked.body?.error ?? null)).toBe(200);
+        expect(provider.received().at(-1)!.authorization).toBe(`Bearer ${provider.refreshedToken}`);
+        expect(provider.refreshes()).toBe(1);
+      } finally {
+        await provider.close();
+      }
+    }, 60_000);
+  });
+
+  // The same for the writers that have a way of their own to the lists.
+  describe("62: a key that is replaced while another writer of a connection's credentials is under way", () => {
+    const EXTRA_HEADER = "x-extra-key";
+    // Whether a secret holds this value now. A sign-in's token is read by nobody but its connection.
+    const holds = async (secretId: string | undefined, value: string) => {
+      if (!secretId) return false;
+      const [current] = await db.select({ hash: companySecretVersions.valueSha256 }).from(companySecretVersions)
+        .where(and(eq(companySecretVersions.secretId, secretId), eq(companySecretVersions.status, "current")));
+      return current?.hash === createHash("sha256").update(value).digest("hex");
+    };
+    const at = (refs: Array<{ configPath: string; secretId: string }>, path = EXTRA_HEADER_PATH) => refs.find((ref) => ref.configPath === path)?.secretId;
+    const withExtra = (row: Awaited<ReturnType<typeof connectionRow>>, secretId: string, key = EXTRA_HEADER) => ({
+      credentialRefs: [...row.credentialRefs.filter((ref) => ref.name !== EXTRA_HEADER_PATH), headerRef(secretId, EXTRA_HEADER_PATH, key, null)],
+      credentialSecretRefs: [...row.credentialSecretRefs.filter((ref) => ref.configPath !== EXTRA_HEADER_PATH), secretRef(secretId, EXTRA_HEADER_PATH)],
+    });
+
+    it.each(["an edit", "a reconnect"] as const)("(%s) while somebody signs in to a managed app again, the connection and its shared grant keep the new key and the new sign-in", async (write) => {
+      const company = await companyWithManager();
+      // The service that holds this app's client and hands over the tokens, and the app's own server.
+      const claimed = (accessToken: string) => ({
+        v: 1 as const, accessToken, refreshToken: synthetic(), tokenType: "Bearer", accessTokenExpiresAt: new Date(Date.now() + 86_400_000).toISOString(), refreshTokenExpiresAt: null,
+        scopes: ["default"], subject: BOARD_USER, companyId: company.id, instanceId: "synthetic", environment: "staging" as const, provider: "asana" as const, profile: "asana.mcp" as const,
+      });
+      let onClaim = async () => synthetic();
+      const connector = {
+        getCapabilities: async () => ["asana.mcp"], claim: async () => claimed(await onClaim()), refresh: async () => claimed(synthetic()), revoke: async () => ({}),
+        startAuthorization: async ({ returnState }: { returnState: string }) => ({ authorizationUrl: `https://app.asana.com/authorize?state=${encodeURIComponent(returnState)}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }),
+      };
+      const remote = await startRecordingMcpServer();
+      const options = {
+        paperclipCloudConnector: connector as never, remoteHttpEndpointLookup: async () => [{ address: "203.0.113.7", family: 4 as const }],
+        remoteHttpRequest: (_url: string, init: RequestInit) => fetch(remote.url, init),
+      };
+      const app = boardApp(toolAccessRoutes(db, options)), service = toolAccessService(db, options);
+      const actor = { actorType: "user" as const, actorId: BOARD_USER };
+      const signIn = async (connectionId: string) => {
+        const started = await service.startOAuth(company.id, connectionId, { redirectUri: "https://paperclip.example/api/tools/oauth/cloud-connector/callback", actor });
+        await service.completePaperclipCloudConnectorCallback({ state: new URL(started.authorizationUrl).searchParams.get("state")!, claimId: "synthetic-claim", actor });
+      };
+      try {
+        const { connectionId } = await service.connectGalleryApp(company.id, { galleryKey: "asana", connectionMethodKey: "managed", grantKind: "user", name: `Managed ${randomUUID()}` }, actor);
+        await service.updateConnection(connectionId, { credentialPolicy: "shared" });
+        await signIn(connectionId);
+        const send = async (body: Record<string, unknown>) => {
+          const answer = await request(app).patch(`/api/tool-connections/${connectionId}`).send(body);
+          expect(answer.status, JSON.stringify(answer.body?.error ?? null)).toBe(200);
+        };
+        const first = await createSecretThroughRoute(db, company.id, synthetic()), entered = synthetic();
+        await send(withExtra(await connectionRow(db, connectionId), first.id));
+        const second = await createSecretThroughRoute(db, company.id, entered);
+        const token = synthetic();
+        let written: PromiseLike<unknown> = Promise.resolve();
+        onClaim = async () => {
+          if (write === "an edit") await send(withExtra(await connectionRow(db, connectionId), second.id));
+          else {
+            const answer = Promise.resolve(request(app).post(`/api/tool-connections/${connectionId}/reconnect`).send({ credentialValues: { [EXTRA_HEADER_PATH]: entered } }));
+            written = answer;
+            while (!await holds(at((await connectionRow(db, connectionId)).credentialSecretRefs), entered)) await new Promise((resolve) => setImmediate(resolve));
+          }
+          return token;
+        };
+        await signIn(connectionId);
+        await written;
+        const row = await connectionRow(db, connectionId), grant = await defaultOrganizationGrant(db, connectionId);
+        for (const refs of [row.credentialSecretRefs, grant.credentialSecretRefs]) {
+          expect({ key: await holds(at(refs), entered), token: await holds(at(refs, TOKEN_PATH), token) }).toEqual({ key: true, token: true });
+        }
+        expect(row.credentialRefs.find((ref) => ref.name === EXTRA_HEADER_PATH)?.secretId).toBe(at(row.credentialSecretRefs));
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("wherever in the sharing of a personal sign-in its renewal lands, the company gets the renewed sign-in, or the sharing says to try again", async () => {
+      const company = await companyWithManager();
+      const answers = new Set<number>();
+      for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+        const provider = await startOAuthMcpServer();
+        try {
+          const app = toolAccessApp(db);
+          const connected = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`).send({ link: `${provider.origin}/mcp`, name: `Shared ${randomUUID()}`, grantKind: "user" });
+          expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+          const id = connected.body.connectionId as string;
+          const signedIn = await request(app).get("/api/tools/oauth/callback").query({ state: new URL(connected.body.auth.startUrl).searchParams.get("state"), code: "synthetic-code", iss: provider.origin });
+          expect(signedIn.status, JSON.stringify(signedIn.body?.error ?? null)).toBe(200);
+          await db.update(connectionGrants).set({ providerTenant: sql`jsonb_set(provider_tenant, '{oauth,accessTokenExpiresAt}', ${JSON.stringify(new Date(0).toISOString())}::jsonb)` }).where(eq(connectionGrants.connectionId, id));
+          const share = (on: express.Express) => request(on).post(`/api/companies/${company.id}/tools/apps/${id}/finalize-oauth-access`).send({ grantKind: "organization" });
+          let done = false;
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => {
+            done = (await connectionRow(db, id)).credentialPolicy === "shared";
+            if (!done) expect((await request(app).post(`/api/tool-connections/${id}/health-check`).send({})).status).toBe(200);
+          } };
+          const shared = await share(toolAccessApp(readingAcross(db, gap)));
+          landed = gap.between === null && !done;
+          if (!landed) break;
+          answers.add(shared.status);
+          if (shared.status !== 200) {
+            expect({ status: shared.status, code: shared.body.details?.code ?? shared.body.code }).toEqual({ status: 409, code: "connected_identity_changed" });
+            expect((await share(app)).status).toBe(200);
+          }
+          for (const refs of [(await connectionRow(db, id)).credentialSecretRefs, (await defaultOrganizationGrant(db, id)).credentialSecretRefs]) {
+            expect({ moment: reads, renewed: await holds(at(refs, TOKEN_PATH), provider.refreshedToken) }).toEqual({ moment: reads, renewed: true });
+          }
+        } finally {
+          await provider.close();
+        }
+      }
+      expect([...answers].sort()).toEqual([200, 409]);
+    }, 240_000);
+
+    it.each(["another header for the key", "another key"] as const)("(%s) an edit while a machine sign-in is tested is stored, and the test keeps it or says that the connection changed", async (change) => {
+      const company = await companyWithManager();
+      const secrets = { first: synthetic() };
+      const provider = await startMachineSignInServer(secrets);
+      try {
+        const app = toolAccessApp(db);
+        const created = await request(app).post(`/api/companies/${company.id}/tools/machine-sign-in`).send({
+          link: provider.url, name: `Machine ${randomUUID()}`, authorizationServer: provider.origin, method: "client_secret", clientId: "synthetic-client", clientSecret: secrets.first,
+        });
+        expect(created.status, JSON.stringify(created.body?.error ?? null)).toBe(201);
+        const id = created.body.connectionId as string;
+        const test = (on: express.Express) => request(on).post(`/api/tool-connections/${id}/machine-sign-in/test`).send({});
+        expect((await test(app)).status).toBe(200);
+        const first = await createSecretThroughRoute(db, company.id, synthetic()), second = await createSecretThroughRoute(db, company.id, synthetic());
+        expect((await patchConnection(db, id, withExtra(await connectionRow(db, id), first.id))).status).toBe(200);
+        const [key, secretId] = change === "another key" ? [EXTRA_HEADER, second.id] : ["x-renamed-key", first.id];
+        const gap: Gap = { reader: "edit", copied: false, between: async () => {
+          expect((await patchConnection(db, id, withExtra(await connectionRow(db, id), secretId, key))).status).toBe(200);
+        } };
+        const tested = await test(toolAccessApp(readingAcross(db, gap)));
+        expect(gap.between).toBeNull();
+        expect(tested.status).toBe(change === "another key" ? 409 : 200);
+        const row = await connectionRow(db, id), grant = await defaultOrganizationGrant(db, id);
+        const header = row.credentialRefs.find((ref) => ref.name === EXTRA_HEADER_PATH);
+        expect({ key: header?.key, header: header?.secretId, secret: at(row.credentialSecretRefs), grant: at(grant.credentialSecretRefs) })
+          .toEqual({ key, header: secretId, secret: secretId, grant: secretId });
+      } finally {
+        await provider.close();
+      }
+    });
+
+    it("a key that is replaced just before somebody leaves the company stays replaced", async () => {
+      const company = await createCompany(db);
+      const [member] = await db.insert(companyMemberships).values({
+        companyId: company.id, principalType: "user", principalId: BOARD_USER, status: "active", membershipRole: "operator",
+      }).returning();
+      const own = await createPersonalSecret(db, company.id, synthetic());
+      const first = await createSecretThroughRoute(db, company.id, synthetic()), second = await createSecretThroughRoute(db, company.id, synthetic());
+      // A row from before keys were kept apart: the connection's own list names the person's key beside the company's.
+      const connection = await createConnectionThroughRoute(db, company.id, { config: { url: "http://127.0.0.1:9/" }, credentialPolicy: "per_user", ...namingInBothLists(first.id) });
+      const personal = secretRef(own.id, "headers.x-personal-key");
+      await db.update(toolConnections).set({ credentialSecretRefs: [secretRef(first.id), personal] }).where(eq(toolConnections.id, connection.id));
+      await db.insert(connectionGrants).values({ companyId: company.id, connectionId: connection.id, kind: "user", subjectUserId: BOARD_USER, status: "active", isDefault: false, credentialSecretRefs: [personal] });
+      const members = express();
+      members.use(express.json(), (req, _res, next) => {
+        req.actor = { type: "board", userId: "another-admin", userName: "Another admin", userEmail: null, isInstanceAdmin: true, source: "local_implicit" };
+        next();
+      });
+      members.use("/api", accessRoutes(db, { deploymentMode: "local_trusted", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [] }), errorHandler);
+      const [edited, left] = await inLockOrder<{ status: number; body: any }>(connection.id, [
+        () => patchConnection(db, connection.id, { credentialRefs: [headerRef(second.id)], credentialSecretRefs: [secretRef(second.id), personal] }),
+        () => request(members).post(`/api/companies/${company.id}/members/${member!.id}/archive`).send({}),
+      ]);
+      expect([edited!.status, left!.status], JSON.stringify([edited!.body?.error, left!.body?.error])).toEqual([200, 200]);
+      const row = await connectionRow(db, connection.id);
+      expect({ headers: row.credentialRefs.map((ref) => ref.secretId), secrets: row.credentialSecretRefs.map((ref) => ref.secretId) }).toEqual({ headers: [second.id], secrets: [second.id] });
+    });
+
+    it("a key that is replaced while a server start moves an old sign-in's tokens to the vault stays replaced", async () => {
+      const company = await companyWithManager();
+      const first = await createSecretThroughRoute(db, company.id, synthetic()), second = await createSecretThroughRoute(db, company.id, synthetic());
+      const connection = await createConnectionThroughRoute(db, company.id, { config: { url: "http://127.0.0.1:9/" }, ...namingInBothLists(first.id) });
+      const config = { url: "http://127.0.0.1:9/", oauth: { access_token: synthetic() } };
+      await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connection.id));
+      const gap: Gap = { reader: "edit", copied: false, between: async () => { expect((await patchConnection(db, connection.id, namingInBothLists(second.id))).status).toBe(200); } };
+      await backfillLegacyToolOAuthTokens(readingAcross(db, gap));
+      expect(gap.between).toBeNull();
+      const row = await connectionRow(db, connection.id);
+      expect({ header: row.credentialRefs.find((ref) => ref.name === HEADER_PATH)?.secretId, secret: at(row.credentialSecretRefs, HEADER_PATH) }).toEqual({ header: second.id, secret: second.id });
+      expect(at(row.credentialSecretRefs, TOKEN_PATH)).toBeTruthy();
+      expect(row.config.oauth).toEqual({});
+    });
+
+    it("wherever in a cancelled first sign-in a key is saved, none of the connection's keys stays", async () => {
+      const company = await companyWithManager();
+      const provider = await startOAuthMcpServer();
+      try {
+        for (let reads = 0, landed = true; landed && reads < 40; reads += 1) {
+          const connected = await request(toolAccessApp(db)).post(`/api/companies/${company.id}/tools/apps/connect`).send({ link: `${provider.origin}/mcp`, name: `Cancelled ${randomUUID()}`, grantKind: "organization" });
+          expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+          const id = connected.body.connectionId as string;
+          const gap: Gap = { reader: "edit", copied: false, reads, between: async () => { await reconnectRequest(db, id, { [HEADER_PATH]: synthetic() }); } };
+          const cancelled = await request(toolAccessApp(readingAcross(db, gap))).post(`/api/tool-connections/${id}/sign-in/cancel`).send({});
+          expect(cancelled.status, JSON.stringify(cancelled.body?.error ?? null)).toBe(200);
+          landed = gap.between === null;
+          expect({ moment: reads, status: (await connectionRow(db, id)).status, keys: await ownKeysLeft(company.id) }).toEqual({ moment: reads, status: "archived", keys: [] });
+        }
+      } finally {
+        await provider.close();
+      }
+    }, 240_000);
   });
 });

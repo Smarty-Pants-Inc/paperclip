@@ -58,6 +58,7 @@ import {
 import { normalizeOAuthProviderError } from "./provider-errors.js";
 import type { OAuthTransport } from "./types.js";
 import { connectionRemovedOrSignInCancelled } from "../connections/first-sign-in.js";
+import { withAccessTokenHeader, withOwnRefs } from "../connections/own-credential-paths.js";
 import { companySecretHeldBeyondPath } from "../connections/removal.js";
 
 type Dependencies = OAuthTransport & {
@@ -436,7 +437,10 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
         eq(connectionGrants.kind, "organization"), eq(connectionGrants.isDefault, true), eq(connectionGrants.status, "active"),
       ));
       if (active) await deps.ensureDefaultOrganizationGrant(connection, tx);
-      await store.syncCredentialBindings(connection, [], tx);
+      // Another write may have committed since `connection` did: bind what the connection names now.
+      const [current] = await tx.select().from(toolConnections)
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId))).for("update");
+      await store.syncCredentialBindings(current ?? connection, [], tx);
     });
   }
 
@@ -458,7 +462,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
    */
   async function saveConnection(
     previous: typeof toolConnections.$inferSelect,
-    patch: ConnectionPatch | ((written: Record<string, ToolCredentialSecretRef>) => ConnectionPatch),
+    patch: (written: Record<string, ToolCredentialSecretRef>, locked: typeof toolConnections.$inferSelect) => ConnectionPatch,
     credentials: Array<{ configPath: string; label: string; value: string; required?: boolean }> = [],
     actor?: ActorInfo,
   ) {
@@ -491,7 +495,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
           ...(madeByConnectionWrite(created, existing, secret.id) ? { madeByConnection: true as const } : {}),
         };
       }
-      const resolved = typeof patch === "function" ? patch(written) : patch;
+      const resolved = patch(written, locked);
       const baseConfig = resolved.config ?? locked.config;
       const revision = Number(oauthConfig(locked).credentialRevision ?? 0) + 1;
       const config = { ...baseConfig, oauth: { ...asRecord(asRecord(baseConfig).oauth), credentialRevision: revision } };
@@ -658,21 +662,15 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
     };
     // The new token, any replacement secret and the settings commit together,
     // after the check that nothing changed: a refused test changes nothing.
-    connection = await saveConnection(connection, (written) => {
+    connection = await saveConnection(connection, (written, locked) => {
       const accessRef = written["oauth.access_token"]!;
       const secretRef = written[CLIENT_SECRET_PATH];
       return {
         config: nextConfig,
-        credentialSecretRefs: [
-          ...connection.credentialSecretRefs.filter((ref) =>
-            ref.configPath !== "oauth.access_token" && (!secretRef || ref.configPath !== CLIENT_SECRET_PATH)),
-          ...(secretRef ? [secretRef] : []),
-          accessRef,
-        ],
-        credentialRefs: [
-          ...connection.credentialRefs.filter((ref) => ref.name !== "oauth.access_token"),
-          { name: "oauth.access_token", secretId: accessRef.secretId, version: "latest", placement: "header", key: "Authorization", prefix: "Bearer " },
-        ],
+        credentialSecretRefs: withOwnRefs(locked.credentialSecretRefs, {
+          ...(secretRef ? { [CLIENT_SECRET_PATH]: secretRef } : {}), "oauth.access_token": accessRef,
+        }),
+        credentialRefs: withAccessTokenHeader(locked.credentialRefs, accessRef),
       };
     }, [
       { configPath: "oauth.access_token", label: "OAuth access token", value: token.accessToken, required: true },
@@ -745,12 +743,11 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       await requestClientCredentialsToken(connection, actor, { clientSecret: input.clientSecret, authMethod });
       const retired = connection.credentialSecretRefs.filter((candidate) =>
         candidate.configPath === CLIENT_PRIVATE_KEY_PATH || candidate.configPath === CLIENT_PRIVATE_KEY_NEXT_PATH);
-      const updated = await saveConnection(connection, (written) => ({
+      const updated = await saveConnection(connection, (written, locked) => ({
         config: { ...connection.config, oauth: { ...oauth, clientAuth: { method: authMethod, configuredAt: now().toISOString() } } },
-        credentialSecretRefs: [
-          ...connection.credentialSecretRefs.filter((candidate) => candidate.configPath !== CLIENT_SECRET_PATH && !retired.includes(candidate)),
-          written[CLIENT_SECRET_PATH]!,
-        ],
+        credentialSecretRefs: withOwnRefs(locked.credentialSecretRefs, {
+          [CLIENT_PRIVATE_KEY_PATH]: null, [CLIENT_PRIVATE_KEY_NEXT_PATH]: null, [CLIENT_SECRET_PATH]: written[CLIENT_SECRET_PATH]!,
+        }),
       }), [{ configPath: CLIENT_SECRET_PATH, label: "Machine sign-in client secret", value: input.clientSecret }], actor);
       await removeRetired(updated, retired);
       return { connectionId, connection: toConnection(updated), machineSignIn: machineSignInStatus(updated), completed: true };
@@ -758,9 +755,9 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
     // Keep the current key's algorithm; switching from a secret uses what the sign-in service accepts.
     const algorithm = settings.key?.algorithm ?? chooseAssertionAlgorithm(await acceptedSigningAlgorithms(oauth, settings));
     const generated = await generateClientKeyPair(algorithm, now());
-    const updated = await saveConnection(connection, (written) => ({
+    const updated = await saveConnection(connection, (written, locked) => ({
       config: { ...connection.config, oauth: { ...oauth, clientAuth: { ...clientAuth, pendingKey: generated.publicKey } } },
-      credentialSecretRefs: [...connection.credentialSecretRefs.filter((candidate) => candidate.configPath !== CLIENT_PRIVATE_KEY_NEXT_PATH), written[CLIENT_PRIVATE_KEY_NEXT_PATH]!],
+      credentialSecretRefs: withOwnRefs(locked.credentialSecretRefs, { [CLIENT_PRIVATE_KEY_NEXT_PATH]: written[CLIENT_PRIVATE_KEY_NEXT_PATH]! }),
     }), [{ configPath: CLIENT_PRIVATE_KEY_NEXT_PATH, label: "Machine sign-in replacement key", value: generated.privateKeyPem }], actor);
     return { connectionId, connection: toConnection(updated), machineSignIn: machineSignInStatus(updated), completed: false };
   }
@@ -814,11 +811,9 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const [row] = await tx.update(toolConnections).set({
         config: nextConfig,
         transportConfig: nextConfig,
-        credentialSecretRefs: [
-          ...locked.credentialSecretRefs.filter((ref) =>
-            ref.configPath !== CLIENT_PRIVATE_KEY_PATH && ref.configPath !== CLIENT_PRIVATE_KEY_NEXT_PATH && ref.configPath !== CLIENT_SECRET_PATH),
-          keyRef,
-        ],
+        credentialSecretRefs: withOwnRefs(locked.credentialSecretRefs, {
+          [CLIENT_PRIVATE_KEY_NEXT_PATH]: null, [CLIENT_SECRET_PATH]: null, [CLIENT_PRIVATE_KEY_PATH]: keyRef,
+        }),
         updatedAt: now(),
       }).where(eq(toolConnections.id, locked.id)).returning();
       return row!;

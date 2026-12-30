@@ -327,11 +327,14 @@ export async function backfillLegacyToolOAuthTokens(db: Db): Promise<ToolOAuthLe
     `);
   result.scannedConnections = rows.length;
 
-  for (const connection of rows) {
-    const tokens = uniqueLegacyTokens(connection);
-    const shouldSanitize = hasRawOauthTokenKeys(connection.config) || hasRawOauthTokenKeys(connection.transportConfig);
-    if (!shouldSanitize) continue;
-    await db.transaction(async (tx) => {
+  for (const row of rows) {
+    // Read again under the lock: another server may have changed the connection since.
+    const migrated = await db.transaction(async (tx) => {
+      const [connection] = await tx.select().from(toolConnections).where(eq(toolConnections.id, row.id)).for("update");
+      if (!connection) return null;
+      const tokens = uniqueLegacyTokens(connection);
+      const shouldSanitize = hasRawOauthTokenKeys(connection.config) || hasRawOauthTokenKeys(connection.transportConfig);
+      if (!shouldSanitize) return null;
       const refs: ToolCredentialSecretRef[] = [];
       let accessRef: ToolCredentialSecretRef | null = null;
       for (const token of tokens) {
@@ -364,9 +367,11 @@ export async function backfillLegacyToolOAuthTokens(db: Db): Promise<ToolOAuthLe
           .filter((ref) => refs.some((next) => next.configPath === ref.configPath && next.secretId !== ref.secretId))
           .map((ref) => ref.secretId),
       });
+      return tokens.length;
     });
+    if (migrated === null) continue;
     result.sanitizedConnections += 1;
-    if (tokens.length > 0) result.migratedConnections += 1;
+    if (migrated > 0) result.migratedConnections += 1;
   }
 
   return result;

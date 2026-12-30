@@ -6072,8 +6072,9 @@ export function toolAccessService(
             ...(input.status !== undefined ? { status: input.status } : {}),
             ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-            config,
-            transportConfig,
+            // The settings hold the sign-in's state too, so a renewal may have
+            // written them since. An edit that names none leaves them alone.
+            ...(input.config !== undefined || input.transportConfig !== undefined ? { config, transportConfig } : {}),
             ...credentials,
             ...(input.credentialPolicy !== undefined ? { credentialPolicy: input.credentialPolicy } : {}),
             updatedAt: new Date(),

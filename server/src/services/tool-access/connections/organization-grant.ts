@@ -569,6 +569,24 @@ export async function alignSharedCredentialRefs(
   return { credentialRefs, credentialSecretRefs };
 }
 
+/**
+ * The credentials a connection goes on with when it becomes the company's: an
+ * organization grant carries company secrets only, so a header or URL
+ * credential that names a person's own secret, and that secret's ref, are left
+ * out. Every other credential stays.
+ */
+export async function onlySharedCredentialRefs(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  refs: SharedCredentialRefs,
+): Promise<SharedCredentialRefs> {
+  const shared = await companyScopedSecretIds(dbClient, companyId, [...refs.credentialRefs, ...refs.credentialSecretRefs].map((ref) => ref.secretId));
+  return {
+    credentialRefs: refs.credentialRefs.filter((ref) => shared.has(ref.secretId)),
+    credentialSecretRefs: refs.credentialSecretRefs.filter((ref) => shared.has(ref.secretId)),
+  };
+}
+
 export function createOrganizationGrantStore(db: Db) {
   async function ensureDefaultOrganizationGrant(
     connection: typeof toolConnections.$inferSelect,
