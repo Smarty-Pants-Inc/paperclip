@@ -231,7 +231,12 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!retained || retainFiles && !hasRequiredWorkspaceRecovery(retained.resultJson)) return;
     if (options.allowPreterminal && coordinator.phase === "observed") {
       await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+      // Fork: a claim is the only way to a launch. None was ever made, or the only one was given back before it asked for a Runner.
+      const noRunnerAskedFor = coordinator.failureDetail?.noRunnerAskedFor === true
+        || (coordinator.attempt === 0 && coordinator.controllerGeneration === 0 && !coordinator.controllerBootId);
       const [settled] = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure",
+        ...(noRunnerAskedFor && !coordinator.leaseOwner ? { failureDetail: { ...coordinator.failureDetail,
+          beforeFirstTurn: true, providerEventsExist: false, noRunnerAskedFor: true } } : {}),
         leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null,
         recoveryState: "blocked", failureCode: coordinator.failureCode ?? "native_continuation_requires_reconciliation", updatedAt: new Date(),
       }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
