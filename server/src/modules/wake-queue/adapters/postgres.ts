@@ -58,6 +58,7 @@ import { freshContinuationIsolatesRun } from "../../../services/fresh-continuati
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
+import { carrySavedStarts, holdsPersonsMessage, isPersonsStart, refusedTaskAwaitsPerson } from "../../../services/refused-task-hold.fork.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -636,6 +637,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return await handedBackReceiptCurrent(tx, current, agentId, decision) ? null : "not_current";
     },
 
+    async waitsForPerson(candidate) {
+      if (!task || candidate.agentId !== task.assigneeAgentId || candidate.payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION ||
+          isPersonsStart(candidate.requestedByActorType, candidate.reason, candidate.wakeReason)) return false;
+      return await refusedTaskAwaitsPerson(tx, task) && !await holdsPersonsMessage(tx, candidate.companyId, candidate.id);
+    },
+
     async recheckSavedStoppedInput({ companyId, issueId, candidate, now }) {
       const [row] = await tx.select({ key: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, candidate.id)));
@@ -938,6 +945,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         })
         .returning()
         .then((rows) => rows[0]);
+
+      if (run.status === "failed" && !input.issue.conversationAgentId) await carrySavedStarts(tx, newRun, input.issue.id);
 
       // `claimDeferredWakeForPromotion` already moved this row off
       // `deferred_issue_execution` inside this same transaction, so no

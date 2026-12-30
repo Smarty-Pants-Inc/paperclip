@@ -306,6 +306,8 @@ export function arbitrateNativeStatus(input: {
   /** Re-derived from the committed runner terminal and pinned execution identity. */
   providerModelRejected?: boolean;
   providerPolicyRefused?: boolean;
+  /** Fork: the task is already blocked, but no person is named who has to act. */
+  blockNamesNoPerson?: boolean;
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   toolReceiptLimitStopped?: boolean;
@@ -400,9 +402,10 @@ export function arbitrateNativeStatus(input: {
     effects: [{ kind: "release_checkout" }],
   };
   if (input.providerPolicyRefused && input.terminalState === "failed") {
-    // Never repeat the refused prompt, replace an existing block, or take a task out of review.
-    const action = "The provider refused the task's text. Change the text or the model, then start a fresh session.";
-    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
+    // Never repeat the refused prompt, replace what a person was already asked to do, or take a task out of review.
+    // A block that asks nobody (it waits for a subtask, say) would leave the person untold: only they can go on now.
+    const action = "The AI provider refused this work. Write on the task what to change, or choose another model and then write. The task goes on from there.";
+    const preserve = (input.priorIssueStatus === "blocked" && !input.blockNamesNoPerson) || input.priorIssueStatus === "backlog"
       || input.priorIssueStatus === "in_review";
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,

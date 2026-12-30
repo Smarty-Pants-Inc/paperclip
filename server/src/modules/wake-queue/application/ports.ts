@@ -157,6 +157,8 @@ export interface WakeQueueTransaction {
   handedBackInputRefusal?(input: {
     companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>; activePauseHold: boolean;
   }): Promise<string | null>;
+  /** Fork: the provider refused the task's last turn and this start is not a person's. It stays saved, not promoted. */
+  waitsForPerson?(candidate: DeferredWakeCandidate): Promise<boolean>;
   /**
    * A saved wake that holds a stopped run's undelivered input for its author, rechecked as its turn comes: the
    * candidate without a question the person withdrew while it waited, `"withdrawn"` when nothing else is left, or null
