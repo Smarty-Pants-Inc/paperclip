@@ -157,15 +157,19 @@ check(!fs.lstatSync(live, { throwIfNoEntry: false }));
 process.stdout.write('archived:' + liveHash + ':' + archiveHash);
 `;
 
+/** How long each command of the move may take: as long as Pi may take to open the conversation. A slow disk is not a
+ * refusal, and a cut move loses the conversation. A second try instead could meet the first one still at work. */
+export const AUTHORITY_MOVE_LIMIT_MS = 48_000;
+
 export async function resolveRunnerAuthorityCollision(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; sourcePath: string; archivedStatePath: string;
-  archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run;
+  archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run; limitMs?: number;
 }): Promise<Record<string, unknown> | null> {
   const { runner, priorIdentity: prior, sourcePath, archivedStatePath } = input;
   if (keyOf(prior) !== input.archiveKey) return null;
   const execute = async (script: string, ...args: string[]) => {
     const result = await runner.execute({ command: "node", args: ["-e", script, sourcePath, archivedStatePath, ...args],
-      bypassSession: true, timeoutMs: 10_000 });
+      bypassSession: true, timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS });
     if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_authority_archive_failed");
     return result.stdout;
   };

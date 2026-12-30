@@ -19,6 +19,8 @@ import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js"
 // Pi gives no answer while it opens the saved conversation, and the start fails. It has already moved the last good
 // Runner state aside in the computer and left its own there. What a person asks for next goes on in that conversation.
 describeEmbeddedPostgres("a person continues after a start that Pi did not answer", () => {
+  // What one command takes on the computer's disk. Longer than the server's limit and the command is cut.
+  let diskMs = 0;
   const open = piConversationFixture(async ({ root, execution, db }) => {
     // The computer keeps one directory for each conversation. The server begins each start from the last good turn it saved.
     const session = execution.session.normalizedSessionId!, controller = join(root, session);
@@ -39,6 +41,7 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
       readRunnerState: async () => JSON.parse(readFileSync(join(runner, "runner-state.json"), "utf8")),
       archiveExternalRunnerState: archive => archiveRemoteRunnerAuthorityState({ ...archive, current: { db, execution },
         remoteSessionRoot: box, remoteStateDirectory: runner, runner: { async execute({ command, args, timeoutMs }) {
+          if (timeoutMs && diskMs > timeoutMs) return { exitCode: null, signal: "SIGKILL", timedOut: true, stdout: "", stderr: "", pid: null, startedAt: null };
           const done = spawnSync(command, args ?? [], { encoding: "utf8", timeout: timeoutMs });
           return { exitCode: done.status, signal: done.signal, timedOut: false, stdout: done.stdout, stderr: done.stderr, pid: done.pid, startedAt: null };
         } } }),
@@ -47,6 +50,7 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
 
   type Task = Awaited<ReturnType<typeof open>>;
   async function failedStart(chat = false, during?: (t: Task, runId: string) => Promise<unknown>) {
+    diskMs = 0;
     const t = await open(chat ? "chat" : undefined, !chat), { db, companyId, agentId, issueId, owner } = t;
     const say = async (body: string, who = owner, context = {}) => {
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: who, body }).returning();
@@ -88,6 +92,7 @@ describeEmbeddedPostgres("a person continues after a start that Pi did not answe
       await t.db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, continuationDelivery: "invalidated" } }).where(eq(issueRecoveryActions.id, hold!.id));
       await say(t);
     } },
+    { asks: "a message while the computer's disk is slow", act: async (t: Failed) => { diskMs = 11_000; await say(t); } },
     { asks: "a message in a chat", chat: true, act: async (t: Failed) => { await t.closeHold(); await say(t); } },
     { asks: "a Retry", next: false, act: async (t: Failed) => { await t.closeHold(); await retry(t); } },
     { asks: "nobody, and the system starts by itself", next: false, act: async (t: Failed) => {
