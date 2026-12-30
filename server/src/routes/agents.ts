@@ -184,7 +184,7 @@ import { withStoredContinuationProjection } from "../services/withheld-answers.j
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
-import { withoutUnreadableGoals } from "./task-reader-gate.fork.js";
+import { unreadableTaskIds, withoutUnreadableGoals } from "./task-reader-gate.fork.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -5186,7 +5186,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
     if (!agent || !(await canReadAgentSessions(req, res, agent))) return;
 
-    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent, closedTasks: (ids) => closedLinkThreads(req.actor, agent.companyId, ids) });
+    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent, closedTasks: (ids) => unreadableTaskIds(db, req, ids) });
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, req.actor.type === "agent" ? {
       ...state, lastError: null, stateJson: redactEventPayload(state.stateJson),
       sessionParamsJson: redactEventPayload(state.sessionParamsJson),
@@ -5225,7 +5225,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Fork: what is left of the agent's last run is not told when that run was on a link thread the caller may not read.
     const [lastRun] = reset?.lastRunId ? await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, reset.lastRunId), eq(heartbeatRuns.companyId, agent.companyId))) : [];
-    const state = reset && (await closedLinkThreads(req.actor, agent.companyId, [lastRun?.issueId])).size > 0
+    const state = reset && (await unreadableTaskIds(db, req, [lastRun?.issueId])).size > 0 // Nor on any other task he may not read.
       ? { ...reset, lastRunId: null, lastRunStatus: null, stateJson: {} } : reset;
 
     await logActivity(db, {

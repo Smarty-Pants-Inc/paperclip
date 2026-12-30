@@ -1,12 +1,13 @@
 import { Router, type Request } from "express";
 import { and, eq, inArray, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { channels, chatConversations, chatPublications, decisions, feedbackExports, issues, issueThreadInteractions, projects, routines, type Db } from "@paperclipai/db";
+import { channels, chatConversations, chatPublications, decisions, feedbackExports, heartbeatRuns, issues, issueThreadInteractions, projects, routines, toolActionRequests, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { forbidden } from "../errors.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
+import { boundRunIssueIdSql } from "../services/run-task-binding.js";
 import { hasCompanyAccess, issueNotFoundBody } from "./authz.js";
 import { gatedConversationColumns } from "./primary-agent-gates.js";
 
@@ -23,11 +24,17 @@ const plainlyReadable = (task: GatedTask, { actor }: Request) => task.channel !=
   && ((task.visibility === "open" && !task.privacyParentIssueId && task.project !== "private")
     || (actor.type === "board" && !!actor.userId && [task.responsibleUserId, task.createdByUserId, task.assigneeUserId].includes(actor.userId)));
 
+/** The task of a tool call that waits for a yes, but not for the person whom its card names: he decides without the task, as with any card. */
+const taskOfToolCall = (id: string, { actor }: Request) => sql`(select ${toolActionRequests.issueId} from ${toolActionRequests} where ${toolActionRequests.id} = ${id}
+    and not exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.id} = ${toolActionRequests.interactionId} and ${issueThreadInteractions.addresseeUserId} = ${actor.userId ?? null}))`;
+
 const OF_A_TASK: Array<[path: string, taskOf: (id: string, req: Request) => SQL, error: string]> = [
   ["/feedback-traces/:id", (id) => sql`(select ${feedbackExports.issueId} from ${feedbackExports} where ${feedbackExports.id} = ${id})`, "Feedback trace not found"],
   // The agent that asked for a decision keeps it.
   ["/decisions/:id", (id, { actor }) => sql`(select ${decisions.originIssueId} from ${decisions} where ${decisions.id} = ${id}
     and ${decisions.originAgentId} is distinct from ${actor.type === "agent" ? actor.agentId ?? null : null}::uuid)`, "Decision not found"],
+  ["/tool-gateway/action-requests/:id", taskOfToolCall, "Tool action request not found"],
+  ["/companies/:companyId/tools/action-requests/:id", taskOfToolCall, "Tool action request not found"],
   // An agent is asked by the mail's own routes.
   ["/companies/:companyId/email/tasks/:id", (id, { actor }) => actor.type === "agent" ? sql`null::uuid` : sql`${id}`, "Email task not found"],
   ["/companies/:companyId/email/deliveries/:id", (id, { actor }) => actor.type === "agent" ? sql`null::uuid`
@@ -80,11 +87,14 @@ export function taskReaderGate(db: Db) {
     res.status(404).json({ error });
   });
   // These act on a task that the body names. A task that isn't there keeps the route's own answer, and a routine the parent it has.
-  router.use(["/companies/:id/approvals", "/companies/:id/email/send", "/companies/:id/routines", "/routines/:id", "/agents/:id/wakeup", "/agents/:id/heartbeat/invoke"], async (req, res, next) => {
+  router.use(["/companies/:id/approvals", "/companies/:id/email/send", "/companies/:id/routines", "/routines/:id", "/agents/:id/wakeup", "/agents/:id/heartbeat/invoke", "/tool-gateway/sessions"], async (req, res, next) => {
     if (asksNothing(req) || req.method === "GET" || req.method === "HEAD" || !/^\/?$/.test(req.path)) return next();
-    const { issueIds, parentIssueId, conversationId, payload } = (req.body ?? {}) as { issueIds?: unknown; parentIssueId?: unknown; conversationId?: unknown; payload?: { issueId?: unknown; taskId?: unknown } | null };
+    const { issueIds, parentIssueId, conversationId, payload, runId, issueId } = (req.body ?? {}) as { runId?: unknown; issueId?: unknown; issueIds?: unknown; parentIssueId?: unknown; conversationId?: unknown; payload?: { issueId?: unknown; taskId?: unknown } | null };
     const [talk] = typeof conversationId === "string" && isUuidLike(conversationId) ? await db.select({ task: chatConversations.issueId }).from(chatConversations).where(eq(chatConversations.id, conversationId)) : [];
-    const named = [...(Array.isArray(issueIds) ? issueIds : []), parentIssueId, talk?.task, payload?.issueId, payload?.taskId]
+    // A person who opens a tool session in a run acts on that run's task. An agent opens one in its own run.
+    const ofPerson = req.actor.type === "board";
+    const [run] = ofPerson && typeof runId === "string" && isUuidLike(runId) ? await db.select({ task: boundRunIssueIdSql() }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)) : [];
+    const named = [...(Array.isArray(issueIds) ? issueIds : []), parentIssueId, talk?.task, payload?.issueId, payload?.taskId, run?.task, ofPerson ? issueId : null]
       .filter((id): id is string => typeof id === "string" && isUuidLike(id)).map((id) => id.trim().toLowerCase());
     if (named.length === 0) return next();
     const readable = await readableTaskIds(db, req, named);
@@ -105,6 +115,21 @@ export async function readableTaskIds(db: Db, req: Request, ids: Array<string | 
   if (asked.length === 0) return new Set();
   const rows = await db.select({ id: issues.id }).from(issues).where(and(inArray(issues.id, asked), await readableTasks(db, req)));
   return new Set(rows.map((row) => row.id));
+}
+
+/** Fork: which of these ids name a task that this request's actor may not read. A key that is no task's id isn't one. */
+export async function unreadableTaskIds(db: Db, req: Request, ids: Array<string | null | undefined>): Promise<ReadonlySet<string>> {
+  const readable = await readableTaskIds(db, req, ids);
+  return new Set(ids.filter((id): id is string => !!id && isUuidLike(id) && !readable.has(id)));
+}
+
+/** Fork: the tool calls that wait for a yes: of a task this reader may open, of no task, or with a card that names him. */
+export async function withoutUnreadableToolCalls<T extends { request: { issueId: string | null; interactionId: string | null } }>(db: Db, req: Request, rows: T[]) {
+  const closed = await unreadableTaskIds(db, req, rows.map(({ request }) => request.issueId));
+  const cards = rows.flatMap(({ request }) => request.interactionId && closed.has(request.issueId ?? "") ? [request.interactionId] : []);
+  const his = new Set((cards.length > 0 && req.actor.userId ? await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+    .where(and(inArray(issueThreadInteractions.id, cards), eq(issueThreadInteractions.addresseeUserId, req.actor.userId))) : []).map((card) => card.id));
+  return rows.filter(({ request }) => !closed.has(request.issueId ?? "") || his.has(request.interactionId ?? ""));
 }
 
 /** Fork: an agent's sessions, with a task's goal and last error for that task's readers only. */
