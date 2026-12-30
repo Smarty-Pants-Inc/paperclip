@@ -58,6 +58,29 @@ describeEmbeddedPostgres("chat channels: github webhook recovery from a list of 
     }
   });
 
+  it("asks for the missed comment from a list whose times have nanoseconds, also when two entries share a millisecond", async () => {
+    const context = await githubPreIngressRecoveryFixture();
+    try {
+      const at = (secondsAgo: number, rest: string) => new Date(Date.now() - secondsAgo * 1000).toISOString().replace("Z", `${rest}Z`);
+      const shared = at(20, "");
+      const missed = { ...context.original, delivered_at: at(30, "456789") };
+      const other = (id: number, delivered_at: string) => ({
+        ...context.original, id, guid: randomUUID(), event: "check_run", action: "completed", delivered_at,
+      });
+      answerWith(context, [
+        other(91003, shared.replace("Z", "900001Z")),
+        other(91002, shared.replace("Z", "10000Z")),
+        missed,
+      ]);
+      Object.assign(context.original, { delivered_at: missed.delivered_at });
+
+      expect(await scan(context)).toMatchObject({ outcome: "scanned", requested: 1 });
+      expect(context.posts).toEqual([`/app/hook/deliveries/${context.deliveryId}/attempts`]);
+    } finally {
+      await context.service.shutdown();
+    }
+  });
+
   it.each([0, "private-value"])("still refuses a list whose comment has the installation id %j, and says where, not what", async (installationId) => {
     const context = await githubPreIngressRecoveryFixture();
     const warn = vi.spyOn(logger, "warn");
