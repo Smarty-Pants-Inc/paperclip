@@ -41,7 +41,8 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery, spentProviderSave, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
+import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadline.js";
+import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, preTurnSessionDecision, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -1337,12 +1338,34 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     await retrySessionDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId,
       adapterType: "paperclip_runner", sourceRunId: run.id }) === true
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
+  const releaseDeadline = run.finishedAt.getTime() + FRESH_CONTINUATION_PENDING_BOUND_MS;
   if (lostTransport && !acceptedPin) {
-    const deadline = run.finishedAt.getTime() + FRESH_CONTINUATION_PENDING_BOUND_MS;
-    if (now.getTime() < deadline) return { kind: "exact_recovery_pending", reason: "transport_release_pending",
-      progressAt, savedWorkSignature, retryAt: new Date(Math.min(recheck.getTime(), deadline)) };
+    if (now.getTime() < releaseDeadline) return { kind: "exact_recovery_pending", reason: "transport_release_pending",
+      progressAt, savedWorkSignature, retryAt: new Date(Math.min(recheck.getTime(), releaseDeadline)) };
     waitSkipped = true;
   }
+  // Decide before releasing or fencing the workspace: a pending stop must leave the whole decision open.
+  const stage = failedAtRunnerStageUpload(run);
+  const handover = run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT;
+  const lostRetry = !providerCrash && await lostRetryOnly(tx, run);
+  // Fork: leave the stopped box retained after a second unanswered opening.
+  const spent = signIn === "await_remote_stop" && signInWriter && await repeatedSignInMiss(tx,
+    { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
+  // A copy the new box is not authorized to restore cannot satisfy an exact resume.
+  const refusedBackup = runRefusedBackup(run);
+  const candidate = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnSessionDecision(tx,
+    { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id });
+  const stopPending = candidate !== null && "stopPending" in candidate;
+  if (stopPending && !refusedBackup) {
+    // A file recovery can reopen a stopped box. Its in-flight cleanup runs on the physical clock,
+    // not the sweep's scheduling horizon. Neither a new attempt nor a recheck extends the deadline.
+    const checkedAt = candidate.cleanupInFlight ? Date.now() : now.getTime();
+    if (checkedAt < releaseDeadline) return { kind: "exact_recovery_pending", reason: "pre_turn_release_pending",
+      progressAt, savedWorkSignature, retryAt: new Date(Math.min(checkedAt + EXECUTION_RECONCILIATION_INTERVAL_MS, releaseDeadline)) };
+    waitSkipped = true;
+  }
+  const opening = stopPending ? null : candidate;
+  const freshOnly = refusedBackup || stopPending;
   const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
   const workspaceBindingInvalidated = workspaceProviderFailure?.retryable === false
     && workspaceProviderFailure.reason === "binding_mismatch";
@@ -1352,7 +1375,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
   // Fork: an undelivered attach left the saved workspace untouched. Settle the
   // exact stopped lease under the writer lock before fencing an unverified epoch.
-  const retired = !review && !workspaceBindingInvalidated && remoteReference.success && remoteReference.data.state === "prepared" &&
+  const retired = !stopPending && !review && !workspaceBindingInvalidated && remoteReference.success && remoteReference.data.state === "prepared" &&
     (run.errorCode === "native_continuation_requires_reconciliation" || !!signInWriter ||
       (run.errorCode === "native_session_interrupted" && run.contextSnapshot?.preTurnRetrySession != null)) && !unverified.length &&
     await tx.transaction(async savepoint => (await import("./remote-workspace-unchanged-release.js")).releaseUnchangedRemoteWorkspaceWriterById(
@@ -1376,22 +1399,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // No turn to replay: even a continuation on a different machine can keep the task's session.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
   // Fork: the upload and no-input restart policies have their own checkpoint pins.
-  const stage = failedAtRunnerStageUpload(run);
-  const handover = run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT;
-  const lostRetry = !providerCrash && await lostRetryOnly(tx, run);
   const untouched = lostRetry || (!providerCrash && (stage || handover) && run.runtimeMode === "native" && run.contextSnapshot?.forceFreshSession !== true
     && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started");
-  // Fork: leave the stopped box retained after a second unanswered opening.
-  const spent = signIn === "await_remote_stop" && signInWriter && await repeatedSignInMiss(tx,
-    { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
-  // A copy the new box is not authorized to restore cannot satisfy an exact
-  // resume. Neither a transient read error nor another mismatch says this.
-  const refusedBackup = runRefusedBackup(run);
-  const opening = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
-    agentId: run.agentId, runId: run.id }, true);
-  const preTurnWriter = refusedBackup ? null : opening;
-  const restart = !refusedBackup && !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
-  const keepAtSettlement = !refusedBackup && (providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin);
+  const preTurnWriter = freshOnly ? null : opening;
+  const restart = !freshOnly && !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
+  const keepAtSettlement = !freshOnly && (providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -1440,7 +1452,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage && untouched, savedWake) : undefined);
   // Fork: this task settled before the new worker. No older keep decision
   // exists for an intervening loss, so require the same proof as a Retry.
-  const held = !refusedBackup && !spent && !originalPin && !preTurnWriter && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
+  const held = !freshOnly && !spent && !originalPin && !preTurnWriter && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
     !savedWakes.length && holds.some(hold => hold.status === "resolved" && hold.outcome === "blocked" &&
       hold.evidence.runId === run.id && readSystemRecovery(hold.evidence)?.state === "complete")
     ? await (await import("./native-runtime/person-retry-checkpoint.fork.js")).untouchedWriter(tx, {
@@ -1598,6 +1610,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       details: { status, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
         _previous: { status: "blocked" } } });
   }
+  if (stopPending && !refusedBackup) await issueService(tx).addComment(issue.id,
+    "We couldn't confirm that the previous computer stopped, so the task will continue in a new conversation. Earlier messages are still available.",
+    {}, { authorType: "system", presentation: systemNoticePresentation({ tone: "info", title: "New conversation" }) });
   // Fork: the person reads what the agent's opening says: the answer's files are not here.
   const missing = spentHold && fenced ? readSystemRecovery(spentHold.evidence)?.failure : null;
   if (missing) await issueService(tx).addComment(issue.id, unrecoverableSavedFilesNotice(missing), {}, { authorType: "system",
