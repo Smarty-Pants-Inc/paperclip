@@ -4,8 +4,10 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } fr
 import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
+import { isRunCutByPause } from "./governance-pause-stop.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
@@ -119,8 +121,11 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
 }
 
 /** Give a steered message back to its own (ACK-cancelled) wake; null when that wake or the message is gone. */
-export async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; queueId: string; commentId: string; now: Date; extra?: Record<string, unknown> }) {
-  const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+export async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; queueId: string; commentId: string; now: Date; extra?: Record<string, unknown>;
+  /** Why the message waits, on a wake that a hold's release admits. A chat receipt gets none: its own owner admits it again. */
+  executionWait?: Record<string, unknown> }) {
+  const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
+    idempotencyKey: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
   if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) return null;
   // The wake takes the message back, in order. A wake that still waits (a merged wake that kept an older message when this one was steered out of it) keeps its pending messages; a cancelled
@@ -130,7 +135,8 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
   const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
   if (!live.some(row => row.id === input.commentId)) return null;
-  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: input.runId, ...input.extra }, live.map(row => row.id));
+  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: input.runId, ...input.extra,
+    ...(input.executionWait && !wake.idempotencyKey?.startsWith("chat-inbound:") ? { executionWait: input.executionWait } : {}) }, live.map(row => row.id));
   await tx.update(agentWakeupRequests).set({
     status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: input.now, payload,
   }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, input.companyId)));
@@ -364,11 +370,21 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
  *
  * Input that the turn's own card took up is not released: an answered card covers it, and a card that still waits holds it
  * (`cardHolds`) until it is answered or closes unanswered (restoreHeldOnClosedCards). Returns the comment ids released or restored.
+ *
+ * A run that a Pause or the company's STOP cut short (isRunCutByPause) gives its messages back in a task too: its row is
+ * cancelled, so no later pass counts them delivered, and nothing else owns them. They wait as the Pause's other saved
+ * messages do, and the Resume sends them once: what joined the turn first, in the order it was written, then the work it joined.
  */
 export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: string; runId: string; now?: Date }): Promise<string[]> {
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
+    // The messages' wakes before the run, by id, as a send's receipt takes them (queued-comment-board-postgres.ts).
+    await tx.execute(sql`select w.id from agent_wakeup_requests w where w.company_id = ${input.companyId}::uuid and w.id::text in (
+      select ack.value->>'queueId' from heartbeat_runs r cross join lateral jsonb_each(case when jsonb_typeof(r.result_json->'queuedSteeringAcknowledgements') = 'object'
+        then r.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+      where r.id = ${input.runId}::uuid and r.company_id = ${input.companyId}::uuid) order by w.id for update of w`);
     const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
       contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "conversationSessionGeneration"]) })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
@@ -382,6 +398,9 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     const result = record(current?.resultJson);
     if (typeof record(result.personStop).requestedAt === "string") return restored;
+    const cut = isRunCutByPause({ status: run.status, errorCode: run.errorCode, resultJson: result });
+    const executionWait = cut ? deferredWorkIntentWait("agent.not_invokable", "Agent is not invokable in its current state. Your message is saved.",
+      { status: "paused", reason: "paused", savedAtPauseStop: true }) : undefined;
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         turnId: typeof ack.turnId === "string" && ack.turnId.length > 0 ? ack.turnId : null,
@@ -407,7 +426,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         held = true;
       } else {
         const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id,
-          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, now });
+          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, now,
+          ...(executionWait ? { extra: { executionWait } } : {}) });
         released[opening.commentId] = { wakeId, at: now.toISOString() };
         done.push(opening.commentId);
       }
@@ -416,7 +436,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       if (released[ack.commentId] || holds[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       if (replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId))) continue;
       const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments)
-        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(issues.conversationAgentId, run.agentId)))
+        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(cut ? issues.assigneeAgentId : issues.conversationAgentId, run.agentId)))
         .where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
@@ -436,7 +456,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         held = true;
         continue;
       }
-      const wakeId = await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId: ack.queueId, commentId: ack.commentId, now });
+      const wakeId = await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId: ack.queueId, commentId: ack.commentId, now, executionWait });
       if (!wakeId) continue;
       released[ack.commentId] = { wakeId, at: now.toISOString() };
       done.push(ack.commentId);

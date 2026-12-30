@@ -31,6 +31,14 @@ export function isGovernancePauseStop(run: { status: string; resultJson?: Record
     || Object.keys(record(run.resultJson?.pauseStop)).length > 0;
 }
 
+/** A Pause, or the company's STOP, cut this run short, and no person's own Stop did. The work is only put off: what a
+ * person put into the turn waits for the Resume (steered-wake-release.ts), and the Resume may start it, though it is
+ * older than the cut (explicit-native-continuation.ts). */
+export function isRunCutByPause(run: { status: string; errorCode?: string | null; resultJson?: Record<string, unknown> | null }): boolean {
+  return run.status === "cancelled" && run.resultJson?.personStop == null && !run.resultJson?.cancelledByActorType
+    && (isGovernancePauseStop(run) || run.errorCode === "company_emergency_stop");
+}
+
 /** A person's manual pause, and no other hold: the pause route's own stop, or the lifecycle stop
  * of a pause whose recorded holds are exactly `manual`. A budget or company pause continues the
  * runs it stopped through its own owner (budget-resume-continuation.ts, the saved-work sweep). */
