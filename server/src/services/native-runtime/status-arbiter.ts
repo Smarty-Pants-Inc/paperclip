@@ -280,6 +280,7 @@ export function arbitrateNativeStatus(input: {
   /** The saved timer already admitted another run and this run no longer owns checkout. */
   monitorWaitDispatched?: boolean;
   monitorWaitPreserved?: boolean;
+  monitorRestoreStatus?: "in_progress" | "in_review";
   monitorWaitSuperseded?: boolean;
   boardResponseWaitAuthorized?: boolean;
   boardResponseWaitOrigin?: boolean;
@@ -662,7 +663,8 @@ export function arbitrateNativeStatus(input: {
     input.assessment.continuation?.kind === "response_wake" &&
     input.assessment.hasBlockingRemainingWork;
   const authorizedMonitorWait = input.assessment.reportedDisposition === "yielded" && input.assessment.continuation?.kind === "monitor" &&
-    Boolean(input.monitorWaitAuthorized || input.monitorWaitDispatched || input.monitorWaitSuperseded || input.monitorWaitPreserved ||
+    Boolean(input.monitorWaitAuthorized || input.monitorWaitDispatched || input.monitorWaitSuperseded ||
+      (input.monitorWaitPreserved && !input.monitorRestoreStatus) ||
       (input.monitorWaitCleared && !input.hasActivePauseHold));
   if (
     input.hasUnresolvedIssueBlockers === true &&
@@ -909,7 +911,7 @@ export function arbitrateNativeStatus(input: {
     if (input.monitorWaitPreserved) {
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        statusAction: input.monitorRestoreStatus ?? "preserve", toStatus: input.monitorRestoreStatus ?? input.priorIssueStatus,
         reasonCode: "scheduled_monitor_preserved", unblockDescriptor: null, effects: [],
       };
     }

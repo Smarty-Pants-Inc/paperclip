@@ -1,4 +1,4 @@
-import { agentWakeupRequests, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db, type issues } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db, type issues } from "@paperclipai/db";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -37,26 +37,43 @@ export async function readNativePreservedMonitorWait(
   db: Db,
   binding: { companyId: string; issueId: string; runId: string; agentId: string },
   issue: typeof issues.$inferSelect,
+  restore?: "in_progress" | "in_review",
 ): Promise<NativePreservedMonitorWait | null> {
   if (issue.companyId !== binding.companyId || issue.id !== binding.issueId || issue.workMode !== "standard" ||
       issue.executionRunId !== null || issue.checkoutRunId !== null) return null;
-  const nextCheckAt = scheduledIssueMonitorWait(issue, binding.agentId);
+  if (restore && (issue.status !== "blocked" || issue.conversationAgentId || issue.unblockDescriptor || issue.monitorWakeRequestedAt)) return null;
+  const nextCheckAt = scheduledIssueMonitorWait(restore ? { ...issue, status: restore } : issue, binding.agentId);
   if (!nextCheckAt) return null;
-  const source = await readCompletedNativeMonitorResult(db, binding, true);
+  const source = await readCompletedNativeMonitorResult(db, binding, true,
+    issue.conversationAgentId ? undefined : { nextCheckAt, restore: !!restore });
   return source?.hasReceipt ? { agentId: binding.agentId, nextCheckAt, resultId: source.resultId } : null;
 }
 
 type MonitorBinding = { companyId: string; issueId: string; runId: string; agentId: string };
 
-async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding, allowPendingSuccessProjection = false) {
-  const [source] = await db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt, hasReceipt: sql<boolean>`exists (
+async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding, allowPendingSuccessProjection = false,
+  wait?: { nextCheckAt: string; restore: boolean }) {
+  const receipt = sql<boolean>`exists (
     select 1 from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
       then ${heartbeatRuns.resultJson}->'semanticToolReceipts' else '{}'::jsonb end) receipt
     where receipt.value->>'operationId' = 'set_task_monitor'
       and receipt.value->'result'->>'taskId' = ${binding.issueId}
       and receipt.value->'result'->'monitor'->>'status' = 'scheduled'
       and jsonb_typeof(receipt.value->'result'->'monitor'->'nextCheckAt') = 'string'
-  )` }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+  )`;
+  // The turn can rely on an earlier booking. To lift a block the latest event must uniquely
+  // match the live schedule and predate acceptance, even when this run has its own receipt.
+  const booking = wait && sql<boolean>`(select count(*) = 1 and bool_and(b.action = 'issue.monitor_scheduled'
+      and b.details->>'nextCheckAt' = ${wait.nextCheckAt} and b.created_at <= ${nativeRunResults.createdAt})
+    from (select action, details, created_at from ${activityLog}
+      where company_id = ${binding.companyId} and entity_type = 'issue' and entity_id = ${binding.issueId}
+        and action in ('issue.monitor_scheduled', 'issue.monitor_cleared', 'issue.monitor_triggered')
+      order by created_at desc fetch first row with ties) b)`;
+  const [source] = await db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt,
+    hasReceipt: !booking ? receipt : wait?.restore ? booking : sql<boolean>`(${receipt} or (${booking}
+      and exists (select 1 from jsonb_array_elements(${nativeRunFinalizations.recoveryHistory}) h
+        where h->>'kind' = 'preserved_result_finalization' and h->>'resultId' = ${nativeRunResults.id}::text)))`,
+  }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
     eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
     eq(nativeRunFinalizations.runId, heartbeatRuns.id),
   )).innerJoin(nativeRunResults, and(
