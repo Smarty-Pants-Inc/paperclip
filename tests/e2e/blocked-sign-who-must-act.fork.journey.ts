@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -564,6 +564,12 @@ async function seedNext(request: APIRequestContext, dir: string) {
   return { company, project, tasks, of, patch, card, create, state, finish, askers: [one, two] };
 }
 
+// The cases below switch isolated workspaces on for the whole instance. However a test ends, also halfway, the
+// setting goes off again, so that the journeys after this file start as they would have.
+test.afterEach(async ({ request }) => {
+  await json(await request.patch("/api/instance/settings/experimental", { data: { enableIsolatedWorkspaces: false } }));
+});
+
 for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
   test(`cards, their agents and a blocker that still saves decide who must act (${device})`, async ({ page, context, request }, info) => {
     test.setTimeout(900_000);
@@ -688,6 +694,115 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     fs.writeFileSync(info.outputPath(`${device}-next-live.json`), JSON.stringify(live, null, 2));
 
     for (const each of askers) await patch(each.work, { status: "cancelled" });
-    await json(await request.patch("/api/instance/settings/experimental", { data: { enableIsolatedWorkspaces: false } }));
+  });
+}
+
+/**
+ * A second person of the company, with a key of their own. No request on this server can make one, so the person,
+ * their membership and the key are written into the database; what they then do is their own request.
+ */
+async function secondPerson(companyId: string) {
+  const id = `ben-${companyId}`;
+  const token = `pcp_board_${randomBytes(24).toString("hex")}`;
+  const sql = await database();
+  try {
+    await sql`insert into "user" (id, name, email, email_verified, created_at, updated_at)
+      values (${id}, 'Ben', ${`${id}@example.test`}, true, now(), now())`;
+    await sql`insert into company_memberships (company_id, principal_type, principal_id, status, membership_role)
+      values (${companyId}, 'user', ${id}, 'active', 'owner')`;
+    await sql`insert into board_api_keys (user_id, name, key_hash)
+      values (${id}, 'journey', ${createHash("sha256").update(token).digest("hex")})`;
+  } finally {
+    await sql.end();
+  }
+  return { id, headers: { Authorization: `Bearer ${token}` } };
+}
+
+// A question that names a person waits for that person, whatever somebody else writes. For every other question the
+// sign asks the Inbox's own rule, so the two are compared with each other and no colour is written down for them.
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`a comment on a question: the sign says what the Inbox shows (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    const phone = device === "phone";
+    await page.setViewportSize(viewport);
+    const company = await json(await request.post("/api/companies", { data: { name: `Comments ${Date.now()}` } }));
+    const project = await json(await request.post(`/api/companies/${company.id}/projects`, { data: { name: "Winter event" } }));
+    const prefix = company.issuePrefix;
+    const other = await secondPerson(company.id);
+    const ask = async (title: string, question: object) => {
+      const task = await json(await request.post(`/api/companies/${company.id}/issues`,
+        { data: { title, status: "todo", projectId: project.id } }));
+      const card = await json(await request.post(`/api/issues/${task.id}/interactions`, { data: question }));
+      await json(await request.patch(`/api/issues/${task.id}`, { data: { status: "in_review" } }));
+      return { task, card };
+    };
+    // "local-board" is the person who is signed in here; the screens and the Inbox below are theirs.
+    const named = { ...QUESTION, addresseeUserId: "local-board" };
+    const asked = {
+      otherComments: await ask("24 asks a named person, somebody else comments", named),
+      nobodyNamed: await ask("25 asks nobody by name, the person comments", QUESTION),
+      namedComments: await ask("26 asks a named person, who comments", named),
+      dismissed: await ask("27 a named person's question, dismissed", named),
+      untouched: await ask("28 a question that nobody has touched", QUESTION),
+    };
+    const comment = async (issueId: string, headers?: Record<string, string>) => json(await request.post(`/api/issues/${issueId}/comments`,
+      { data: { body: "Let me think about this first." }, headers }));
+    expect((await comment(asked.otherComments.task.id, other.headers)).authorUserId, "the second person wrote it").toBe(other.id);
+    expect((await comment(asked.nobodyNamed.task.id)).authorUserId).toBe("local-board");
+    expect((await comment(asked.namedComments.task.id)).authorUserId).toBe("local-board");
+    await json(await request.post(`/api/issues/${asked.dismissed.task.id}/interactions/${asked.dismissed.card.id}/dismiss`, { data: {} }));
+
+    const api = async (url: string) => json(await request.get(url));
+    const items = (await api(`/api/companies/${company.id}/attention?all=true`)).items;
+    const inInbox = (card: { id: string }) => items.some((item: any) => item.sourceKind === "issue_thread_interaction" && item.subject.id === card.id);
+    // The comparison below means something only if the Inbox lists cards at all; and the named person keeps theirs.
+    expect(inInbox(asked.untouched.card), "the Inbox lists an open question").toBe(true);
+    expect(inInbox(asked.otherComments.card), "the Inbox keeps the named person's question").toBe(true);
+
+    const all = Object.values(asked);
+    const feeds = [
+      await api(`/api/companies/${company.id}/issues?projectId=${project.id}&limit=50`),
+      await api(`/api/companies/${company.id}/issues/summaries?ids=${all.map(({ task }) => task.id).join(",")}`),
+    ];
+    const record: Record<string, unknown> = {};
+    const seen: Record<string, Record<string, string>> = { "task page": {}, "project list": {}, board: {}, recents: {} };
+    for (const { task } of all) {
+      await page.goto(`/${prefix}/issues/${task.identifier}`);
+      await expect(page.getByText(task.title).first()).toBeVisible({ timeout: 60_000 });
+      await expect.poll(async () => (await api(`/api/companies/${company.id}/recent-tasks/me`))
+        .entries.map((entry: { issueId: string }) => entry.issueId), { timeout: 60_000 }).toContain(task.id);
+      seen["task page"]![task.title] = await pageSign(page).catch(() => "no sign");
+    }
+    await picture(page, info, `${device}-comment-page`);
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await page.getByRole("button", { name: "List view" }).first().click();
+    await expect(main(page).getByText(asked.untouched.task.title).first()).toBeVisible({ timeout: 60_000 });
+    for (const { task } of all) seen["project list"]![task.title] = await sign(rowSign(main(page), task)).catch(() => "no sign");
+    await picture(page, info, `${device}-comment-list`);
+    await openRecents(page, phone);
+    for (const { task } of all) seen.recents![task.title] = await sign(rowSign(recents(page), task)).catch(() => "no sign");
+    await picture(page, info, `${device}-comment-recents`);
+    if (phone) await page.keyboard.press("Escape");
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await page.getByRole("button", { name: "Board view" }).first().click();
+    await expect(main(page).getByText(asked.untouched.task.title).first()).toBeVisible({ timeout: 60_000 });
+    for (const { task } of all) seen.board![task.title] = await sign(rowSign(main(page), task)).catch(() => "no sign");
+    await picture(page, info, `${device}-comment-board`);
+
+    for (const { task, card } of all) {
+      const listed = inInbox(card);
+      const says = [(await api(`/api/issues/${task.id}`)).actionRequired?.action ?? null,
+        ...feeds.map((rows) => rows.find((row: any) => row.id === task.id).actionRequired?.action ?? null)];
+      record[task.title] = { listed, says, seen: Object.fromEntries(Object.entries(seen).map(([screen, signs]) => [screen, signs[task.title]])) };
+      expect.soft(says, `${task.title}: the server's answer against the Inbox`).toEqual(Array(3).fill(listed ? "Answer question" : null));
+      for (const [screen, signs] of Object.entries(seen)) {
+        expect.soft(signs[task.title], `${task.title}: ${screen} has drawn a sign`).not.toBe("no sign");
+        expect.soft(signs[task.title] === RED_ANSWER, `${task.title}: ${screen} against the Inbox`).toBe(listed);
+      }
+    }
+    fs.writeFileSync(info.outputPath(`${device}-comment-signs.json`), JSON.stringify(record, null, 2));
+    await page.goto(`/${prefix}/decisions`);
+    await expect.soft(main(page).getByText(asked.otherComments.task.title).first()).toBeVisible({ timeout: 60_000 });
+    await picture(page, info, `${device}-comment-decisions`);
   });
 }
