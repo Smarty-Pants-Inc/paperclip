@@ -2,7 +2,7 @@
 // That never counts as "nothing there": he goes on in the same conversation, also when a start fell over it and the server begins
 // again by itself. Real queue, PostgreSQL, executor and Runner; the provider is a stand-in at its plug-in RPC edge.
 import { randomUUID } from "node:crypto";
-import { readdir } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { nativeRunFinalizations } from "@paperclipai/db";
@@ -19,9 +19,9 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor
 const WORDS = "Check April too.";
 /** What the server gets instead of an answer: errors in the plug-in's words, or a command cut off at its limit. */
 const UNSURE = "Boat command result_unconfirmed, evidence=unknown (possibly ran).", API = "Boat API call failed (unavailable) (timeout).",
-  LATE = "cut off at its limit";
+  LINE = "socket hang up", LATE = "cut off at its limit";
 /** The server asks twice: before the start takes over, when it lacks the files of the last turn, and again when it opens the conversation. */
-const BEFORE = "asked before the start", AFTER = "asked at the opening";
+const BEFORE = "asked before the start", AFTER = "asked at the opening", BOTH = "both";
 const lookOf = (command: string) => /^sh -c test -f \S+\/runner-state\.json. && base64 < \S+$/.test(command) ? BEFORE
   : /^sh -c test -f \S+\/runner-state\.json. && test -f \S+ && base64 < \S+$/.test(command) ? AFTER : null;
 
@@ -103,7 +103,7 @@ describeEmbeddedPostgres("a look at the saved conversation that gets no answer",
     return fallen;
   }
 
-  boxIt.each([[UNSURE, BEFORE], [API, BEFORE], [LATE, BEFORE]] as const)(
+  boxIt.each([[UNSURE, BEFORE], [API, BEFORE], [LATE, BEFORE], [UNSURE, AFTER], [LINE, AFTER], [LATE, AFTER]] as const)(
     "goes on at once when the first look gets no answer: %s, %s", async (what, where) => {
     let cut = 0;
     instead = look => look === where && cut++ === 0 ? what : undefined;
@@ -112,10 +112,10 @@ describeEmbeddedPostgres("a look at the saved conversation that gets no answer",
     await expectSameConversation(0);
   }, 180_000);
 
-  boxIt.each([[UNSURE, BEFORE, 1], [LATE, BEFORE, 1], [API, BEFORE, 3]] as const)(
+  boxIt.each([[UNSURE, BEFORE, 1], [API, BEFORE, 1], [LATE, BEFORE, 1], [UNSURE, AFTER, 1], [API, BOTH, 3]] as const)(
     "keeps the conversation when no look gets an answer: %s, %s, starts: %s", async (what, where, falls) => {
     let silent = true;
-    instead = look => silent && look === where ? what : undefined;
+    instead = look => silent && (where === BOTH || look === where) ? what : undefined;
     await expectFall();
     for (let n = 1; n <= falls; n++) {
       silent = n < falls;
@@ -137,4 +137,28 @@ describeEmbeddedPostgres("a look at the saved conversation that gets no answer",
     if ((await t.drain()).length === 2) await nextStart();
     await expectSameConversation(1);
   }, 300_000);
+
+  boxIt.each([1, 2])("keeps the save when it has been brought into a new computer and the look at it gets no answer: %s", async times => {
+    let cut = 0;
+    t.provider.resume = () => "expired";
+    instead = () => { t.provider.resume = undefined; return cut++ < times ? LATE : undefined; };
+    await t.say(WORDS);
+    await t.drain();
+    if (times === 2) await nextStart();
+    await expectSameConversation(times - 1);
+  }, 300_000);
+
+  boxIt("takes the computer's word after one look when nothing is there", async () => {
+    let gone = false;
+    instead = async (look, box, command) => {
+      if (look === AFTER && !gone) await rm(t.boxes.get(box)!.outside(/test -f '(\S+)'/.exec(command)![1]!));
+      gone ||= look === AFTER;
+      return undefined;
+    };
+    await t.say(WORDS);
+    const last = (await t.drain()).at(-1)!;
+    expect([last.status, last.error, looks]).toEqual(["failed", expect.stringContaining("resumed_unavailable"), [BEFORE, AFTER]]);
+    await nextStart();
+    process.stdout.write(`THEN ${JSON.stringify([(await t.runs()).map(run => [run.status, run.errorCode, run.error, run.contextSnapshot?.forceFreshSession]), await t.opens(), await t.heard(WORDS)])}\n`);
+  }, 180_000);
 });

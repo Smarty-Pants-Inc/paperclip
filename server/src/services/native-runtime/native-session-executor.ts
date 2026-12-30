@@ -25887,6 +25887,13 @@ async function createRunnerdBackendWithinSessionClaim(
   // transient cause across the transport's recovered:false conversion so the
   // server can take the existing fail-and-product-retry road, under any policy.
   let transientResumeProviderStateReadFailure: Error | undefined;
+  /** Fork: a start that got no answer about the state in the box fails with the conversation kept, and the next start asks again.
+   * The hand-over of a warm Runner has a road of its own for a box it cannot read. */
+  const stateUnanswered = (cause: unknown = new Error("runner_harness_state_mismatch: state_read_unanswered")): Error => {
+    const failure = cause instanceof Error ? cause : new Error(String(cause));
+    if (!input.remoteWarmRecovery) transientResumeProviderStateReadFailure = failure;
+    return failure;
+  };
   const inspectRemoteHarnessState = async (
     source: "live" | "host_preparation" = "live",
     accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
@@ -25898,7 +25905,7 @@ async function createRunnerdBackendWithinSessionClaim(
     runnerState: Record<string, unknown> | null;
     providerSessionIdentity: Record<string, unknown> | null;
     incompleteReason: "unavailable" | "not_suspended" | "provider_unopened" | null;
-    /** Fork: the box did not answer in time. That says nothing about the state it holds. */
+    /** Fork: the box gave no answer. That says nothing about the state it holds. */
     readTimedOut?: boolean;
     notSuspendedRunId?: string | null;
     runnerBytes?: string;
@@ -25930,7 +25937,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const escapedProviderState = posix
       .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
       .replaceAll("'", "'\\''");
-    const inspect = () => activeRemoteCommandRunner.execute({
+    const inspect = (leastMs = 0) => activeRemoteCommandRunner.execute({
       command: "sh",
       args: [
         "-c",
@@ -25939,34 +25946,27 @@ async function createRunnerdBackendWithinSessionClaim(
           : `base64 < '${escapedRunnerState}'`),
       ],
       bypassSession: true,
-      timeoutMs: besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
+      timeoutMs: Math.max(leastMs, besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox)), // Fork
     });
-    let inspected: Awaited<ReturnType<typeof inspect>>;
-    try {
-      inspected = await inspect();
-    } catch (error) {
-      // F140 run c240995d: a Boat command whose result the add-on could not
-      // confirm says nothing about the saved conversation. While preparing a
-      // resume it fails this run and keeps the conversation (the provider
-      // state read's transient road below), under any recovery policy.
-      const evidence = source === "host_preparation" ? boatCommandUnconfirmedEvidence(error) : null;
-      if (!evidence) throw error;
-      // Only Boat's own history showing the command never ran permits one
-      // re-run of this read-only inspection; ran or unknown is never re-run.
-      logger.warn({ err: error, runId: input.execution.binding.runId, rereading: evidence === "not_recorded" },
-        "remote harness state inspection unconfirmed");
-      if (evidence !== "not_recorded") {
-        transientResumeProviderStateReadFailure = error as Error;
-        throw error;
+    // F140 run c240995d: a command that got no answer says nothing about the
+    // saved conversation, whatever the add-on's history says of it. Fork: this
+    // read changes nothing, so a start asks once more. A save passes its own
+    // runner and repeats by itself.
+    const unanswered = (read: Awaited<ReturnType<typeof inspect>>) => read.timedOut || read.exitCode === null;
+    const ask = async () => {
+      for (let last = runnerOverride !== undefined; ; last = true) {
+        let err: unknown;
+        try {
+          const read = await inspect(last && !runnerOverride ? REREAD_LIMIT_MS : 0);
+          if (last || !unanswered(read)) return read;
+        } catch (error) {
+          if (last || input.executionContext?.signal.aborted) throw runnerOverride ? error : stateUnanswered(error);
+          err = error;
+        }
+        logger.warn({ err, runId: input.execution.binding.runId, rereading: true }, "remote harness state inspection unconfirmed");
       }
-      try {
-        inspected = await inspect();
-      } catch (reRunError) {
-        logger.warn({ err: reRunError, runId: input.execution.binding.runId }, "remote harness state inspection unconfirmed");
-        transientResumeProviderStateReadFailure = reRunError instanceof Error ? reRunError : error as Error;
-        throw reRunError;
-      }
-    }
+    };
+    const inspected = await ask();
     if (inspected.exitCode !== 0 || inspected.timedOut) {
       const unpreparedBootstrapRunId = source === "host_preparation" ? await inspectOwnUnpreparedBootstrap() : null;
       if (unpreparedBootstrapRunId) {
@@ -25983,7 +25983,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerState: null,
         providerSessionIdentity: null,
         incompleteReason: "unavailable",
-        ...(inspected.timedOut ? { readTimedOut: true } : {}), // Fork
+        ...(unanswered(inspected) ? { readTimedOut: true } : {}), // Fork
       };
     }
     const warmBytes = accept !== "suspended" ? inspected.stdout.trim().split("\n") : undefined;
@@ -26585,6 +26585,7 @@ async function createRunnerdBackendWithinSessionClaim(
       },
     );
     const restored = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", () => inspectRemoteHarnessState());
+    if (restored.readTimedOut) throw stateUnanswered(); // Fork: the save stays, and nobody has seen another identity.
     if (
       !restored.complete ||
       !restored.runnerState ||
@@ -26877,6 +26878,8 @@ async function createRunnerdBackendWithinSessionClaim(
                       if (unsentAttachPending()) {
                         throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
                       }
+                      // Fork: never restore over a state nobody has seen. Without a save the claim below gives the answer.
+                      if (state.readTimedOut && backupAvailable) throw stateUnanswered();
                       const provenRestart = restartableBootstrapState(state) && !backupAvailable
                         && await moveInterruptedBootstrapSessionAside()
                         && takeRemoteBootstrapRestartProof(input.execution.binding.runId);
@@ -26890,6 +26893,7 @@ async function createRunnerdBackendWithinSessionClaim(
                         await restoreBackupIntoResumedSandbox(null);
                       } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
                           !(await claimUntouchedRemoteSession())) {
+                        if (state.readTimedOut) throw stateUnanswered(); // Fork
                         await logMissingHarnessState();
                         throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
                       }
@@ -26950,6 +26954,7 @@ async function createRunnerdBackendWithinSessionClaim(
                         reuseStartedAtMs,
                       );
                     } else if (backupAvailable) {
+                      if (state.readTimedOut) throw stateUnanswered(); // Fork
                       // A continuation that has a durable backup but no recorded reusable
                       // lease was not provider-confirmed lost. Never silently create a new
                       // provider session from that ambiguous state.
@@ -28701,7 +28706,9 @@ async function createRunnerdBackendWithinSessionClaim(
         // Any other Boat command of this recovery (the Runner's stage, its
         // launch) whose result the add-on could not confirm is no proof either:
         // the run fails and keeps the saved conversation. Nothing is re-run.
-        if (!result.recovered && !result.failureClass && isBoatCommandUnconfirmedReason(result.reason)) {
+        // Fork: nor is one that got no answer at all.
+        if (!result.recovered && !result.failureClass && (isBoatCommandUnconfirmedReason(result.reason)
+          || BOX_COMMAND_UNANSWERED.test((result.reason ?? "").replace(/^(?:JsonRpcCallError|Error): /, "")))) {
           throw new Error(`native_session_recovery_failed: ${result.reason}`);
         }
         const session = result.session ? wrapManagedSession(result.session) : undefined;
