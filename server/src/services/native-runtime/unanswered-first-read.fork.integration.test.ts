@@ -1,7 +1,7 @@
 // Fork: a person writes to an agent, and another server than last time takes her message. It lacks the files of the last turn and asks
-// the agent's computer, which is slow for a moment and gives no answer. One such start keeps the conversation. A second one, or a
-// task that waits for a person, goes the way it always went: she gets her answer in a new one. Real queue, PostgreSQL, executor and Runner; the provider is a stand-in at
-// its plug-in RPC edge.
+// the agent's computer, which is slow for a moment and gives no answer. One such start keeps the conversation. A second one, or one
+// on a task that waits for a person, goes the way it always went. Real queue, PostgreSQL, executor and Runner; the provider is a
+// stand-in at its plug-in RPC edge.
 import { randomUUID } from "node:crypto";
 import { desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
@@ -143,7 +143,7 @@ describeEmbeddedPostgres("the first look at the last turn gets no answer", () =>
     await expectAnswer("new", 2);
   }, 300_000);
 
-  boxIt.each(["in review", "a question waits", "an approval waits"])("answers in a new conversation, as before, when she writes on a task that waits for a person: %s", async wait => {
+  boxIt.each(["in review", "a question waits", "an approval waits"])("leaves everything as before when she writes on a task that waits for a person: %s", async wait => {
     instead = () => UNSURE;
     await expectFall(async (...wake) => {
       const scope = { companyId: t.companyId, issueId: t.issueId };
@@ -158,9 +158,11 @@ describeEmbeddedPostgres("the first look at the last turn gets no answer", () =>
       }
       return t.heartbeat.wakeup(...wake);
     });
+    // In review she gets her answer in a new conversation. With a question or an approval open the recovery waits for the person.
     expect(await marks()).toEqual([false, false]);
     await nextStart();
-    await expectAnswer("new", 1);
+    if (wait === "in review") await expectAnswer("new", 1);
+    else expect([(await t.runs()).map(run => run.status), await t.opens()]).toEqual([["succeeded", "failed"], [(await t.opens())[0]]]);
   }, 300_000);
 
   boxIt.each(["at once", "when his files are saved"])("goes on in the same conversation when she presses Retry after the fall %s", async when => {
