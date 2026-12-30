@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
@@ -23,7 +24,8 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
 }): Promise<string[] | null> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
     status: heartbeatRuns.status,
-    result: sql<Record<string, unknown> | null>`jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements', 'continuedSessionInput', ${heartbeatRuns.resultJson}->'continuedSessionInput')`,
+    result: sql<Record<string, unknown> | null>`jsonb_build_object('queuedSteeringAcknowledgements', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
+      'fileReadNotices', ${heartbeatRuns.resultJson}->'fileReadNotices', 'continuedSessionInput', ${heartbeatRuns.resultJson}->'continuedSessionInput')`,
     context: sql<Record<string, unknown>>`jsonb_build_object('wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId', 'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds', 'firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput', 'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration', 'carriedQuestionCommentIds', ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds',
       'interactionId', ${heartbeatRuns.contextSnapshot}->'interactionId', 'sourceCommentId', ${heartbeatRuns.contextSnapshot}->'sourceCommentId')`,
     generation: issues.conversationSessionGeneration, held: sql<string[]>`array(select w.idempotency_key from agent_wakeup_requests w where w.company_id = heartbeat_runs.company_id and w.run_id = heartbeat_runs.id
@@ -63,7 +65,9 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   const handed = input.automatic ? [...(source.held.length ? queuedCommentIdsFromRunContext({ wakeCommentIds: source.context.carriedQuestionCommentIds }) : []),
     ...source.held.flatMap(key => key?.startsWith("conversation-comment:") ? [key.slice(21)] : [])] : [...ids];
   if (!handed.length) return null;
-  const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed);
+  // A file-read notice leaves resending up to the person. A later comment must not repeat that request.
+  const notices = record(source.result?.fileReadNotices);
+  const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed.filter(id => !notices[id]));
   const parked = owed.length ? new Set((await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -199,6 +203,7 @@ export function undeliveredContinuationContext(continuation: UndeliveredContinua
   // reset) stays as it was.
   return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId,
     ...(continuation.sessionKept ? {} : { forceFreshSession: true }),
+    ...(continuation.sessionKept ? {} : nobodyAsksForNew(context)), // Fork
     ...(typeof context.previousRunId === "string" ? {} : { previousRunId: continuation.sourceRunId }),
     ...(continuation.isolation === "fresh_isolated_workspace" ? { freshContinuationIsolation: continuation.recoveryActionId } : {}) };
 }
