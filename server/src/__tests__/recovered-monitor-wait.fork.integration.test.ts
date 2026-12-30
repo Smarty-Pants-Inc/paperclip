@@ -22,6 +22,7 @@ import { withNativeWorkspaceFinalizationOwnership } from "../services/native-run
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resumePreservedResultFinalization } from "../services/preserved-result-finalization.js";
 import { nativeRecoveryNoticeWork } from "../services/native-runtime/native-recovery-notice-work.js";
+import { nativeResponsePresentationWork } from "../services/native-runtime/native-response-presentation-work.js";
 import { reconcileNativeFinalizations } from "../services/native-runtime/native-finalization-reconciler.js";
 import { finalizeNativeRun, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -493,6 +494,22 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     expect(await f.task()).toMatchObject({ status: "in_progress", monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
     expect(await f.holds()).toHaveLength(0);
   }, 60_000);
+
+  // The agent's closing words wait with the result. They appear once, whether its files were saved at once or recovered.
+  it.each([["in_progress", "future", "ordinary check"], ["in_progress", "future", undefined], ["in_progress", "due in progress", undefined],
+    ["in_review", "due", undefined], ["in_progress", "reused check", undefined]] as const)(
+    "shows the agent's closing comment once: %s, %s, %s", async (status, scenario, start) => {
+      const f = await recover(status, scenario, start);
+      const work = nativeResponsePresentationWork(f.db), scope = { companyId: f.companyId, issueId: f.issueId, runId: f.run.id };
+      const closing = async () => ((await request(board(f)).get(`/api/issues/${f.issueId}/comments`).expect(200)).body as { body: string }[])
+        .filter(comment => comment.body.includes(f.resultJson.result.summary));
+      for (const entry of await work.load(scope)) await work.check(entry);
+      expect(await closing()).toHaveLength(1);
+      // Another look at the same result, and another settlement, add no second one.
+      await f.settle();
+      for (const entry of await work.load(scope)) await work.check(entry);
+      expect(await closing()).toHaveLength(1);
+    }, 60_000);
 
   it("keeps a person's earlier booking if they reopen before the result settles", async () => {
     const f = await recover("in_review", "person reopens early");
