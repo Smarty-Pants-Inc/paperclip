@@ -3,6 +3,7 @@ import { inUuidArray } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import {
   OLDEST_DISPATCH_SHARE,
   PERSON_WAKE_REASONS,
@@ -133,6 +134,30 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
       limit 1
     ) w2 on true
     where not origin_chain.direct_hit)`;
+}
+
+/** Whether a person asked for this run: a request that hangs on it, or on a run whose turn it goes on with, is a person's own
+ * by its row. Its sender is a user; none that the company lists as a service account; no event that came by itself (a pushed
+ * change, an opened issue: the record of its delivery tells); and the word has not been taken back. No reason, note or mark
+ * counts: an agent can write those. The run before is what the server wrote: `retry_of_run_id`, or for a pause and a turn
+ * without a result the server's own request. A new turn on the task has none, so an old message makes no later turn hers. */
+export function askedByPersonSql(companyId: SQL, runId: SQL) {
+  const run = sql`r.id, r.wakeup_request_id, coalesce(r.retry_of_run_id, (select ${canonicalExecutionUuid(sql`coalesce(own.payload->>'interruptedRunId',
+      case when own.requested_by_actor_id = 'heartbeat' then own.payload->>'sourceRunId' end)`)}
+    from agent_wakeup_requests own where own.id = r.wakeup_request_id and own.company_id = r.company_id and own.requested_by_actor_type = 'system'))`;
+  return sql<boolean>`exists (with recursive turn(run_id, wake_id, before_id, depth) as (
+      select ${run}, 0 from heartbeat_runs r where r.id = ${runId}
+      union all select ${run}, turn.depth + 1 from turn join heartbeat_runs r on r.company_id = ${companyId} and r.id = turn.before_id
+        where turn.depth < ${PERSON_ORIGIN_CHAIN_DEPTH})
+    select 1 from turn cross join lateral (select * from agent_wakeup_requests own where own.id = turn.wake_id
+      union all select * from agent_wakeup_requests joined where joined.company_id = ${companyId} and joined.run_id = turn.run_id) asked
+    where asked.company_id = ${companyId} and asked.requested_by_actor_type = 'user'
+      and not exists (select 1 from companies c where c.id = ${companyId} and asked.requested_by_actor_id = any(c.service_account_user_ids))
+      and not exists (select 1 from issue_comments taken where taken.deleted_at is not null
+        and taken.id = ${canonicalExecutionUuid(sql`asked.payload->>'commentId'`)})
+      and not exists (select 1 from chat_actions event join chat_deliveries delivery on delivery.id = event.delivery_id and delivery.company_id = event.company_id
+        where event.id = asked.id and event.company_id = ${companyId} and event.kind = 'inbound_wakeup'
+          and delivery.normalized_event ?| array['githubAutomatic', 'githubIssue'] and not delivery.normalized_event ? 'githubManual'))`;
 }
 
 export async function listPersonOriginSourceRunIds(db: Db, companyId: string, sourceRunIds: string[]) {
