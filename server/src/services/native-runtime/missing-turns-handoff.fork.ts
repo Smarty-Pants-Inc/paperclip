@@ -52,14 +52,15 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
   const [run] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
     context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  const missing = run?.issueId && pin.missingRunIds.length ? await db.select({ context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.id, pin.missingRunIds))) : [];
+  const runIds = pin.missingRunIds.filter(id => !pin.rememberedRunIds?.includes(id));
+  const missing = run?.issueId && runIds.length ? await db.select({ context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.id, runIds))) : [];
   const said = run?.issueId && missing.length ? await saidInTurns(db, { db, companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, before: run.createdAt,
     // The messages of this run are in its own text.
     excludeCommentIds: messagesOf(run.context),
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: await replayThrough(run.context ?? {}) },
-  { runIds: pin.missingRunIds, commentIds: missing.flatMap(turn => messagesOf(turn.context)), cardIds: missing.flatMap(turn => cardsOf(turn.context)),
+  { runIds, commentIds: missing.flatMap(turn => messagesOf(turn.context)), cardIds: missing.flatMap(turn => cardsOf(turn.context)),
     since: new Date(Math.min(...missing.map(turn => turn.createdAt.getTime()))), answered: pin.answers > 0 }, cardsOf(run.context)) : null;
   if (run?.issueId) {
     const { tellPersonOfMissingTurns } = await import("./last-saved-turn.fork.js");
