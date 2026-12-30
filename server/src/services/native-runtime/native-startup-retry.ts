@@ -29,6 +29,20 @@ function limitEvidence(failure: ProviderFailure | null, observedAt: Date, source
     : { resetAt: observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: failure.category, sourceRunId };
 }
 
+/** The actual reset, before the daily recheck cap. Legacy failures can have only a code. */
+export function recordedProviderLimit(row: {
+  id: string; observedAt: Date; errorCode: string | null; retryNotBefore: string | null;
+}, failure: ProviderFailure | null) {
+  let recorded = limitEvidence(failure, row.observedAt, row.id);
+  if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
+    const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
+    recorded = Number.isFinite(reset)
+      ? { resetAt: reset, resetReported: true, category: "quota_exhausted", sourceRunId: row.id }
+      : { resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: "quota_exhausted", sourceRunId: row.id };
+  }
+  return recorded;
+}
+
 /**
  * The AI credential a provider limit is checked against. A limit belongs to
  * the credential it was reported on, so evidence from another credential, or
@@ -71,12 +85,16 @@ export function runProviderQuotaScope(contextSnapshot: unknown, runnerProfileJso
   return provider.kind === "acpx" && provider.agent === "antigravity" && provider.mode === "swarm" ? ANTIGRAVITY_CLI_QUOTA_SCOPE : null;
 }
 
-function quotaScopeEvidenceFilter(scope: string | null) {
+export function recordedProviderQuotaScope() {
   // The same derivation as runProviderQuotaScope, in SQL, so old swarm evidence holds only swarms.
   const executed = sql`${heartbeatRuns.runnerProfileJson} -> 'nativeExecutionInput' -> 'provider'`;
-  const recorded = sql`coalesce(${heartbeatRuns.contextSnapshot} ->> ${PROVIDER_QUOTA_SCOPE_CONTEXT_KEY},
+  return sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot} ->> ${PROVIDER_QUOTA_SCOPE_CONTEXT_KEY},
     case when ${executed} ->> 'kind' = 'acpx' and ${executed} ->> 'agent' = 'antigravity' and ${executed} ->> 'mode' = 'swarm'
       then ${ANTIGRAVITY_CLI_QUOTA_SCOPE} end)`;
+}
+
+function quotaScopeEvidenceFilter(scope: string | null) {
+  const recorded = recordedProviderQuotaScope();
   return scope === null ? sql`${recorded} is null` : sql`${recorded} = ${scope}`;
 }
 
@@ -224,13 +242,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     const failure = readProviderFailure(row.providerFailure);
     // A newer billing refusal supersedes an older estimate or reported reset.
     if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;
-    let recorded = limitEvidence(failure, row.observedAt, row.id);
-    if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
-      const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
-      recorded = Number.isFinite(reset)
-        ? { resetAt: reset, resetReported: true, category: "quota_exhausted", sourceRunId: row.id }
-        : { resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: "quota_exhausted", sourceRunId: row.id };
-    }
+    const recorded = recordedProviderLimit(row, failure);
     if (recorded) recorded.grantId = recordedGrantId(row.contextSnapshot);
     if (recorded && (!latest || recorded.resetAt > latest.resetAt)) latest = recorded;
   }
