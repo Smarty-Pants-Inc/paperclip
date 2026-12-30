@@ -9,14 +9,18 @@ import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./nativ
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { effectiveControllerLeaseFenceGraceMs, effectiveControllerLeaseTtlMs, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
+import { retryStillPreparedCondition } from "../pre-dispatch-execution-evidence.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
 
 /** The run names a controller that can still acknowledge: this boot, or one
- * that is neither fenced nor stopped. Fenced and stopped cannot change back. */
+ * that is neither fenced nor stopped. Fenced and stopped cannot change back.
+ * Fork: a controller that only prepares a retry has no executor to acknowledge
+ * with. Such a run is stopped by the accepting process, as one never claimed. */
 export function nativeCancellationOwnerCondition(bootId: string) {
-  return sql`${nativeRunFinalizations.controllerBootId} is not null and (${nativeRunFinalizations.controllerBootId} = ${bootId}
+  return sql`${nativeRunFinalizations.controllerBootId} is not null and not ${retryStillPreparedCondition()}
+    and (${nativeRunFinalizations.controllerBootId} = ${bootId}
     or not exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
       and (${controllerInstances.fencedAt} is not null or ${controllerInstances.stoppedAt} is not null)))`;
 }

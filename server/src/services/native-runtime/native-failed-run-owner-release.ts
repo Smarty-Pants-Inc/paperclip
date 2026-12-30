@@ -20,6 +20,9 @@ import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { currentNativeControllerIdentity, isCurrentNativeControllerProcess, NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS, settledNativeControllerNamespaceAttention, surfaceNativeControllerNamespaceAttention, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { nativeControllerOwnerStamp, runProcessOwnerStamp } from "./native-owner-stamps.js";
+import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { retryStillPreparedCondition } from "../pre-dispatch-execution-evidence.js";
 
 /**
  * A native run can fail outside the native session executor: environment lease
@@ -155,7 +158,11 @@ export async function nextAbandonedNativeOwnerReleaseAt(db: Db): Promise<Date | 
       eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
     .where(and(abandonedOwnerCondition(), sql`not coalesce(${local}, false)`, sql`not ${quietNamespaceOwner()}`,
       supersededForeignOwner(new Date()))).orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(1);
-  const dates = [unattended?.at, row?.at,
+  const [stoppedRetry] = await db.select({ at: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+    .where(stoppedRetryClaim()).orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(1);
+  const dates = [unattended?.at, row?.at, stoppedRetry?.at,
     superseded?.at ? new Date(superseded.at.getTime() + NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS) : null]
     .filter((at): at is Date => at instanceof Date);
   return dates.length ? new Date(Math.min(...dates.map(at => at.getTime()))) : null;
@@ -196,6 +203,48 @@ async function controllerMayBeLive(coordinator: Coordinator, fallbacks: Fallback
   // Not this boot (checked above), so the prover must not treat its boot id as live.
   return ownerMayBeLive({ ...nativeControllerOwnerStamp(coordinator, "native_failed_run_controller"), bootId: null },
     "native_failed_run_controller", fallbacks);
+}
+
+/** Fork: a Stop ended the run while the server's own retry was still being prepared, and the claim of that retry is left. */
+const stoppedRetryClaim = () => and(
+  eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
+  sql`${nativeRunFinalizations.phase} = 'observed'`, isNull(nativeRunFinalizations.resultId), retryStillPreparedCondition(),
+)!;
+
+/**
+ * Fork: gives back exactly this claim, by owner and attempt, and wakes the message and the folder that waited for it. No executor
+ * had it, so nobody else would. A run with any trace of a Runner keeps its claim.
+ */
+async function giveBackClaimOfStoppedRetry(db: Db, claim: { runId: string; leaseOwner: string; attempt: number }): Promise<boolean> {
+  if (adapterExecutionControls.has(claim.runId) || activeNativeExecutionRunIds.has(claim.runId)) return false;
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
+    const held = and(eq(nativeRunFinalizations.runId, claim.runId), eq(nativeRunFinalizations.leaseOwner, claim.leaseOwner),
+      eq(nativeRunFinalizations.attempt, claim.attempt));
+    const [binding] = await tx.select({ companyId: nativeRunFinalizations.companyId, issueId: nativeRunFinalizations.issueId })
+      .from(nativeRunFinalizations).where(held);
+    if (!binding) return false;
+    // The same order as below: task, coordinator, run. The claim is read again once all three are held.
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, binding.companyId), eq(issues.id, binding.issueId))).for("update");
+    await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(held).for("update");
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+      eq(heartbeatRuns.id, claim.runId))).for("update");
+    const [owed] = await tx.select({ agentId: heartbeatRuns.agentId }).from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, nativeRunFinalizations.runId), eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+      .where(and(held, stoppedRetryClaim()));
+    if (!owed) return false;
+    const scope = { ...binding, agentId: owed.agentId, runId: claim.runId };
+    await notifyExecutionRunWork(tx, scope);
+    await notifyNativeFinalizationWork(tx, scope);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, binding.companyId);
+    await notifyCancelledWorkspacePreservation(tx, { companyId: binding.companyId, runId: claim.runId });
+    await notifyDeferredWakesForIssue(tx, binding);
+    const given = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_retry_cancelled",
+      leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null, recoveryState: null, updatedAt: new Date() })
+      .where(held).returning({ runId: nativeRunFinalizations.runId });
+    return given.length > 0;
+  });
 }
 
 async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promise<boolean> {
@@ -425,11 +474,14 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
  * the coordinator attempt when it claims, so an unchanged attempt proves no
  * provider turn started under this owner. Failures that reach the executor's
  * claim are settled by the executor and no longer match.
+ *
+ * Fork: a run that a Stop ended while this retry was still being prepared gives the same claim back.
  */
 export async function settleUnstartedNativeSessionResume(db: Db, claim: {
   runId: string; leaseOwner: string; attempt: number;
 }): Promise<boolean> {
-  return settleFailedRunOwner(db, { kind: "unstarted_resume", ...claim }, new Date()).catch((error: unknown) => {
+  return settleFailedRunOwner(db, { kind: "unstarted_resume", ...claim }, new Date())
+    .then(async settled => settled || await giveBackClaimOfStoppedRetry(db, claim)).catch((error: unknown) => {
     logger.warn({ err: error, runId: claim.runId },
       "Native session resume owner release failed; the abandoned owner pass will release it after lease expiry");
     return false;
@@ -447,7 +499,8 @@ export function resetAbandonedNativeOwnerReleaseForTests() {
  * failed, timed out, or interrupted. Each release re-proves under row locks that
  * the run's environment leases are settled and that neither its process nor its
  * controller may still be running. Cancelled runs keep their own stop-proof path
- * in `agentExecutionsHaveStopped`.
+ * in `agentExecutionsHaveStopped`. Fork: except the claim of a stopped retry whose
+ * server ended before it gave the claim back; no Runner ever ran under that one.
  */
 export async function releaseAbandonedNativeOwners(db: Db, now = new Date(), pageSize = 50): Promise<number> {
   // One bounded page per pass. The cursor rotates across passes, so rows that a
@@ -480,6 +533,17 @@ export async function releaseAbandonedNativeOwners(db: Db, now = new Date(), pag
       logger.warn({ err: error, runId: candidate.runId },
         "Abandoned native owner release remains pending; continuing with other runs");
     }
+  }
+  const stopped = await db.select({ runId: nativeRunFinalizations.runId, leaseOwner: nativeRunFinalizations.leaseOwner,
+    attempt: nativeRunFinalizations.attempt }).from(nativeRunFinalizations).innerJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.id, nativeRunFinalizations.runId), eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+    .where(and(stoppedRetryClaim(), lte(nativeRunFinalizations.leaseExpiresAt, now)))
+    .orderBy(asc(nativeRunFinalizations.leaseExpiresAt)).limit(pageSize);
+  for (const claim of stopped) {
+    if (await giveBackClaimOfStoppedRetry(db, { ...claim, leaseOwner: claim.leaseOwner! }).catch((error: unknown) => {
+      logger.warn({ err: error, runId: claim.runId }, "A stopped retry's claim is not given back yet; the next pass tries again");
+      return false;
+    })) released += 1;
   }
   return released;
 }
