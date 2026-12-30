@@ -32,13 +32,19 @@ export type ForgottenTurnsInput = {
 /** The agent's turns on this task since the last one that ended well, and that one, newest first. */
 async function forgottenTurns(db: Db, input: ForgottenTurnsInput) {
   const taskOf = or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId));
-  const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt,
+  // Sort narrow rows and stop at the first success before opening any large context snapshots.
+  const recent = db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), taskOf,
+      isNotNull(heartbeatRuns.startedAt), isNotNull(heartbeatRuns.finishedAt), lt(heartbeatRuns.createdAt, input.before), input.after ? gt(heartbeatRuns.createdAt, input.after) : undefined))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(MAX_TURNS).as("recent");
+  const ranked = db.select({ id: recent.id, createdAt: recent.createdAt,
+    newerSuccesses: sql<number>`count(*) filter (where ${recent.status} = 'succeeded') over (
+      order by ${recent.createdAt} desc, ${recent.id} desc rows between unbounded preceding and 1 preceding)`.as("newer_successes"),
+  }).from(recent).as("ranked");
+  return db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt,
     responsibleUserId: heartbeatRuns.responsibleUserId, executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
-  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), taskOf,
-    isNotNull(heartbeatRuns.startedAt), isNotNull(heartbeatRuns.finishedAt), lt(heartbeatRuns.createdAt, input.before), input.after ? gt(heartbeatRuns.createdAt, input.after) : undefined))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(MAX_TURNS);
-  const last = rows.findIndex(run => run.status === "succeeded");
-  return last < 0 ? rows : rows.slice(0, last + 1);
+  }).from(ranked).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, ranked.id)).where(eq(ranked.newerSuccesses, 0))
+    .orderBy(desc(ranked.createdAt), desc(ranked.id));
 }
 
 const text = (value: unknown) => typeof value === "string" ? value : "";

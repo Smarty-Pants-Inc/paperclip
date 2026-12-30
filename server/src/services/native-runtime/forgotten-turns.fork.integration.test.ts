@@ -3,6 +3,9 @@
 // the agent can send a letter twice. The list comes from the server's own records and goes to the model inside the handoff.
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "../../__tests__/helpers/query-plan.js";
+import { describeForgottenTurns } from "./forgotten-turns.fork.js";
 import { activityLog, agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { buildNativeSessionHandoff } from "./native-session-handoff.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -13,7 +16,8 @@ const support = await getEmbeddedPostgresTestSupport();
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("forgotten-turns-");
-    db = createDb(temporary.connectionString);
+    db = createDb(temporary.connectionString, { maxConnections: 1, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
+    await db.execute(sql`drop index if exists heartbeat_runs_company_bound_issue_updated_idx`);
   }, 90_000);
   afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
@@ -66,8 +70,57 @@ const support = await getEmbeddedPostgresTestSupport();
     const handoff = (person = "person-a") => buildNativeSessionHandoff({ db, companyId, issueId: own.id, agentId, before: at(59), responsibleUserId: person });
     /** Only what the list says, without the history below it. */
     const list = async (person?: string) => (await handoff(person))!.split("\n").slice(1).filter(line => line.startsWith("- ") || line.startsWith("You do not remember") || line.startsWith("This is a record"));
-    return { prefix, handoff, list };
+    return { prefix, handoff, list, companyId, agentId, issueId: own.id };
   }
+
+  it("reads policy only through the newest success, breaking time ties by descending id within the eligible task history", async () => {
+    const { companyId, agentId, issueId } = await task([]);
+    const other = await task([]);
+    const [older, success, cut] = [randomUUID(), randomUUID(), randomUUID()].sort() as [string, string, string];
+    const run = { companyId, agentId, issueId, createdAt: at(10), startedAt: at(10), finishedAt: at(11), status: "succeeded" };
+    await db.insert(heartbeatRuns).values([
+      { ...run, id: older }, { ...run, id: success, nativeIssueId: issueId, contextSnapshot: { issueId: "bad" } },
+      { ...run, id: cut, status: "failed", contextSnapshot: { executionPolicy: { trustPreset: "invalid" } } },
+      { ...run, createdAt: at(12), startedAt: null }, { ...run, createdAt: at(13), finishedAt: null },
+      { ...run, createdAt: at(14), agentId: other.agentId },
+      { ...run, createdAt: at(15), companyId: other.companyId, nativeIssueId: issueId },
+      { ...run, createdAt: at(16), issueId: null, contextSnapshot: { taskId: "bad" } },
+      { ...run, createdAt: at(17), issueId: null }, { ...run, createdAt: at(20) },
+    ]);
+    // The scope trigger copies native_issue_id into issue_id on insert. Exercise a native-only historical binding.
+    await db.update(heartbeatRuns).set({ issueId: null }).where(eq(heartbeatRuns.id, success));
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: cut, seq: 1, eventType: "tool.execution.started",
+      payload: { prpEvent: { sourceKind: "runner", payload: { executionId: "x", name: "hidden_call" } } } });
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, issue_id, status, created_at, started_at, finished_at)
+      select ${companyId}, ${agentId}, ${issueId}, 'failed', ${at(9).toISOString()}, now(), now() from generate_series(1, 128)`);
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, native_issue_id)
+      select ${companyId}, ${agentId}, gen_random_uuid() from generate_series(1, 4096)`);
+    await db.execute(sql`analyze heartbeat_runs`);
+    const input = { companyId, agentId, issueId, before: at(20), responsibleUserId: null };
+    expect(await describeForgottenTurns(db, { ...input, after: at(10) })).toBeNull();
+    const { result, queries: [read] } = await captureClientQueries(db, () => describeForgottenTurns(db, input));
+    expect(result).not.toContain("hidden_call");
+    const rows = await db.$client.unsafe(read!.query, read!.params as never[]);
+    expect(rows.map(row => row.id)).toEqual([cut, success]);
+    const [explain] = await db.$client.unsafe(`explain (analyze, verbose, format json) ${read!.query}`, read!.params as never[]);
+    const plan = (explain!["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan;
+    const policies = flattenRawPlan(plan).filter(node => String(node.Output).includes("executionPolicy"));
+    expect(policies.length).toBeGreaterThan(0);
+    for (const node of policies) expect(Number(node["Actual Rows"]) * Number(node["Actual Loops"])).toBeLessThanOrEqual(2);
+    for (const tree of [plan, await explainGenericPlanTree(db, read!)]) {
+      const runs = flattenRawPlan(tree).filter(node => node["Relation Name"] === "heartbeat_runs");
+      const examined = runs.reduce((sum, node) => sum + Number(node["Actual Loops"]) *
+        (Number(node["Actual Rows"]) + Number(node["Rows Removed by Filter"] ?? 0)), 0);
+      expect(examined).toBeLessThan(160);
+    }
+  });
+
+  it("caps a streak without a success at ten, even when the calls ended", async () => {
+    const f = await task(Array.from({ length: 11 }, (_, i) => ({ from: i + 1, to: i + 2, status: "failed", calls: [{ command: "ls", ended: true }] })));
+    const turns = (await f.list()).filter(line => line.startsWith("- "));
+    expect(turns).toHaveLength(10);
+    expect(turns[9]).toContain("17:02 to");
+  });
 
   it("names what a cut turn had sent, what it had begun, and the last turn that ended well before it", async () => {
     const f = await task([
