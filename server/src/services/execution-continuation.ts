@@ -16,6 +16,7 @@ import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
+import { knownRecoveries } from "./native-runtime/native-wake-receipt.fork.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
@@ -1093,11 +1094,23 @@ export async function buildExecutionContinuation(input: {
   const priorityRecoveryRunIds = new Set(
     [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
   );
+  const recoveryOutcomes = selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds);
+  if (resumeDelta) {
+    // The native builder also requires turn.accepted on this exact base run. A control's
+    // receipt can carry earlier proof but never credits its own unsent snapshot.
+    if (sameGeneration && accepted && previousRun?.status === "succeeded" && !previousCut) {
+      const known = knownRecoveries(previousProfile.nativeWake);
+      if (known) resumeDelta.knownRecoveryRevisions = known;
+    }
+    if (reconciliations.filter(row => row.evidence.executionReconciliation).length !== recoveryOutcomes.length) {
+      resumeDelta.recoveryOutcomesIncomplete = true;
+    }
+  }
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
     ...(answeredBy ? { answeredBy } : {}),
-    recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds),
+    recoveryOutcomes,
     version: 1,
     companyId,
     issueId,

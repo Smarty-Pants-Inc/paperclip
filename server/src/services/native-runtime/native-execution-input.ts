@@ -3,6 +3,7 @@ import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt, fitsShortTurn, leftOutMessagesNote, newestInShortTurn } from "./native-continuation.js";
 import { openingHistory, openingHistoryReceipt, type OpeningHistory, type OpeningHistoryReceipt } from "./opening-history-receipt.js";
+import { recoveryRevisions, type RecoveryForms } from "./native-wake-receipt.fork.js";
 import { nativeSha256 } from "./canonical.js";
 import type {
   NativeAcpxAgent,
@@ -68,6 +69,7 @@ export interface BuildNativeExecutionInput {
     history: OpeningHistoryReceipt) => void;
   /** Fork: hears why a resumed session's previous turn gave no compact one (native-continuation.ts). */
   onLongWake?: (reason: string) => void;
+  onOpeningRecoveries?: (forms: RecoveryForms) => void;
   onOpeningHumanResponses?: (prompt: string, responses: Record<"bootstrap" | "resume", Record<string, string>>) => void;
   companyId: string;
   runId: string;
@@ -518,6 +520,15 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     }
     input.onDeliveredContinuationMessages(prepared.task.prompt, delivered, bootstrapDelivered,
       openingHistoryReceipt(history, bootstrapHistory));
+  }
+  if (input.onOpeningRecoveries) {
+    const revisions = (value: ExecutionContinuationEnvelope | null) => recoveryRevisions(value?.recoveryOutcomes);
+    const bootstrap = revisions(renderedContinuation);
+    // A short delta contains each whole decision not already proved delivered. Its
+    // post-turn set therefore covers the source, not just the additions.
+    const resume = continuationPrompt ? revisions(normalizePaperclipWakePayload(wakePayload)?.executionContinuation ?? null)
+      : resumedTaskPrompt ? revisions(resumedContinuation) : bootstrap;
+    input.onOpeningRecoveries({ bootstrap, resume });
   }
   if (input.onOpeningHumanResponses) {
     const resumePrompt = (prepared as { continuationPrompt?: string | null }).continuationPrompt;

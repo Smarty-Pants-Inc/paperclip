@@ -368,6 +368,8 @@ export interface ExecuteNativeSessionOptions {
    * returns user messages that arrived while the run was preparing.
    */
   getFirstTurnQueuedInput?: () => Promise<string | null>;
+  /** The task opening actually submitted, never a control, replay or disposition-only turn. */
+  onTaskOpeningSent?: (form: "fresh" | "long" | "short") => Promise<void>;
   prepareWakeAttachmentPrompt?: () => Promise<string>;
   /** Server-selected, redacted current wake for a clipped internal Pi Agent Chat turn. Never launch input. */
   clippedChatWakeComment?: { id: string; body: string };
@@ -3828,6 +3830,8 @@ export async function executeNativeSession(
           if ("workspace" in modelEnvelope && modelEnvelope.workspace && recoveredSnapshot.workingDirectory) {
             modelEnvelope.workspace.cwd = recoveredSnapshot.workingDirectory;
           }
+          const opening = !recovered ? "fresh" : "task" in modelEnvelope && modelEnvelope.task.prompt === input.task.prompt
+            ? "long" : "short";
           if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) {
             const attachments = await options.prepareWakeAttachmentPrompt?.();
             const queuedInput = await options.getFirstTurnQueuedInput?.();
@@ -3857,7 +3861,10 @@ export async function executeNativeSession(
           });
           // Only a turn carrying this run's task work can be continued after a
           // mid-run runnerd restore. A disposition-only recovery turn cannot.
-          if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) ownTurnId = startedTaskTurn.turnId;
+          if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) {
+            ownTurnId = startedTaskTurn.turnId;
+            await options.onTaskOpeningSent?.(opening).catch(() => undefined);
+          }
           if (dispositionOnlyRecovery && !effectFreeInitialAcpxTurn) {
             recordedDispositionRecoveryTurnId = startedTaskTurn.turnId;
           }

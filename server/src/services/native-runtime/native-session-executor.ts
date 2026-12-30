@@ -16,6 +16,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statu
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
+import { longWakeLabel, recordRecoveryDelivery, type NativeWakeReceipt } from "./native-wake-receipt.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
@@ -14772,8 +14773,8 @@ type NativeSessionExecutionInput = Omit<Parameters<typeof executePaperclipNative
 export async function executePaperclipNativeSession({ clippedChatWakeComment, ...input }: {
   /** Run-local text attested by heartbeat; not part of the persisted launch input. */
   clippedChatWakeComment?: ClippedChatWakeComment;
-  /** Fork: why this run's turn is the long one, for a conversation that is still to be resumed (runtime-selection.ts). */
-  longWakeReason?: string;
+  /** Fork: fixed reason and prepared recovery revisions for this input (runtime-selection.ts). */
+  nativeWake?: NativeWakeReceipt;
   responsibilitiesEnabled?: boolean;
   codeModeEnabled?: boolean;
   getFreshSessionHandoff?: () => Promise<string | null>;
@@ -16740,18 +16741,18 @@ async function executePaperclipNativeSessionAttempt(
   let nativeSessionExecuteStartedAtMs = Date.now();
   let sessionStartedAtMs: number | null = null;
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
-  // Fork: why a kept conversation got its whole task again, so that nobody has to guess. Said once, when the turn went to
-  // it: a new conversation opened in its place starts with the whole task by nature.
-  let longWakeReason = input.longWakeReason;
-  const recordLongWake = async (eventType: string) => {
-    if (!longWakeReason || !["turn.submitted", "turn.started", "turn.accepted"].includes(eventType)) return;
-    const reason = longWakeReason;
-    longWakeReason = undefined;
-    if (sessionStartupMode === "bootstrap") return;
-    // It explains the turn and never decides anything about it.
+  // A control can have turn events, as can replay of a turn sent by an earlier
+  // controller. Neither submitted a task opening. Observe the actual start instead.
+  const onTaskOpeningSent = async (form: "fresh" | "long" | "short") => {
+    if (input.nativeWake?.prepared) {
+      await recordRecoveryDelivery(input.db, input.execution.binding, form === "short" ? "resume" : "bootstrap")
+        .catch(() => undefined);
+    }
+    if (form !== "long" || !input.nativeWake?.reason) return;
+    const reason = longWakeLabel(input.nativeWake.reason);
     await input.onEvent?.({ eventType: "native.long_wake_message", stream: "system", level: "info",
       message: `The kept conversation got the long wake message (${reason}).`,
-      payload: { reason, promptChars: input.execution.task.prompt.length } }).catch(() => undefined);
+      payload: { reason, promptChars: input.execution.task.prompt.length } });
   };
   let turnSubmittedAtMs: number | null = null;
   let turnStartedAtMs: number | null = null;
@@ -17059,7 +17060,6 @@ async function executePaperclipNativeSessionAttempt(
           await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
           trace.setBudgetStart("warm");
         }
-        await recordLongWake(event.eventType);
         const dotAssignmentOffered = input.execution.provider.kind === "openai_dot"
           && event.eventType === "external_provider.dispatch_requested"
           && event.payload.kind !== "authority_revoked";
@@ -18467,6 +18467,7 @@ async function executePaperclipNativeSessionAttempt(
             // A swarm turn's instruction is only the user's recorded request:
             // no wake attachments, queued messages or handoff text join it (upstream).
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
+            onTaskOpeningSent,
             getFirstTurnQueuedInput: async () => {
               // Stop and dispatch share issue -> run ownership. This reservation
               // commit, NOT turn.submitted, is the delivery boundary: after it,

@@ -35,6 +35,7 @@ import {
 } from "../native-runtime/native-review-participant.js";
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
+import { longWakeLabel, type NativeWakeReceipt, type RecoveryForms } from "../native-runtime/native-wake-receipt.fork.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
 import { OPENING_HISTORY_KEY, type OpeningHistoryReceipt } from "../native-runtime/opening-history-receipt.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
@@ -325,8 +326,8 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   allowPiSettingsChange?: boolean;
   /** Fork, memory only: every value registered for the task's runs, as read to mask the provider's input. */
   registeredTaskValues?: readonly string[];
-  /** Fork, memory only: why this conversation's next turn is the long one, if it can still be resumed (native-session-executor.ts records it). */
-  longWakeReason?: string;
+  /** Fork: prepared with the selected input; only the Runner knows which form it sent. */
+  nativeWake?: NativeWakeReceipt;
 };
 
 export interface NativeSandboxLifecycle {
@@ -594,8 +595,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string>; history: OpeningHistoryReceipt }>();
   // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
-  // Fork: why a kept conversation's opening is not the compact one.
-  const longWakeReasonByPrompt = new Map<string, string>();
+  const wakeByPrompt = new Map<string, NativeWakeReceipt>();
+  let nativeWake: NativeWakeReceipt | undefined;
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
   let piLegacyMcpDigest: string | undefined;
@@ -1301,7 +1302,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
               wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
             let longWakeReason = nativeReviewRequest ? "review_request" : executionMode === "plan" ? "planning_turn" : "unknown";
+            let forms: RecoveryForms = { bootstrap: [], resume: [] };
             const built = buildNativeExecutionInput({
+              onOpeningRecoveries: value => { forms = value; },
               onLongWake: reason => { longWakeReason = reason; },
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap, history) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap, history }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
@@ -1369,9 +1372,17 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             });
             deliveredAssignmentDigestByPrompt.set(built.task.prompt, nativeAssignmentDigestToRecord({ context, assignmentDigest,
               previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null }));
-            const shortTurn = !!("continuationPrompt" in built && built.continuationPrompt) || !!("resumedTaskPrompt" in built && built.resumedTaskPrompt);
-            if (resumedSession && context.conversationMode !== true && !shortTurn) longWakeReasonByPrompt.set(built.task.prompt, longWakeReason);
-            else longWakeReasonByPrompt.delete(built.task.prompt);
+            const delta = normalizePaperclipWakePayload(maskedWake)?.executionContinuation?.resumeDelta;
+            const carried = previousTurnSubmitted && delta && delta.baseRunId === previousNativeRun?.id
+              ? delta.knownRecoveryRevisions ?? null : null;
+            // A control never submits the prepared opening. For an ordinary run,
+            // only record nonempty revisions as delivered after the actual send.
+            wakeByPrompt.set(built.task.prompt, submitsNoTaskOpening(context)
+              ? { reason: null, delivered: carried }
+              : {
+                  reason: resumedSession && context.conversationMode !== true ? longWakeLabel(longWakeReason) : null,
+                  ...(forms.bootstrap.length || forms.resume.length ? { prepared: forms, delivered: null } : { delivered: [] }),
+                });
             return built;
       };
       const backendDescriptor = await measureRunPhase("runtime_selection.provider_discovery", () => describeRunnerdNativeSessionBackend(buildExecution({
@@ -1591,6 +1602,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
+      nativeWake = lockedProfile.nativeExecutionInput
+        ? lockedProfile.nativeWake as NativeWakeReceipt | undefined
+        : wakeByPrompt.get(nativeExecution!.task.prompt);
       const openingWitness = lockedProfile.nativeExecutionInput ? null
         : await originalOpeningWitness(tx as unknown as Db, openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null);
       const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
@@ -1678,6 +1692,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 : {}),
               nativeExecutionInput:
                 lockedProfile.nativeExecutionInput ?? nativeExecution,
+              nativeWake,
               // The continuation messages this turn delivered whole, as the input
               // builder reported them from the structures it submits (the resume
               // delta or the bounded bootstrap history). Queued-comment delivery
@@ -1853,7 +1868,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, allowPiConnectionNotice,
     allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync,
     allowPiSettingsChange: allowPiSettingsRecovery, registeredTaskValues: maskForProvider.values,
-    longWakeReason: nativeExecution && !persistedNativeExecutionInput ? longWakeReasonByPrompt.get(nativeExecution.task.prompt) : undefined };
+    nativeWake };
 }
 
 /**

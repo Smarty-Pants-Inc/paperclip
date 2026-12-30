@@ -1,8 +1,10 @@
 import { asString, isPaperclipAssignmentRefusal, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE,
-  PAPERCLIP_HARNESS_CHECKOUT_LINE, PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION, paperclipBlockerLabel, paperclipStalledDependencyLines, parseObject } from "@paperclipai/adapter-utils/server-utils";
+  PAPERCLIP_UNTRUSTED_EVIDENCE_WARNING, paperclipContinuationJson, PAPERCLIP_HARNESS_CHECKOUT_LINE, PAPERCLIP_RECOVERY_RESTORED_INSTRUCTION, paperclipBlockerLabel, paperclipStalledDependencyLines, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, cutTurnNotes, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { incompleteDecision } from "./native-wake-receipt.fork.js";
+import { nativeSha256 } from "./canonical.js";
 import { answerUnknown, isHeldBack, isPersonMessage, leftOutUnanswered, messagesOwedWhole } from "./opening-history-receipt.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
@@ -150,7 +152,7 @@ export function buildNativeContinuationPrompt(input: {
   const wake = normalizePaperclipWakePayload(input.wakePayload);
   const continuation = wake?.executionContinuation;
   const delta = continuation?.resumeDelta;
-  if (!wake || !delta || delta.baseRunId !== input.previousRunId) return long(delta ? "delta_of_another_run" : "no_delta");
+  if (!wake || !continuation || !delta || delta.baseRunId !== input.previousRunId) return long(delta ? "delta_of_another_run" : "no_delta");
   const rawWake = input.wakePayload && typeof input.wakePayload === "object"
     ? input.wakePayload as Record<string, unknown> : {};
   // Fork: the one-time notice that holds the agent's whole instructions as they are now. Without it the conversation
@@ -208,7 +210,7 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: each by its name, for the run's own record.
   const fullFramingOnly = Object.entries({
     chat_updates: rawWake.chatCompletionUpdates, external_chat: wake.externalChatProvider && !externalChat,
-    [`wake_reason:${wake.reason ?? "none"}`]: !['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !framedWake &&
+    unknown: !['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !framedWake &&
       !(externalChat && wake.reason === "External chat message received"),
     recovery: wake.recovery, interrupted_run: continuation?.interruptedRunId,
     external_chat_binding: wake.externalChatExecutionBound && !externalChat, external_chat_answer: wake.externalChatQuestionResponse,
@@ -217,8 +219,8 @@ export function buildNativeContinuationPrompt(input: {
     document_feedback: wake.documentReviewContext || wake.annotationDeltas.length > 0,
     // A refused assignment is no stall, and a stall's wake without its text has nothing to say in short.
     stall: wake.blockerStall ? isPaperclipAssignmentRefusal(wake.blockerStall) : wake.reason === "issue_blocker_stalled",
-  }).flatMap(([name, applies]) => applies ? [name] : []);
-  if (fullFramingOnly.length > 0) return long(fullFramingOnly.join(","));
+  }).find(([, applies]) => applies);
+  if (fullFramingOnly) return long(fullFramingOnly[0]);
   const taskChanges = Object.fromEntries(
     (["title", "description"] as const)
       .filter((key) => !input.previousIssue || input.issue[key] !== input.previousIssue[key])
@@ -237,7 +239,25 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: the task's saved files were missing, so its folder is a new one. Said until a turn with it has succeeded.
   const savedFolderNotice = asString(rawWake.savedFolderNotice, "").trim();
   const finishedCalls = asString(rawWake.finishedCalls, "").trim();
+  // These used to get the full wake. Keep its one-off directions when the new
+  // short form would lose them. Standing instructions do not change the choice.
+  const newlyShort = !!agentInstructionsUpdate || continues !== null || !!wake.issue?.descriptionTruncated
+    || wake.reason === "issue_recovery_action_restored" || wake.reason === "issue_blocker_stalled";
+  if (newlyShort && (continuation.withheldAnswers || wake.checkboxSelection || wake.dispositionRepair
+    || continuation.priorWorkspace || continuation.recoveredFiles?.length || wake.treeHoldInteraction
+    || wake.carriedCommentIds?.length)) return long("wake_details");
+
+  const recoveries = continuation.recoveryOutcomes ?? [];
+  if (delta.recoveryOutcomesIncomplete || recoveries.some(incompleteDecision)) return long("recovery_too_large");
+  const known = delta.knownRecoveryRevisions;
+  if (recoveries.length && !Array.isArray(known)) return long("recovery_unproven");
+  const fresh = recoveries.filter(entry => !known?.includes(nativeSha256(entry)));
   const events = {
+    ...(continuation.unresolvedInteractionIds?.length ? { unresolvedInteractionIds: continuation.unresolvedInteractionIds } : {}),
+    ...(fresh.length ? { untrustedEvidence: {
+      warning: PAPERCLIP_UNTRUSTED_EVIDENCE_WARNING,
+      recoveryOutcomes: JSON.parse(paperclipContinuationJson(fresh)),
+    } } : {}),
     ...(agentInstructionsUpdate ? { agentInstructionsUpdate } : {}),
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
@@ -302,8 +322,7 @@ export function buildNativeContinuationPrompt(input: {
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
   // Fork: what only the full framing told before. Beside it nothing is cut or left out.
-  const tellsMore = !!agentInstructionsUpdate || continues !== null || !!wake.issue?.descriptionTruncated
-    || wake.reason === "issue_recovery_action_restored" || wake.reason === "issue_blocker_stalled";
+  const tellsMore = newlyShort || fresh.length > 0;
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return long("nothing_new");
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
