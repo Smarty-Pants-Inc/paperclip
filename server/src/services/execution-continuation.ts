@@ -20,6 +20,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { messagesKeptForTheirOwnRun } from "./heartbeat/waiting-try-person.fork.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
@@ -452,12 +453,16 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
+  // Fork: a retry opens without the messages that wait for a run of their own.
+  const keptForTheirOwnRun = input.runId
+    ? await messagesKeptForTheirOwnRun(db, { companyId, issueId, agentId: input.agentId, runId: input.runId }) : null;
+  const isKept = (id: string) => Boolean(keptForTheirOwnRun?.has(id)) && !originCommentIds.includes(id);
   // Fork: a message that a Stop gave back to its sender stays, with a note. The newest other one is the current request.
   const takenBack = await takenBackByStop(db, input);
-  const requests = rows.filter((row) => (row.authorType ?? (row.authorUserId ? "user" : "")) === "user" && !row.createdByRunId && !row.deletedAt && row.body.trim());
+  const requests = rows.filter((row) => (row.authorType ?? (row.authorUserId ? "user" : "")) === "user" && !row.createdByRunId && !row.deletedAt && row.body.trim() && !isKept(row.id));
   const currentRequest = requests.findLast((row) => !takenBack.has(row.id)) ?? requests.at(-1);
   const noRequestLeft = currentRequest && takenBack.has(currentRequest.id) ? currentRequest.id : null;
-  const messages = rows.map((row) => {
+  const messages = rows.filter(row => !isKept(row.id)).map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);
