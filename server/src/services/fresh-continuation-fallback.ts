@@ -124,8 +124,9 @@ const PERSON_RECHECK_MS = 60 * 60_000;
 export const FRESH_CONTINUATION_PENDING_BOUND_MS = 10 * 60_000;
 /** Longer cap while the exact-recovery owner shows progress (a new event or a renewed lease). */
 export const FRESH_CONTINUATION_PROGRESS_BOUND_MS = 15 * 60_000;
-/** Saved-work recovery that is running and advancing keeps its own budget. */
-export const FRESH_CONTINUATION_SAVED_WORK_BOUND_MS = HELD_RECOVERY_BOUND_MS;
+/** Saved-work recovery that is running, or whose next try has a time, keeps its own budget. It ends two minutes before
+ * `handOffAgedNativeTerminalHolds` gives the same start to the board, so the task still continues without a person. */
+export const FRESH_CONTINUATION_SAVED_WORK_BOUND_MS = HELD_RECOVERY_BOUND_MS - 2 * 60_000;
 export const NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS = FRESH_CONTINUATION_PROGRESS_BOUND_MS;
 const EXACT_RECOVERY_RECHECK_MS = 60_000;
 
@@ -1079,14 +1080,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWorkSignature = savedWork.map(recovery => `${recovery!.generationId}:${recovery!.revision}:${recovery!.attempts}:${recovery!.state}`)
     .sort().join("|");
   const sourceAgeMs = now.getTime() - run.finishedAt.getTime();
-  const waitedMs = pendingMarker ? now.getTime() - Number(pendingMarker.firstPendingAt)
+  // Saved-work recovery keeps its own budget, from the run's end, while a try runs (it can write nothing for minutes)
+  // or the next one has a time. With neither it may be waiting for a person and gets the normal bound.
+  const savedWorkUnderWay = savedWork.some(recovery => recovery!.state === "running"
+    || (EXACT_RECOVERY_STATES.includes(recovery!.state) && recovery!.nextAttemptAt !== null));
+  const waitedMs = pendingMarker ? Math.max(now.getTime() - Number(pendingMarker.firstPendingAt), savedWorkUnderWay ? sourceAgeMs : 0)
     : sourceAgeMs <= BACKLOG_CONTINUATION_MAX_AGE_MS ? sourceAgeMs : 0;
   const progressing = Boolean(pendingMarker && ((typeof pendingMarker.progressAt === "number" && progressAt > pendingMarker.progressAt)
     || (typeof pendingMarker.savedWorkSignature === "string" && savedWorkSignature !== pendingMarker.savedWorkSignature)));
-  // Saved-work recovery that is running and advancing keeps its own 30-minute
-  // budget: it may still rescue unsaved files. Anything idle gets the normal bound.
-  const savedWorkAdvancing = progressing && savedWork.some(recovery => recovery!.state === "running");
-  const boundedAfter = (waited: number) => savedWorkAdvancing ? waited >= FRESH_CONTINUATION_SAVED_WORK_BOUND_MS
+  const boundedAfter = (waited: number) => savedWorkUnderWay ? waited >= FRESH_CONTINUATION_SAVED_WORK_BOUND_MS
     : waited >= FRESH_CONTINUATION_PROGRESS_BOUND_MS || (waited >= FRESH_CONTINUATION_PENDING_BOUND_MS && !progressing)
       || ((personAsked || gitStateRetry) && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
   const waitBounded = boundedAfter(waitedMs);
@@ -1099,7 +1101,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const pending = (reason: string, retryAt: Date): FreshContinuationResult | null => waitBounded ? (waitSkipped = true, null)
     : !pendingMarker && sourceAgeMs > BACKLOG_CONTINUATION_MAX_AGE_MS ? { kind: "person_owned", reason: "retry_needed" }
     : { kind: "exact_recovery_pending", reason, progressAt, savedWorkSignature,
-      retryAt: new Date(Math.min(retryAt.getTime(), now.getTime() + step)) };
+      retryAt: new Date(Math.min(retryAt.getTime(), now.getTime() + step,
+        savedWorkUnderWay ? now.getTime() + FRESH_CONTINUATION_SAVED_WORK_BOUND_MS - waitedMs : Infinity)) };
 
   // (a) Something already follows this run: a newer run of the task, a linked
   // replacement, or an operator's continuation.
