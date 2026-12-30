@@ -292,6 +292,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** Any call, before it is answered. */
+    before?: (method: string, providerLeaseId: string | undefined) => Promise<void>;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -371,6 +373,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
   const call = async (_plugin: string, method: string, params: any): Promise<unknown> => {
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
+    await provider.before?.(method, id);
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
