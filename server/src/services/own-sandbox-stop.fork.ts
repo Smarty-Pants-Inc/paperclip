@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { companies, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { logger } from "../middleware/logger.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -101,6 +102,7 @@ async function stopSandboxesOfStoppedCompanies(db: Db): Promise<boolean> {
     .where(or(and(emergencyStopped(), stillRunning(), sql`${due} <= ${Date.now()}`), and(sandboxWakeUnsettled(), sql`${wakeEndsAt} <= ${Date.now()}`)))
     .orderBy(asc(environmentLeases.acquiredAt));
   let handed = false;
+  // One that fails must not keep those behind it running: it is still due, so the next look tries it again.
   for (const { id } of rows) await db.transaction(async transaction => {
     const tx = transaction as unknown as Db, lease = await runningSandboxOfStoppedCompany(tx, id, true);
     if (!lease) return;
@@ -110,7 +112,7 @@ async function stopSandboxesOfStoppedCompanies(db: Db): Promise<boolean> {
       ? await environmentService(tx).releaseLease(id, "pending_cleanup", { failureReason: "company_emergency_stop", cleanupStatus: "pending" })
       : await prepareUnconfirmedSourceSandboxStop(tx, lease, { [STOPPED_FOR_HOLDER_KEY]: { leaseId: id } });
     if (moved) handed = true;
-  });
+  }).catch(error => logger.warn({ err: error, leaseId: id }, "Emergency STOP could not note a sandbox"));
   return handed;
 }
 
@@ -165,7 +167,10 @@ export function registerEmergencySandboxStops(db: Db, coordinator: ReturnType<ty
       looked = true;
       if (await stopSandboxesOfStoppedCompanies(db)) await sweepPendingCleanups();
       const due = await nextEmergencySandboxStopAt(db);
-      next = due === null ? null : Math.max(due, Date.now() + spacingMs);
+      // A sandbox can still be on its way when its server dies. Nothing says when it is there, so a STOP is looked at again for a while.
+      const [fresh] = due === null ? await db.select({ id: companies.id }).from(companies)
+        .where(and(emergencyStopped(), sql`${companies.stoppedAt} > now() - interval '15 minutes'`)).limit(1) : [];
+      next = due === null ? fresh ? Date.now() + 30_000 : null : Math.max(due, Date.now() + spacingMs);
       for (const { ownedUntil, down, ...run } of await turnsLeftByTheirServer(db)) {
         const waitMs = (ownedUntil?.getTime() ?? 0) - Date.now();
         if (down && waitMs <= 0) {
