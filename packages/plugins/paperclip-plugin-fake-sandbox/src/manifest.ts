@@ -23,6 +23,11 @@ const manifest: PaperclipPluginManifestV1 = {
       displayName: "Fake Sandbox Provider",
       description:
         "Runs commands in an isolated local temporary directory while exercising the sandbox provider plugin lifecycle.",
+      supportsReusableLeases: true,
+      sandboxCapabilities: {
+        reusableLeases: true,
+        runnerWebSocketIngress: true,
+      },
       supportsInteractiveSetup: true,
       interactiveSetupConnectionTypes: ["ssh"],
       supportsTemplateCapture: true,

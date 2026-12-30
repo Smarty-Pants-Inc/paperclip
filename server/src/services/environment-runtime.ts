@@ -3889,6 +3889,7 @@ function createSandboxEnvironmentDriver(
             companyId: input.lease.companyId,
             environmentId: input.environment.id,
             issueId: input.lease.issueId,
+            ...(input.lease.heartbeatRunId ? { runId: input.lease.heartbeatRunId } : {}),
             config: sanitizedConfig,
             lease: {
               providerLeaseId: input.lease.providerLeaseId,

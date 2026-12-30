@@ -708,6 +708,8 @@ export interface PluginEnvironmentRunnerIngressEndpoint {
 
 export interface PluginEnvironmentRunnerIngressEndpointParams
   extends PluginEnvironmentDriverBaseParams {
+  /** Current run that owns the lease; optional so older providers keep working. */
+  runId?: string;
   lease: PluginEnvironmentLease;
   port: number;
   path: string;
