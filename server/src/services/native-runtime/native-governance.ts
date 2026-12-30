@@ -260,6 +260,19 @@ export async function conversationTurnPresentsAnswer(input: {
 }
 
 /**
+ * Fork: whether a task's turn that ended waiting shows what its agent wrote at the end. A card that this turn didn't put up,
+ * a blocker or an awaited message holds the task, but none of them presents that answer. Turns that a person's comment
+ * started and that wait for a reply keep the rule below.
+ */
+export async function waitingTurnPresentsAnswer(input: Parameters<typeof boardResponseWaitPresentsAnswer>[0]): Promise<boolean> {
+  if (input.finalizationPhase !== "committed") return false;
+  if (["governed_gate_pending", "response_wake_waiting_for_input", "durable_dependency_blocker_bound"].includes(String(input.finalizationReasonCode))) return true;
+  // The second one is a turn whose own card was answered before the turn had ended.
+  return ["governed_response_waiting", "governance_response_continuation_queued"].includes(String(input.finalizationReasonCode))
+    && !(await readNativeBoardResponseWaitOrigin(input.db, input));
+}
+
+/**
  * The one rule for whether a committed Board comment response-wait turn on an
  * ordinary task presents its written answer. A run woken by a user comment
  * that yields `response_wake` still answered the person unless this run itself
