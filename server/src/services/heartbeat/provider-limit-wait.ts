@@ -177,9 +177,12 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     });
     if (!cooldown) return false;
     const pacing = !isAntigravityAgent(agent) && cooldown.sourceRunId
-      ? await taskProviderReset(db, run, cooldown.grantId, quotaScope) : null;
-    if (pacing?.startNow) return false;
-    const delayMs = Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000, pacing?.floorMs ?? 0);
+      ? await taskProviderReset(db, run, cooldown.grantId, quotaScope).catch((err: unknown) => {
+        // The slower wait only spares the provider. Without its history the reset alone decides.
+        logger.warn({ ...boundedErrorFields(err), runId: run.id }, "provider limit history unavailable before dispatch");
+        return null;
+      }) : null;
+    const delayMs = Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000, (pacing?.notBefore?.getTime() ?? 0) - now.getTime());
     const resetAt = cooldown.resetAt.toISOString();
     // The native wait caps its deadline at one day. Never present that cap as
     // Google's weekly reset, or mistake a former provider's cooldown for Gemini.
