@@ -1,6 +1,7 @@
 // Fork: a start fell while Pi opened the saved conversation, and its Runner did not end the way the server expects. The next start
 // finds two Runner states in the computer. It goes on in the same conversation when the fallen one did no work and its Runner is gone.
-// PostgreSQL, queue, Runner, controller journal and archive scripts are real; the computer is a second local folder.
+// The first part has real PostgreSQL, queue, Runner, controller journal and archive scripts; the computer is a second local folder.
+// The second part has a sandbox with processes and files of its own, and a second server.
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -8,13 +9,15 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
-import { expect } from "vitest";
-import { heartbeatRuns, issueComments, nativeRunnerCheckpoints } from "@paperclipai/db";
-import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { afterEach, beforeEach, expect } from "vitest";
+import { heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { requestTaskRetry } from "../task-retry.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { encryptNativeRunnerCheckpointParts, loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
@@ -138,11 +141,23 @@ describeEmbeddedPostgres("the start after one that fell while Pi opened the conv
     await settleUnrecoverableExecutions(t.db, new Date());
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
   };
-  realProcessIt.each(Object.keys(falls))(
-    "goes on once in the saved conversation. The fall: %s. The next start: the server by itself", async fall => {
+  const nexts: Record<string, (t: Fallen) => Promise<unknown>> = {
+    "the server by itself": server,
+    "her message": (t: Fallen) => t.say("Check the orange ledger"),
+    "her Retry": async (t: Fallen) => {
+      await t.db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() })
+        .where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+      const pressed = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "local_implicit",
+        observedRunId: t.failed.id, idempotencyKey: randomUUID() });
+      await t.heartbeat.resumeTaskRetry(t.companyId, pressed.requestId!);
+    },
+  };
+
+  realProcessIt.each(Object.keys(falls).flatMap(fall => Object.keys(nexts).map(next => [fall, next] as const)))(
+    "goes on once in the saved conversation. The fall: %s. The next start: %s", async (fall, next) => {
     const { silentTo, shape } = falls[fall]!, t = await fallenStart(silentTo);
     await shape?.(t);
-    await server(t);
+    await nexts[next]!(t);
     const runs = await t.drain();
     expect(runs.map(run => run.status), runs[2]?.error ?? "the next run").toEqual(["succeeded", "failed", "succeeded"]);
     expect(runs[2]).toMatchObject({ nativeSessionId: t.first.nativeSessionId, sessionIdAfter: t.first.sessionIdAfter });
@@ -150,6 +165,7 @@ describeEmbeddedPostgres("the start after one that fell while Pi opened the conv
     expect(await t.opens()).toEqual(["thread/start:-", ...(silentTo === "initialize" ? [] : [t.resume]), t.resume]);
     const turnsWith = async (file: string) => (await readFile(join(t.root, file), "utf8")).trim().split("\n").map(count => Number(count) > 0);
     expect(await turnsWith("deliveries"), "turns with her first message").toEqual([false, true]);
+    expect(await turnsWith("edited"), "turns with her second one").toEqual([false, next === "her message"]);
   }, 180_000);
 
   realProcessIt("a state that may hold work, or whose Runner may still run, keeps its place", async () => {
@@ -216,4 +232,48 @@ describeEmbeddedPostgres("the start after one that fell while Pi opened the conv
     expect(checked, runs[2]?.error ?? "the next run").toBe(true);
     expect(runs.map(run => run.status), runs[2]?.error ?? "the next run").toEqual(["succeeded", "failed", "succeeded"]);
   }, 300_000);
+});
+
+describeEmbeddedPostgres("the start after a fallen one, on another server", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
+  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  afterEach(async () => { await t?.close(); });
+
+  boxIt.each(["was confirmed", "was not confirmed"])("goes on in the saved conversation in the same sandbox. The fallen Runner's last answer %s", async how => {
+    const WORDS = "Check April too.";
+    t.provider.reopenRecordedFolder = true;
+    const other = await t.otherServer(), [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id))).map(row => row.status),
+      { timeout: 30_000 }).toContain("current");
+    await t.holdNextResume();
+    await t.say(WORDS, { refreshTools: true });
+    const fallen = (await t.drain()).at(-1)!;
+    expect(fallen, fallen.error ?? "the fallen start").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    let shaped = 0;
+    t.provider.beforeArchive = async live => {
+      const state = existsSync(live) ? JSON.parse(await readFile(live, "utf8")) as Json : {};
+      const suspend = Object.values<Json>(state.processedCommands ?? {}).find(command => command.commandType === "runner.suspend");
+      if (state.runId !== fallen.id || !suspend) return;
+      if (how === "was not confirmed") await writeFile(live, JSON.stringify({ ...state, pendingTerminalDelivery: unconfirmed(suspend) }));
+      shaped++;
+    };
+    await expect.poll(async () => {
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.drainActiveRunExecutions();
+      await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
+      await deliverReconciledExecutions(t.db, other.wakeup as never);
+      const last = (await t.runs()).at(-1)!;
+      return last.id === fallen.id || ["queued", "running"].includes(last.status) ? "waiting" : `${last.status} ${last.error ?? ""}`.trim();
+    }, { timeout: 180_000, interval: 1_000 }).toBe("succeeded");
+    expect(shaped, "it met the fallen Runner's state").toBe(1);
+    const [opened] = await t.opens();
+    expect(await t.opens()).toEqual([opened, { event: "resume", thread: opened!.thread }, { event: "resume", thread: opened!.thread }]);
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(t.boxes.size).toBe(1);
+  }, 400_000);
 });
