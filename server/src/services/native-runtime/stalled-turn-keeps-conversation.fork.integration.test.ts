@@ -86,9 +86,9 @@ const saved = existsSync(${JSON.stringify(state)}) ? JSON.parse(readFileSync(${J
 if (saved?.activeTurnId) writeFileSync(${JSON.stringify(state)}, JSON.stringify({ ...saved, activeTurnId: null }));
 // Two more ways in which an interrupted turn can end: reported as interrupted, or with no last reply.
 const asInterrupted = holdArgs.includes('--as-interrupted'), noReply = holdArgs.includes('--no-reply'), lateItem = holdArgs.includes('--late-item'),
-  failsTurn = holdArgs.includes('--fail-turn-on-interrupt');
+  failsTurn = holdArgs.includes('--fail-turn-on-interrupt'), afterWords = holdArgs.includes('--after-words');
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(state)},
-  '--durable-turn-ids', ...(holdArgs.length ? holdArgs.filter(arg => !['--as-interrupted', '--no-reply', '--late-item', '--fail-turn-on-interrupt'].includes(arg)) : ['--terminal-result-file', ${JSON.stringify(report)}])],
+  '--durable-turn-ids', ...(holdArgs.length ? holdArgs.filter(arg => !['--as-interrupted', '--no-reply', '--late-item', '--fail-turn-on-interrupt', '--after-words'].includes(arg)) : ['--terminal-result-file', ${JSON.stringify(report)}])],
   { stdio: ['pipe', 'pipe', 'inherit'] });
 const pi = ${JSON.stringify(provider === "pi_rpc")};
 const requests = new Map();
@@ -119,8 +119,9 @@ createInterface({input:child.stdout}).on('line', line => {
     }
     if (pi && method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
   }
-  // Pi's driver reports an interrupted turn as completed, with a short final reply.
-  if (pi && interrupted && frame.method === 'item/completed' && frame.params.item.type === 'agentMessage') frame.params.item.phase = 'final_answer';
+  // Pi's driver reports an interrupted turn as completed, with a final reply of its own: one word, or what the agent had written and that word.
+  if (pi && interrupted && frame.method === 'item/completed' && frame.params.item.type === 'agentMessage') Object.assign(frame.params.item, { phase: 'final_answer' },
+    afterWords ? { id: 'words', text: 'March adds up.\\n\\nStopped.' } : { id: turnId + ':stopped', text: 'Stopped.' });
   if (pi && interrupted && noReply && frame.method === 'item/completed') return;
   if (pi && interrupted && !asInterrupted && frame.method === 'turn/completed') frame.params.turn.status = 'completed';
   send(frame);
@@ -1252,7 +1253,8 @@ child.on('exit', code => process.exit(code ?? 0));
   async function expectHandedOver(t: Task, other: string, before: number, waitingId?: string) {
     expect(await activeHolds(t)).toEqual([]);
     const page = await request(t.app).get(`/api/issues/${t.issueId}`).set("x-person", t.blake);
-    expect(JSON.stringify(page.body)).not.toContain("A message from Avery continues it.");
+    // A channel's task comes with its thread, and there the stall's notice stays, as what was said then.
+    expect(JSON.stringify(page.body.issue ?? page.body)).not.toContain("A message from Avery continues it.");
     expect(await t.issue()).toMatchObject({ assigneeAgentId: other, unblockDescriptor: null });
     const ofOther = () => t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.agentId, other)));
     t.working.push(t.drain());
@@ -1851,6 +1853,56 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(waited).toBeLessThan(minutes * 60_000 + 10_000);
   });
 
+  /** What the task's thread says after these words of its person, and in whose name. */
+  const saidSince = async (t: Task, body = "Check April too.") => {
+    const rows = await t.db.select().from(issueComments).where(and(eq(issueComments.companyId, t.companyId), eq(issueComments.issueId, t.issueId)))
+      .orderBy(asc(issueComments.createdAt));
+    return rows.slice(rows.findIndex(row => row.body === body) + 1).map(row => [row.authorType, row.body]);
+  };
+  const STOPPED = "This turn made no progress for 30 minutes, so Paperclip stopped it.", GOES_ON = `${STOPPED} The work goes on in the same conversation.`;
+  for (const [how, options, words] of [[" with Pi's one word", [], []], [" after some words of the agent", ["--after-words"], [["agent", "March adds up."]]], [" with no reply", ["--no-reply"], []],
+    [" as interrupted", ["--as-interrupted"], []], [" in failure", ["--fail-turn-on-interrupt"], []]] as const)
+    scenario(`the thread says in Paperclip's name what became of a stalled turn that ended${how}, and how the task goes on`, async () => {
+      const t = await task();
+      const next = await stallsAndGoesOn(t, await t.openTurn(t.avery, "Check April too.", [...options]));
+      expect(await saidSince(t)).toEqual([...words, ["system", GOES_ON]]);
+      if (options.length && !words.length) return;
+      // Pi says the same at a second stall. Then the task waits, and the thread names the person who goes on.
+      await t.quiet(next, 31);
+      await t.workers();
+      await Promise.all(t.working);
+      for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+      expect(await saidSince(t)).toEqual([...words, ["system", GOES_ON], ["system", `${STOPPED} The run before it stalled too, so no further run starts by itself. `
+        + "The conversation is saved. A message from Avery continues it."]]);
+      expect(await t.runs()).toHaveLength(3);
+      // A person's own Stop looks as before.
+      const last = await t.openTurn(t.avery, "Only May, please.", [...options]);
+      expect((await t.stop(last, t.avery)).status).toBe(200);
+      await Promise.all(t.working);
+      expect(await saidSince(t, "Only May, please.")).toEqual([["agent", words.length ? "March adds up.\n\nStopped." : "Stopped."]]);
+    });
+
+  scenario("the thread says how long a tool call was quiet, and what a cancelled stall's hold says", async () => {
+    const t = await task();
+    const run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
+    await t.tool("started", "build-1");
+    await waitForCondition("the tool call is open", async () => (await t.toolEvents(run)).length === 1);
+    await t.quiet(run, 121);
+    await t.workers();
+    expect(await saidSince(t)).toEqual([]); // Not yet: the turn still has time to end.
+    await t.quiet(run, 2);
+    await t.workers();
+    await Promise.all(t.working);
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    const [hold] = await activeHolds(t);
+    // The hold's own text, word for word: so the page can leave out of the one what the other is showing.
+    expect(hold!.nextAction).toBe("This turn made no progress for 120 minutes, so Paperclip stopped it. A tool call without any reported output for that long counts as stalled. "
+      + "Its conversation is saved. A message from Avery continues it. A message from anyone else starts a new conversation in its place, and this one can't be continued after that.");
+    expect(await saidSince(t)).toEqual([["system", hold!.nextAction]]);
+    await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
+    expect((await saidSince(t)).filter(([author]) => author === "system")).toHaveLength(1);
+  });
+
   scenario("a steered message that Pi gave back before it hung waits in one place, and one run takes it", async () => {
     const t = await task();
     const run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
@@ -2207,7 +2259,7 @@ child.on('exit', code => process.exit(code ?? 0));
     expect((await t.opens()).filter(call => call === "reported:").length).toBeGreaterThan(0);
     // The hold says what counted: this tool could have worked on in silence.
     expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_conversation_kept",
-      nextAction: expect.stringContaining("made no progress for 2 h (a tool call without any reported output for that long counts as stalled). Its conversation is saved.") }]);
+      nextAction: expect.stringContaining("made no progress for 120 minutes, so Paperclip stopped it. A tool call without any reported output for that long counts as stalled. Its conversation is saved.") }]);
     await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
   });
 

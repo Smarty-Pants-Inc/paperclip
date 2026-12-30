@@ -224,6 +224,7 @@ import { queuedMessageSteersIntoLiveReply } from "@/components/task-chat/queued-
 import { agentChatDeliveryDefault, agentChatDeliveryNeedsExplicitSteer } from "@/components/task-chat/agent-chat-delivery";
 import { isRequestHeld, useTaskChatStatus } from "@/components/task-chat/TaskChatStatusContext";
 import { TaskChatInterruptedRuns, TaskChatOpenAnswer } from "@/components/task-chat/open-answer-context.fork";
+import { stalledTurnRunIds, withoutStoppedByNobody } from "@/components/task-chat/stalled-turn.fork";
 import { workAfterAnswer } from "@/components/task-chat/work-after-answer.fork";
 import { isOperatorInterruptedRun } from "@/lib/interrupt-handoff";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
@@ -2651,9 +2652,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     waitSummary: heldRunnerWaitSummary,
   });
   // Keep replayed presentation separate from the source of delivery receipts.
-  const transcriptByRun = useMemo(() => heldPaperclipRunnerRunId && replayEntries
+  const replayedTranscriptByRun = useMemo(() => heldPaperclipRunnerRunId && replayEntries
     ? new Map(rawTranscriptByRun).set(heldPaperclipRunnerRunId, replayEntries)
     : rawTranscriptByRun, [rawTranscriptByRun, heldPaperclipRunnerRunId, replayEntries]);
+  // Fork: a turn that Paperclip stopped for want of progress reads as the agent left it.
+  const transcriptByRun = useMemo(() => withoutStoppedByNobody(replayedTranscriptByRun, stalledTurnRunIds(comments)), [replayedTranscriptByRun, comments]);
   const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
   const requireMatchingFinalText = matchRunnerFinal && Boolean(liveRun || tailHasTranscript);
   const compactReasoningByRun = useMemo(() => new Map(runs.flatMap(run => {

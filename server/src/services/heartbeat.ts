@@ -121,7 +121,7 @@ import {
 import { canApplyTaskWorkspaceSelectionAtAdmission, taskWorkspaceRuntimeSelectionEnabled } from "./execution-workspace-policy.js";
 import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
 import { withoutQueuedRunsKeptForCompanyPause } from "./pause-turn-before-cancel.js";
-import { createStalledTurnStop, logInterruptedStall, settleStalledHold, stallErrorName } from "./stalled-turn.fork.js";
+import { createStalledTurnStop, logInterruptedStall, settleStalledHold, stallErrorName, tellOfStalledTurn } from "./stalled-turn.fork.js";
 import {
   cancelHeartbeatNativeRun,
   terminateHeartbeatRunProcess,
@@ -5930,6 +5930,7 @@ export function heartbeatService(
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.stallTurnStop) {
           await settleStalledHold(db, { companyId: latestRun.companyId, runId: latestRun.id })
             .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not pin a stalled run's conversation"));
+          await tellOfStalledTurn(db, { companyId: latestRun.companyId, runId: latestRun.id });
           await dispatchPendingNativeStatusWakeups({ companyId: latestRun.companyId })
             .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not start the run that a stalled turn owes"));
           await logInterruptedStall(db, latestRun)

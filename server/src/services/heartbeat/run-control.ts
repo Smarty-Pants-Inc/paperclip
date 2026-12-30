@@ -1,5 +1,5 @@
 import { RUN_STALLED_CODE, stalledStopOverBy } from "../native-runtime/kept-restart-source.fork.js";
-import { settleStalledHold, stalledRunPeerUntil } from "../stalled-turn.fork.js";
+import { settleStalledHold, stalledRunPeerUntil, tellOfStalledTurn } from "../stalled-turn.fork.js";
 import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
@@ -918,6 +918,7 @@ const releaseSourceRunStatement = preparedStatement((db: Db) =>
         'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
         'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
       )`,
+      stalled: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? 'stallTurnStop', false)`, // Fork
     })
     .from(heartbeatRuns)
     .where(and(
@@ -1951,6 +1952,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       });
       // Fork: pin a stalled run's conversation on its hold before the release reads the task's holds.
       if (source?.errorCode === RUN_STALLED_CODE) await settleStalledHold(db, { companyId: run.companyId, runId: run.id });
+      if (source?.stalled) await tellOfStalledTurn(db, { companyId: run.companyId, runId: run.id });
       if (isUuidLike(source?.issueId)) {
         await requeueNativePreDispatchInput(db, run);
         if (source.fallenCrashStart) await returnInputOfFallenCrashStart(db, run);

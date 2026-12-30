@@ -382,7 +382,10 @@ export function createStalledTurnStop(db: Db, cancelRun: CancelRun, enabled: (tx
     await recordSettlement(db, { companyId, runId, issueId, settled, context: session.taskSession });
     // The executor still saves what the provider reported during the close, and pins the point when it is done. When it
     // is done already, or never will be, that falls to this step.
-    if (!settled || !activeNativeExecutionRunIds.has(runId)) await settleStalledHold(db, { companyId, runId });
+    if (!settled || !activeNativeExecutionRunIds.has(runId)) {
+      await settleStalledHold(db, { companyId, runId });
+      await tellOfStalledTurn(db, { companyId, runId });
+    }
     await activity("heartbeat.stalled_run_stopped", { settled });
     return { stopped: true };
   };
@@ -514,7 +517,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     // The local watchdog already knows that shutdown was not confirmed, even if the
     // executor is still draining. Report that outcome now, without taking its lease.
     if (hold && stop.settlement?.settled === false) {
-      const nextAction = `Paperclip cancelled a run whose turn made no progress for ${quietFor(stop)}, but could not confirm that its Runner stopped. `
+      const nextAction = `${stoppedTurn(stop)} Paperclip could not confirm that its Runner stopped. `
         + "Open the run and check its environment. Once the run has stopped, the next message starts a new conversation.";
       if (hold.nextAction !== nextAction || hold.cause !== STALLED_STOP_UNSETTLED) {
         await tx.update(issueRecoveryActions).set({ cause: STALLED_STOP_UNSETTLED, updatedAt: now, nextAction })
@@ -536,7 +539,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
       const keptCheckpoint = person ? await pinKeptRestart(tx as unknown as Db, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
       await tx.update(issueRecoveryActions).set({ cause: STALLED_CONVERSATION_KEPT, updatedAt: now,
         evidence: { ...hold.evidence, stalledConversation: { heldAt: now.toISOString(), ...(keptCheckpoint ? { person: person!.id, keptCheckpoint } : {}) } },
-        nextAction: `Paperclip stopped a run whose turn made no progress for ${quietFor(stop)}. ` + (keptCheckpoint
+        nextAction: `${stoppedTurn(stop)} ` + (keptCheckpoint
           ? `Its conversation is saved. A message from ${person!.name} continues it. A message from anyone else starts a new conversation in its place, and this one can't be continued after that.`
           : "Its conversation has no saved point. The next message starts a new conversation."),
       }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
@@ -565,6 +568,62 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     if (!isTransientLockContention(error)) throw error;
     logger.warn({ runId, errorName: stallErrorName(error) }, "stalled run: another writer keeps a lock that its hold needs, so the hold is settled later");
   });
+}
+
+export const stallNoticeKey = (runId: string) => `stalled-turn-notice:${runId}`;
+/** The thread's notice and a held task's own text begin with the same words: the page leaves out of the one what the other is showing. */
+const stoppedAfter = (stop: StallTurnStop) => { const limit = Math.max(1, Math.round(stop.limitMs / 60_000));
+  return `This turn made no progress for ${limit} ${limit === 1 ? "minute" : "minutes"}, so Paperclip stopped it.`; };
+const stoppedTurn = (stop: StallTurnStop) => stoppedAfter(stop) + (stop.toolCallOpen ? " A tool call without any reported output for that long counts as stalled." : "");
+
+/**
+ * The thread says in Paperclip's own name that a turn stalled, and how the task goes on: nobody pressed Stop, and the agent says nothing of it.
+ * Once for each run, below what the agent had written: when the run is released, or when the hold of a cancelled one has its text. Before
+ * that, and for a run that ended in another way, this does nothing. The notice names its run only in its key: with the run in its
+ * metadata the page would take it for a passing status and drop it when the next run starts.
+ */
+export async function tellOfStalledTurn(db: Db, { companyId, runId }: { companyId: string; runId: string }): Promise<void> {
+  await retryTransientLockContention(() => db.transaction(async tx => {
+    const [found] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(runScope(companyId, runId));
+    if (!found?.issueId) return;
+    const ofTask = and(eq(issues.companyId, companyId), eq(issues.id, found.issueId)), clientRequestId = stallNoticeKey(runId);
+    await tx.select({ id: issues.id }).from(issues).where(ofTask).for("update");
+    const [told] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+      eq(issueComments.issueId, found.issueId), eq(issueComments.clientRequestId, clientRequestId))).limit(1);
+    const [run] = await tx.select().from(heartbeatRuns).where(runScope(companyId, runId));
+    const [issue] = await tx.select().from(issues).where(ofTask);
+    const stop = readStallTurnStop(run?.resultJson);
+    if (told || !run || !issue || !stop || !isHeartbeatRunTerminalStatus(run.status)) return;
+    const body = await whatBecameOf(tx, run, issue, stop);
+    if (!body) return;
+    const { issueService } = await import("./issues.js");
+    const notice = await issueService(tx as unknown as Db).addComment(issue.id, body, {}, { authorType: "system", clientRequestId,
+      presentation: { kind: "system_notice", tone: "neutral", title: "No progress", detailsDefaultOpen: true } }, tx);
+    // With its run named, the stalled run counts as one that left something on the task, as it did with Pi's word as its reply. Otherwise the
+    // brake on runs without progress (issue-rewake-throttle.ts) would hold back the automatic runs after it.
+    await logActivityAfterCommit(tx, { companyId, actorType: "system", actorId: "system", action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+      runId, details: { commentId: notice.id, source: "stalled_turn_notice" } });
+  })).catch((error: unknown) => logger.warn({ runId, errorName: stallErrorName(error) }, "stalled turn: the thread could not be told"));
+}
+
+/** The notice of one stalled run: a held task's own text, or that the work goes on, or only the stop where someone else decided about the
+ * task meanwhile. Null when there is nothing to tell, or not yet. */
+async function whatBecameOf(tx: Tx, run: Run, issue: Task, stop: StallTurnStop): Promise<string | null> {
+  if (run.errorCode === RUN_STALLED_CODE) {
+    if (!stop.settlement) return null;
+    const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, run.companyId),
+      eq(issueRecoveryActions.sourceIssueId, issue.id), eq(issueRecoveryActions.status, "active"), inArray(issueRecoveryActions.cause, [...STALL_HOLD_CAUSES]),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`)).limit(1);
+    if (!hold) return stoppedAfter(stop);
+    // Until its conversation is pinned, the hold of a proven stop says nothing final.
+    return hold.cause === STALLED_CONVERSATION_KEPT || !stop.settlement.settled ? hold.nextAction : null;
+  }
+  if (!await endedByStallInterrupt(tx, run)) return null;
+  const [decision] = await tx.select({ id: statusDecisions.id, reason: statusDecisions.reasonCode }).from(statusDecisions).where(and(
+    eq(statusDecisions.companyId, run.companyId), eq(statusDecisions.issueId, issue.id), eq(statusDecisions.runId, run.id)))
+    .orderBy(desc(statusDecisions.createdAt), desc(statusDecisions.id)).limit(1);
+  if (decision?.reason === "live_continuation_registered") return `${stoppedAfter(stop)} The work goes on in the same conversation.`;
+  return decision?.reason === STALLED_CONVERSATION_KEPT && decision.id === issue.lastStatusDecisionId && issue.unblockDescriptor?.action || stoppedAfter(stop);
 }
 
 /** The run ended by itself, or by someone else's Stop, before the stall's stop was done. The hold that this stop wrote
@@ -786,7 +845,7 @@ export function stalledTurnDecision(decision: NativeStatusDecision, stop: StallT
       idempotencyKey: `${CONTINUATION_KEY}${run.id}`, summary: `${quiet} Check what its last call did before you repeat it, then go on with the task.` },
       // The run is over: its own lock on the task must not make the next run wait behind it as one more saved wake.
       { kind: "release_checkout" }, ...ownCleanup(decision)] };
-  const action = `${quiet} ${hold}, so no further run starts by itself. The conversation is saved. `
+  const action = `${stoppedTurn(stop)} ${hold}, so no further run starts by itself. The conversation is saved. `
     + (person ? `A message from ${person.name} continues it.` : "Send a message to go on.");
   return { ...decision, statusAction: "blocked", toStatus: "blocked", reasonCode: STALLED_CONVERSATION_KEPT,
     unblockDescriptor: { owner: "board", action }, effects: [{ kind: "bind_blocker", owner: "board", action }, { kind: "release_checkout" }, ...ownCleanup(decision)] };

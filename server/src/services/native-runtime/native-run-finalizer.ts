@@ -1325,6 +1325,8 @@ async function recoverCommittedNativeChatResponseInScope(
         record(run.contextSnapshot).skipIssueComment === true
       )
         return false;
+      // Fork: a turn that the watchdog interrupted has no answer. The thread says so in Paperclip's own name (tellOfStalledTurn).
+      if (await endedByStallInterrupt(tx, run)) return false;
       // Asked only where an answer that isn't in the thread yet is about to be posted.
       const tooLateToPost = async () => !input.steeredRepliesOnly && await leavesOldReopenedAnswer(tx, run);
       if (input.onlyWhenDue) {
