@@ -30,7 +30,7 @@ import { letGoOfUnsavedWarmSession, remoteRunnerStateDirectory, retireWarmSessio
 import { anotherServerHoldsWarmSession } from "./obsolete-box-owner.fork.js";
 import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 import { stoppedStartDidNothing } from "./stopped-start-proof.fork.js";
-import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped, turnFailedUnsavedAndItsSandboxStopped, closeFoundNoRunner, lastTurnEvent, turnFailedInOtherSandbox, turnFailedUnsaved } from "./ended-turn-unsaved.fork.js";
+import { howTurnWasEnded, nothingLeftInSandbox, turnWasEndedAndItsSandboxStopped, turnFailedUnsavedAndItsSandboxStopped, closeFoundNoRunner, lastTurnEvent, stalledTurnNeverEnded, turnFailedInOtherSandbox, turnFailedUnsaved } from "./ended-turn-unsaved.fork.js";
 import { onlyItsFilesCameLate } from "./ended-turn-files-late.fork.js";
 import { stoppedTurnEndedAndSaved } from "./stopped-turn-end.fork.js";
 
@@ -52,7 +52,7 @@ async function copiesOfThisServer(profile: Record<string, unknown>): Promise<str
  * The last turn that is saved, in the store or on this server, when the newest one is not. Null: the newest turn is saved, or
  * nothing is, or the runs of this session leave it open.
  */
-export async function lastSavedTurn(db: Db, session: Session & { currentRunId: string; newestRunId: string; /** The newest turn never ended. */ cut?: boolean; /** It failed: it is no answer. */ failed?: boolean }):
+export async function lastSavedTurn(db: Db, session: Session & { /** None: no run has started behind the newest turn yet. */ currentRunId?: string; newestRunId: string; /** The newest turn never ended. */ cut?: boolean; /** It failed: it is no answer. */ failed?: boolean }):
   Promise<{ savedRunId: string; missingRunIds: string[]; answers: number; from: "store" | "server" } | null> {
   const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, profile: heartbeatRuns.runnerProfileJson,
     phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -80,13 +80,25 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   // A session can have replaced its conversation since that save. The one that was given up on purpose stays given up.
   const conversation = (run: typeof newest) => record(record(run.profile).sessionCheckpoint).providerSessionId;
   if (typeof conversation(saved) !== "string" || conversation(saved) !== conversation(newest)) return null;
-  if (await historyStoreStaysAhead(db, and(eq(environmentLeases.companyId, session.companyId), inArray(environmentLeases.heartbeatRunId, [session.currentRunId, session.newestRunId])))) {
+  if (await historyStoreStaysAhead(db, and(eq(environmentLeases.companyId, session.companyId), inArray(environmentLeases.heartbeatRunId, [session.newestRunId, ...session.currentRunId ? [session.currentRunId] : []])))) {
     logger.info({ runId: session.currentRunId, lostRunId: newest.id, savedRunId: saved.id }, "a conversation can't go back to its last saved turn: its history store is ahead of it");
     return null;
   }
   // A start that failed before it had a turn is one of the runs, not one of the answers.
   return { savedRunId: saved.id, missingRunIds: missing.map(run => run.id), answers: missing.filter(run => run.resultId && !(session.failed && run === newest)).length,
     from: saved.save !== null ? "store" : "server" };
+}
+
+/**
+ * Whether nothing can be opened any more of a conversation whose turn made no progress and was cancelled. In a sandbox a turn that never ended
+ * stays open in every copy of its Runner's files. So the conversation goes on only from the save of an earlier turn, as a start finds it (crashedTurn).
+ */
+export async function stalledTurnLeftNothing(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "driverKind">): Promise<boolean> {
+  const { id: newestRunId, companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId } = run;
+  if (run.driverKind !== "pi_rpc" || !issueId || !sessionId || !await stalledTurnNeverEnded(db, { companyId, runId: newestRunId })) return false;
+  const [sandbox] = await db.select({ id: environmentLeases.id }).from(environmentLeases).innerJoin(environments, and(eq(environments.id, environmentLeases.environmentId), eq(environments.driver, "sandbox")))
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, newestRunId))).limit(1);
+  return sandbox !== undefined && !await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, newestRunId, cut: true });
 }
 
 /**

@@ -3,6 +3,7 @@
 // save has to stay. The message of the conversation's person then goes on from it, also when the server went in the middle of the stop.
 // When the Runner itself is frozen, nothing proves that it stopped. The hold then promises nothing, neither that the conversation goes on nor a new one.
 // Real queue, routes, workers, watchdog, executor, Runner and store. The provider of the sandbox and the model are stand-ins.
+import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
@@ -93,4 +94,47 @@ describeEmbeddedPostgres("a turn that stalls in a sandbox and never ends", () =>
     expect(told.filter(body => body.startsWith("New session")), "no new conversation").toEqual([]);
     console.info(`a stalled turn in a sandbox (${_name}): ${JSON.stringify(told)}`);
   }, 900_000);
+
+  // Its first run has finished a good turn, and hangs in its next one. Nothing was saved in between, and the only copy has the open turn.
+  boxIt("promises nothing when no earlier turn is saved, and the next message begins a new conversation at once", async () => {
+    Object.assign(process.env, { PAPERCLIP_CROSS_PROCESS_WORK: "false", PAPERCLIP_SERVER_ROLE: "all", HEARTBEAT_SCHEDULER_ENABLED: "true", PAPERCLIP_STALLED_RUN_STOP_MINUTES: "0.5" });
+    t = await sandboxConversation(fixture);
+    const { db, companyId, issueId, agentId } = t;
+    await instanceSettingsService(db).updateExperimental({ enableStalledRunStop: true });
+    const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)).orderBy(asc(heartbeatRuns.createdAt));
+    const events = async (runId: string) => db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId))).orderBy(asc(heartbeatRunEvents.seq));
+    const seen = async () => JSON.stringify({ opens: await t!.opens(), runs: (await runs()).map(run => [run.id, run.status, run.errorCode, run.error, run.resultJson?.stallTurnStop]) });
+    const server = await t.startController();
+    await server.work();
+    await t.holdNext(["--accept-interrupt-without-terminal"]);
+    void server.say("Check April.").catch(() => undefined);
+    await waitForCondition("the turn to write", async () => {
+      const run = (await runs())[0];
+      return run !== undefined && (await events(run.id)).filter(event => event.eventType === "item.delta").length >= 20;
+    }, 120_000);
+    // Written, not lived: this provider can't run a second turn of its own in one run, so the record gets the end of an earlier one.
+    const run = (await runs())[0]!, accepted = (await events(run.id)).findLast(event => event.eventType === "turn.accepted")!;
+    for (const [eventType, change] of [["turn.completed", { turnId: "earlier-turn" }], ["turn.accepted", {}]] as const) await db.transaction(async tx => {
+      const [next] = await tx.update(heartbeatRuns).set({ nextEventSeq: sql`${heartbeatRuns.nextEventSeq} + 1` })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id))).returning({ seq: heartbeatRuns.nextEventSeq });
+      await tx.insert(heartbeatRunEvents).values({ companyId, runId: run.id, agentId, seq: next!.seq - 1, eventType, sourceEventId: `made-up:${randomUUID()}`, sourceInstanceId: accepted.sourceInstanceId,
+        payload: { prpEvent: { ...(accepted.payload as { prpEvent: object }).prpEvent, eventType, ...change } } });
+    });
+    const pass = async (done: () => Promise<boolean>, ms: number) => {
+      for (const from = Date.now(); Date.now() - from < ms && !await done();) { await server.pass().catch(() => undefined); await new Promise(next => setTimeout(next, 1_000)); }
+    };
+    const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.status, "active")));
+    await pass(async () => (await holds()).some(hold => hold.cause === "stalled_conversation_kept"), 300_000);
+    expect((await runs())[0], await seen()).toMatchObject({ status: "cancelled", errorCode: "run_stalled", resultJson: { stallTurnStop: { settlement: { settled: true } } } });
+    expect((await holds()).map(hold => hold.nextAction), await seen()).toEqual(["This turn made no progress for 1 minute, so Paperclip stopped it. Its conversation has no saved point. The next message starts a new conversation."]);
+    void server.say("Please go on.").catch(() => undefined);
+    await pass(async () => (await runs()).length > 1 && !["queued", "running"].includes((await runs()).at(-1)!.status), 200_000);
+    // No start tried the copy first.
+    expect((await runs()).map(({ status }) => status), await seen()).toEqual(["cancelled", "succeeded"]);
+    const opens = await t.opens();
+    expect(opens.map(({ event }) => event), await seen()).toEqual(["start", "start"]);
+    expect((await t.heard()).at(-1)).toMatchObject({ before: 0, files: ["march.txt"], text: expect.stringContaining("Please go on.") });
+  }, 600_000);
 });

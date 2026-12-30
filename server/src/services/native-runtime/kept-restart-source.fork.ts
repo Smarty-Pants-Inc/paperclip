@@ -176,6 +176,12 @@ async function isEarlierRunOfSession(db: Pick<Db, "select">, source: Source, run
   return Boolean(run);
 }
 
+/** The saved point of a stalled run's conversation, where its hold can promise it: none when nothing of it can be opened any more. */
+export async function pinStalledConversation(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<Pin | undefined> {
+  const point = await pinKeptRestart(db, run, run.runnerProfileJson?.sessionCheckpoint, false);
+  return point && !await (await import("./last-saved-turn.fork.js")).stalledTurnLeftNothing(db, run) ? point : undefined;
+}
+
 /**
  * A person's message goes on from a stalled run's hold. The hold pinned the saved point when the run ended; the message
  * keeps the conversation only when that point is unchanged, and only for the person whose conversation it is. The pin
@@ -188,7 +194,7 @@ export async function keepStalledConversation(tx: Db, input: { companyId: string
   const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.id, input.runId)));
   if (!run || !stalledStopProven(run) || record(run.contextSnapshot?.paperclipSecretIdentity).responsibleUserId !== input.author) return null;
-  const point = await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false);
+  const point = await pinStalledConversation(tx, run);
   // A server that went between the proven stop and its pin leaves the point to this message.
   const held = record(input.hold.stalledConversation ?? { person: input.author, keptCheckpoint: point });
   const pin = held.keptCheckpoint as Pin | undefined;

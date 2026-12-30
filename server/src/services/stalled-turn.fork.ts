@@ -28,7 +28,7 @@ import { isHeartbeatRunTerminalStatus } from "./heartbeat/terminal-status.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { turnHasPendingRuntimeRequest } from "./native-runtime/runtime-request-resolution-authority.js";
 import { activeNativeExecutionRunIds } from "./native-runtime/native-active-runs.js";
-import { leftInStalledStop, pinKeptRestart, RUN_STALLED_CODE, STALL_HOLD_CAUSES } from "./native-runtime/kept-restart-source.fork.js";
+import { leftInStalledStop, pinStalledConversation, RUN_STALLED_CODE, STALL_HOLD_CAUSES } from "./native-runtime/kept-restart-source.fork.js";
 import { isFailedTurnContinuationRun } from "./native-runtime/native-failed-turn-continuation.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
 import type { NativeTaskSessionPublicationContext } from "./native-runtime/native-task-session-publication.js";
@@ -536,7 +536,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     }
     if (hold && stop.settlement?.settled && !record(hold.evidence.stalledConversation).keptCheckpoint) {
       const person = await personOfRun(tx, run);
-      const keptCheckpoint = person ? await pinKeptRestart(tx as unknown as Db, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
+      const keptCheckpoint = person ? await pinStalledConversation(tx as unknown as Db, run) : undefined;
       await tx.update(issueRecoveryActions).set({ cause: STALLED_CONVERSATION_KEPT, updatedAt: now,
         evidence: { ...hold.evidence, stalledConversation: { heldAt: now.toISOString(), ...(keptCheckpoint ? { person: person!.id, keptCheckpoint } : {}) } },
         nextAction: `${stoppedTurn(stop)} ` + (keptCheckpoint
