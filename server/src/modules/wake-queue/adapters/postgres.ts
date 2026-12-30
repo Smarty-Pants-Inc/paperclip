@@ -2018,7 +2018,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
         // Archive locks the company before cancelling deferred receipts. Take
         // the same order here: promotion updates a receipt before run insertion.
         const status = await lockCompanyForAdmission(tx, companyId);
-        if (status !== "active" && status !== "paused") return { kind: "skipped" as const };
+        if (status !== "active" && status !== "paused") return { kind: "skipped" as const, reason: "company.inactive" };
         // Mentions may target another agent, but every admission must share the issue lock.
         let lockedIssue: IssueAdmissionRow | null = null;
         const lockIssue = async () => {
@@ -2032,7 +2032,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           // A temporary pause can win after preflight. Preserve the message
           // in this transaction, without authorizing a run or promoting a wake.
           if (issue && await deferWhilePaused?.(tx, issue)) return { kind: "deferred" as const };
-          return { kind: "skipped" as const };
+          return { kind: "skipped" as const, reason: "company.inactive" };
         }
         const deferBlockedWake = createWakeRecoveryDeferral<ActivityPublication>(issueId, Boolean(durableChatRequest), {
           async updateWait({ requestId, agentId, condition, publications }) {
