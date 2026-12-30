@@ -468,18 +468,24 @@ async function promoteDeferredWake(
       issueId: currentIssue.id,
       finishingRunId: run.id,
       commentIds: freshDeferredCommentIds,
+      ...(workingCandidate.requestedByActorType === "system" && workingCandidate.deferredContextSeed.resumeIntent === true
+        ? { systemWakeId: workingCandidate.id } : {}),
     });
+    // Keep the system receipt (including its child-completion identity). Only
+    // still-queued comments with their own agent request carry resume intent.
+    const feedbackIds = workingCandidate.requestedByActorType === "agent" ? freshQueuedCommentIds
+      : freshQueuedCommentIds.filter(id => selfAuthorship.agentResumeIds?.includes(id));
+    const superseded = workingCandidate.payload.agentResumeSuperseded === true;
     const agentFeedbackAfterCompletion =
-      currentIssue.status === "done" &&
+      !superseded &&
       workingCandidate.agentId === currentIssue.assigneeAgentId &&
-      workingCandidate.requestedByActorType === "agent" &&
       workingCandidate.deferredContextSeed.resumeIntent === true &&
-      freshQueuedCommentIds.length > 0;
+      feedbackIds.length > 0;
     shouldReopen =
       !selfAuthorship.allSelfAuthored &&
       (workingCandidate.requestedByActorType === "user" ||
         selfAuthorship.includesPersonComment ||
-        workingCandidate.wakeReason === "issue_reopened_via_comment" ||
+        (!superseded && workingCandidate.wakeReason === "issue_reopened_via_comment") ||
         // The agent watching the task posted it while the run that closed the
         // task was active. That agent receives the completed result and can
         // follow up from it; reopening would only repeat finished work. A
@@ -487,7 +493,7 @@ async function promoteDeferredWake(
         (agentFeedbackAfterCompletion && run.agentId === currentIssue.assigneeAgentId &&
           !await ports.transaction.isWatcherCommentDuringFinishingRun({
             companyId: run.companyId, issueId: currentIssue.id, finishingRunId: run.id,
-            commentIds: freshQueuedCommentIds,
+            commentIds: feedbackIds,
           })));
   }
 
@@ -1074,6 +1080,8 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    const agentResume = input.requestedByActorType === "agent" && input.contextSnapshot.resumeIntent === true &&
+      Boolean(input.wakeCommentId);
     const existingDeferred =
       (interactionReceipt || input.allowRunCoalescing === false)
         ? null
@@ -1082,6 +1090,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
+            ...(agentResume ? { agentResume } : {}),
             ...(input.onePersonAuthorId ? { onePersonAuthorId: input.onePersonAuthorId } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
@@ -1117,7 +1126,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         mergedPayload,
         nextCoalescedCount: (existingDeferred.coalescedCount ?? 0) + 1,
         ...(manualUserWakeActorId ? { manualUserWakeActorId } : {}),
-        ...(input.durableReceipt || (input.requestedByActorType === "user" &&
+        ...(input.durableReceipt || agentResume || (input.requestedByActorType === "user" &&
             readNonEmptyString(input.requestedByActorId) && readNonEmptyString(input.wakeCommentId))
           ? {
               coalescedReceipt: {
@@ -1129,6 +1138,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
                 payload: {
                   ...(input.payload ?? {}),
                   issueId: input.issueId,
+                  ...(agentResume ? { commentId: input.wakeCommentId, resumeIntent: true } : {}),
                   coalescedIntoWakeupRequestId: existingDeferred.id,
                 },
                 requestedByActorType: input.requestedByActorType,
