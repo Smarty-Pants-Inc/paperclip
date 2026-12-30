@@ -16,6 +16,8 @@ import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
+import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
+import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
   WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
 
@@ -134,20 +136,28 @@ export async function retireWorkspaceSnapshot(db: Db, input: {
 
 /** Never use a cached restore to prove that the replacement still exists.
  * The normal download verifies size, ciphertext digest, authentication and
- * the bound plaintext digest before its scratch files are discarded. */
+ * the bound plaintext digest before its scratch files are discarded. That
+ * proves the stored object; "restore" also proves that its files come back. */
 export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
-  role: "candidate" | "successor", signal?: AbortSignal) {
-  // Until cleanup can prove a compressed save restores, reject it as both candidate and successor.
-  if (row.format !== WORKSPACE_ARCHIVE_FORMAT) failure("format_invalid");
+  role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
+  if (![WORKSPACE_ARCHIVE_FORMAT, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT].includes(row.format)) failure("format_invalid");
   const ref = reference(row);
   await verifyStoredSize(storage, ref, signal);
   const wrapped = await snapshotKey(ref);
   if (role === "candidate") return;
-  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-retention-"));
+  // Both restores stage under .workspace-restore-XXXXXX in the target's parent.
+  // Give the proof at least as long a parent as a standard sandbox's <root>.restoring-XXXXXX.
+  // Leave six bytes for mkdtemp in a 255-byte component. Locked reads need no padding.
+  const prefix = "pc-retention-";
+  const scratch = await mkdtemp(path.join(os.tmpdir(), role === "restore" ? prefix.padEnd(255 - 6, "-") : prefix));
   try {
-    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: path.join(scratch, "archive"), signal });
+    const archivePath = path.join(scratch, "archive");
+    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: archivePath, signal });
+    if (role === "restore") await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(scratch, "files"),
+      expectedManifestDigest: ref.manifestDigest, signal });
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    // A restored folder can be read-only, which a plain removal cannot empty.
+    await removeTaskDirectoryTree(scratch);
   }
 }
 
