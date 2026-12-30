@@ -6305,6 +6305,13 @@ export function issueRoutes(
     return { id: issue.id, identifier: issue.identifier, locked: true };
   }
 
+  /** Fork: a new task's answer names its blockers as a read of it does. */
+  async function withReadableEdges<T extends { companyId: string }>(req: Request, issue: T) {
+    const { blockedBy, blocks } = issue as { blockedBy?: IssueRelationIssueSummary[]; blocks?: IssueRelationIssueSummary[] };
+    if (!blockedBy?.length && !blocks?.length) return issue;
+    return { ...issue, ...await redactIssueRelationEdges(req, issue.companyId, { blockedBy: blockedBy ?? [], blocks: blocks ?? [] }) };
+  }
+
   async function redactIssueRelationEdges(
     req: Request,
     companyId: string,
@@ -15287,7 +15294,7 @@ export function issueRoutes(
       const referenceSummary = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
         res.status(200).json({
-          ...stripIssueClaimTokenHash(issue),
+          ...await withReadableEdges(req, stripIssueClaimTokenHash(issue)),
           channelPath: await resolveVisibleChannelPathForIssue(req, issue),
           deduplicated: true,
           deduplicationReason,
@@ -15504,7 +15511,7 @@ export function issueRoutes(
 
     const visibleReferenceSummary = await redactIssueReferenceEdges(req, companyId, referenceSummary);
       res.status(201).json({
-        ...stripIssueClaimTokenHash(issue),
+        ...await withReadableEdges(req, stripIssueClaimTokenHash(issue)),
         pluginAvailabilitySubscription,
         channelPath: await resolveVisibleChannelPathForIssue(req, issue),
       relatedWork: visibleReferenceSummary,
@@ -15817,7 +15824,7 @@ export function issueRoutes(
       await queueTaskWatchdogEvaluation(issue, actor.runId);
 
       res.status(201).json({
-        ...stripIssueClaimTokenHash(issue),
+        ...await withReadableEdges(req, stripIssueClaimTokenHash(issue)),
         channelPath: await resolveVisibleChannelPathForIssue(req, issue),
       });
     },

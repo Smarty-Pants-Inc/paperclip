@@ -184,6 +184,7 @@ import { withStoredContinuationProjection } from "../services/withheld-answers.j
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
+import { withoutUnreadableGoals } from "./task-reader-gate.fork.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -5202,12 +5203,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const closed = await closedLinkThreads(req.actor, agent.companyId, listed.map((session) => session.taskKey));
     const sessions = listed.filter((session) => !closed.has(session.taskKey)).map((session) => withoutSavedRunTextForSupportSession(req.actor, session));
     res.json(
-      sessions.map((session) => ({
+      await withoutUnreadableGoals(db, req, sessions.map((session) => ({
         ...session,
         ...(req.actor.type === "agent" ? { lastError: null, goalJson: redactEventPayload(session.goalJson),
           goalCapabilityJson: redactEventPayload(session.goalCapabilityJson) } : {}),
         sessionParamsJson: redactEventPayload(session.sessionParamsJson ?? null),
-      })),
+      }))),
     );
   });
 
@@ -8585,6 +8586,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         "Heartbeat run not found",
       );
       if (!existing) return;
+      if (!(await assertRunReadAllowed(req, res, existing))) return; // Fork: as Stop asks.
       if (existing.runtimeMode !== "native" || existing.status !== "running") {
         throw conflict(
           "This runner session is no longer accepting runtime responses.",
