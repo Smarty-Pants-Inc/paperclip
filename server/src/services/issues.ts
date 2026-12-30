@@ -14256,6 +14256,10 @@ export function issueService(db: Db) {
             const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
             await invalidateReassignedCrash(tx as unknown as Db, receiptExisting.companyId, id, receiptExisting.assigneeAgentId);
           }
+          // Fork: whoever gets the task also gets what a person wrote on it before the former agent's turn began.
+          const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js");
+          const handedOver = await handOverWaitingStarts(tx as unknown as Db, { companyId: receiptExisting.companyId, issueId: id,
+            fromAgentId: receiptExisting.assigneeAgentId, toAgentId: ["done", "cancelled"].includes(lockedNextStatus) ? null : lockedNextAssigneeAgentId ?? null });
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
           // Keep the requester attribution for audit; cancellation revokes its use.
@@ -14272,6 +14276,7 @@ export function issueService(db: Db) {
           await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
             .where(and(eq(agentWakeupRequests.companyId, receiptExisting.companyId),
               eq(agentWakeupRequests.requestedByActorType, "user"),
+              notInArray(agentWakeupRequests.id, handedOver),
               sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId') = ${id}`));
