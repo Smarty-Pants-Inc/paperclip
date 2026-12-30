@@ -6521,7 +6521,7 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: { allowVisibleIssueWrite?: boolean; leaveFree?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6637,6 +6637,7 @@ export function issueRoutes(
       issue.id,
       actorAgentId,
       runId,
+      ...(options.leaveFree ? [{ leaveFree: true }] : []),
     );
     if (ownership.adoptedFromRunId) {
       const actor = getActorInfo(req);
@@ -6657,7 +6658,8 @@ export function issueRoutes(
         },
       });
     }
-    return true;
+    // Fork: allowed, and the task has no holder.
+    return options.leaveFree && !ownership.checkoutRunId ? "left_free" as const : true;
   }
 
   async function assertFreshTaskWatchdogSourceMutation(
@@ -16738,7 +16740,9 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true },
+        // Fork: a priority alone may change a free task without taking it. Any other field takes it, also a new one, and so
+        // does a priority while a review is under way: the policy step below may then hand the task on.
+        { allowVisibleIssueWrite: true, leaveFree: Object.keys(req.body).join() === "priority" && isPlainOwnWorkPatch(req.body, existing) },
       );
       if (!issueMutationAccess) return;
       if ((req.body.comment || req.body.summary) && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -18139,6 +18143,7 @@ export function issueRoutes(
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
+        ...(issueMutationAccess === "left_free" ? { expectedFreeTask: existing } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
