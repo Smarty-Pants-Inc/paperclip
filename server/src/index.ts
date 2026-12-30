@@ -89,6 +89,7 @@ import {
   RoutineBatchRunFailedError,
 } from "./services/coordination/event-triggers.js";
 import { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
+import { settleMasterKeyAtStartup } from "./secrets/master-key-startup.fork.js";
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
@@ -873,6 +874,8 @@ async function startServerWithDatabaseTeardown(
   const restoredCloudRuntimeIdentity = await initializeCloudRuntimeIdentity(db as any);
   if (restoredCloudRuntimeIdentity) config = loadConfig();
   if (isCloudManagedInstance()) initializeRuntimeConfigConsumers(config);
+  // Fork: before anything below can seal a value with a key made in place of a lost one.
+  await settleMasterKeyAtStartup(db as any);
   toolDiscoveryScheduler.configure({ concurrency: config.toolDiscoveryConcurrency, queueLimit: config.toolDiscoveryQueueLimit });
 
   // The volume-free data gate can refuse to start. Its inputs are the migrated

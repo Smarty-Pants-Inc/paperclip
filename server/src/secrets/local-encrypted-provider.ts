@@ -9,7 +9,7 @@ import type {
   SecretProviderValidationResult,
   StoredSecretVersionMaterial,
 } from "./types.js";
-import { badRequest } from "../errors.js";
+import { badRequest, HttpError } from "../errors.js";
 import { SecretProviderClientError } from "./types.js";
 
 interface LocalEncryptedMaterial extends StoredSecretVersionMaterial {
@@ -55,6 +55,23 @@ export function isValidLocalEncryptedMasterKey(raw: string): boolean {
   return decodeMasterKey(raw) !== null;
 }
 
+/** Whether a key is configured or on disk. Says nothing about whether it is valid or the right one. */
+export function localEncryptedMasterKeyPresent(env: LocalEncryptedKeyEnv = process.env): boolean {
+  return Boolean(env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()) || existsSync(resolveMasterKeyFilePath(env));
+}
+
+// Fork: set once by the server's startup (master-key-startup.fork.ts). From then on a missing key is a lost key.
+let keyCreationClosed = false;
+
+/** From here on this process never makes a master key. With `createNow` it first makes the one a new instance needs. */
+export function closeLocalEncryptedMasterKeyCreation(options: { createNow: boolean }): void {
+  try {
+    if (options.createNow) loadOrCreateMasterKey();
+  } finally {
+    keyCreationClosed = true;
+  }
+}
+
 function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = process.env, options:{readOnly?:boolean}={}): Buffer {
   const envKeyRaw = env.PAPERCLIP_SECRETS_MASTER_KEY;
   if (envKeyRaw && envKeyRaw.trim().length > 0) {
@@ -81,6 +98,11 @@ function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = p
   }
 
   if (!allowCreate||options.readOnly) throw new Error(`Secrets master key file is missing: ${keyPath}`);
+  if (keyCreationClosed) {
+    throw new HttpError(503, "The secrets master key is missing, so this could not be encrypted. This server does not make a new key, because a new "
+      + "one could not open what is already encrypted. Set PAPERCLIP_SECRETS_MASTER_KEY, or put the key file back, with the same key as before.",
+    { code: "secrets_master_key_missing" });
+  }
   const dir = path.dirname(keyPath);
   mkdirSync(dir, { recursive: true });
   const generated = randomBytes(32);
@@ -156,6 +178,14 @@ async function inspectLocalEncryptedHealth(): Promise<SecretProviderHealthCheck>
   }
 
   const keyPath = resolveMasterKeyFilePath();
+  if (!existsSync(keyPath) && keyCreationClosed) {
+    return {
+      provider: "local_encrypted",
+      status: "error",
+      message: `Secrets master key file is missing: ${keyPath}. Put the same key back; this server does not make a new one.`,
+      details: { keySource: "file", keyFilePath: keyPath },
+    };
+  }
   if (!existsSync(keyPath)) {
     return {
       provider: "local_encrypted",
