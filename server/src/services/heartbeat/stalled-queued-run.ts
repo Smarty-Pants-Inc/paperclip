@@ -2,6 +2,7 @@ import { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
 import type { HeartbeatQueueDependencies } from "./queue.js";
 import { reservedRunSql, serverRunLimit } from "./run-slot-admission.js";
+import { runSlotShare } from "./run-slot-priority.js";
 
 export const QUEUED_RUN_STALLED_CODE = "queued_run_stalled";
 export const QUEUED_RUN_STALLED_MESSAGE =
@@ -11,9 +12,10 @@ type StalledRunLifecycle = Pick<HeartbeatQueueDependencies,
   "setRunStatusFromLive" | "setWakeupStatus" | "appendRunEvent" | "releaseIssueExecutionAndPromote">;
 
 // Under a server limit another run's start is not an offer to a run the limit holds, so only a run the limit
-// does not hold (a reserved run: reservedRunSql) can be passed over. The same clause guards detection and cancellation.
+// does not hold (a reserved run: reservedRunSql) can be passed over. The same goes while places go by priority, where
+// an agent's more important runs start first by design. The same clause guards detection and cancellation.
 export function stalledRunServerLimitClause(runId: SQLWrapper) {
-  return serverRunLimit() === null ? sql.empty()
+  return serverRunLimit() === null && runSlotShare() === null ? sql.empty()
     : sql` and ${runId} in (select ${heartbeatRuns.id} from ${heartbeatRuns} where ${reservedRunSql()})`;
 }
 

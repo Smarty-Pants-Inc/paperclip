@@ -3,6 +3,7 @@ import { inUuidArray } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import {
   OLDEST_DISPATCH_SHARE,
   PERSON_WAKE_REASONS,
@@ -133,6 +134,35 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
       limit 1
     ) w2 on true
     where not origin_chain.direct_hit)`;
+}
+
+/** Whose turn a run goes on with: `person` when a person asked for it, at its start or in any run of it since, however often
+ * it was cut; `goesOn` when it is not the turn's first run. A retry, a handover, a pause and a turn that says it is not
+ * finished each leave the run before on the next one. A new turn on the task has none, so an old message makes no later turn hers. */
+export function turnOriginSql(companyId: SQL, runId: SQL) {
+  const before = (mark: string) => canonicalExecutionUuid(sql.raw(`mark."${mark}"`));
+  const reasons = sql.join([...PERSON_WAKE_REASONS, "agent_pause_resumed"].map((reason) => sql`${reason}`), sql`, `);
+  const run = (from: SQL) => sql`select r.id, r.wakeup_request_id,
+      coalesce(${before("previousRunId")}, r.retry_of_run_id, ${before("retryOfRunId")}, (select source.id from heartbeat_runs source
+        where source.company_id = r.company_id and source.agent_id = r.agent_id and source.id = coalesce(${before("parentRunId")},
+          ${before("livenessContinuationSourceRunId")}, ${before("interruptedRunId")}, (select decision.run_id
+            from agent_wakeup_requests intent join status_decisions decision on decision.company_id = intent.company_id
+              and decision.id = ${canonicalExecutionUuid(sql`intent.payload->>'nativeDecisionId'`)}
+            where intent.company_id = r.company_id and intent.id = ${before("nativeStatusWakeIntentId")}
+              and (intent.payload->>'continuationKind' is not null or intent.payload->>'retryCause' is not null))))),
+      coalesce(mark."wakeReason" in (${reasons}) or mark."taskRetryRequestId" is not null, false)
+    from ${from} cross join lateral jsonb_to_record(case when jsonb_typeof(r.context_snapshot) = 'object' then r.context_snapshot
+      else '{}'::jsonb end) as mark("previousRunId" text, "retryOfRunId" text, "parentRunId" text, "livenessContinuationSourceRunId" text,
+      "interruptedRunId" text, "nativeStatusWakeIntentId" text, "wakeReason" text, "taskRetryRequestId" text)`;
+  return sql<{ person: boolean; goesOn: boolean }>`(with recursive turn(run_id, wake_id, before_id, person) as (
+      ${run(sql`heartbeat_runs r`)} where r.id = ${runId}
+      union ${run(sql`turn join heartbeat_runs r on r.company_id = ${companyId} and r.id = turn.before_id`)} where not turn.person)
+    select jsonb_build_object('person', exists (select 1 from turn where turn.person
+        or exists (select 1 from agent_wakeup_requests wake where wake.company_id = ${companyId} and wake.id = turn.wake_id
+          and wake.requested_by_actor_type = 'user')
+        or exists (select 1 from agent_wakeup_requests wake where wake.company_id = ${companyId} and wake.run_id = turn.run_id
+          and wake.requested_by_actor_type = 'user')),
+      'goesOn', exists (select 1 from turn where turn.run_id = ${runId} and turn.before_id is not null)))`;
 }
 
 export async function listPersonOriginSourceRunIds(db: Db, companyId: string, sourceRunIds: string[]) {
