@@ -33,6 +33,7 @@ import { registerQueuedRunDispatchWork, registerRunDispatchWork, registerSchedul
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
+import { askWarmHolderAtStart } from "./native-runtime/warm-holder-request.fork.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
 import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
@@ -2487,6 +2488,7 @@ export function heartbeatService(
       }
     };
     let instructionWorkingCopy: ReturnType<typeof createHeartbeatInstructionWorkingCopy> | null = null;
+    let warmHolderRequest: ReturnType<typeof askWarmHolderAtStart> | null = null;
     let nativeDispatchStarted = false;
     // Set once the dispatch gate enters the adapter or native executor. Unlike
     // nativeDispatchStarted it also covers a gate that fails after entering.
@@ -3777,6 +3779,9 @@ export function heartbeatService(
       let executionConfiguration: Awaited<ReturnType<typeof prepareHeartbeatExecutionConfiguration>>;
       // The launch fence evaluates adoption after the target has been realized.
       let fenceExecutionTarget: AdapterExecutionTarget | null | undefined;
+      // Fork: a claimed retry or recovery asked when it was claimed; a fresh session continues no held one.
+      if (issueId && taskSession && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !shouldResetTaskSessionForWake(context))
+        warmHolderRequest = askWarmHolderAtStart(db, { ...run, issueId }, taskSession, executionControl.controller.signal);
       try {
         keepMaskedTexts(startExcerpts);
         preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
@@ -3936,6 +3941,8 @@ export function heartbeatService(
       }));
       let preparedWorkspace;
       try {
+        // Fork: before this run touches the box the other server's Runner is closing in.
+        if (warmHolderRequest) await timePreparation("wait_warm_settled", () => warmHolderRequest!.settled);
         executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
       } catch (error) {
@@ -5496,6 +5503,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       }
     } finally {
+      warmHolderRequest?.stop();
       endMaskedTexts(startExcerpts, run.id);
       let legacyCleanupSettled = false;
       let cleanupCompleted = false;

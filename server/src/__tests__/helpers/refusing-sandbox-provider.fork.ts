@@ -62,7 +62,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, watch } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -114,6 +114,17 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
+      return;
+    }
+    if (existsSync(shared + "/pause-next-turn")) {
+      const go = () => {
+        if (!existsSync(shared + "/go-on")) return;
+        going.close();
+        renameSync(shared + "/go-on", shared + "/went-on");
+        child.stdin.write(line.replaceAll(thread, "codex-thread-1") + "\\n");
+      };
+      const going = watch(shared, go);
+      renameSync(shared + "/pause-next-turn", shared + "/turn-paused");
       return;
     }
   }
@@ -446,6 +457,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
         child.send({ ask, wake });
       }),
+      /** This server ends the run it has and claims no other, as one at its limit of runs. It keeps its sessions. */
+      takeNoMore: () => new Promise<void>((resolve, reject) => {
+        asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
+        child.send({ ask, drain: true });
+      }),
+      /** This server takes the owner's Stop, as the one that serves the page. The run can be another server's. */
+      stop: (runId: string) => new Promise<void>((resolve, reject) => {
+        asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
+        child.send({ ask, stop: [runId, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: owner } }] });
+      }),
     };
   }
 
@@ -483,6 +504,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** The next turn stays at work until it is told to go on. */
+    pauseNextTurn: async () => {
+      await writeFile(join(shared, "pause-next-turn"), "");
+      return { paused: () => existsSync(join(shared, "turn-paused")), goOn: () => writeFile(join(shared, "go-on"), "") };
+    },
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),

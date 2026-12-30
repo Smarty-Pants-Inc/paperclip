@@ -10,6 +10,7 @@ import { deploymentNotifications } from "../../services/deployment-notifications
 import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
+import { startTaskDrain } from "../../services/task-admission.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 
 type Reply = { reply: number; value?: unknown; error?: { code: number; message: string } };
@@ -34,13 +35,16 @@ await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, can
 registerAssignedMcpGateway(db, createToolGatewayService(db));
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
 
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
+process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> } | { ask: number; drain: true }
+  | { ask: number; stop: Parameters<typeof heartbeat.cancelRun> }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
     return;
   }
   void (async () => {
+    if ("drain" in message) return void startTaskDrain();
+    if ("stop" in message) return void await heartbeat.cancelRun(...message.stop);
     await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();

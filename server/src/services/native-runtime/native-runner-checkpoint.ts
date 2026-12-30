@@ -343,6 +343,13 @@ export async function validateNativeRunnerCheckpointOwner(
             .where(eq(nativeRunFinalizations.runId, heartbeatRuns.id))))) : [];
     const [unstartedSuccessor] = !successor && !preparingSuccessor && !waitingSuccessor && task?.executionRunId && task.executionRunId !== owner.runId
       ? await unstartedSuccessorOfOwner(tx, owner, task.executionRunId) : [];
+    // Fork: that run was stopped before it did anything with this session. The Stop may have taken it off its task since the task
+    // was read, and another run can be named there now: that one is judged as any successor is.
+    if (unstartedSuccessor?.status === "cancelled") {
+      const [now] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
+        .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId)));
+      if (now?.executionRunId && now.executionRunId !== task!.executionRunId) return validateNativeRunnerCheckpointOwner(tx, owner, owned, newWork);
+    }
     // A follow-up that carried a settled predecessor's provider session (admission rebinds that checkpoint to it) and
     // then failed before the Runner did anything for it holds exactly the predecessor's saved state. Its warm owner's
     // close must still be able to save it: otherwise that owner can never be retired and every later run on the
@@ -449,15 +456,22 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
         claimIndex === history.length - 1 ? waitsOnlyForOwner(claimWait) : namesOwner(claimWait),
       ) : undefined,
     ));
-  return tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
+  // Fork: a Stop can end the successor while this save waits for its row. A stopped run that opened no session, saved nothing and
+  // has no process never took this owner's session, and never will: its last state is still this owner's to save.
+  const stopped = and(eq(heartbeatRuns.status, "cancelled"), isNull(nativeRunFinalizations.resultId),
+    or(noProcess, sql`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId' = ${owner.runId}`),
+    notExists(tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, successorRunId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES])))));
+  return tx.select({ runId: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
     .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(
-      eq(heartbeatRuns.id, successorRunId), eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.status, "running"),
+      eq(heartbeatRuns.id, successorRunId), eq(heartbeatRuns.companyId, owner.companyId),
       notExists(tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
         eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, successorRunId)))),
       notExists(tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
         eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, successorRunId),
         isNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES])))),
-      coordinator ? admitted : preparing,
+      or(stopped, and(eq(heartbeatRuns.status, "running"), coordinator ? admitted : preparing)),
     ));
 }
 
