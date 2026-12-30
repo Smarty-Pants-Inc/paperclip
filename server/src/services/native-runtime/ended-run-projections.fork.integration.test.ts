@@ -2,18 +2,19 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, completionContracts, createDb, executionWorkspaces, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults,
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, executionWorkspaces, heartbeatRunEvents,
+  heartbeatRuns, issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { captureClientQueries, captureTransactionQueries, type CapturedQuery } from "../../__tests__/helpers/query-plan.js";
 import { readCurrentWakeComments, resolveCurrentWakeCommentsBinding } from "./current-wake-comments.js";
 import { attemptNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
-import { existingChatCompletionReply } from "../chat-completion-delivery.js";
+import { acknowledgeChatCompletionReply, existingChatCompletionReply } from "../chat-completion-delivery.js";
 import { requeueNativePreDispatchInput } from "./native-predispatch-input.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 describe("run reads beside a large wake and continuation", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -31,6 +32,7 @@ describe("run reads beside a large wake and continuation", () => {
   async function seed(status: "running" | "succeeded" | "failed" | "cancelled") {
     const issueId = randomUUID(), runId = randomUUID(), commentId = randomUUID(), userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Person", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "operator", status: "active" });
     const at = new Date(Date.now() - 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Work", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId });
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: userId, body: "One request", createdAt: at, updatedAt: at });
@@ -38,7 +40,7 @@ describe("run reads beside a large wake and continuation", () => {
       id: runId, companyId, agentId, runtimeMode: "native", nativeIssueId: issueId, responsibleUserId: userId, status,
       startedAt: new Date(at.getTime() + 3000), finishedAt: status === "running" ? null : new Date(),
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", conversationSessionGeneration: 1,
-        paperclipWake: { externalChatProvider: "slack", checkedOutByHarness: true, fallbackFetchNeeded: true,
+        paperclipWake: { reason: "issue_commented", issue: { id: issueId, workMode: "standard" }, externalChatProvider: "slack", checkedOutByHarness: true, fallbackFetchNeeded: true,
           commentIds: [commentId], latestCommentId: commentId, comments: [{ body: large }],
           commentWindow: { requestedCount: 1, includedCount: 0, missingCount: 1 },
           executionContinuation: { completedWork: large } },
@@ -71,22 +73,28 @@ describe("run reads beside a large wake and continuation", () => {
     const columns = selected(reads[0]!);
     expect(columns).toContain('"runtime_mode"');
     expect(columns).toContain('"status"');
-    expect(columns).toContain("'paperclipwake'");
-    expect(columns).toContain("'commentids'");
+    for (const key of ["paperclipexternalchatexecutionbound", "paperclipwake", "externalchatprovider", "commentids", "attachmentomissions",
+      "commentwindow", "checkedoutbyharness", "externalchatexecutionbound", "fallbackfetchneeded", "latestcommentid"]) {
+      expect(columns).toContain(`'${key}'`);
+    }
     expect(columns).not.toMatch(/'comments'|'executioncontinuation'|"runner_profile_json"|"process_pid"/);
   });
 
   it("checks a normal reply on an ended run without fetching the rest of the wake", async () => {
-    const { runId, issueId } = await seed("succeeded");
-    const { result, queries } = await captureClientQueries(db, () => existingChatCompletionReply(db, runId, issueId));
+    const { runId, issueId, commentId } = await seed("succeeded");
+    const { result, queries } = await captureClientQueries(db, async () => {
+      await acknowledgeChatCompletionReply(db, runId, commentId);
+      return existingChatCompletionReply(db, runId, issueId);
+    });
     expect(result).toBeNull();
     const reads = runReads(queries);
-    expect(reads).toHaveLength(1);
-    const columns = selected(reads[0]!);
-    expect(columns).toContain('"company_id"');
-    expect(columns).toContain('"agent_id"');
-    expect(columns).toContain("'chatcompletiondeliveryids'");
-    expect(columns).not.toMatch(/"process_pid"|"runner_profile_json"|'paperclipwake'|'executioncontinuation'/);
+    expect(reads).toHaveLength(2);
+    for (const columns of reads.map(selected)) {
+      expect(columns).toContain('"company_id"');
+      expect(columns).toContain('"agent_id"');
+      expect(columns).toContain("'chatcompletiondeliveryids'");
+      expect(columns).not.toMatch(/"process_pid"|"runner_profile_json"|'paperclipwake'|'executioncontinuation'/);
+    }
   });
 
   it("prepares the ended run's file check from its workspace binding, not the full profile", async () => {
@@ -112,8 +120,11 @@ describe("run reads beside a large wake and continuation", () => {
       const reads = runReads(queries).filter(q => q.includes('join "native_run_finalizations"'));
       expect(reads).toHaveLength(1);
       const columns = selected(reads[0]!);
-      for (const key of ["nativereviewinteractionid", "nativereviewdecisionid", "nativeexecutioninput", "binding", "nativeworkspacesync"]) {
+      for (const key of ["nativereviewinteractionid", "nativereviewdecisionid", "nativeexecutioninput", "schema", "binding", "workspace", "provider", "nativeworkspacesync"]) {
         expect(columns).toContain(`'${key}'`);
+      }
+      for (const column of ["company_id", "agent_id", "runtime_mode", "driver_kind", "native_issue_id"]) {
+        expect(columns).toContain(`"heartbeat_runs"."${column}"`);
       }
       expect(columns).not.toMatch(/'prompt'|'paperclipwake'|"process_pid"/);
     } finally {
@@ -152,4 +163,70 @@ describe("run reads beside a large wake and continuation", () => {
       if (status !== "succeeded") expect(reads.findIndex(whole)).toBeGreaterThan(reads.indexOf(locked[0]!));
     },
   );
+
+  // A jsonb column can hold the whole context as one string. The locked read must decode it, or the run loses its marks.
+  async function toolRun(marks: (issueId: string) => object) {
+    const { issueId, runId } = await seed("running");
+    const peerId = randomUUID(), otherId = randomUUID();
+    await db.insert(agents).values({ id: peerId, companyId, name: `Peer ${peerId}`, status: "running", adapterType: "paperclip_runner" });
+    await db.insert(issues).values({ id: otherId, companyId, title: "Another task", status: "todo", assigneeAgentId: agentId });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    const context = JSON.stringify({ issueId, ...marks(issueId) });
+    const [saved] = await db.update(heartbeatRuns).set({ contextSnapshot: sql`to_jsonb(${context}::text)` })
+      .where(eq(heartbeatRuns.id, runId)).returning({ type: sql`jsonb_typeof(${heartbeatRuns.contextSnapshot})` });
+    expect(saved).toEqual({ type: "string" });
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const call = (tool: string, args: object) => authority.execute({ tool, callId: randomUUID(), arguments: { idempotencyKey: tool, ...args } });
+    return {
+      create: () => call("create_task", { title: "New task", status: "backlog", assigneeActorId: agentId }),
+      reassign: () => call("reassign_task", { taskId: otherId, assigneeActorId: peerId, expectedAssigneeActorId: agentId, expectedStatusVersion: 0, reason: "Take over" }),
+      monitor: () => call("set_task_monitor", { monitor: { nextCheckAt: new Date(Date.now() + 3_600_000).toISOString(), notes: "Look again" } }),
+      dependencies: () => call("set_dependencies", { blockedByTaskIds: [otherId] }),
+      created: () => db.select({ policy: issues.executionPolicy, trust: issues.sourceTrust }).from(issues).where(eq(issues.originRunId, runId)),
+      changes: async () => ({
+        otherMoved: (await db.select().from(issues).where(eq(issues.id, otherId)))[0]!.assigneeAgentId === peerId,
+        monitored: (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.monitorNextCheckAt !== null,
+        blocked: (await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, issueId))).length > 0,
+      }),
+    };
+  }
+  const lowTrust = (boundary: object) => ({ executionPolicy: { authorizationPolicy: { trustPreset: "low_trust_review",
+    trustBoundary: { mode: "low_trust_review", companyId, ...boundary } } } });
+
+  it("refuses a skill test's task writes when its context is saved as text", async () => {
+    const run = await toolRun(issueId => ({ paperclipAgentJwtScope: { kind: "skill_test", issueId } }));
+    for (const write of [run.create, run.reassign, run.monitor, run.dependencies]) {
+      await expect.soft(write()).rejects.toMatchObject({ status: 403, message: expect.stringMatching(/^Skill-test run/) });
+    }
+    expect.soft(await run.created()).toEqual([]);
+    expect(await run.changes()).toEqual({ otherMoved: false, monitored: false, blocked: false });
+  });
+
+  it("keeps a low-trust run's new tasks inside its boundary when its context is saved as text", async () => {
+    const outside = await toolRun(() => lowTrust({ projectIds: [randomUUID()] }));
+    await expect.soft(outside.create()).rejects.toMatchObject({ status: 422, details: { code: "low_trust_assignee_outside_boundary" } });
+    expect.soft(await outside.created()).toEqual([]);
+    // Inside the boundary it may create a task, which then carries the same restriction.
+    const inside = await toolRun(issueId => lowTrust({ rootIssueId: issueId }));
+    await inside.create();
+    expect(await inside.created()).toMatchObject([{ policy: lowTrust({}).executionPolicy, trust: { preset: "low_trust_review" } }]);
+  });
+
+  it("lets an ordinary run make the same writes when its context is saved as text", async () => {
+    const run = await toolRun(() => ({ paperclipAgentJwtScope: { kind: "standard" } }));
+    for (const write of [run.create, run.reassign, run.monitor, run.dependencies]) await write();
+    expect(await run.created()).toEqual([{ policy: null, trust: null }]);
+    expect(await run.changes()).toEqual({ otherMoved: true, monitored: true, blocked: true });
+  });
+
+  it("gives a file tool the whole wake, so its receipt names the chat the file goes to", async () => {
+    const { issueId, runId } = await seed("running");
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    const input = { idempotencyKey: "file" };
+    await db.update(heartbeatRuns).set({ resultJson: { semanticToolReceipts: { file: { operationId: "register_deliverable", input, result: {} } } } })
+      .where(eq(heartbeatRuns.id, runId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, workspaceRoot: tmpdir() });
+    expect(await authority.execute({ tool: "register_deliverable", callId: randomUUID(), arguments: input }))
+      .toMatchObject({ fileDelivery: { provider: "slack", mode: "provider_attachment" } });
+  });
 });
