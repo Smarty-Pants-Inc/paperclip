@@ -7,11 +7,14 @@ import {
   EARLY_SESSION_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
+import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import {
   MINE_ROUTE_EVALUATION_CONSTANTS,
   evaluateMineRouteDecision,
 } from "./task-views";
 
+// Same value as the shared LOCAL_OPERATOR_FRAGMENT_KEY: the build config loads this file without the workspace.
+const LOCAL_OPERATOR_FRAGMENT_KEY = "paperclip-local-operator";
 const LAZY_EDITOR_CHUNK_FILE_RE =
   /(?:^|\/)(?:MarkdownEditor|CodeMirror|Lexical)(?:[-.]|$)|(?:codemirror|lexical|mdxeditor)/i;
 const LAZY_EDITOR_MODULE_RE =
@@ -79,6 +82,25 @@ export function preloadIssueDetail(): Plugin {
             if (parts.length === 3 && second === "issues" && ["all", "active", "backlog", "done", "recent"].includes(parts[2])) return "issues_collection";
             return null;
           };
+          const publicRoute = pathname => {
+            const parts = pathname.split("/").filter(Boolean);
+            // The app's router ignores letter case, so this does too.
+            const first = (parts[0] ?? "").toLowerCase();
+            return [
+              "auth",
+              "sign-in",
+              "sign-up",
+              "login",
+              "invite",
+              "board-claim",
+              "cli-auth",
+              "mcp-connect",
+              "dot-connect",
+              "mcp-device",
+              "assistant-connections",
+              "oauth-handoff",
+            ].includes(first);
+          };
           const evaluateMineRoute = ${evaluateMineRouteDecision.toString()};
           const mineRouteConstants = ${JSON.stringify(MINE_ROUTE_EVALUATION_CONSTANTS)};
           const minePrefix = (pathname, search) => evaluateMineRoute(pathname, search, undefined, mineRouteConstants).minePrefix;
@@ -102,7 +124,16 @@ export function preloadIssueDetail(): Plugin {
             }
             for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
+          // A browser signed in as this computer's operator sends its token with every read. These reads
+          // can't carry it, so the page throws them away and reads again: start none there.
+          const operatorSignedIn = () => {
+            try {
+              return Boolean(localStorage.getItem(${JSON.stringify(DEVICE_STORAGE_KEYS.localOperatorToken)}))
+                || new URLSearchParams((location.hash || "").replace(/^#/, "")).has(${JSON.stringify(LOCAL_OPERATOR_FRAGMENT_KEY)});
+            } catch { return false; }
+          };
           const startEarlyShellBootstrap = () => {
+            if (operatorSignedIn()) return;
             const startedAt = Date.now();
             const opts = { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" };
             window[${JSON.stringify(EARLY_HEALTH_BOOTSTRAP_GLOBAL)}] = {
@@ -158,6 +189,11 @@ export function preloadIssueDetail(): Plugin {
           } else {
             const currentCollection = collectionRoute(location.pathname);
             if (currentCollection) {
+              startEarlyShellBootstrap();
+            } else if (!publicRoute(location.pathname)) {
+              // Every authenticated board route starts the shell reads now, in
+              // parallel with the entry module; route-specific reads stay with
+              // the pages themselves.
               startEarlyShellBootstrap();
             }
             if (currentCollection === "inbox") {
