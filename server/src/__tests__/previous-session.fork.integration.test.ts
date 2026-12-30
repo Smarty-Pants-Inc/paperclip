@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { waitForCondition } from "./helpers/native-restart.js";
@@ -31,7 +31,7 @@ type Provider = "codex" | "pi_rpc";
 // provider that died before that asks for it again, as a model would. It waits at a gate where a test made one.
 function standIn(root: string) {
   return `#!${process.execPath}
-const { mkdirSync, appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { readFile } = require('node:fs/promises');
 const { randomUUID, createHash } = require('node:crypto');
 const { createInterface } = require('node:readline');
@@ -57,6 +57,19 @@ const saved = name => root + '/transcripts/' + threadId + '.' + name;
 const call = (name, args, id = 'tool-' + randomUUID()) => new Promise(resolve => {
   pending.set(id, resolve);
   send({ id, method: 'item/tool/call', params: { threadId, turnId, callId: id, tool: name, arguments: args } });
+});
+// Something to ask that a test left here, once.
+const left = name => {
+  if (!existsSync(root + '/' + name)) return undefined;
+  const text = readFileSync(root + '/' + name, 'utf8');
+  rmSync(root + '/' + name);
+  return JSON.parse(text);
+};
+/** A card, by the server's own tool, or a question that this turn itself waits for. */
+const raise = ({ name, args }) => name !== 'question-in-turn' ? call(name, args) : new Promise(resolve => {
+  const id = 'question-' + randomUUID();
+  pending.set(id, resolve);
+  send({ id, method: 'item/tool/requestUserInput', params: { threadId, turnId, itemId: id, ...args } });
 });
 const read = async args => {
   const callId = 'tool-' + randomUUID();
@@ -100,7 +113,7 @@ async function turn(input) {
   const raw = JSON.stringify(input), offered = tools.includes('read_previous_session');
   record({ kind: 'input', threadId, text: prompt(input), raw, offered });
   said('user', raw);
-  const replies = [];
+  const replies = [], card = left('raises');
   // A resumed turn can carry the task's earlier comments too, so the newest instruction comes first.
   if (existsSync(root + '/refuses')) {
     // A policy that declines, as the Pi driver types it.
@@ -126,10 +139,13 @@ async function turn(input) {
   else if (offered || existsSync(saved('asked')) && !existsSync(saved('next'))) await readPages();
   if (raw.includes('TRY-SELECT') && offered) await read({ runId: randomUUID() });
   if (!replies.length) replies.push('Read done.');
-  record({ kind: 'finish', result: await call('paperclip_finish', { schema: 'paperclip.run_result.v1',
-    reportedWorkDisposition: 'done', summary: replies.join(' '), evidence: [], verification: [], artifacts: [], attentionRequests: [],
-    completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true, remainingWork: [],
-      criteria: contract.criterionIds.map(criterionId => ({ criterionId, status: 'satisfied', evidenceRefs: [] })) } }) });
+  if (card && card.name) record({ kind: 'raised', result: await raise(card) });
+  const waits = card && card.waits;
+  if (waits !== 'without a report') record({ kind: 'finish', result: await call('paperclip_finish', { schema: 'paperclip.run_result.v1',
+    reportedWorkDisposition: waits ? 'yielded' : 'done', summary: replies.join(' '), evidence: [], verification: [], artifacts: [], attentionRequests: [],
+    ...(waits ? { continuation: { kind: 'response_wake', summary: 'The answer decides what comes next.', idempotencyKey: 'wait-' + randomUUID() } } : {}),
+    completionClaim: { contractRevision: contract.revision, objectiveSatisfied: !waits, remainingWork: waits ? [{ description: 'Go on after the answer.', blocksCompletion: true }] : [],
+      criteria: contract.criterionIds.map(criterionId => ({ criterionId, status: waits ? 'not_satisfied' : 'satisfied', evidenceRefs: [] })) } }) });
   for (const reply of replies) {
     said('assistant', reply);
     send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'answer-' + randomUUID(), type: 'agentMessage', text: reply } } });
@@ -397,8 +413,8 @@ describe("previous session on a fresh native turn", () => {
     faultCount = 0;
     targetObject = undefined;
     versioned = false;
-    await rm(join(root, "boxes", "silent"), { force: true });
-    await rm(join(root, "refuses"), { force: true });
+    for (const name of ["silent", "full"]) await rm(join(root, "boxes", name), { force: true });
+    for (const name of ["refuses", "raises"]) await rm(join(root, name), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
       const path = join(root, name);
@@ -453,7 +469,7 @@ describe("previous session on a fresh native turn", () => {
     const own = (await seen()).filter(record => record.run === id);
     const kind = (name: string) => own.filter(record => record.kind === name);
     return { opens: kind("open"), inputs: kind("input"), requests: kind("request"), finishes: kind("finish"), unexpected: kind("unexpected"),
-      processes: kind("process"), markers: kind("markers")[0], lost: kind("lost")[0]?.first, reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
+      processes: kind("process"), raised: kind("raised").map(record => record.result), markers: kind("markers")[0], lost: kind("lost")[0]?.first, reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
   };
 
   /** The provider waits where this gate is, until the case opens it or the provider dies. */
@@ -1253,6 +1269,121 @@ process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => proces
     const next = await c.ended(c.issueId, 2);
     await verifyPages(c, first.id, next.id);
     expect(await callReader(c, next)).toMatchObject({ entries: [{ role: "user" }, { role: "assistant" }, { role: "assistant" }, { role: "assistant" }], nextOffset: null });
+  }, CASE_MS);
+
+  /** `waits`: the turn ends and leaves the card open. */
+  type Card = { name: string; args: Record<string, unknown>; waits?: true };
+  type Answer = (c: Company, id: string, person: Person) => Promise<unknown>;
+  const span = { id: "span", prompt: "Which span comes next?", selectionMode: "single", required: true, options: [{ id: "north", label: "North" }, { id: "south", label: "South" }] };
+  const asks = (interactionKind: string, payload: object): Card => ({ name: "request_human_input", waits: true, args: { interactionKind, title: "The next span",
+    prompt: "Which span comes next?", continuationPolicy: "wake_assignee", idempotencyKey: "next-span", payload } });
+  const question = asks("questions", { questions: [span] });
+  const act = (action: string, body: object = {}): Answer => (c, id, person) => api("POST", "/issues/" + c.issueId + "/interactions/" + id + "/" + action, body, person);
+  const north = act("respond", { answers: [{ questionId: "span", optionIds: ["north"] }] });
+  const cardOf = async (c: Company) => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, c.issueId)))[0];
+  /** The first person's turn raises a card. */
+  async function turnWithCard(c: Company, card: Card) {
+    await writeFile(join(root, "raises"), JSON.stringify(card));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1), raised = await cardOf(c);
+    expect(raised, JSON.stringify((await records(first.id)).raised)).toMatchObject({ status: "pending", sourceRunId: first.id });
+    return { first, card: raised!.id };
+  }
+
+  it.each<[string, (c: Company) => Card, Answer]>([
+    ["a question, answered", () => question, north],
+    ["a question, withdrawn", () => question, act("withdraw", { reason: "No longer needed." })],
+    ["a confirmation, accepted", () => asks("confirmation", {}), act("accept")],
+    ["a confirmation, rejected", () => asks("confirmation", {}), act("reject", { reason: "Not yet." })],
+    ["a list with boxes to tick", () => asks("checkbox", { options: span.options }), act("accept", { selectedOptionIds: ["north"] })],
+    ["suggested tasks", () => asks("suggest_tasks", { tasks: [{ clientKey: "north", title: "Inspect the north span" }] }), act("accept")],
+    ["one of two verdicts", () => asks("item_verdicts", { items: span.options }), act("verdicts", { verdicts: [{ id: "north", verdict: "approve" }] })],
+    ["a decision", c => ({ name: "call_api", waits: true, args: { operationId: "POST /api/issues/{id}/interactions", pathParams: { id: c.issueId }, body: { kind: "request_decision_view",
+      title: "The next span", continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Which span comes next?", html: "<p>North or south</p>" } } } }),
+      act("decision", { value: { span: "north" }, summary: "North" })],
+    ["a connection, withdrawn", () => ({ name: "connection_request", waits: true, args: { service: "notion" } }), act("withdraw", { reason: "No longer needed." })],
+  ])("no offer and no read in the turn that another person's answer to a card starts: %s", async (_, card, answer) => {
+    await api("PATCH", "/instance/settings/experimental", { enableInteractiveDecisionViews: true });
+    const c = await company(), { first, card: id } = await turnWithCard(c, card(c));
+    await c.reset();
+    await answer(c, id, secondUser);
+    const next = await c.ended(c.issueId, 2);
+    expect(next.responsibleUserId, "the turn works for the person whose turn raised the card").toBe(firstUser.id);
+    await verifyRefused(c, next, [first]);
+    expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
+  it("no offer and no read in the turn that another person's dismissal of a question starts", async () => {
+    const c = await company(), { first, card } = await turnWithCard(c, question);
+    // A turn that says nothing about the open question, and ends on its last words alone, leaves the task waiting for that question.
+    await writeFile(join(root, "raises"), JSON.stringify({ waits: "without a report" }));
+    await c.comment("Go on with the second span.");
+    const second = await c.ended(c.issueId, 2);
+    await c.reset();
+    await act("dismiss")(c, card, secondUser);
+    const next = await c.ended(c.issueId, 3);
+    expect(next.responsibleUserId).toBe(firstUser.id);
+    await verifyRefused(c, next, [first, second]);
+    expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
+  it("a conversation that went on with another person's answer to a card is not the first person's alone", async () => {
+    const c = await company(), { first, card } = await turnWithCard(c, question);
+    await north(c, card, secondUser);
+    const answered = await c.ended(c.issueId, 2);
+    expect(answered.responsibleUserId).toBe(firstUser.id);
+    expect(answered.nativeSessionId).toBe(first.nativeSessionId);
+    await c.reset();
+    await c.comment("Check the third span.");
+    const next = await c.ended(c.issueId, 3);
+    await verifyRefused(c, next, [first, answered]);
+    expect(await callReader(c, next)).toEqual(notYours);
+    await c.reset();
+    await c.comment("Check the fourth span.", secondUser);
+    await verifyRefused(c, await c.ended(c.issueId, 4), [first, answered, next]);
+  }, CASE_MS);
+
+  it("another person's answer that a failed start did not bring takes part in the turn that brings it", async () => {
+    const c = await company(), { first, card } = await turnWithCard(c, question), full = join(root, "boxes", "full");
+    await c.reset();
+    await writeFile(full, "");
+    await north(c, card, secondUser);
+    await waitForCondition("the failed start", async () => (await c.runs(c.issueId))[1]?.status === "failed", STEP_MS);
+    await rm(full);
+    await c.comment("Check the second span.");
+    await waitForCondition("the turn that brings the answer", async () => (await c.runs(c.issueId)).at(-1)!.status === "succeeded" && (await c.runs(c.issueId)).length > 2, STEP_MS);
+    const runs = await c.runs(c.issueId), next = await c.ended(c.issueId, runs.length);
+    // Its own record names the message that started it. Only its first input names the card.
+    expect(next.contextSnapshot).not.toHaveProperty("interactionId");
+    expect(next.runnerProfileJson?.nativeExecutionInput).toMatchObject({ interactionResponses: [{ interactionId: card }] });
+    expect(next.responsibleUserId).toBe(firstUser.id);
+    await verifyRefused(c, next, [first]);
+    expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
+  it("a person's own answer to a card reads the earlier session", async () => {
+    const c = await company(), { first, card } = await turnWithCard(c, question);
+    await c.reset();
+    await north(c, card, firstUser);
+    await verifyPages(c, first.id, (await c.ended(c.issueId, 2)).id);
+  }, CASE_MS);
+
+  it("another person's answer that the turn itself waited for takes part in that turn", async () => {
+    const c = await company();
+    await writeFile(join(root, "raises"), JSON.stringify({ name: "question-in-turn", args: { questions: [{ id: "span", header: "Span", question: "Which span comes next?",
+      options: span.options.map(({ label }) => ({ label, description: label })) }] } } satisfies Card));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    await waitForCondition("the question", async () => (await cardOf(c))?.status === "pending", STEP_MS);
+    const asked = (await cardOf(c))!, [{ id: questionId, options }] = (asked.payload as { questions: [{ id: string; options: { id: string }[] }] }).questions;
+    await act("respond", { answers: [{ questionId, optionIds: [options[0]!.id] }] })(c, asked.id, secondUser);
+    const first = await c.ended(c.issueId, 1);
+    expect(JSON.stringify((await records(first.id)).raised)).toContain("North");
+    expect(first.responsibleUserId).toBe(firstUser.id);
+    await c.reset();
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    await verifyRefused(c, next, [first]);
+    expect(await callReader(c, next)).toEqual(notYours);
   }, CASE_MS);
 
   it("a check that breaks off says nothing about a session, and the next call reads it", async () => {

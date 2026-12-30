@@ -106,6 +106,8 @@ const plugin = definePlugin({
   async onEnvironmentAcquireLease({ environmentId, runId }) {
     const id = environmentId + "." + runId;
     await gate("acquire");
+    // A test can let the provider have no room for a new sandbox.
+    if (existsSync(${JSON.stringify(join(boxes, "full"))})) throw new Error("No sandbox is free");
     remove(id);
     for (const part of ["work", "home"]) mkdirSync(box(id) + "/" + part, { recursive: true });
     writeFileSync(box(id) + "/lease", id);
