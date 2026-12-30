@@ -5,12 +5,25 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
-  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" };
+  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted";
+  /** Those of missingRunIds that were made after the saved run but ran before it. The conversation knows them: they are only passed over. */ rememberedRunIds?: string[] };
 
 /** The one switch, read here and nowhere else. Until an operator sets it, no conversation goes back to an earlier turn: nothing of this is asked, written or said. */
 export const conversationsGoBack = () => process.env.PAPERCLIP_PI_HISTORY_STEPS_BACK === "1";
 
 type Run = { companyId: string; runId: string };
+
+/**
+ * For a query on heartbeat_runs: the history store refused the first request of this run, so the agent heard nothing. The same reason also
+ * comes before a later request of a turn that worked. So nothing may stand beside it but the two items that every opening writes.
+ * "turn.started" and a result are there in both cases.
+ */
+export const heardNothing = sql<boolean>`(exists (select 1 from heartbeat_run_events refused where refused.company_id = heartbeat_runs.company_id
+  and refused.run_id = heartbeat_runs.id and refused.event_type = 'turn.failed'
+  and coalesce(refused.payload#>>'{error,why}', refused.payload#>>'{prpEvent,payload,error,why}') like 'seal_before_provider_request%')
+  and not exists (select 1 from heartbeat_run_events work where work.company_id = heartbeat_runs.company_id and work.run_id = heartbeat_runs.id
+    and (work.event_type like 'tool.%' or work.event_type like 'semantic_tool.%'
+      or work.event_type like 'item.%' and coalesce(work.payload#>>'{prpEvent,payload,kind}', '') not in ('model', 'thread_lineage'))))`;
 
 export async function readLastSavedTurnPin(db: Pick<Db, "select">, { companyId, runId }: Run): Promise<LastSavedTurnPin | null> {
   if (!conversationsGoBack()) return null;
