@@ -21,7 +21,7 @@ export function answersCommentOnBlockedTask(run: Run): boolean {
  * turn, only for the assignee, and only when the comment that started it still stands on this task. A claim handed back
  * after a failed preparation was checked before it was given, and nobody would end that run if it were refused now.
  * A task can wait for another one without saying "blocked". There a claim may have been given because nothing was open
- * then, so the comment is read again each time, and one that was taken back no longer counts. */
+ * then, so the comment is read again until the run was let in once, and one that was taken back before that no longer counts. */
 export async function readBlockedTaskComment(tx: Db, task: Task, run: Run, owner: Owner): Promise<boolean> {
   const open = (NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(task.status);
   if ((!open && task.status !== "blocked") || task.checkoutRunId || task.assigneeAgentId !== run.agentId || run.status !== "running"
@@ -29,11 +29,12 @@ export async function readBlockedTaskComment(tx: Db, task: Task, run: Run, owner
     || owner.attempt !== 0 || owner.failureDetail?.providerEventsExist !== false
     || (owner.failureCode !== NATIVE_RETAINED_OWNER_WAIT && !carriedOwnerWait(owner))) return false;
   const commentIds = [...new Set([...extractWakeCommentIds(run.contextSnapshot), deriveCommentId(run.contextSnapshot)!])];
+  if (carriedOwnerWait(owner)) return true;
   if (open) {
     const [comment] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, run.companyId),
       eq(issueComments.issueId, task.id), inArray(issueComments.id, commentIds), isNull(issueComments.deletedAt))).limit(1);
     if (!comment) return false;
-  } else if (carriedOwnerWait(owner)) return true;
+  }
   const verified = (asker: { requestedByActorType?: string } = {}) => isVerifiedIssueTreeControlInteractionWake(tx, { companyId: run.companyId,
     issueId: task.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot, runId: run.id, wakeupRequestId: run.wakeupRequestId, ...asker });
   if (await verified()) return true;
