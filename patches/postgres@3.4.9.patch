@@ -1,5 +1,5 @@
 diff --git a/cjs/src/connection.js b/cjs/src/connection.js
-index 07f6716702ac888215c86ad6e0071aaf55ae519c..41e60560d65e55a49162256211efd098f4086d25 100644
+index 07f6716702ac888215c86ad6e0071aaf55ae519c..ded124215b7a5c044a32a8f3fdf8665683171d2f 100644
 --- a/cjs/src/connection.js
 +++ b/cjs/src/connection.js
 @@ -8,7 +8,7 @@ const { stringify, handleValue, arrayParser, arraySerializer } = require('./type
@@ -103,7 +103,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..41e60560d65e55a49162256211efd098
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +462,18 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +462,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -115,14 +115,17 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..41e60560d65e55a49162256211efd098
      if (initial)
        return reconnect()
  
-     !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
+-    !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    // Fork: also after a socket error. What was written between the error and this close (a transaction's rollback)
++    // is still in `sent`; left there, the next connection waits for its answer for good.
++    ;(query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
 +    query = results = errorResponse = null
 +    result = new Result()
 +    rows = 0
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -533,7 +556,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,7 +558,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -140,7 +143,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..41e60560d65e55a49162256211efd098
        if (errorResponse) {
          query.retried
            ? errored(query.retried)
-@@ -549,6 +581,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,6 +583,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
      query = results = errorResponse = null
      result = new Result()
@@ -151,7 +154,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..41e60560d65e55a49162256211efd098
      connectTimer.cancel()
  
      if (initial) {
-@@ -561,7 +597,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -561,7 +599,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -160,7 +163,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..41e60560d65e55a49162256211efd098
        }
  
        initial && !initial.reserve && execute(initial)
-@@ -587,6 +623,41 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -587,6 +625,41 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          : onopen(connection)
    }
  
@@ -382,7 +385,7 @@ index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630
          xs[index - 1] = undefined
        }
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d8e96ef6d1d8bad878b3e74b94ababb4d2b25ea 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..eecd1d5672f3580fcc3dc2ae12c6ee3270914d15 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -8,7 +8,7 @@ import { stringify, handleValue, arrayParser, arraySerializer } from './types.js
@@ -486,7 +489,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d8e96ef6d1d8bad878b3e74b94ababb
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +462,18 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +462,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -498,14 +501,17 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d8e96ef6d1d8bad878b3e74b94ababb
      if (initial)
        return reconnect()
  
-     !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
+-    !hadError && (query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
++    // Fork: also after a socket error. What was written between the error and this close (a transaction's rollback)
++    // is still in `sent`; left there, the next connection waits for its answer for good.
++    ;(query || sent.length) && error(Errors.connection('CONNECTION_CLOSED', options, socket))
 +    query = results = errorResponse = null
 +    result = new Result()
 +    rows = 0
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -533,7 +556,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,7 +558,16 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -523,7 +529,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d8e96ef6d1d8bad878b3e74b94ababb
        if (errorResponse) {
          query.retried
            ? errored(query.retried)
-@@ -549,6 +581,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,6 +583,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
      query = results = errorResponse = null
      result = new Result()
@@ -534,7 +540,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d8e96ef6d1d8bad878b3e74b94ababb
      connectTimer.cancel()
  
      if (initial) {
-@@ -561,7 +597,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -561,7 +599,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -543,7 +549,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..7d8e96ef6d1d8bad878b3e74b94ababb
        }
  
        initial && !initial.reserve && execute(initial)
-@@ -587,6 +623,41 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -587,6 +625,41 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          : onopen(connection)
    }
  
