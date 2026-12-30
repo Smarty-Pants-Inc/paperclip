@@ -12,7 +12,7 @@ import { agents, companies, environmentLeases, heartbeatRuns, issueRecoveryActio
 import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
-import { getCompanyStopStatus } from "../company-emergency-stop.js";
+import { emergencyStopCompany, getCompanyStopStatus } from "../company-emergency-stop.js";
 import { registerDbPluginWorkerManager } from "../plugin-worker-registry.js";
 
 describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP", () => {
@@ -27,6 +27,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
     "waits on another server": { other: true, idle: true },
     "works on another server, which is slow to end him after his run is closed": { other: true, slowHolder: true },
     "works on another server, his program takes 4 s to end, and his stop job comes late": { other: true, sluggish: true },
+    "works on another server, his stop job closes his run, and nobody writes to him": { other: true, byStopJob: true, alone: true },
     "works here, and his program hangs": { stuck: true },
     "worked on a server that is gone": { other: true, cut: "killed" },
     "works on a server that hangs until he is down": { other: true, cut: "hangs" },
@@ -34,15 +35,21 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
     "works here, and the provider doesn't answer the stop for 25 s": { silent: true },
     "waits on another server, and she resumes after 5 s": { other: true, idle: true, quickResume: true },
     "is just being woken here, and the provider doesn't answer": { idle: true, waking: true },
-  } as Record<string, { waking?: boolean; stuck?: boolean; sluggish?: boolean; slowHolder?: boolean; other?: boolean; idle?: boolean; cut?: "killed" | "hangs" | "long save"; silent?: boolean; quickResume?: boolean }>;
+  } as Record<string, { byStopJob?: boolean; alone?: boolean; waking?: boolean; stuck?: boolean; sluggish?: boolean; slowHolder?: boolean; other?: boolean; idle?: boolean; cut?: "killed" | "hangs" | "long save"; silent?: boolean; quickResume?: boolean }>;
 
   boxIt.each(Object.keys(cases))("he %s", async where => {
-    const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish, waking } = cases[where]!;
+    const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish, waking, byStopJob, alone } = cases[where]!;
     const t = await refusingSandboxTask(fixture);
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
     const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
-    const press = emergencyButton(t.db, t.companyId, t.owner);
+    const button = emergencyButton(t.db, t.companyId, t.owner);
+    // With many agents the press gets to his run only after his own stop job has closed it. Otherwise the two race for it.
+    const press: typeof button = async which => byStopJob && which === "emergency-stop"
+      ? void await emergencyStopCompany(t.db, t.companyId, { actor: { actorType: "user", actorId: t.owner } }, { cancelRun: async (...stop) => {
+        await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 60_000, interval: 50 }).toBe("cancelled");
+        return t.heartbeat.cancelRun(...stop);
+      } }) : button(which);
     let stopWorkers = async () => {}, other: Awaited<ReturnType<typeof t.otherServer>> | null = null;
     const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId))
       .orderBy(asc(environmentLeases.createdAt))).at(-1)!;
@@ -143,9 +150,9 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         expect(row.id).toBe(held.id);
         if (slowHolder) expect({ byItsHolder, afterHisEnd: Date.now() - pressed > 6_000 }, "nobody takes it from the server that still ends him").toEqual({ byItsHolder: true, afterHisEnd: true });
         // The press alone closes his run, while his own server still ends him, and must not take the turn from it.
-        if (sluggish) {
+        if (sluggish || byStopJob) {
           const [run] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, held.heartbeatRunId!));
-          expect({ byItsHolder, closedBy: run!.errorCode }, "his own server ends him").toEqual({ byItsHolder: true, closedBy: "company_emergency_stop" });
+          expect({ byItsHolder, closedBy: run!.errorCode }, "his own server ends him").toEqual({ byItsHolder: true, closedBy: byStopJob ? "cancelled" : "company_emergency_stop" });
         }
         if (cut || stuck || waking) expect(byItsHolder).toBe(false);
         const [end] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, held.heartbeatRunId!));
@@ -169,9 +176,9 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
 
       await press("emergency-resume");
       const resumed = Date.now();
-      const before = stops;
+      const before = stops, turnsBefore = (await t.turns()).length;
       await expect.poll(async () => (await t.db.select().from(agents).where(eq(agents.id, t.agentId)))[0]!.lifecycleState, { timeout: 120_000 }).toBe("ready");
-      await t.say("Check May.");
+      if (!alone) await t.say("Check May.");
       let said = "";
       await expect.poll(async () => {
         await t.drain();
@@ -185,7 +192,10 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         said = now;
         return last.status;
       }, { timeout: cut === "killed" ? 600_000 : 300_000, interval: 500 }).toBe("succeeded");
-      expect(await t.heard("Check May.")).toBe(1);
+      if (alone) {
+        console.info("HE GOES ON BY HIMSELF", { where, afterResumeMs: (await t.runs()).at(-1)!.startedAt!.getTime() - resumed });
+        await forSeconds(30, async () => { expect((await t.turns()).length, "one turn for the one that was cut").toBe(turnsBefore + 1); });
+      } else expect(await t.heard("Check May.")).toBe(1);
       const began = (await t.runs()).at(-1)!.startedAt!.getTime(), old = (await t.atWork()).filter(at => at > resumed);
       console.info("HIS OLD PROGRAM AFTER RESUME", { where, lines: old.length, forMs: old.length ? old.at(-1)! - old[0]! : 0 });
       expect.soft(old.filter(at => at > began), "his old program beside the new turn").toEqual([]);
@@ -193,11 +203,11 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       console.info("AFTER RESUME", { where, startedAfterPressMs: next.startedAt!.getTime() - pressed, sameSession: next.nativeSessionId === (await t.runs())[0]!.nativeSessionId,
         forceFreshSession, explicitUserContinuation, previousRunId });
       if (quickResume) await forSeconds(30, () => { expect({ stops, runners: box.runners() }, "no late stop under the new turn").toEqual({ stops: before, runners: 1 }); });
-      expect.soft((await lease()).providerLeaseId, "the same sandbox").toBe(id);
+      if (!alone) expect.soft((await lease()).providerLeaseId, "the same sandbox").toBe(id);
       // The STOP cancels the run of an agent at work, and after a cancelled run a person's next message begins a new conversation.
       expect.soft(new Set((await t.turns()).map(turn => turn.thread)).size, "the conversations").toBe(idle ? 1 : 2);
       const folder = ((await t.runs()).at(-1)!.runnerProfileJson as { remoteWorkspace?: { remoteCwd?: string } }).remoteWorkspace!.remoteCwd!;
-      const month = join(box.outside(folder), "month.txt");
+      const month = join(t.boxes.get((await lease()).providerLeaseId!)!.outside(folder), "month.txt");
       expect(existsSync(month) && readFileSync(month, "utf8"), "the file of the first turn").toBe("March");
       const notices = await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
       expect.soft(notices.filter(row => row.kind === "stranded_assigned_issue").map(row => row.status), "his task was put to a person").toEqual([]);
