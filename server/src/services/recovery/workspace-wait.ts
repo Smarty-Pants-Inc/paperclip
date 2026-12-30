@@ -9,7 +9,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { hasUnansweredInputSinceStart } from "../native-runtime/native-response-wake-wait.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { turnEndedByPerson } from "../person-stop-result.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 
@@ -47,7 +47,7 @@ export async function verifiedLegacyWorkspaceWait(tx: Db, scope: {
     eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, scope.agentId), eq(heartbeatRuns.id, scope.runId),
     eq(heartbeatRuns.issueId, scope.issueId), eq(recoveryRunVersionColumn, scope.version),
   )).for("update");
-  return Boolean(run && !recordedUserStop(run) && !personStopOutcome(run.resultJson) && !hasRequiredWorkspaceRecovery(run.resultJson)
+  return Boolean(run && !recordedUserStop(run) && !turnEndedByPerson(run.resultJson) && !hasRequiredWorkspaceRecovery(run.resultJson)
     && await isPreDispatchReviewWaitVerified(tx, run));
 }
 
@@ -70,7 +70,7 @@ export async function verifiedNativeReviewWait(tx: Db, scope: {
   const receipt = result?.preDispatchResponseWait as { version?: unknown; providerWorkStarted?: unknown } | undefined;
   if (!run || result?.stopReason !== run.errorCode || result?.timeoutSource !== "stale_queued_run_gate" ||
     receipt?.version !== 1 || receipt.providerWorkStarted !== false || typeof result.startupPreparationSettledAt !== "string" ||
-    recordedUserStop(run) || personStopOutcome(result) || result.workspaceRestoreFailure || hasRequiredWorkspaceRecovery(result) ||
+    recordedUserStop(run) || turnEndedByPerson(result) || result.workspaceRestoreFailure || hasRequiredWorkspaceRecovery(result) ||
     run.runnerProfileJson?.nativeWorkspaceFinalizationOwner) return false;
   return await isCancelledNativeStartup(tx, run, coordinator) && await nativeRunHasNoProviderWork(tx, scope, runId);
 }
@@ -94,7 +94,7 @@ export async function readWorkspaceWait(db: Db,
   // a comment without an admitted wake cannot overrule the recorded Stop.
   const waiterStop = recordedUserStop({ status: waiter.status, resultJson: waiter.resultJson as typeof holder.resultJson });
   const holderStop = recordedUserStop(holder);
-  let stopped = Boolean(personStopOutcome(waiter.resultJson) || personStopOutcome(holder.resultJson) || waiterStop);
+  let stopped = Boolean(turnEndedByPerson(waiter.resultJson) || turnEndedByPerson(holder.resultJson) || waiterStop);
   if (!stopped && holderStop) {
     const boundary = userStopBoundaryAt(holder);
     const [newRequest] = boundary ? await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)

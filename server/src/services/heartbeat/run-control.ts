@@ -1,7 +1,8 @@
 import { RUN_STALLED_CODE, stalledStopOverBy } from "../native-runtime/kept-restart-source.fork.js";
 import { settleStalledHold, stalledRunPeerUntil, tellOfStalledTurn } from "../stalled-turn.fork.js";
 import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
-import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, checkInterrupt, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { QUEUE_INTERRUPT_REASON } from "../operator-interrupt.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -47,7 +48,7 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { settleStoppedSshWorkspace } from "../native-runtime/stopped-ssh-workspace.js";
-import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
+import { NativeWorkspaceFinalizationBusyError, releaseOwnerOfFinishedSave } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
 import { isProviderAccessRecoverySuppressed } from "../ai-auth-failure.js";
 import {
@@ -1608,11 +1609,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     return Boolean(row);
   }
 
-  async function resumeQueuedCommentInterrupt(companyId: string, queueId: string, opts?: { retryCleanup?: boolean }) {
+  /** Answers when to ask again, while the interrupted turn may still end by itself. */
+  async function resumeQueuedCommentInterrupt(companyId: string, queueId: string, opts?: { retryCleanup?: boolean }): Promise<number | void> {
     return resumeSavedComments(companyId, queueId, true, opts);
   }
 
-  async function resumeSavedComments(companyId: string, queueId: string, interrupted = false, opts?: { retryCleanup?: boolean }) {
+  async function resumeSavedComments(companyId: string, queueId: string, interrupted = false, opts?: { retryCleanup?: boolean }): Promise<number | void> {
     const [wake] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.id, queueId), eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), notStopHeldAnswer,
@@ -1651,7 +1653,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
       inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
     )).limit(1);
-    if (active) return;
+    if (active) {
+      const overdue = interrupted ? await checkInterrupt(db, { companyId, issueId, runId: active.id, queueId, interrupt: payload.queuedCommentInterrupt }) : null;
+      if (!overdue) return;
+      if ("again" in overdue) return overdue.again;
+      logger.warn({ runId: active.id, queueId }, "an interrupted turn did not end in time; cancelling its run");
+      if ((await cancelRun(active.id, QUEUE_INTERRUPT_REASON, overdue.cancel))?.status !== "cancelled") return;
+    }
+    const endedRunId = interrupted ? readNonEmptyString(parseObject(payload.queuedCommentInterrupt).targetRunId) : null;
+    if (endedRunId && isUuidLike(endedRunId)) await releaseOwnerOfFinishedSave(db, { companyId, runId: endedRunId });
     if (interrupted && opts?.retryCleanup) {
       // Only the HTTP click grants an extra cleanup attempt. Periodic retries
       // reuse the intent to deliver, never a fresh provider teardown budget.

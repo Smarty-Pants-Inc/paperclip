@@ -3275,6 +3275,10 @@
     "server/src/services/workspace-recovery-pending-cleanup-lease.test.ts": 15281,
     "server/src/services/native-runtime/stop-during-slow-start-message.fork.integration.test.ts": 1200000,
     "server/src/services/native-runtime/stop-during-slow-start-message.part-2.fork.integration.test.ts": 1200000,
-    "server/src/services/native-runtime/stop-during-slow-start-message.part-3.fork.integration.test.ts": 1200000
+    "server/src/services/native-runtime/stop-during-slow-start-message.part-3.fork.integration.test.ts": 1200000,
+    "server/src/services/native-runtime/interrupt-across-restart.fork.integration.test.ts": 330000,
+    "server/src/services/native-runtime/interrupt-sends-queue.fork.integration.test.ts": 680000,
+    "server/src/services/native-runtime/interrupt-sends-queue.part-2.fork.integration.test.ts": 680000,
+    "server/src/services/native-runtime/interrupt-sends-queue.part-3.fork.integration.test.ts": 680000
   }
 }

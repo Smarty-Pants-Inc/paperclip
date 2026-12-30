@@ -111,7 +111,8 @@ import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { stopContinuationOf } from "../services/native-runtime/cap-start.fork.js";
-import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
+import { interruptKeys } from "../services/person-stop-result.js";
+import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun, takeBackInterruptOfFallenRun } from "../services/person-stop-before-turn.js";
 import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
@@ -8780,6 +8781,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // A visible scheduled retry is still withdrawable. The locked startup reread below
       // separately fences retirement renewal if the failed run still owns the task claim.
       // Fork: also of a run that ended otherwise. The server continues a turn that a limit ended, whatever its status.
+      if (existing.status === "failed") await takeBackInterruptOfFallenRun(db, existing, { pressedAt, userId: req.actor.userId ?? null });
       if (["failed", "cancelled", "succeeded"].includes(existing.status)) {
         const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
         const withdrawn = await withdrawRetry(existing);
@@ -8802,11 +8804,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // A mark with no `pending` is a confirmed Stop (or one written before claims): a later press adds no claim to it.
       const claimId = randomUUID(), stopIssueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
       const pendingOf = sql`coalesce(${heartbeatRuns.resultJson}#>'{personStop,pending}', '[]'::jsonb)`;
+      // Fork: an Interrupt's mark is no Stop's. This press takes its place, and gives it back if it finds no turn.
+      const mark = sql`(${heartbeatRuns.resultJson}->'personStop')`, overInterrupt = sql`coalesce(${mark} ? 'replaces', false)`;
       const claim = () => db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
-            ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb)
+            ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null })}::jsonb
+            || case when ${mark} ? 'sendsQueue' then jsonb_build_object('replaces', ${mark}) else coalesce(${mark}, '{}'::jsonb) end
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
-          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
+          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null or ${mark} ? 'sendsQueue')`));
+      // An Interrupt that found no turn left only its fields; a Stop that lands takes them away as well. A cancel's own stay.
+      const landedAsStop = sql`(case when ${overInterrupt} or ${heartbeatRuns.resultJson}->'cancelledByActorType' is null then ${heartbeatRuns.resultJson} - ${interruptKeys} else ${heartbeatRuns.resultJson} end)`;
+      const asStop = sql`(case when ${overInterrupt} then ${heartbeatRuns.resultJson} - ${interruptKeys} else ${heartbeatRuns.resultJson} end)`;
       const settle = async (settlement: "turn" | "hold" | "startup" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement !== "missed" && settlement !== "release";
         // Fork: the first press found the answer already accepted. The mark says so: the rescue of a failed save still applies that answer.
@@ -8821,10 +8829,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
           // An earlier confirmation cleared every pending claim. A later effective press still counts; a miss changes nothing.
           const ownClaim = sql`${pendingOf} ? ${claimId}`;
-          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
-              ((${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')${afterResult}) || ${recordPress(settlement === "accepted_result" ? "finalization" : settlement)}`
+          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${landedAsStop}, '{personStop}',
+              (${mark} - 'pending' - 'deferred' - 'replaces')${afterResult}) || ${recordPress(settlement === "accepted_result" ? "finalization" : settlement)}`
             : sql`case when jsonb_array_length(${left}) = 0 and ${heartbeatRuns.resultJson}#>'{personStop,returned}' is null and ${heartbeatRuns.resultJson}->'startupCancellation' is null
-              then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
+              then case when ${overInterrupt} and ${heartbeatRuns.status} = 'running' and ${heartbeatRuns.resultJson}->'nativeCancellation' is null
+                then jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', ${mark}->'replaces') else ${asStop} - 'personStop' end
+              else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, runId), confirmed
               ? sql`(${ownClaim} or (${heartbeatRuns.resultJson}->'personStop' is not null and ${heartbeatRuns.resultJson}#>'{personStop,pending}' is null))`
               : ownClaim)).returning();

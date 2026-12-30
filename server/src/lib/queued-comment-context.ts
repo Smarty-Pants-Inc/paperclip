@@ -33,6 +33,12 @@ export function queuedCommentIdsFromWakePayload(payloadValue: unknown): string[]
   return uniqueIds(context[WAKE_COMMENT_IDS_KEY]);
 }
 
+/** Who pressed Interrupt to send these waiting messages. Only the board's route writes the mark. An answer without a message stays its own person's: null. */
+export function queueInterruptedBy(payloadValue: unknown): string | null {
+  const { actorId } = parseObject(parseObject(payloadValue).queuedCommentInterrupt);
+  return typeof actorId === "string" && actorId && queuedCommentIdsFromWakePayload(payloadValue).length ? actorId : null;
+}
+
 /**
  * The card's close that a returned wake carries: the wake that gave a person's held messages back after their card was cancelled or withdrawn
  * (`restoredFromCard`, the same card, 'cancelled'), marked as a close's own wake (`mutation: "interaction"`). Its close is not one of its

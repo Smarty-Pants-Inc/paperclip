@@ -44,6 +44,8 @@ import { heartbeatRunJsonKeys } from "../services/heartbeat/run-json-keys.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
+import { operatorInterruptCancelOptions, queueInterruptCancelOptions, QUEUE_INTERRUPT_REASON, type QueueToSend } from "../services/operator-interrupt.js";
+import { endTurnToSendQueue, recordFallenInterrupt } from "../services/pause-turn-before-cancel.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
@@ -8443,32 +8445,6 @@ export function issueRoutes(
   }
 
   type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
-
-  function operatorInterruptCancelOptions(input: { issueId: string; actor: ReturnType<typeof getActorInfo> }) {
-    return {
-      errorCode: "operator_interrupted",
-      resultJson: {
-        operatorInterrupted: true,
-        interruptionSource: "issue_comment_interrupt",
-        interruptedIssueId: input.issueId,
-        interruptedByActorType: input.actor.actorType,
-        interruptedByActorId: input.actor.actorId,
-        // Every Stop reader keeps cancelledByActorType; "agent" here is the
-        // hiring manager this route admitted (see hasAcknowledgedNativeStopIntent).
-        ...(input.actor.actorType === "user" ? {
-          cancelledByActorType: "user",
-          cancelledByUserId: input.actor.actorId,
-        } : { cancelledByActorType: "agent" }),
-      },
-      eventMessage: input.actor.actorType === "agent" ? "run interrupted by manager comment" : "run interrupted by a user comment",
-      eventPayload: {
-        issueId: input.issueId,
-        source: "issue_comment_interrupt",
-        interruptedByActorType: input.actor.actorType,
-        interruptedByActorId: input.actor.actorId,
-      },
-    };
-  }
 
   /**
    * Refuse an agent creating a child issue assigned to the agent that created
@@ -20891,16 +20867,20 @@ export function issueRoutes(
     }));
   }
 
+  /** End the live turn as the person's Stop does; cancel the run only where that can't be done. */
+  async function interruptRunToSendQueue(input: Pick<QueuedInterruptContext, "issue" | "actor"> & { runId: string; send: QueueToSend }) {
+    if (await endTurnToSendQueue(db, { companyId: input.issue.companyId, issueId: input.issue.id, runId: input.runId,
+      userId: input.actor.actorId, send: input.send })) return;
+    await heartbeat.cancelRun(input.runId, QUEUE_INTERRUPT_REASON,
+      queueInterruptCancelOptions({ issueId: input.issue.id, actor: input.actor, send: input.send }));
+  }
+
   async function dispatchQueuedCommentInterrupt(input: QueuedInterruptContext, plan: QueuedInterruptPlan) {
     const firstTurnRunId = "firstTurnRunId" in plan ? plan.firstTurnRunId : null;
     if ("target" in plan) {
       if (plan.target.targetRunId) {
-        const options = operatorInterruptCancelOptions({ issueId: input.issue.id, actor: input.actor });
-        await heartbeat.cancelRun(plan.target.targetRunId, "Interrupted to send queued messages", {
-          ...options, suppressImmediateRecovery: true,
-          resultJson: { ...options.resultJson, queuedCommentInterruptQueueId: plan.queueId,
-            queuedCommentInterruptTarget: plan.target },
-        });
+        await interruptRunToSendQueue({ issue: input.issue, actor: input.actor, runId: plan.target.targetRunId,
+          send: { queueId: plan.queueId, target: plan.target } });
       }
       await heartbeat.resumeQueuedCommentInterrupt(input.issue.companyId, plan.queueId, { retryCleanup: true });
     }
@@ -21087,10 +21067,18 @@ export function issueRoutes(
         }
         const startup = await planStartupInterrupt(tx, issue, locked);
         if (startup) return startup;
+        const pressedAt = new Date().toISOString();
+        // Publish the queue and its claim on the failed run together. A retry
+        // reader waiting on the run lock must not see only the queue.
+        if (locked.activeRun?.status === "failed") {
+          await recordFallenInterrupt(tx as unknown as Db, locked.activeRun, {
+            issueId: issue.id, userId: actor.actorId, pressedAt, send: { queueId: locked.wake.id },
+          }, work => work(tx as unknown as Db));
+        }
         await notifyDeferredExecutionWork(tx, { companyId: issue.companyId, requestId: locked.wake.id });
         await tx.update(agentWakeupRequests).set({
           payload: { ...readObject(locked.wake.payload), queuedCommentInterrupt: {
-            actorId: actor.actorId, requestedAt: new Date().toISOString(),
+            actorId: actor.actorId, requestedAt: pressedAt,
             ...(locked.queue.protocol === "paperclip_runner_v1" && locked.activeRun?.status === "running"
               ? { targetRunId: locked.activeRun.id } : {}),
           } },
@@ -21104,11 +21092,7 @@ export function issueRoutes(
       }
       const firstTurnRunId = "firstTurnRunId" in interruptPlan ? interruptPlan.firstTurnRunId : null;
       const runToInterrupt = "runToInterrupt" in interruptPlan ? interruptPlan.runToInterrupt : null;
-      const options = operatorInterruptCancelOptions({ issueId: issue.id, actor });
-      if (runToInterrupt) await heartbeat.cancelRun(runToInterrupt, "Interrupted to send queued messages", {
-        ...options, suppressImmediateRecovery: true,
-        resultJson: { ...options.resultJson, queuedCommentInterruptQueueId: req.body.queueId },
-      });
+      if (runToInterrupt) await interruptRunToSendQueue({ issue, actor, runId: runToInterrupt, send: { queueId: req.body.queueId } });
       if (!firstTurnRunId) await heartbeat.resumeQueuedCommentInterrupt(issue.companyId, req.body.queueId, { retryCleanup: true });
       await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
         agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,

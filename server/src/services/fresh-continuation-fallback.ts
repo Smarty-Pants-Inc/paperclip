@@ -22,7 +22,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCo
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { finalizationEnded, stoppedExecutionProven } from "./superseded-review-stop.js";
-import { personStopOutcome, personStoppedTurn } from "./person-stop-result.js";
+import { personStoppedTurn, turnEndedByPerson } from "./person-stop-result.js";
 import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
@@ -1102,7 +1102,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const refused = { kind: "not_applicable", reason: "no_saved_cancellation" } as const;
     if (input.trigger !== "held_recovery" || !returnedHold || returnedHold.status !== "active"
       || returnedHold.ownerType !== "system" || isHumanGate(returnedHold) || returnedHold.cause !== run.errorCode
-      || run.errorCode !== "native_workspace_sync_out_retry_exhausted" || hasRecordedUserStopRequest(run) || personStopOutcome(run.resultJson)
+      || run.errorCode !== "native_workspace_sync_out_retry_exhausted" || hasRecordedUserStopRequest(run) || turnEndedByPerson(run.resultJson)
       || coordinator?.phase !== "terminal_failure" || !coordinator.resultId || coordinator.leaseOwner
       || coordinator.failureDetail?.successorRunId || coordinator.failureCode !== run.errorCode) return refused;
     const [cancelled] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
@@ -1274,7 +1274,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const stopped = object(run.resultJson);
   const companyPause = input.trigger === "assigned_work" && input.assignedWorkClaim === true && run.runtimeMode === "native"
     && isOrdinaryCompanyPauseStop(run)
-    && !hasRecordedUserStopRequest(run) && personStopOutcome(run.resultJson) === null && stopped.reassignmentStopRequested !== true
+    && !hasRecordedUserStopRequest(run) && !turnEndedByPerson(run.resultJson) && stopped.reassignmentStopRequested !== true
     && !(["user", "agent", "board"] as unknown[]).includes(stopped.cancelledByActorType) && !holds.some(isHumanGate);
   const preservedAfterCompanyPause = companyPause && ownedHolds.length > 0
     && holds.filter(blocksExecution).every(hold => ownedHolds.includes(hold)

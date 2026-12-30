@@ -3,7 +3,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { personStopOutcome, turnEndedByPerson } from "../person-stop-result.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE } from "./native-agent-blocker.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE } from "./native-environment-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
@@ -116,7 +116,7 @@ export async function personStoppedRun(db: Db, run: { companyId: string; id: str
   const [row] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).for("share");
   if (!row) return false;
-  if (personStopOutcome(row.resultJson) === "confirmed") return true;
+  if (personStopOutcome(row.resultJson) !== "pending" && turnEndedByPerson(row.resultJson)) return true;
   const [receipt] = await db.select({ runId: personStopReceipts.runId }).from(personStopReceipts)
     .where(eq(personStopReceipts.runId, run.id)).limit(1);
   return Boolean(receipt);

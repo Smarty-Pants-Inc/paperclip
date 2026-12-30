@@ -17,6 +17,7 @@ import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { queueInterruptedBy } from "../lib/queued-comment-context.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { preparesTakenOverRun } from "./takeover-preparation.fork.js";
 
@@ -36,7 +37,12 @@ export async function explicitOperatorRunIdentity(
     return { actorId: request.requestedByActorId, cause: "manual_user_wake" };
   }
   const prefix = "queued-comment-interrupt:";
-  if (!request?.idempotencyKey?.startsWith(prefix)) return null;
+  if (!request?.idempotencyKey?.startsWith(prefix)) {
+    // The end of an interrupted turn starts the queue's own request, without a second one. That request still names who pressed.
+    const actorId = queueInterruptedBy(request?.payload), started = queuedCommentIdsFromRunContext(run.contextSnapshot);
+    return actorId && request!.payload?.issueId === run.contextSnapshot?.issueId &&
+      queuedCommentIdsFromWakePayload(request!.payload).every(id => started.includes(id)) ? { actorId, cause: "queued_comment_interrupt" } : null;
+  }
   const queueId = request.idempotencyKey.slice(prefix.length);
   // The key only locates a candidate. The consumed queue, actor, run, company,
   // agent, task, and delivered messages must all independently agree.

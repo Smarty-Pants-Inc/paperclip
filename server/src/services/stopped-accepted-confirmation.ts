@@ -10,7 +10,7 @@ import {
   toolActionDeliveries,
   type Db,
 } from "@paperclipai/db";
-import { personStopOutcome } from "./person-stop-result.js";
+import { personStopOutcome, turnEndedByPerson } from "./person-stop-result.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UUID_SQL_REGEX = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
@@ -128,7 +128,7 @@ export async function isStoppedAcceptedConfirmationRun(
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "resultJson">,
 ): Promise<boolean> {
   if (run.status === "cancelled") return true;
-  if (run.status !== "succeeded" || run.runtimeMode !== "native" || personStopOutcome(run.resultJson) !== "confirmed") {
+  if (run.status !== "succeeded" || run.runtimeMode !== "native" || personStopOutcome(run.resultJson) === "pending" || !turnEndedByPerson(run.resultJson)) {
     return false;
   }
   const result = readObject(run.resultJson);

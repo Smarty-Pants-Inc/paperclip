@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, exists, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
@@ -8,15 +8,30 @@ import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
-import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
+import { getNativeSessionSteeringState, interruptNativeTurn } from "./native-runtime/native-session-executor.js";
+import { lastRecoveryClaimResume } from "./native-runtime/native-restart-recovery.js";
+import { settleNativeTerminalWake } from "./native-runtime/native-run-projection.js";
 import { admitPersonStop, answerPersonStop } from "./native-runtime/native-person-stop-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { processMayOwnRuns } from "./server-process-role.js";
+import { INTERRUPTED_TURN_ENDS_WITHIN_MS, queueInterruptCancelOptions, queueInterruptMarks, runnerRefusedInterrupt, type QueueToSend } from "./operator-interrupt.js";
+import { interruptKeys } from "./person-stop-result.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import { PROCESS_START_REQUESTED } from "./native-process-start-events.js";
+import { logger } from "../middleware/logger.js";
 
 // The lifecycle worker revisits a nonterminal run. End this grace period before
 // the finalizer's first retry.
 const ACCEPTED_RESULT_FINISH_MS = 30_000;
 const PAUSE_TURN_INTERRUPT_MS = 10_000;
+/** How long an interrupted turn may take to end before its run is cancelled. A turn that is ending normally can save its history for more than 15 s. */
+export const INTERRUPTED_TURN_END_MS = 30_000;
+/** How long an Interrupt waits for a first turn that is with Pi and has not started here yet. */
+const FIRST_TURN_START_MS = 10_000;
+/** How long the end of a turn that no longer runs may take to be saved. */
+const TURN_END_SAVED_MS = 5_000;
+/** An event of the Runner saved this short a time ago: more of them can be on their way. */
+const STILL_ARRIVING_MS = 5_000;
 
 export async function deferManualPauseForAcceptedResult(db: Db, runId: string, reason: string): Promise<boolean> {
   if (reason !== AGENT_PAUSE_STOP_REASON && reason !== AGENT_LIFECYCLE_STOP_REASON) return false;
@@ -30,10 +45,9 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
   return stopPauseTurn(db, row.run);
 }
 
-function isLivePiRun(run: typeof heartbeatRuns.$inferSelect) {
-  return run.status === "running" && run.runtimeMode === "native" &&
-    parseObject(parseObject(run.runnerProfileJson?.nativeExecutionInput).provider).kind === "pi_rpc";
-}
+const isPiRun = (run: typeof heartbeatRuns.$inferSelect) => run.runtimeMode === "native" &&
+  parseObject(parseObject(run.runnerProfileJson?.nativeExecutionInput).provider).kind === "pi_rpc";
+const isLivePiRun = (run: typeof heartbeatRuns.$inferSelect) => run.status === "running" && isPiRun(run);
 
 /**
  * A person's task Pause of a live Pi turn ends that turn the way their Stop does: the run finishes
@@ -53,36 +67,216 @@ export async function stopTaskPauseTurn(db: Db, runId: string, userId: string | 
     ${JSON.stringify({ treeHoldTurnStop: { holdId, stoppedAt: new Date().toISOString() } })}::jsonb` })
     .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running"),
       sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'treeHoldTurnStop')`));
-  if (!crossProcessWorkEnabled()) return stopTurnAsPersonStop(db, run, userId);
+  if (!crossProcessWorkEnabled()) return await stopTurnAsPersonStop(db, run, userId) === true;
   const admitted = await admitPersonStop(db, run, { pressedAt: new Date().toISOString(), userId, requestId: null });
   if (admitted.kind !== "turn") return false;
   const answer = await answerPersonStop(db, run.companyId, run.id, admitted);
   return answer === "pending" || (typeof answer === "object" && answer !== null);
 }
 
+type QueuePress = { issueId: string; userId: string; send: QueueToSend; pressedAt: string };
+
+/** A failed Pi turn awaiting recovery has no live command to send. Record the click
+ * without waiting for events under the queue locks. Neither a failed startup nor
+ * a run with an accepted result owes this handoff. A turn that was with Pi counts, also when
+ * its start was not heard. A sandbox refuses to take up a run whose Runner died in a turn, so nothing
+ * waits for that try there: it is taken back, and the queue goes out at once. */
+export async function recordFallenInterrupt(db: Db, run: typeof heartbeatRuns.$inferSelect, press: QueuePress,
+  /** A caller that is in a transaction already works on in it. */ together: (work: (tx: Db) => Promise<void>) => Promise<void> = work => db.transaction(tx => work(tx as unknown as Db))) {
+  if (run.status !== "failed" || !isPiRun(run)) return;
+  const waiting = db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+    eq(nativeRunFinalizations.issueId, press.issueId), eq(nativeRunFinalizations.phase, "retryable_failure"),
+    isNull(nativeRunFinalizations.resultId),
+  ));
+  const started = db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "turn.started"),
+  ));
+  const [marked] = await db.update(heartbeatRuns).set({ resultJson: withInterruptMarks(press) }).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+    eq(heartbeatRuns.status, "failed"), exists(waiting),
+    or(exists(started), sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`),
+  )).returning({ id: heartbeatRuns.id });
+  const inSandbox = run.runnerProfileJson?.nativeWorkspaceSync != null || run.runnerProfileJson?.remoteWorkspace != null;
+  if (!marked || !inSandbox) return;
+  await together(async tx => {
+    const now = new Date();
+    const [takenBack] = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: "native_retry_cancelled", recoveryState: "blocked",
+      nextAttemptAt: null, controlDeadlineAt: null, updatedAt: now }).where(and(
+      eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+      eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner),
+    )).returning({ runId: nativeRunFinalizations.runId });
+    if (!takenBack) return;
+    // The run has ended for good now, and with it the request that started it. Whoever closes such a request later waits for this phase on the run.
+    const [ended] = await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "failed"))).returning();
+    if (ended) await settleNativeTerminalWake(tx, ended);
+  });
+}
+
+/**
+ * A person interrupts a live Pi turn to send the queue behind it. The turn ends the way their Stop does: all its text stays, the run finishes through its
+ * result and keeps its session, and its end sends the queue. Unlike a Stop, the press hands nothing back: the mark names the queue it sends.
+ * True means the turn's end was taken, that the run ends without a cancel, or that the owning controller cancels it; the caller must not cancel it.
+ */
+export async function endTurnToSendQueue(db: Db, input: { companyId: string; issueId: string; runId: string; userId: string; send: QueueToSend; pressedAt?: string }): Promise<boolean> {
+  const { companyId, issueId, runId, userId, send, pressedAt = new Date().toISOString() } = input;
+  const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  // The Runner can also die between a live handoff and dispatch. Losing the
+  // race to recovery here must not turn into a cancel on the next owner.
+  if (run?.status === "failed" && isPiRun(run)) {
+    await recordFallenInterrupt(db, run, { issueId, userId, send, pressedAt });
+    return true;
+  }
+  if (!run || !isLivePiRun(run)) return false;
+  const cancelInstead = (reason: string) => { logger.info({ runId, queueId: send.queueId, reason }, "an Interrupt could not end the turn as a Stop does; its run is cancelled"); return false; };
+  // An earlier Stop or Interrupt has already had its time.
+  if (await overdueInterrupt(db, { companyId, issueId, runId, queueId: send.queueId,
+    interrupt: { targetRunId: runId, actorId: userId, requestedAt: pressedAt } })) return cancelInstead("turn_did_not_end");
+  await waitForFirstTurn(db, companyId, runId);
+  // One server asks its live session, as Stop does: the saved events can lag behind it.
+  const asked = !crossProcessWorkEnabled() ? await stopTurnAsPersonStop(db, run, userId, { issueId, send, pressedAt }) : await askOwner();
+  if (asked === true || asked === "no_turn" && await runEndsByItself(db, { companyId, issueId, runId, userId, send, pressedAt })) return true;
+  // The Runner can die while the press waits for the turn. A cancel of the failed run would stop its retry, and nobody else sends the queue.
+  const [now] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  if (now?.status === "failed") { await recordFallenInterrupt(db, now, { issueId, userId, send, pressedAt }); return true; }
+  return cancelInstead(asked);
+
+  async function askOwner() {
+    if (!await readActiveNativeTurn(db, companyId, runId)) return "no_turn";
+    const admitted = await admitPersonStop(db, run!, { pressedAt, userId, requestId: null, sendsQueue: send });
+    // An unconfirmed interrupt answers once its owner has cancelled the run for it, or has left the run to end.
+    return admitted.kind === "turn" && await answerPersonStop(db, companyId, runId, admitted) !== "no_turn" ? true : "no_turn";
+  }
+}
+
+/**
+ * A server can die between a person's Interrupt, saved on the queue, and its way to the Runner. The run's next owner presses again for them: a Runner that
+ * knows already stops the turn only once, and within the time of the first. A Stop pressed since then stays the newer word. Attempts that several servers share have a delivery of their own.
+ */
+export async function passOnInterruptLeftOpen(db: Db, { companyId, issueId, runId }: { companyId: string; issueId: string; runId: string }) {
+  const interrupt = sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt'`;
+  const [open] = await db.select({ queueId: agentWakeupRequests.id, userId: sql<string | null>`${interrupt}->>'actorId'`, pressedAt: sql<string>`${interrupt}->>'requestedAt'`, target: sql<QueueToSend["target"] | null>`${interrupt}->'target'` })
+    .from(agentWakeupRequests).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentWakeupRequests.agentId)))
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${interrupt}->>'targetRunId' = ${runId}`, sql`${heartbeatRuns.resultJson}->'personStopAttempts' is null`)).limit(1);
+  if (open?.userId) await endTurnToSendQueue(db, { companyId, issueId, runId, userId: open.userId, pressedAt: open.pressedAt, send: { queueId: open.queueId, ...(open.target ? { target: open.target } : {}) } });
+}
+
+/**
+ * The press found no turn, but the run has had one: it is finishing, or its Runner fell and the server ends the run or takes it up again. Any of these ends
+ * sends the queue. A cancel now could find nobody left to carry it out, and the queue would wait for good. The run keeps the press, so its queue counts as
+ * the person's newest word. False for a run that never had a turn, and when the turn runs on after all.
+ */
+async function runEndsByItself(db: Db, input: { companyId: string; issueId: string; runId: string; userId: string; send: QueueToSend; pressedAt: string }): Promise<boolean> {
+  const { companyId, runId } = input, scope = and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId));
+  const [turn] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
+    eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started"))).limit(1);
+  if (!turn) return false;
+  for (const until = Date.now() + TURN_END_SAVED_MS; await readActiveNativeTurn(db, companyId, runId); await new Promise(resolve => setTimeout(resolve, 100)))
+    if (Date.now() >= until) return false;
+  const [kept] = await db.update(heartbeatRuns).set({ resultJson: withInterruptMarks(input) })
+    .where(and(scope, inArray(heartbeatRuns.status, ["running", "failed"]))).returning({ id: heartbeatRuns.id });
+  return Boolean(kept);
+}
+
+/** The run's result with what this Interrupt says of it, unless a Stop was pressed after it: the last press decides, also when it is stored first. */
+const withInterruptMarks = (input: QueuePress) => sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+  || case when (${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}')::timestamptz > ${input.pressedAt}::timestamptz then '{}'::jsonb
+    else ${JSON.stringify(queueInterruptMarks(input))}::jsonb end)`;
+
+/**
+ * The run's first turn can be with Pi before its start is known here. A Stop at that moment holds for the turn (`hold` in admitPersonStop), an Interrupt
+ * waits for it a limited time. Returns at once for every other run: one that has not handed its turn over, and one whose turn is saved.
+ */
+async function waitForFirstTurn(db: Db, companyId: string, runId: string) {
+  for (const until = Date.now() + FIRST_TURN_START_MS; Date.now() < until; await new Promise(resolve => setTimeout(resolve, 100))) {
+    const [starting] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`,
+      sql`not exists (select 1 from ${heartbeatRunEvents} where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
+        and ${heartbeatRunEvents.eventType} in ('turn.started', 'turn.accepted', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.interrupted'))`));
+    if (!starting || !crossProcessWorkEnabled() && (await getNativeSessionSteeringState(runId)).activeTurnId) return;
+  }
+}
+
+/**
+ * What cancels the run of an Interrupt whose turn has not ended in time. The Runner ends such a turn itself (INTERRUPTED_TURN_ENDS_WITHIN_MS), also while
+ * no server is there; this is for one that did not. The press is saved on the queue that waits for the run, and the turn's stop on the run, whether this
+ * press asked for it or an earlier Stop did. Every server's saved-queue pass asks 30 s after the press. While it is too early to say, the answer is when
+ * to ask again: on a quiet server nothing else would. Null once the turn has ended (the run is finishing), and for a run whose result is accepted.
+ *
+ * A run that a server is taking up again is left alone: its Runner is gone or not heard yet, so nobody could carry out the cancel. The 30 s start again
+ * with the first thing its new owner hears from the Runner.
+ */
+export async function checkInterrupt(db: Db, input: { companyId: string; issueId: string; runId: string; queueId: string; interrupt: unknown }):
+  Promise<{ cancel: ReturnType<typeof queueInterruptCancelOptions> } | { again: number } | null> {
+  const interrupt = parseObject(input.interrupt), { companyId, runId } = input;
+  if (interrupt.targetRunId !== runId || typeof interrupt.actorId !== "string") return null;
+  const [run] = await db.select({ stoppedAt: sql<string | null>`${heartbeatRuns.resultJson}#>>'{personStop,requestedAt}'`, resultId: nativeRunFinalizations.resultId,
+    owned: sql<boolean>`coalesce(${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp(), false)`, ownerBootId: nativeRunFinalizations.controllerBootId,
+    history: nativeRunFinalizations.recoveryHistory })
+    .from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running")));
+  if (!run?.stoppedAt || run.resultId) return null;
+  const later = { again: Date.now() + INTERRUPTED_TURN_END_MS };
+  // Only the run's own server judges. Another one can't tell a server that was killed from one at work: on paper it holds the run until its lease ends.
+  if (!run.owned || run.ownerBootId !== currentControllerBootId()) return later;
+  // A server that takes the run over notes where the events stood, and each one that starts to drive it writes the event named here. What comes after both
+  // of them and has a source event id, the Runner has reported to the run's present owner.
+  const mine = and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId));
+  const [heard] = await db.select({ at: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(mine, isNotNull(heartbeatRunEvents.sourceEventId),
+    sql`${heartbeatRunEvents.seq} > coalesce((select max(taken.seq) from heartbeat_run_events taken where taken.company_id = ${companyId} and taken.run_id = ${runId}
+      and taken.event_type = ${PROCESS_START_REQUESTED}), 0)`, gt(heartbeatRunEvents.seq, lastRecoveryClaimResume(run.history ?? [])?.watermark ?? 0))).orderBy(asc(heartbeatRunEvents.seq)).limit(1);
+  if (!heard) return later;
+  // A second press renews the queue's time, never the turn's.
+  const asked = Math.max(heard.at.getTime(), Math.min(...[run.stoppedAt, interrupt.requestedAt].map(at => Date.parse(String(at))).filter(Number.isFinite)));
+  if (!await readActiveNativeTurn(db, companyId, runId)) return null;
+  if (Date.now() - asked < INTERRUPTED_TURN_END_MS) return { again: asked + INTERRUPTED_TURN_END_MS };
+  // What the Runner wrote before the limit can still be on its way into the database, and the turn's end behind it.
+  const [last] = await db.select({ at: heartbeatRunEvents.createdAt, written: sql<string | null>`${heartbeatRunEvents.payload}#>>'{prpEvent,emittedAt}'` })
+    .from(heartbeatRunEvents).where(and(mine, isNotNull(heartbeatRunEvents.sourceEventId))).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (last && Date.now() - last.at.getTime() < STILL_ARRIVING_MS && Date.parse(String(last.written)) < asked + INTERRUPTED_TURN_END_MS) return { again: Date.now() + 1_000 };
+  const target = parseObject(interrupt.target);
+  return { cancel: queueInterruptCancelOptions({ issueId: input.issueId, actor: { actorType: "user", actorId: interrupt.actorId },
+    send: { queueId: input.queueId, ...(typeof target.commentId === "string" ? { target: target as QueueToSend["target"] } : {}) } }) };
+}
+
+/** The answer now: what cancels the run, or null. */
+export async function overdueInterrupt(...input: Parameters<typeof checkInterrupt>) {
+  const now = await checkInterrupt(...input);
+  return now && "cancel" in now ? now.cancel : null;
+}
+
 /**
  * One process: the person's Stop mark, then Stop's interrupt. Pi hands back the steered messages it had
  * not used, and only a personStop mark settles that hand-back (person-stop-before-turn.ts), as it does
  * for the routed Stop above. An interrupt that does not land removes the mark; the caller cancels the run.
+ * An Interrupt keeps the mark when nobody answered: the Runner can be gone, and then the run ends without a cancel.
  */
-async function stopTurnAsPersonStop(db: Db, run: typeof heartbeatRuns.$inferSelect, userId: string | null): Promise<boolean> {
+async function stopTurnAsPersonStop(db: Db, run: typeof heartbeatRuns.$inferSelect, userId: string | null,
+  interrupt?: { issueId: string; send: QueueToSend; pressedAt: string }): Promise<true | "no_turn" | "not_interrupted"> {
   const scope = and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId));
-  const mark = JSON.stringify({ requestedAt: new Date().toISOString(), userId });
+  const mark = JSON.stringify({ requestedAt: interrupt?.pressedAt ?? new Date().toISOString(), userId, ...(interrupt ? { sendsQueue: interrupt.send } : {}) });
+  const result = interrupt && userId ? withInterruptMarks({ ...interrupt, userId }) : sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)`;
   const [claimed] = await db.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop', ${mark}::jsonb)`,
+    resultJson: sql`${result} || jsonb_build_object('personStop', ${mark}::jsonb)`,
   }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson}->'personStop' is null`))
     .returning({ id: heartbeatRuns.id });
   if (!claimed) {
-    // A Stop (or an overlapping Pause) is already ending this turn: let it, rather than cancel the run.
-    const [current] = await db.select({ stopping: sql<boolean>`${heartbeatRuns.resultJson}->'personStop' is not null` })
-      .from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "running")));
-    return current?.stopping === true;
+    // A Stop (or an overlapping Pause) is already ending this turn: let it, rather than cancel the run. An Interrupt is the newer word, and says so.
+    if (interrupt) await interruptNativeTurn({ runId: run.id, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS, endsWithinMs: INTERRUPTED_TURN_ENDS_WITHIN_MS }).catch(() => null);
+    const [current] = await db.update(heartbeatRuns).set({ resultJson: result })
+      .where(and(scope, eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson}->'personStop' is not null`)).returning({ id: heartbeatRuns.id });
+    return current ? true : "no_turn";
   }
-  const outcome = await interruptNativeTurn({ runId: run.id, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
+  const outcome = await interruptNativeTurn({ runId: run.id, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS,
+    ...(interrupt ? { endsWithinMs: INTERRUPTED_TURN_ENDS_WITHIN_MS } : {}) })
+    .catch(error => interrupt && !runnerRefusedInterrupt(error) ? "unanswered" as const : null);
   if (outcome && outcome !== "no_turn") return true;
-  await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'personStop'` })
+  await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'personStop' - ${interrupt ? interruptKeys : sql`array[]::text[]`}` })
     .where(and(scope, sql`${heartbeatRuns.resultJson}->'personStop' = ${mark}::jsonb`));
-  return false;
+  return outcome ?? "not_interrupted";
 }
 
 async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {

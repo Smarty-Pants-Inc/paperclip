@@ -46,7 +46,7 @@ export const boxSupported = process.platform === "linux" && existsSync(defaultCa
 
 /** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
  * state directory, so an old conversation opens in a new box only when its files came along. */
-async function sealPack(root: string, shared: string, modelArgs: readonly string[] | null) {
+async function sealPack(root: string, shared: string, modelArgs: readonly string[] | null, piProxySource?: (shared: string) => string) {
   const artifact = async (path: string, text: string) => {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text, { mode: 0o755 });
@@ -55,7 +55,7 @@ async function sealPack(root: string, shared: string, modelArgs: readonly string
   const nodeCommand = await artifact("node_modules/node/bin/node", `#!/bin/sh\nexec '${process.execPath}' "$@"\n`);
   const productionLock = await artifact("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
-  const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
+  const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", piProxySource?.(shared) ?? `
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
@@ -248,8 +248,11 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
 }
 
 export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>,
-  /** Options for the stand-in model server, in place of the result it reports: the turn then ends as the server ends it. */
-  { modelArgs = null }: { modelArgs?: readonly string[] | null } = {}) {
+  /** `modelArgs`: options for the stand-in model server, in place of the result it reports: the turn then ends as the server ends it.
+   * `piProxySource`: another stand-in behind the Pi driver's command, given the directory that the test shares with it.
+   * `severalServers`: each server process runs as one of several, as a deployment with more than one controller. */
+  { modelArgs = null, piProxySource, severalServers }: { modelArgs?: readonly string[] | null; piProxySource?: (shared: string) => string;
+    severalServers?: boolean } = {}) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
@@ -259,7 +262,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], { stdio: "ignore" });
   const tls = { key: await readFile(join(root, "k")), cert: await readFile(join(root, "c")) };
   await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
-  const pack = await sealPack(join(root, "pack"), shared, modelArgs);
+  const pack = await sealPack(join(root, "pack"), shared, modelArgs, piProxySource);
 
   const boxes = new Map<string, Box>();
   /** When a sandbox was stopped, and when one that had been stopped was started again. */
@@ -406,11 +409,12 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     const worker = fork(join(import.meta.dirname, "sandbox-conversation.fork.test-worker.ts"), [], {
       execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
       env: { ...process.env, PAPERCLIP_HOME: home, PAPERCLIP_RUNNER_STATE_DIR: join(home, "sessions"), NODE_EXTRA_CA_CERTS: join(root, "c"),
-        PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: pack, PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: defaultCapabilityRunnerdBinary() } });
+        PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: pack, PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: defaultCapabilityRunnerdBinary(),
+        ...(severalServers ? { PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_CONTROLLER_LEASE_TTL_MS: "6000" } : {}) } });
     controllers.add(worker);
     const ask = saves.heard(channel(worker, (method, [params]) => provider(method, params)));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"),
+    return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"), recover: () => ask("recover"),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
@@ -419,7 +423,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number; files?: string[]; folder?: string; at: number }) : [];
-  return { db, companyId, agentId, issueId, owner, startController, stops,
+  return { db, companyId, agentId, issueId, owner, shared, startController, stops,
     openedAt: async () => (await model()).filter(e => e.event !== "turn").map(({ at }) => at),
     /** The box slept: reading its pack takes this long from now on. */
     coolPack: (ms: number) => { coldPack = ms; silentFrom = Infinity; packChecks.length = 0; },
