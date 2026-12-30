@@ -20,7 +20,7 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  */
 
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNull, ne, or, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
@@ -252,8 +252,22 @@ function formatProvisionFailureDetail(result: {
  */
 const PREDECESSOR_STOP_ARBITRATION_MS = 65_000;
 /** Fork: such a kept sandbox stops only once its files are fetched, and a crash in the opening can take six or seven minutes for that:
- * how long a start waits for it, and the pause before it asks again when its own request stayed without a confirmation. */
-export const keptPredecessorStop = { waitMs: 450_000, pauseMs: 10_000 };
+ * how long a start waits for it, what each later one waits at least, and the pause before it asks again when its own request
+ * stayed without a confirmation. */
+export const keptPredecessorStop = { waitMs: 450_000, leastMs: PREDECESSOR_STOP_ARBITRATION_MS, pauseMs: 10_000 };
+
+/** Fork: the wait counts once for a kept sandbox, from the first start that came after its run. Counted anew by each start, a
+ * person who stopped a waiting start and wrote again would wait it all a second time. The end of the run itself doesn't count:
+ * the server's own next start can come ten minutes later. */
+async function keptPredecessorWaitMs(db: Db, scope: PredecessorStopScope, endedAt: Date | null): Promise<number> {
+  const { waitMs, leastMs } = keptPredecessorStop;
+  if (!endedAt || !scope.issueId) return waitMs;
+  const [first] = await db.select({ startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, scope.agentId), gte(heartbeatRuns.startedAt, endedAt),
+    ne(heartbeatRuns.id, scope.heartbeatRunId), or(eq(heartbeatRuns.nativeIssueId, scope.issueId), eq(heartbeatRuns.issueId, scope.issueId)),
+  )).orderBy(asc(heartbeatRuns.startedAt)).limit(1);
+  return first?.startedAt ? Math.min(waitMs, Math.max(Math.min(leastMs, waitMs), first.startedAt.getTime() + waitMs - Date.now())) : waitMs;
+}
 
 export type PredecessorStopPlan = {
   companyId: string; environmentId: string; heartbeatRunId: string; agentId: string;
@@ -269,7 +283,7 @@ type PredecessorStopScope = Pick<PredecessorStopPlan, "companyId" | "environment
 
 async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
   const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, policy: environmentLeases.leasePolicy, metadata: environmentLeases.metadata,
-    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
+    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status, runEndedAt: heartbeatRuns.finishedAt }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
       eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(
@@ -540,7 +554,7 @@ export function environmentRunOrchestrator(
       if (!newest?.pendingStop || !newest.runId) return null;
       return { ...scope, leaseId: newest.id, predecessorRunId: newest.runId,
         kept: newest.policy === "retain_on_failure",
-        enteredAt, deadlineAt: enteredAt + (newest.policy === "retain_on_failure" ? keptPredecessorStop.waitMs : PREDECESSOR_STOP_ARBITRATION_MS) };
+        enteredAt, deadlineAt: enteredAt + (newest.policy === "retain_on_failure" ? await keptPredecessorWaitMs(db, scope, newest.runEndedAt) : PREDECESSOR_STOP_ARBITRATION_MS) };
     } catch (error) {
       logger.warn({ err: error, runId: input.heartbeatRunId }, "predecessor sandbox stop check failed; acquiring as before");
       return null;
