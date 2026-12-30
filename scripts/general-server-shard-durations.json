@@ -1132,6 +1132,7 @@
     "server/src/__tests__/sandbox-provider-outage-error-handler.test.ts": 9692,
     "server/src/__tests__/sandbox-provider-runtime.test.ts": 779,
     "server/src/__tests__/sandbox-provider-schema-reads.test.ts": 9496,
+    "server/src/__tests__/sandbox-secrets-kept-briefly.fork.integration.test.ts": 30000,
     "server/src/__tests__/sandbox-snapshot-qualification.test.ts": 2041,
     "server/src/__tests__/sandboxed-frame.test.ts": 2587,
     "server/src/__tests__/saved-work-hold-continuation.integration.test.ts": 7900,
