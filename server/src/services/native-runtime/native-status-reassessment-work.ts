@@ -13,6 +13,16 @@ type Entry = { id: string; companyId: string; issueId: string; agentId: string; 
 
 const MAX_INLINE_PENDING_EFFECT_DECISIONS = 500;
 
+/** What a saved assessment says when no later evidence can satisfy its turn: it was satisfied already, or the turn's own
+ * report rules it out (classifyNativeEvidence reads the same report and contract each time; only the state of the records
+ * that the report names can change). An assessment that doesn't say is read as before.
+ * It goes in as a parameter, which keeps the statement short enough to stay prepared. */
+const EVIDENCE_CANNOT_SATISFY = `$ ? (@.allCriteriaSatisfied == true || @.contractRevisionMatches == false
+  || @.criterionAssessments.size() == 0 || @.criterionAssessments[*].claimStatus != "satisfied"
+  || @.criterionAssessments[*].evidenceRefs.size() == 0 || @.criterionAssessments[*].evidenceRefs[*].reasonCode == "unsupported_evidence_reference"
+  || @.verificationAssessments.size() == 0 || @.verificationAssessments[*].claimStatus != "passed"
+  || @.verificationAssessments[*].evidenceRef == null || @.verificationAssessments[*].evidenceRef.reasonCode == "unsupported_evidence_reference")`;
+
 export function nativeStatusReassessmentWork(db: Db) {
   /** Pre-read the tiny partial index `status_decision_effects_pending_delivery_idx`
    * once per scan so `candidates()` avoids probing `status_decision_effects` per
@@ -57,8 +67,9 @@ export function nativeStatusReassessmentWork(db: Db) {
     // and review arms below still select it). Once the task has left the cycle the status change is real: upstream's arm decides.
     const preserveSettled = sql`coalesce(${nativeRunFinalizations.phase} = 'committed'
       and ${statusDecisions.reasonCode} = 'prior_status_terminal_preserved' and ${issues.status} in ('in_progress', 'in_review'), false)`;
-    const statusChanged = and(not(answeredConversationStatus), not(preserveSettled), not(matchesDecision), or(ne(workAssessments.priorIssueStatus, issues.status),
+    const statusDiffers = and(not(matchesDecision), or(ne(workAssessments.priorIssueStatus, issues.status),
       ne(workAssessments.priorStatusVersion, issues.statusVersion)));
+    const statusChanged = and(not(answeredConversationStatus), not(preserveSettled), statusDiffers);
     const evidenceChanged = exists(db.select({ id: issueWorkProducts.id }).from(issueWorkProducts).where(and(
       eq(issueWorkProducts.companyId, nativeRunFinalizations.companyId), eq(issueWorkProducts.issueId, nativeRunFinalizations.issueId),
       or(gt(issueWorkProducts.createdAt, workAssessments.createdAt), gt(issueWorkProducts.updatedAt, workAssessments.createdAt)),
@@ -114,7 +125,8 @@ export function nativeStatusReassessmentWork(db: Db) {
           and ${issues.lastStatusDecisionId} <> ${nativeRunFinalizations.decisionId}
           and not coalesce(${statusDecisions.decisionJson}->>'statusAction' = 'preserve'
             and ${workAssessments.priorDecisionId} = ${issues.lastStatusDecisionId}, false), false)`,
-        or(statusChanged, evidenceChanged, and(matchesDecision, retiredReview)),
+        // While the status is as the turn left it, new evidence counts only if it can still satisfy the turn.
+        or(statusChanged, and(or(statusDiffers, not(sql`jsonb_path_exists(${workAssessments.assessmentJson}, ${EVIDENCE_CANNOT_SATISFY}::jsonpath)`)), evidenceChanged), and(matchesDecision, retiredReview)),
         pendingEffectsFilter,
         scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(nativeRunFinalizations.issueId, scope.issueId) : undefined,
