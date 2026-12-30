@@ -5993,6 +5993,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return skippedWake("issue_execution_issue_not_found");
           }
 
+          // The route's decision can predate a cancellation, especially when admission lost a deadlock.
+          // Check the locked task on every attempt, before handing off or queuing the message.
+          if (issue.status === "cancelled" && !receiptRequest && isNewUserMessage()) return skippedWake("issue_cancelled");
+
           // Fork: a person wrote to this task's holder, and the task was handed on before this start was saved. Whoever holds it now hears them.
           if (issue.assigneeAgentId !== agentId && isForTheHolder(opts.requestedByActorType, payload) && !isConversation(issue) &&
               !durableRequest && !executionWaitRequestId && !taskRetryActorId && !opts.issueStateGuard) {

@@ -159,11 +159,13 @@ export async function saveUndeliveredUserComments(db: Db, input: {
   requestedAt?: Date;
   reopenAgentClosedDone?: boolean;
   explicitResumeCommentIds?: readonly string[];
+  /** Recheck the caller's evidence in a fresh statement after acquiring the issue lock. */
+  stillEligible?: (tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId">) => Promise<boolean>;
 }): Promise<string | null> {
   if (input.commentIds.length === 0) return null;
   let publication: ActivityPublication | undefined;
   const savedId = await db.transaction(async tx => {
-    const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+    const [issue] = await tx.select({ id: issues.id, companyId: issues.companyId, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
       conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
     // A reassigned or cancelled task ends the intent; a conversation keeps
@@ -202,6 +204,7 @@ export async function saveUndeliveredUserComments(db: Db, input: {
       inArray(issueComments.id, remaining), recordedSwarmRequestSql(input.companyId, sql`${issueComments}`)))
       .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
     const swarmMarker = swarmRequest ? { antigravitySwarmCommentId: swarmRequest.id } : {};
+    if (input.stillEligible && !await input.stillEligible(tx as unknown as Db, issue)) return null;
     await notifyDeferredExecutionWork(tx, { companyId: input.companyId });
     await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: input.issueId });
     const [saved] = await tx.insert(agentWakeupRequests).values({

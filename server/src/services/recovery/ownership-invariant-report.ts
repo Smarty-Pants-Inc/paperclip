@@ -522,19 +522,41 @@ function commentWasForWorkSql(c: SQL) {
  * purpose, and the person can set the task to Blocked afterwards. */
 export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: number, processStartedAt: Date): Promise<{ violations: InvariantViolation[]; nextDueAt: Date | null }> {
   const since = new Date(now.getTime() - INTENT_LOOKBACK_MS).toISOString();
+  const rows = await findUnwokenComments(db, sql`c.created_at >= ${since}::timestamptz`, limit);
+  // A comment inside the grace may still get its normal wake: check it again
+  // when the grace ends (a saved deadline), and report only older ones. This
+  // process writes that wake after the comment commits, so a comment from
+  // before it started has no writer left and is owed now.
+  const graceEnd = Math.max(now.getTime() - COMMENT_WAKE_GRACE_MS, processStartedAt.getTime());
+  const young = [...rows].map(row => new Date(row.created_at).getTime()).filter(at => at >= graceEnd);
+  return {
+    violations: [...rows].filter(row => new Date(row.created_at).getTime() < graceEnd)
+      .map(row => ({ rule: "I4_exactly_once_intent" as const, kind: "issue_comment", recordId: row.id,
+        companyId: row.company_id, runId: null, issueId: row.issue_id, reason: USER_COMMENT_WITHOUT_WAKE })),
+    nextDueAt: young.length ? new Date(Math.min(...young) + COMMENT_WAKE_GRACE_MS) : null,
+  };
+}
+
+/** After taking the issue lock, repeat the scan for just the reported comment. */
+export async function userCommentStillWithoutWake(tx: Db, companyId: string, issueId: string, commentId: string) {
+  const rows = await findUnwokenComments(tx, sql`c.company_id = ${companyId} and c.issue_id = ${issueId} and c.id = ${commentId}`, 1);
+  return rows.length > 0;
+}
+
+function findUnwokenComments(db: Db, scope: SQL, limit: number) {
   // Run lookups are taskRuns probes. `offset 0` also keeps the steer check's
   // event lookup a per-row index lookup; without it PostgreSQL can build a
   // hash join over all events of the company.
   // Three stages, cheapest first. Most user comments have a wake (stage one)
   // or a later run (stage two). Only the few comments left reach the steer
   // check, which reads run event payloads.
-  const rows = await db.execute<{ id: string; company_id: string; issue_id: string; created_at: string }>(sql`
+  return db.execute<{ id: string; company_id: string; issue_id: string; created_at: string }>(sql`
     with unwoken as materialized (
       select c.id, c.company_id, c.issue_id, c.created_at from issue_comments c
       join issues i on i.id = c.issue_id and i.company_id = c.company_id
       where c.author_user_id is not null and c.deleted_at is null
         and c.author_agent_id is null and c.created_by_run_id is null
-        and c.created_at >= ${since}::timestamptz
+        and ${scope}
         and i.assignee_agent_id is not null and i.conversation_agent_id is null
         and (i.status in ('todo', 'in_progress') or (i.status = 'blocked' and ${commentWasForWorkSql(sql`c`)})
           or (i.status = 'done' and ${taskClosedByAgentSql(sql`c.company_id`, sql`c.issue_id`)}))
@@ -558,18 +580,6 @@ export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: num
           and steer_event.created_at >= c.created_at
           and strpos(steer_event.payload::text, c.id::text) > 0 offset 0)`)}
     order by c.created_at limit ${Math.min(limit, MAX_RECORDS_PER_KIND)}`);
-  // A comment inside the grace may still get its normal wake: check it again
-  // when the grace ends (a saved deadline), and report only older ones. This
-  // process writes that wake after the comment commits, so a comment from
-  // before it started has no writer left and is owed now.
-  const graceEnd = Math.max(now.getTime() - COMMENT_WAKE_GRACE_MS, processStartedAt.getTime());
-  const young = [...rows].map(row => new Date(row.created_at).getTime()).filter(at => at >= graceEnd);
-  return {
-    violations: [...rows].filter(row => new Date(row.created_at).getTime() < graceEnd)
-      .map(row => ({ rule: "I4_exactly_once_intent" as const, kind: "issue_comment", recordId: row.id,
-        companyId: row.company_id, runId: null, issueId: row.issue_id, reason: USER_COMMENT_WITHOUT_WAKE })),
-    nextDueAt: young.length ? new Date(Math.min(...young) + COMMENT_WAKE_GRACE_MS) : null,
-  };
 }
 
 /** Invariant 4 with section E's closed outcomes: an accepted intent (a user's
