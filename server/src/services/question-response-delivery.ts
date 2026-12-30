@@ -131,18 +131,21 @@ export async function takeHeldAnswers(tx: Db, next: { companyId: string; wakeId:
       sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${w.companyId} and other.idempotency_key = ${w.idempotencyKey}
         and other.id <> ${w.id} and other.idempotency_key like 'question-response:%' and other.status not in ('skipped', 'failed', 'cancelled'))`,
       sql`not exists (select 1 from issue_comments said where said.company_id = ${w.companyId}
-        and said.id::text = ${compactLine(context.wakeCommentId)} and btrim(said.body) = '/new')`))
+        and said.id::text = ${compactLine(context.wakeCommentId)} and btrim(said.body) = '/new')`,
+      // An answer from before a '/new' belongs to the conversation that ended there.
+      sql`not exists (select 1 from issue_comments reset where reset.company_id = ${w.companyId} and reset.issue_id::text = ${w.payload}->>'issueId'
+        and btrim(reset.body) = '/new' and reset.created_at > ${w.requestedAt})`))
     .orderBy(asc(w.requestedAt), asc(w.id)).for("update", { of: w });
   if (!held.length) return nothing;
   const { readQueuedInteractionResponse } = await import("./queued-interaction-response.js");
   const own = compactLine(context.interactionId), owed: typeof held = [];
   for (const answer of held) {
-    const issueId = String(answer.payload?.issueId), { contextSnapshot, resultJson, status, runtimeMode, startedAt } = heartbeatRuns;
+    const issueId = String(answer.payload?.issueId), { contextSnapshot, resultJson, status, runtimeMode, runtimeModeResolvedAt, startedAt } = heartbeatRuns;
     if (!await readQueuedInteractionResponse(tx, next.companyId, issueId, answer.payload)) continue;
     const [taker] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, next.companyId),
       sql`${contextSnapshot}->>'issueId' = ${issueId}`, sql`${contextSnapshot}->'interactionIds' ? ${String(answer.payload?.interactionId)}`,
       sql`(${status} in ('queued', 'running', 'scheduled_retry', 'succeeded') or ${resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb
-        or (${runtimeMode} is distinct from 'native' and ${startedAt} is not null)
+        or (${runtimeMode} is distinct from 'native' and ${runtimeModeResolvedAt} is not null and ${startedAt} is not null)
         or exists (select 1 from heartbeat_run_events turn where turn.company_id = ${heartbeatRuns.companyId}
           and turn.run_id = ${heartbeatRuns.id} and turn.event_type like 'turn.%'))`)).limit(1);
     if (!taker) owed.push(answer);
