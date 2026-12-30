@@ -9,6 +9,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
+import { conversationsGoBack, nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -1460,7 +1461,7 @@ export function heartbeatService(
   }
 
   const wakeQueue = createWakeQueue(db, {
-    resolveResponsibleUserId: async (input) => {
+    resolveResponsibleUserId: async (input, reader) => {
       // `input.issue` is the wake-queue module's own transaction-scoped
       // snapshot; using it here, instead of re-reading the issue through
       // `getIssueExecutionContext`, keeps this read off a second connection
@@ -1481,25 +1482,26 @@ export function heartbeatService(
         source: input.source as WakeupOptions["source"],
         triggerDetail: input.triggerDetail as WakeupOptions["triggerDetail"],
         existingRunResponsibleUserId: input.existingRunResponsibleUserId,
+        reader,
       });
     },
-    getRoutineEnv: async (input) => {
+    getRoutineEnv: async (input, reader) => {
       // Same reason as `resolveResponsibleUserId` above: use the passed-in
       // transaction-scoped issue snapshot instead of reading the issue again.
-      return getRoutineEnvForExecutionIssue(input.companyId, input.issue);
+      return getRoutineEnvForExecutionIssue(input.companyId, input.issue, reader);
     },
-    resolveSessionBeforeForWakeup: async (input) => {
+    resolveSessionBeforeForWakeup: async (input, reader) => {
       // Scoped to this port only, so a wake-queue agent id can never resolve
       // a session against another company's agent row. The shared `getAgent`
       // helper below has no company predicate, so this reads the agent
       // directly with the company named in its own `WHERE` clause.
-      const agent = await db
+      const agent = await reader
         .select()
         .from(agents)
         .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
         .then((rows) => rows[0] ?? null);
       if (!agent) return null;
-      return resolveSessionBeforeForWakeup(agent, input.taskKey);
+      return resolveSessionBeforeForWakeup(agent, input.taskKey, reader);
     },
     // These four helpers stay in this file today; the wake-queue module
     // receives them here so it never imports this file, the service it is
@@ -2507,7 +2509,8 @@ export function heartbeatService(
         if (preparationFailure && runOptions.nativeResumeClaim && !runOptions.nativeRestartRecovery
           && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
           const outcome = await handBackFailedResumeClaim(preparationFailure.error, runOptions.nativeResumeClaim);
-          if (outcome === "handed_back" || outcome === "not_owned") {
+          // Fork: a Stop ended the run meanwhile. Then there is nothing to hand back, and no other owner to leave it to.
+          if (outcome === "handed_back" || (outcome === "not_owned" && (await getRun(run.id))?.status !== "cancelled")) {
             nativeOwnershipHeld = true;
             return false;
           }
@@ -3319,8 +3322,8 @@ export function heartbeatService(
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
               ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
         if (retained.mode === "reuse_issue_workspace") {
-          // Fork: the same stopped-start limit governs an owner's reply or Retry.
-          if (retained.spentSignIn && !context.requireSameSession && !run.nativeSessionId) {
+          // Fork: the same stopped-start limit governs an owner's reply or Retry. Another person's message keeps the folder only.
+          if ((retained.spentSignIn || retained.anotherPerson) && !context.requireSameSession && !run.nativeSessionId) {
             delete context.preTurnRetrySession;
             context.forceFreshSession = true;
           }
@@ -3816,9 +3819,37 @@ export function heartbeatService(
             preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
         if (reset) {
           delete context.preTurnRetrySession;
+          Object.assign(context, nobodyAsksForNew(context)); // Fork: the turn is only not saved.
           context.forceFreshSession = true;
           if (reset === "missing") context.unsavedOwnerHandoffRunId = run.id;
           preparedSession = await prepareSession();
+        }
+      }
+      // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
+      // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
+      if (conversationsGoBack() && acquired && !run.nativeSessionId && issueId && selectedEnvironmentForConfig && !context.requireSameSession) {
+        const cutSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+        const { crashedTurn, goOnFromCrashedTurn, turnBeforeWantsALook } = await import("./native-runtime/last-saved-turn.fork.js");
+        const session = { companyId: agent.companyId, agentId: agent.id, issueId, sessionId: cutSessionId ?? "", runId: run.id };
+        const { signal } = executionControl.controller;
+        const back = cutSessionId && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId || await turnBeforeWantsALook(db, session))
+          ? await crashedTurn(db, { ...session, context, lease: acquired, environment: selectedEnvironmentForConfig, target: preparedWorkspace.executionTarget, signal,
+            inspect: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime) }).catch(err => {
+            signal.throwIfAborted();
+            logger.warn({ err, runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
+            return null;
+          }) : null;
+        if (back) {
+          delete context.preTurnRetrySession;
+          delete context.forceFreshSession;
+          const { unsavedOwnerHandoffRunId } = context;
+          delete context.unsavedOwnerHandoffRunId;
+          if (back !== "given_up") preparedSession = await prepareSession();
+          if (back === "given_up" || context.forceFreshSession || preparedSession.resetTaskSession || back !== "again" && !await goOnFromCrashedTurn(db, session, back)) {
+            // The turn that is given up is in no save: the task's page says so.
+            Object.assign(context, { forceFreshSession: true, unsavedOwnerHandoffRunId: unsavedOwnerHandoffRunId ?? (back === "given_up" ? run.id : undefined) });
+            preparedSession = await prepareSession();
+          }
         }
       }
       const { sessionConfigMetadata, configuredModel, resetTaskSession, sessionResetReason, taskSessionForRun, getFreshSessionHandoff, previousSessionParams } = preparedSession;
@@ -3969,7 +4000,7 @@ export function heartbeatService(
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
-        if (!admission.admitted) throw conflict(admission.reason);
+        if (!admission.admitted) throw admission.withdrawn ? new NativeCancellationPendingRecoveryError() : conflict(admission.reason);
       };
       // A fresh Runner gets the environment only after the gate, once its box is up (seconds on a stopped box).
       // Run the same fence again just before it is spawned: a change committed since the gate supersedes
@@ -4540,6 +4571,7 @@ export function heartbeatService(
             activeEnvironmentLease,
             isDotRun,
             projectRepositoryPaths,
+            ...(conversationsGoBack() ? { inspectLease: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime) } : {}), // Fork
             onCheckpoint: async (metrics) => {
               await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
                 message: "workspace_checkpoint", payload: { phase: "workspace_checkpoint", ...metrics } });

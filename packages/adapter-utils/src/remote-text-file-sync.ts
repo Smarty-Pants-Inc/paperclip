@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import type { RunProcessResult } from "./server-utils.js";
 import { preferredShellForSandbox } from "./sandbox-shell.js";
+import { onlyLatestStart, type LauncherStartFence } from "./launcher-start-fence.fork.js";
 import { buildRemotePidLockAcquireScript, buildRemotePidLockCleanupScript } from "./remote-pid-lock.js";
 
 export interface RemoteTextFileSyncFile {
@@ -27,6 +28,8 @@ export interface RemoteTextFileBatchInput {
   remoteCwd: string;
   files: RemoteTextFileSyncFile[];
   ensureDirectories?: string[];
+  /** Fork: only the latest start of the session writes. */
+  latestStart?: LauncherStartFence;
   action: string;
   timeoutMs?: number | null;
   shellCommand?: "bash" | "sh" | null;
@@ -120,10 +123,12 @@ export async function syncRemoteTextFiles(input: RemoteTextFileBatchInput, execu
   if (input.files.length === 0 || input.files.length > 16) throw new Error("Remote text sync requires 1 to 16 files");
   const shell = preferredShellForSandbox(input.shellCommand);
   const programs = input.files.map(program);
-  const script = ["set -eu", ...programs.map((file, index) => {
+  const lines = [...programs.map((file, index) => {
     const delimiter = `PAPERCLIP_TEXT_${index}_${randomUUID().replaceAll("-", "")}`;
     return `${shellQuote(shell)} -c ${shellQuote(file.script)} <<'${delimiter}'\n${file.base64Body}\n${delimiter}`;
-  }), ...(input.ensureDirectories?.length ? [`mkdir -p -- ${input.ensureDirectories.map(shellQuote).join(" ")}`] : [])].join("\n") + "\n";
+  }), ...(input.ensureDirectories?.length ? [`mkdir -p -- ${input.ensureDirectories.map(shellQuote).join(" ")}`] : [])];
+  const script = input.latestStart ? onlyLatestStart(input.latestStart, lines, ["echo 'A later start has its GitHub launchers here.' >&2", "exit 1"])
+    : ["set -eu", ...lines].join("\n") + "\n";
   if (Buffer.byteLength(script, "utf8") > 1024 * 1024) throw new Error("Remote text sync batch exceeds 1 MiB");
   const result = await execution.runShell(input.runner, input.remoteCwd, `exec ${shell} -s`, timeout(input.timeoutMs), shell, script);
   execution.check(input.action, result);

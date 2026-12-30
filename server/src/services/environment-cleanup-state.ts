@@ -4,6 +4,7 @@ import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notificatio
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextReplacedSandboxCleanupAt } from "./replaced-sandbox-cleanup.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
+import { STOPPED_FOR_HOLDER_KEY } from "./sandbox-stop-and-retain.js";
 
 export const ENVIRONMENT_CLEANUP_RETRY_MS = 5 * 60_000;
 
@@ -83,6 +84,7 @@ export function recoveredCleanupFirstAttemptSql() {
   return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed')
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
+    or ${environmentLeases.metadata}->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = ${environmentLeases.id}::text
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupRetryAttempts', '0') = '0'
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`;

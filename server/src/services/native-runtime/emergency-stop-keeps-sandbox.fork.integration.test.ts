@@ -1,0 +1,239 @@
+// Fork: a person presses the company's Emergency STOP, on the board's own route, on a server that holds no agent. Whichever
+// server holds him, and also when that server is gone: his sandbox is down within a minute and keeps its disk, nobody wakes
+// before Resume, and afterwards the task goes on in the same sandbox, for an agent that waited in the same conversation. Real PostgreSQL, routes, queue, workers,
+// executor and Runner. The provider and the model are the stand-ins of refusing-sandbox-provider.fork.ts.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { setInterval as samples } from "node:timers/promises";
+import { asc, eq } from "drizzle-orm";
+import { expect, vi } from "vitest";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { agents, companies, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { createAgentLifecycle } from "../agent-lifecycle.js";
+import { emergencyStopCompany, getCompanyStopStatus } from "../company-emergency-stop.js";
+import { registerDbPluginWorkerManager } from "../plugin-worker-registry.js";
+
+describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+
+  /** Where the agent is when she presses, and what goes wrong. */
+  const cases = {
+    "works here": {},
+    "works on another server": { other: true },
+    "waits on another server": { other: true, idle: true },
+    "works on another server, which is slow to end him after his run is closed": { other: true, slowHolder: true },
+    "works on another server, his program takes 4 s to end, and his stop job comes late": { other: true, sluggish: true },
+    "works on another server, his stop job closes his run, and nobody writes to him": { other: true, byStopJob: true, alone: true },
+    "works here, and his program hangs": { stuck: true },
+    "worked on a server that is gone": { other: true, cut: "killed" },
+    "worked on a server that is gone, and she holds him when she resumes the company": { other: true, cut: "killed", held: true },
+    "works on a server that hangs until he is down": { other: true, cut: "hangs" },
+    "is being saved on another server, which takes 48 s": { other: true, cut: "long save" },
+    "works here, and the provider doesn't answer the stop for 25 s": { silent: true },
+    "waits on another server, and she resumes after 5 s": { other: true, idle: true, quickResume: true },
+    "is just being woken here, and the provider doesn't answer": { idle: true, waking: true },
+  } as Record<string, { byStopJob?: boolean; alone?: boolean; held?: boolean; waking?: boolean; stuck?: boolean; sluggish?: boolean; slowHolder?: boolean; other?: boolean; idle?: boolean; cut?: "killed" | "hangs" | "long save"; silent?: boolean; quickResume?: boolean }>;
+
+  boxIt.each(Object.keys(cases))("he %s", async where => {
+    const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish, waking, byStopJob, alone, held: heldByHand } = cases[where]!;
+    const t = await refusingSandboxTask(fixture);
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
+    const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
+    const button = emergencyButton(t.db, t.companyId, t.owner);
+    // With many agents the press gets to his run only after his own stop job has closed it. Otherwise the two race for it.
+    const press: typeof button = async which => byStopJob && which === "emergency-stop"
+      ? void await emergencyStopCompany(t.db, t.companyId, { actor: { actorType: "user", actorId: t.owner } }, { cancelRun: async (...stop) => {
+        await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 60_000, interval: 50 }).toBe("cancelled");
+        return t.heartbeat.cancelRun(...stop);
+      } }) : button(which);
+    let stopWorkers = async () => {}, other: Awaited<ReturnType<typeof t.otherServer>> | null = null;
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId))
+      .orderBy(asc(environmentLeases.createdAt))).at(-1)!;
+    const verified = async () => (await getCompanyStopStatus(t.db, t.companyId)).verifiedStopped;
+    async function forSeconds(seconds: number, check: () => void | Promise<void>) {
+      const since = Date.now();
+      for await (const _ of samples(250)) {
+        await check();
+        if (Date.now() - since > seconds * 1_000) break;
+      }
+    }
+    try {
+      if (elsewhere) other = await t.otherServer();
+      const say = async (words: string) => {
+        await t.say(words, {}, other?.wakeup);
+        if (!other) await t.drain();
+      };
+      await t.writeMonthOnNextTurn();
+      await say("Check March.");
+      let working: Promise<void> = Promise.resolve();
+      if (!idle) {
+        await t.endlessTurns(true);
+        working = say("Check April.");
+        await expect.poll(() => t.heard("Check April."), { timeout: 60_000 }).toBe(1);
+      }
+      if (cut === "killed") {
+        const gone = new Promise(resolve => other!.child.once("exit", resolve));
+        other!.child.kill("SIGKILL");
+        await gone;
+        void working.catch(() => undefined);
+      }
+      const held = await lease(), id = held.providerLeaseId!, box = t.boxes.get(id)!;
+      expect(box.runners()).toBe(1);
+      // His sandbox sleeps: the cleanup's first pass finds that it wasn't used since yesterday.
+      if (waking) await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 24 * 3_600_000) }).where(eq(environmentLeases.id, held.id));
+      // Only now, so that the turn is where the case wants it.
+      let stops = 0, answered = !silent, pressed = 0, answeredMs = 0;
+      stopWorkers = await startServerWorkers(t, () => !sluggish || pressed > 0 && Date.now() - pressed > 25_000);
+      const late: string[] = [];
+      if (waking) {
+        await expect.poll(async () => (await lease()).status, { timeout: 60_000 }).toBe("released");
+        answered = false;
+      }
+      let wakes = 0;
+      t.provider.before = async (method, box) => {
+        if (box !== id) return;
+        if (waking && method === "environmentResumeLease" && ++wakes) {
+          await expect.poll(() => answered, { timeout: 60_000 }).toBe(true);
+          throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "the wake got no answer" });
+        }
+        if (method === "environmentStopLease") {
+          stops++;
+          await expect.poll(() => answered, { timeout: 60_000 }).toBe(true);
+        } else if (stops && /Resume|Execute|Sync|Ingress/.test(method)) late.push(method);
+        else if (slowHolder && pressed) await new Promise(resolve => setTimeout(resolve, Math.max(0, pressed + 6_000 - Date.now())));
+      };
+
+      if (waking) {
+        working = say("Check April.");
+        await expect.poll(() => wakes, { timeout: 60_000 }).toBe(1);
+      }
+      // His programs only sleep in a sandbox that others put down, as at the provider: who wakes it wakes them.
+      t.provider.freezes = cut !== undefined || slowHolder || stuck || sluggish;
+      if (stuck || sluggish) box.freeze(true);
+      pressed = Date.now();
+      if (cut === "hangs") other!.child.kill("SIGSTOP");
+      if (cut === "long save") t.provider.refuse = async ({ direction }) => {
+        if (direction === "out") await new Promise(resolve => setTimeout(resolve, pressed + 48_000 - Date.now()));
+        return false;
+      };
+      const pressing = press("emergency-stop").then(() => { answeredMs = Date.now() - pressed; });
+      if (sluggish) setTimeout(() => box.freeze(false), 4_000);
+      if (silent) {
+        await expect.poll(() => stops, { timeout: 30_000 }).toBe(1);
+        await forSeconds(25, async () => { expect(await verified(), "the page says stopped while the provider is silent").toBe(false); });
+        answered = true;
+      }
+      if (waking) {
+        // His run is over, and all rows say that nothing runs. A sandbox can be starting all the same.
+        await expect.poll(async () => (await getCompanyStopStatus(t.db, t.companyId)).activeRuns, { timeout: 60_000 }).toBe(0);
+        await forSeconds(10, async () => { expect(await verified(), "the page says stopped while a wake is on its way").toBe(false); });
+        answered = true;
+        await expect.poll(async () => ({ stops, verified: await verified() }), { timeout: 60_000 }).toEqual({ stops: 1, verified: true });
+        t.provider.before = async (method, box) => { if (box === id && method === "environmentStopLease") stops++; };
+        expect(wakes, "not woken a second time").toBe(1);
+      }
+      if (quickResume) {
+        await pressing;
+        await forSeconds(5, () => undefined);
+      } else {
+        await expect.poll(async () => {
+          const row = await lease();
+          return { status: row.status, sandbox: (row.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state,
+            keptByNote: row.metadata?.sandboxStopAndRetainReceipt !== undefined, runners: box.runners() };
+        }, { timeout: 60_000, interval: 250 }).toEqual({ status: "released", sandbox: "stopped", keptByNote: true, runners: 0 });
+        const row = await lease(), byItsHolder = row.metadata?.stoppedForHolder === undefined;
+        console.info("EMERGENCY STOP", { where, downMs: Date.now() - pressed, byItsHolder });
+        expect(row.id).toBe(held.id);
+        if (slowHolder) expect({ byItsHolder, afterHisEnd: Date.now() - pressed > 6_000 }, "nobody takes it from the server that still ends him").toEqual({ byItsHolder: true, afterHisEnd: true });
+        // The press alone closes his run, while his own server still ends him, and must not take the turn from it.
+        if (sluggish || byStopJob) {
+          const [run] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, held.heartbeatRunId!));
+          expect({ byItsHolder, closedBy: run!.errorCode }, "his own server ends him").toEqual({ byItsHolder: true, closedBy: byStopJob ? "cancelled" : "company_emergency_stop" });
+        }
+        if (cut || stuck || waking) expect(byItsHolder).toBe(false);
+        const [end] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, held.heartbeatRunId!));
+        if (byItsHolder) expect(end!.failureDetail?.warmSessionClosed, "his program was seen to end before").toBeDefined();
+        if (cut === "hangs") other!.child.kill("SIGCONT");
+        // With several servers another one is often first to close the run, and writes its own reason.
+        if (cut === "killed") await t.db.update(heartbeatRuns).set({ errorCode: "agent_not_invokable" }).where(eq(heartbeatRuns.id, held.heartbeatRunId!));
+        // The save of a turn that its holder ended can wake the sandbox, but never with the agent's program in it.
+        const turns = (await t.turns()).length, runs = (await t.runs()).length;
+        await forSeconds(cut === "long save" ? 45 : 30, () => {
+          expect(box.runners()).toBe(0);
+          if (cut) expect({ stops, late }, "stopped once, and nobody asks it again").toEqual({ stops: 1, late: [] });
+        });
+        expect({ turns: (await t.turns()).length, runs: (await t.runs()).length }).toEqual({ turns, runs });
+        await pressing;
+        console.info("THE BUTTON ANSWERS", { where, answeredMs });
+        expect(answeredMs, "she waits for no server that is gone").toBeLessThan(5_000);
+        if (cut !== "killed") await working;
+        await t.endlessTurns(false);
+      }
+
+      const lifecycle = createAgentLifecycle(t.db);
+      if (heldByHand) await lifecycle.pauseAgent(t.agentId);
+      await press("emergency-resume");
+      const resumed = Date.now();
+      if (heldByHand) {
+        // Longer than the claim of the dead server on his turn. Only after that are his files to be saved.
+        await forSeconds(120, () => { expect({ runners: box.runners(), stops, late }, "nobody wakes him while she holds him").toEqual({ runners: 0, stops: 1, late: [] }); });
+        expect((await t.holds()).map(hold => (hold.evidence.systemRecovery as { state?: string } | undefined)?.state), "his files wait to be saved").toContain("scheduled");
+        await lifecycle.resumeAgent(t.agentId);
+      }
+      const before = stops, turnsBefore = (await t.turns()).length;
+      await expect.poll(async () => (await t.db.select().from(agents).where(eq(agents.id, t.agentId)))[0]!.lifecycleState, { timeout: 120_000 }).toBe("ready");
+      if (!alone) await t.say("Check May.");
+      let said = "";
+      await expect.poll(async () => {
+        await t.drain();
+        const last = (await t.runs()).at(-1)!, now = `${last.id} ${last.status} ${last.scheduledRetryReason}`;
+        // A start that waits says for what, each time that this changes.
+        if (now !== said && last.status !== "running") console.info("AFTER RESUME, HIS NEXT RUN", { afterPressMs: Date.now() - pressed, now, error: last.errorCode, retryAt: last.scheduledRetryAt,
+          runs: (await t.runs()).map(run => [run.id, run.status, run.errorCode, run.resultJson?.workspaceBusy]),
+          turns: (await t.db.select().from(nativeRunFinalizations)).map(row => [row.runId, row.phase, row.failureCode, row.leaseOwner, row.leaseExpiresAt, row.recoveryState, row.nextAttemptAt]),
+          leases: (await t.db.select().from(environmentLeases)).map(row => [row.heartbeatRunId, row.status, row.leasePolicy, row.cleanupStatus, row.failureReason, Object.keys(row.metadata ?? {})]),
+          recoveries: JSON.stringify((await t.db.select().from(issueRecoveryActions)).map(row => [row.cause, row.status, row.evidence])) });
+        said = now;
+        return last.status;
+      }, { timeout: cut === "killed" ? 600_000 : 300_000, interval: 500 }).toBe("succeeded");
+      if (alone) {
+        console.info("HE GOES ON BY HIMSELF", { where, afterResumeMs: (await t.runs()).at(-1)!.startedAt!.getTime() - resumed });
+        await forSeconds(30, async () => { expect((await t.turns()).length, "one turn for the one that was cut").toBe(turnsBefore + 1); });
+      } else expect(await t.heard("Check May.")).toBe(1);
+      const began = (await t.runs()).at(-1)!.startedAt!.getTime(), old = (await t.atWork()).filter(at => at > resumed);
+      console.info("HIS OLD PROGRAM AFTER RESUME", { where, lines: old.length, forMs: old.length ? old.at(-1)! - old[0]! : 0 });
+      expect.soft(old.filter(at => at > began), "his old program beside the new turn").toEqual([]);
+      const next = (await t.runs()).at(-1)!, { forceFreshSession, explicitUserContinuation, previousRunId } = next.contextSnapshot ?? {};
+      console.info("AFTER RESUME", { where, startedAfterPressMs: next.startedAt!.getTime() - pressed, sameSession: next.nativeSessionId === (await t.runs())[0]!.nativeSessionId,
+        forceFreshSession, explicitUserContinuation, previousRunId });
+      if (quickResume) await forSeconds(30, () => { expect({ stops, runners: box.runners() }, "no late stop under the new turn").toEqual({ stops: before, runners: 1 }); });
+      if (!alone) expect.soft((await lease()).providerLeaseId, "the same sandbox").toBe(id);
+      // The STOP cancels the run of an agent at work, and after a cancelled run a person's next message begins a new conversation.
+      expect.soft(new Set((await t.turns()).map(turn => turn.thread)).size, "the conversations").toBe(idle ? 1 : 2);
+      const folder = ((await t.runs()).at(-1)!.runnerProfileJson as { remoteWorkspace?: { remoteCwd?: string } }).remoteWorkspace!.remoteCwd!;
+      const month = join(t.boxes.get((await lease()).providerLeaseId!)!.outside(folder), "month.txt");
+      expect(existsSync(month) && readFileSync(month, "utf8"), "the file of the first turn").toBe("March");
+      const notices = await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+      // Of an agent who is held himself after the Resume, the open task is put to a person. That is an older rule, and not asked here.
+      if (!heldByHand) expect.soft(notices.filter(row => row.kind === "stranded_assigned_issue").map(row => row.status), "his task was put to a person").toEqual([]);
+    } finally {
+      t.provider.before = undefined;
+      t.provider.freezes = false;
+      if (cut === "hangs") other?.child.kill("SIGCONT");
+      await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+      await stopWorkers();
+      // The cases share the company: one that fell during the STOP must not leave it stopped for the next.
+      await t.db.update(companies).set({ status: "active", pauseReason: null, pausedAt: null, stopReason: null, stoppedAt: null })
+        .where(eq(companies.id, t.companyId));
+      await leave();
+      await t.close();
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
+    }
+  }, 900_000);
+});

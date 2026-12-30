@@ -580,7 +580,9 @@ export async function createApp(
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
-  app.use("/api", apiServerTiming());
+  const serverTiming = apiServerTiming();
+  // Fork: only pages of this server read the header; the link exchange answers another server.
+  app.use("/api", (req, res, next) => /^\/primary-agent-link-exchange\/?$/i.test(req.path) ? next() : serverTiming(req, res, next));
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
   // Authenticated internal peer-to-peer mesh endpoint. Mounted after
