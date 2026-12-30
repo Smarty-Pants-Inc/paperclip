@@ -1514,7 +1514,9 @@ const WARM_CLOSE_FAILURE_CODES = new Set([
 export function warmCloseFailureFields(error: unknown): { failureCode: string; closeStage: string | null; closeReason: string | null } {
   const remote = readRemoteRunnerRecoveryError(error);
   const message = error instanceof Error ? error.message : "";
-  return { failureCode: WARM_CLOSE_FAILURE_CODES.has(message) ? message : "unknown",
+  // Its text is one of the Runner's own sentences; its code says that the close asked and that no save came of it.
+  const unrecoverable = error instanceof NativeSessionCloseUnrecoverableError ? error.code : null;
+  return { failureCode: unrecoverable ?? (WARM_CLOSE_FAILURE_CODES.has(message) ? message : "unknown"),
     closeStage: remote?.stage ?? null, closeReason: remote?.reason ?? null };
 }
 
