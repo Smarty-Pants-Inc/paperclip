@@ -24657,6 +24657,8 @@ export async function createRunnerdBackend(input: {
   }) => Promise<void>;
   dotWorkspaceRoot?: string;
   observability?: ProviderObservabilityLaunch;
+  /** Trusted task identity from the heartbeat orchestration; absent when the caller does not know it. */
+  conversationMode?: boolean;
   runnerEnvironment?: NodeJS.ProcessEnv;
   prepareRunnerEnvironment?: () => Promise<NodeJS.ProcessEnv | undefined>;
   /** Private grant materialization; never a user-configured host path. */
@@ -29017,6 +29019,8 @@ async function createRunnerdBackendWithinSessionClaim(
         onCloseSettled: () => diagnostics.closeSettled(),
         onRunnerGone: () => diagnostics.sessionOver(),
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
+        // Joined text comes up to the setting's time later. A chat's reader would see that; an unknown kind counts as a chat.
+        joinStreamedText: input.conversationMode === false,
         runtimeContext:
           "runtimeContext" in input.execution
             ? input.execution.runtimeContext

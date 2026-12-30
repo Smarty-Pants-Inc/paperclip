@@ -2266,6 +2266,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    * provider bootstrap or activating a deferred PRP registration. */
   onSpawn?: (meta: { pid: number; processGroupId: number | null; startedAt: string }) => Promise<void>;
   stateDirectory?: string;
+  /** Whether the Runner may join streamed text as the server's setting says (see spawnRunner). */
+  joinStreamedText?: boolean;
   lifecyclePolicy?:
     | { mode: "per_turn"; idleTimeoutMs: null }
     | { mode: "warm"; idleTimeoutMs: number };
@@ -8001,6 +8003,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       ...(this.options.acpxCandidateAdmission ? { maxLifetimeMs: Math.max(1, this.options.acpxCandidateAdmission.expiresAt - Date.now()) } : {}),
       reconnectGraceMs: runnerProcessReconnectGraceMs(this.options),
       lifecyclePolicy: this.options.lifecyclePolicy,
+      joinStreamedText: this.options.joinStreamedText,
       runnerBinaryPath,
       runnerVersion: runnerArtifact.version,
       runnerDigest: runnerArtifact.digest,
@@ -9108,6 +9111,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           maxRuntimeMs: 0,
           reconnectGraceMs: runnerProcessReconnectGraceMs(this.options),
           lifecyclePolicy: this.options.lifecyclePolicy,
+          joinStreamedText: this.options.joinStreamedText,
           runnerBinaryPath,
           runnerVersion: runnerArtifact.version,
           runnerDigest: runnerArtifact.digest,

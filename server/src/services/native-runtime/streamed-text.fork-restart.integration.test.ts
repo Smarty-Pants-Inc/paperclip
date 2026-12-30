@@ -61,7 +61,7 @@ describeEmbeddedPostgres("streamed text on the native controller", () => {
       const gate = resolve(root, "start-output");
       const children: ReturnType<typeof spawn>[] = [];
       let core!: DurablePrpControlPlane;
-      const bundle = createRunnerdCodexTransport({ ...options,
+      const bundle = createRunnerdCodexTransport({ ...options, joinStreamedText: true,
         codexArgs: [...options.codexArgs, ...(whole ? ["--stream-twin"] : ["--hold-turn", "--held-output", "--held-output-count", String(count), "--held-output-release-file", gate])],
         runnerReconnectGraceMs: 5_000,
         controlPlaneRegistration: authority => {
