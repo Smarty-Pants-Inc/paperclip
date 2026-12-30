@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { companies, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { companies, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
@@ -196,11 +196,17 @@ function stopUnsupported(db: Db, lease: typeof environmentLeases.$inferSelect): 
 }
 
 /** A save of the files stops a running sandbox first, also one that has its note: until it is down it is its holder's. And it
- * wakes a stopped one: where the agent's program was still in it, the turn would go on, so that save waits for Resume. */
+ * wakes a stopped one: where the agent's program was still in it, the turn would go on, so that save waits for Resume. It waits
+ * for the agent's own Resume too, when he is held himself, by hand or by his budget. Not once somebody else has the task. */
 export function saveWaitsOnEmergencyStop() {
-  return sql`exists (select 1 from environment_leases held join companies company on company.id = held.company_id
+  const programInIt = sql`held.metadata->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = held.id::text`;
+  return sql`(exists (select 1 from environment_leases held join companies company on company.id = held.company_id
     where held.heartbeat_run_id = ${heartbeatRuns.id} and company.status = 'paused' and company.pause_reason = 'emergency_stop'
-      and (held.status in ('active', 'pending_cleanup') or held.metadata->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = held.id::text))`;
+      and (held.status in ('active', 'pending_cleanup') or ${programInIt}))
+    or exists (select 1 from environment_leases held join agents agent on agent.id = ${heartbeatRuns.agentId} and agent.company_id = held.company_id
+      join issues task on task.id = ${issueRecoveryActions.sourceIssueId} and task.assignee_agent_id = agent.id
+    where held.heartbeat_run_id = ${heartbeatRuns.id} and ${programInIt}
+      and agent.status = 'paused' and agent.lifecycle_holds - 'company_paused'::text <> '[]'::jsonb))`;
 }
 
 const stoppedCompanies = new WeakMap<object, { ids: Promise<Set<string>> | null; readAt: number }>();
