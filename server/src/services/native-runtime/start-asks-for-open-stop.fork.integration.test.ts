@@ -13,7 +13,7 @@ import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
-import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
+import { environmentRunOrchestrator, keptPredecessorStop } from "../environment-run-orchestrator.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
@@ -40,7 +40,8 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
     resetBacklogContinuationPacingForTests(t.db);
   });
-  afterEach(async () => { await t?.close(); });
+  const usual = { ...keptPredecessorStop };
+  afterEach(async () => { Object.assign(keptPredecessorStop, usual); await t?.close(); });
 
   /** One finished turn. The next start signs its Runner in and never opens the conversation; its files are saved, and from then on
    * the provider doesn't confirm the stop of that box. `asked`: what it is asked about that box once the second start is there. */
@@ -122,6 +123,18 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     expect([...new Set(asked)], "never to remove the box, and nobody works in it").toEqual([STOP]);
   }, 280_000);
 
+  boxIt("asks again when its own request stays without a confirmation, says so on the page, and goes on in the same conversation", async () => {
+    keptPredecessorStop.pauseMs = 6_000;
+    let own = 0;
+    const { first, asked } = await fallen(async () => await started() && ++own === 3 ? "yes" : "no");
+    await minutes(answered, t.heartbeat.wakeup, { sweep: async () => undefined });
+    await expectSameConversation(first);
+    expect(asked.filter(method => method === STOP).length, "until it was confirmed").toBe(3);
+    const [, , next] = await t.runs();
+    expect((await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, next!.id), eq(heartbeatRunEvents.eventType, "native.runner_connection")))
+      .orderBy(heartbeatRunEvents.seq)).map(event => event.payload?.state)).toEqual(["saving_last_turn", "restored"]);
+  }, 280_000);
+
   boxIt.each((["says no", "never answers"] as const).flatMap(how => SERVERS.map(which => [how, which] as const)))(
     "changes nothing in the open stop when the provider %s, and the message is heard all the same: on %s", async (how, which) => {
     const wakeup = await server(which), { asked, owing } = await fallen(async () => how === "never answers" && await started() && asked.length === 1 ? "silence" : "no");
@@ -131,6 +144,8 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       return { status, leasePolicy, cleanupStatus, providerLeaseId, heartbeatRunId, metadata: rest };
     };
     let before: Awaited<ReturnType<typeof order>> | undefined;
+    // Its time is over before it would ask again.
+    keptPredecessorStop.waitMs = 5_000;
     await minutes(started, wakeup, { beforeStart: async () => { before = await order(); } });
     expect(before).toMatchObject({ status: "pending_cleanup", leasePolicy: "retain_on_failure" });
     expect(asked, "the start asked once").toEqual([STOP]);
