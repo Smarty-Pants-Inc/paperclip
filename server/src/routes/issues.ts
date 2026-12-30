@@ -4329,14 +4329,16 @@ export function issueRoutes(
     }) ?? noopTaskWatchdogService();
   const externalObjectsSvc = externalObjectService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
-    enabled: async () =>
-      (await instanceSettings.getExperimental()).enableExternalObjects === true,
+    enabled: async (connection) =>
+      (await instanceSettings.getExperimental({ db: connection })).enableExternalObjects === true,
+    peekEnabled: () => instanceSettings.peekExperimental()?.enableExternalObjects,
   });
-  const queuedCommentQueue = createQueuedCommentQueue(db, {
+  const commentQueue = (syncCommentExternalObjectsSafely: (id: string, tx: Db) => Promise<void>) => createQueuedCommentQueue(db, {
     syncCommentReferences: (commentId, tx) => issueReferencesSvc.syncComment(commentId, tx),
     deleteCommentReferenceSource: (commentId, tx) => issueReferencesSvc.deleteCommentSource(commentId, tx),
-    syncCommentExternalObjectsSafely: (commentId, tx) => externalObjectsSvc.syncCommentSafely(commentId, tx),
+    syncCommentExternalObjectsSafely,
   });
+  const queuedCommentQueue = commentQueue(externalObjectsSvc.syncCommentSafely);
   const routinesSvc = routineService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
   });
@@ -20449,8 +20451,9 @@ export function issueRoutes(
       );
       if (!issue) return;
       const actor = getActorInfo(req);
+      const edits = commentQueue(await externalObjectsSvc.prepareCommentSync());
       const { queue, activityPublication } = await runQueuedCommentMutation(() =>
-        queuedCommentQueue.editQueuedComment({
+        edits.editQueuedComment({
           issue: buildQueuedCommentIssueContext(issue),
           actor,
           commentId,
@@ -20675,8 +20678,9 @@ export function issueRoutes(
       if (!issue) return;
       if (!(await assertIssueReadAllowed(req, res, issue))) return;
       const actor = getActorInfo(req);
+      const edits = commentQueue(await externalObjectsSvc.prepareCommentSync());
       const result = await runQueuedCommentMutation(() =>
-        queuedCommentQueue.discardQueuedComment({
+        edits.discardQueuedComment({
           issue: buildQueuedCommentIssueContext(issue),
           actor,
           commentId,
@@ -22224,9 +22228,10 @@ export function issueRoutes(
         : pendingQueueWake;
       let removed: IssueComment | null;
       if (queueWakeForCancellation) {
+        const edits = commentQueue(await externalObjectsSvc.prepareCommentSync());
         removed = (
           await runQueuedCommentMutation(() =>
-            queuedCommentQueue.discardQueuedComment({
+            edits.discardQueuedComment({
               issue: buildQueuedCommentIssueContext(issue),
               actor,
               commentId,
@@ -22288,6 +22293,7 @@ export function issueRoutes(
       deletedCommentIds: [] as string[],
       resolvedThreadIds: [] as string[],
     };
+    const syncLinks = await externalObjectsSvc.prepareCommentSync();
     const deleted = await svc.tombstoneComment(
       commentId,
       {
@@ -22299,7 +22305,7 @@ export function issueRoutes(
       {
         afterTombstone: async (deletedComment, tx) => {
           await issueReferencesSvc.syncComment(deletedComment.id, tx);
-          await externalObjectsSvc.syncCommentSafely(deletedComment.id, tx);
+          await syncLinks(deletedComment.id, tx);
           annotationCleanup =
             await documentAnnotationsSvc.cleanupForIssueCommentDeletion(
               issue.id,
@@ -22313,14 +22319,11 @@ export function issueRoutes(
               },
               tx,
             );
-          await Promise.all(
-            annotationCleanup.deletedCommentIds.map((annotationCommentId) =>
-              Promise.all([
-                issueReferencesSvc.deleteCommentSource(annotationCommentId, tx),
-                externalObjectsSvc.syncCommentSafely(annotationCommentId, tx),
-              ]),
-            ),
-          );
+          // Keep required deletes and sibling savepoints out of each optional sync's rollback.
+          for (const annotationCommentId of annotationCleanup.deletedCommentIds) {
+            await issueReferencesSvc.deleteCommentSource(annotationCommentId, tx);
+            await syncLinks(annotationCommentId, tx);
+          }
           await decisionTrainingSvc.scrubDeletedComments(
             {
               companyId: issue.companyId,
