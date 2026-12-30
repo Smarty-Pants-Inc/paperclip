@@ -29,6 +29,22 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     settlePrelaunchFailure, lostUpload, peerSend, sendAfterClaim,
   } = box;
 
+  realProcessIt("does not make a warned picture a new request on automatic recovery", async () => {
+    const { db, companyId, owner } = box.current();
+    const f = await interrupted({ actor: owner, writer: owner, hold: true, afterTurn: "native_session_interrupted" });
+    const [warning] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "system",
+      body: "Your agent may have missed a file." }).returning();
+    await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [f.commentId]: { status: "acknowledged" } },
+      fileReadNotices: { [f.commentId]: warning!.id } } }).where(eq(heartbeatRuns.id, f.runId));
+    const release = await occupySlot();
+    try {
+      await record(f);
+      const next = (await runs(f.issueId)).at(-1)!;
+      expect(next).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+      expect(next.contextSnapshot?.wakeCommentIds ?? []).not.toContain(f.commentId);
+    } finally { await release(); }
+  }, 60_000);
+
   realProcessIt.each(["system", "person"])(
     "a handover keep still resumes when a late message waits for %s delivery", async path => {
     const { db, companyId, agentId, commenter, heartbeat } = box.current();

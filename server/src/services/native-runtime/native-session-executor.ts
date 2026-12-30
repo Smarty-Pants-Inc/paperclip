@@ -437,6 +437,7 @@ import {
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "./native-turn-start-refusal.js";
@@ -15147,7 +15148,11 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
           },
         });
         wakeStages.push(wakeStage);
-        return renderNativeRunnerStagedAttachmentPrompt((await wakeStage).attachments);
+        const { attachments } = await wakeStage;
+        if (!attachments.length) return "";
+        // Staging reads the original names again, even for a previously masked steer. Never rewrite the actual paths.
+        const mask = await providerInputRedactor(input.db, input.execution.binding);
+        return renderNativeRunnerStagedAttachmentPrompt(attachments.map(file => ({ ...file, filename: mask(file.filename) })));
       };
       cleanupStagedAttachments = async () => {
         closed = true;
