@@ -182,8 +182,10 @@ Task lists, board columns, filters, search, recent navigation and task propertie
 use the same read-only display state. The task retains its execution lifecycle
 status, and the monitor banner shows when the next check is due.
 While a task-linked run is queued or running, hide its monitor banner and
-composer notice. Restore them after the run ends if a monitor is still scheduled.
-The saved schedule remains in place while work runs.
+composer notice. For a check the agent scheduled itself, keep both hidden until
+an hour after the last message from a person, even if the run ends sooner.
+Overdue checks, review requests, paused checks and system waits still appear
+as usual. The schedule and **Check now** in task properties are unchanged.
 
 Automatic monitor checks pause when a task is blocked. A person can use Check now
 to request one check of a retained monitor through normal execution admission.

@@ -9693,10 +9693,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </>
   );
 
-  const monitorBanner = hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+  // Check only whether to mount here. The surfaces need their own clocks running
+  // even while a recent message (including an optimistic send) hides them.
+  const mountMonitorSurfaces = hasVisibleMonitorSurface(issue, hasLiveRuns);
+  const monitorBanner = mountMonitorSurfaces ? (
     <Suspense fallback={null}>
       <LazyIssueMonitorBanner
         key={`monitor:${issue.id}`}
+        comments={threadComments}
         hasActiveRun={hasLiveRuns}
         onCancelMonitor={() => cancelIssueMonitor.mutateAsync()}
         issue={issue}
@@ -10511,10 +10515,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
-                      {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+                      {mountMonitorSurfaces ? (
                         <Suspense fallback={null}>
                           <LazyIssueMonitorComposerStrip
                             issue={issue}
+                            comments={threadComments}
                             hasActiveRun={hasLiveRuns}
                             workProducts={workProducts}
                             checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
