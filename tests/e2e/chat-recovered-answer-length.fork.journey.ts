@@ -15,6 +15,9 @@ const ENDING = 340_011;
 const REPLY = "Codex completed the fake turn.";
 // The scripted provider marks its reply as the final answer, as a real one does: only such a reply has an end time.
 const ASK = "FINAL-ANSWER";
+// What it reports when it ends its turn to wait for the task's monitor; that report is posted as the answer.
+const WAITING = "The ledgers are still being counted. I will look again later.";
+const inAnHour = () => `WAIT-UNTIL:${new Date(Date.now() + 3_600_000).toISOString()}`;
 const WAIT = { timeout: 90_000 };
 
 function createSql() {
@@ -55,11 +58,12 @@ async function prepare(page: Page, surface: "chat" | "task") {
     route = `/${company.issuePrefix}/issues/${issue.identifier}`;
     await page.goto(route);
   }
-  const replies = async () => {
+  /** The agent's comments that stand, in order; with `body`, those that say it. */
+  const replies = async (body: string | null = REPLY) => {
     issue ??= await json(await request.get(`/api/companies/${company.id}/chats/${agent.id}`));
     if (!issue) return [];
     const all = await json(await request.get(`/api/issues/${issue.id}/comments?order=asc`)) as any[];
-    return all.filter((comment) => comment.authorAgentId === agent.id && comment.body === REPLY && !comment.deletedAt);
+    return all.filter((comment) => comment.authorAgentId === agent.id && (!body || comment.body === body) && !comment.deletedAt);
   };
   const idle = () => expect.poll(async () =>
     (await json(await request.get(`/api/companies/${company.id}/live-runs`))).length, WAIT).toBe(0);
@@ -82,9 +86,9 @@ async function prepare(page: Page, surface: "chat" | "task") {
   await endingLock`select pg_advisory_lock(${ENDING})`;
 
   /** Starts the second turn and holds it before its run is saved as ended, with both ways to save its answer shut. */
-  const startSecondTurn = async () => {
+  const startSecondTurn = async (also = "") => {
     if (surface === "chat") await send(page, `And the inkwells too. ${ASK}`);
-    else await json(await request.post(`/api/issues/${issue.id}/comments`, { data: { body: `And the inkwells too. ${ASK}`, reopen: true } }));
+    else await json(await request.post(`/api/issues/${issue.id}/comments`, { data: { body: `And the inkwells too. ${ASK} ${also}`, reopen: true } }));
     await expect.poll(() => waiters(ENDING), WAIT).toBe(1);
     const [run] = await sql`select id from heartbeat_runs where company_id = ${company.id}::uuid and status = 'running'`;
     await rowLock`begin`;
@@ -338,6 +342,78 @@ for (const surface of ["chat", "task"] as const) {
     }
   }
 }
+
+// An agent that ends its turn to wait for the task's monitor has its report posted as the answer. The person only
+// sees it if whoever saves it says so.
+for (const [size, screen] of [["desktop", DESKTOP], ["phone", PHONE]] as const) {
+  const name = `${size}-task-monitor-answer`;
+  test(`${name}: the answer of a turn that waits for its monitor shows when the recovery step saves it`, async ({ browser }, info) => {
+    const context = await browser.newContext({ ...screen,
+      recordVideo: { dir: info.outputPath("film"), size: screen.viewport } });
+    const page = await context.newPage();
+    const reads = await watchRuns(page);
+    const turn = await prepare(page, "task");
+    const shot = async (stage: string) => {
+      if (process.env.WC_SHOTS) await page.screenshot({ path: path.join(process.env.WC_SHOTS, `${name}-${stage}.png`) });
+    };
+    try {
+      const runId = await turn.startSecondTurn(inAnHour());
+      await turn.endRun();
+      const settledAt = await turn.wakeSettledAt(runId);
+      await expect.poll(() => reads.reading.size === 0 &&
+        Date.now() - Math.max(reads.last.startedAt, settledAt) > 3_000, WAIT).toBe(true);
+      reads.mute();
+      expect(await turn.replies(null)).toHaveLength(1);
+      await turn.letRecoverySave();
+      await expect.poll(async () => (await turn.replies(null)).length, WAIT).toBe(2);
+      const answer = (await turn.replies(null))[1];
+      expect(answer.body).toBe(WAITING);
+      const shown = page.locator(`#comment-${answer.id}`);
+      await expect.soft(shown, "after the recovery step saved the answer").toContainText(WAITING);
+      await shot("a-saved");
+
+      await turn.letTurnSave();
+      await turn.turnSaved(runId);
+      await expect.soft(shown, "after the turn finished").toContainText(WAITING);
+      console.log("SEEN", name, JSON.stringify({ afterTheTurn: await shown.allInnerTexts() }));
+      await shot("b-finished");
+      expect.soft(await turn.announcements(answer.id), "announcements of the answer").toBe(1);
+
+      await page.reload();
+      await expect(shown).toContainText(WAITING, WAIT);
+      console.log("SEEN", name, JSON.stringify({ afterAReload: await shown.allInnerTexts() }));
+      await shot("c-reloaded");
+    } finally {
+      await turn.close();
+      await context.close();
+      if (process.env.WC_SHOTS) await page.video()!.saveAs(path.join(process.env.WC_SHOTS, `${name}.webm`));
+    }
+  });
+}
+
+// The agent may have written its report's words as a note during the turn. The note is the answer then: it was
+// announced when it was written, and isn't announced a second time.
+test("a waiting turn's report that the agent already wrote as a note is announced once", async ({ page }) => {
+  const turn = await prepare(page, "task");
+  try {
+    const runId = await turn.startSecondTurn(inAnHour());
+    await turn.endRun();
+    const note = await json(await page.request.post(`/api/issues/${turn.issue().id}/comments`, {
+      data: { body: WAITING },
+      headers: { authorization: `Bearer ${await turn.agentKey()}`, "x-paperclip-run-id": runId },
+    }));
+    await turn.letRecoverySave();
+    await expect.poll(async () => (await turn.sql`select result_json->'presentationDecision'->>'commentId' as id
+      from heartbeat_runs where id = ${runId}`)[0].id, WAIT).toBe(note.id);
+    await turn.letTurnSave();
+    await turn.turnSaved(runId);
+    expect(await turn.replies(null)).toHaveLength(2);
+    expect(await turn.announcements(note.id)).toBe(1);
+    await expect(page.locator(`#comment-${note.id}`)).toContainText(WAITING, WAIT);
+  } finally {
+    await turn.close();
+  }
+});
 
 // Both reach the save at the same moment: the turn has already read that there is no answer yet, the recovery step
 // saves it first, and the turn then asks for the same answer to be saved.

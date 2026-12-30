@@ -347,6 +347,49 @@ mod tests {
     }
 }
 
+/// The report of a turn that waits for its task's monitor.
+fn monitor_report(state: &FakeState, id: &str, revision: &Value, criteria: &Value) -> Value {
+    let claims: Vec<Value> = criteria
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|criterion| json!({"criterionId": criterion, "status": "unknown", "evidenceRefs": []}))
+        .collect();
+    json!({"id": id, "method": "item/tool/call", "params": {
+        "threadId": state.thread_id, "turnId": state.active_turn_id,
+        "callId": id, "tool": "paperclip_finish", "arguments": {
+            "schema": "paperclip.run_result.v1", "reportedWorkDisposition": "yielded",
+            "summary": "The ledgers are still being counted. I will look again later.",
+            "completionClaim": {"contractRevision": revision, "objectiveSatisfied": false, "criteria": claims,
+                "remainingWork": [{"description": "Look at the ledgers again", "blocksCompletion": true}]},
+            "continuation": {"kind": "monitor", "summary": "Look again later",
+                "idempotencyKey": format!("wait-{}", state.active_turn_id.as_deref().unwrap_or_default())},
+            "evidence": [], "verification": [], "artifacts": [], "attentionRequests": []
+        }
+    }})
+}
+
+/// The revision and criteria a refused report names, read as an agent reads them.
+fn required_contract(value: &Value) -> Option<(Value, Value)> {
+    match value {
+        Value::String(text) => {
+            let next = |from: &str| {
+                let rest = &text[text.find(from)? + from.len()..];
+                serde_json::Deserializer::from_str(rest)
+                    .into_iter::<Value>()
+                    .next()?
+                    .ok()
+            };
+            next("This turn requires ")
+                .zip(next("criterion IDs "))
+                .or_else(|| required_contract(&serde_json::from_str(text).ok()?))
+        }
+        Value::Array(items) => items.iter().find_map(required_contract),
+        Value::Object(fields) => fields.values().find_map(required_contract),
+        _ => None,
+    }
+}
+
 fn finish_turn(state_path: &Path, state: &mut FakeState, status: &str) -> io::Result<()> {
     finish_turn_with_send(state_path, state, status, send)
 }
@@ -1086,6 +1129,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     for line in io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line?)?;
+        if message.get("method").is_none() {
+            let answered = message
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let success = message.pointer("/result/success") == Some(&json!(true));
+            if answered == "monitor-request" {
+                log_call(call_log.as_deref(), &format!("monitor:scheduled={success}"))?;
+                send(monitor_report(
+                    &state,
+                    "monitor-report",
+                    &json!("0"),
+                    &json!([]),
+                ))?;
+                continue;
+            }
+            if answered.starts_with("monitor-report") {
+                log_call(
+                    call_log.as_deref(),
+                    &format!("{answered}:success={success}"),
+                )?;
+                match required_contract(&message).filter(|_| answered == "monitor-report") {
+                    Some((revision, criteria)) => send(monitor_report(
+                        &state,
+                        "monitor-report-again",
+                        &revision,
+                        &criteria,
+                    ))?,
+                    None => finish_turn(
+                        &state_path,
+                        &mut state,
+                        if success { "completed" } else { "failed" },
+                    )?,
+                }
+                continue;
+            }
+        }
         if message.get("method").is_none()
             && message
                 .get("id")
@@ -2498,6 +2578,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             "itemId": "held-output", "delta": format!("still computing {index} ")
                         }}))?;
                     }
+                } else if let Some(until) = message
+                    .pointer("/params/input")
+                    .map(Value::to_string)
+                    .and_then(|input| {
+                        let rest = input.split_once("WAIT-UNTIL:")?.1;
+                        Some(
+                            rest.chars()
+                                .take_while(|c| c.is_ascii_digit() || "-:.TZ".contains(*c))
+                                .collect::<String>(),
+                        )
+                    })
+                {
+                    send(
+                        json!({"id": "monitor-request", "method": "item/tool/call", "params": {
+                            "threadId": state.thread_id, "turnId": provider_turn_id,
+                            "callId": "monitor-request", "tool": "set_task_monitor",
+                            "arguments": {"idempotencyKey": format!("monitor-{provider_turn_id}"),
+                                "monitor": {"nextCheckAt": until, "notes": "Look at the ledgers again."}}
+                        }}),
+                    )?;
                 } else if emit_question {
                     send_question(&state)?;
                 } else if !hold_turn {
