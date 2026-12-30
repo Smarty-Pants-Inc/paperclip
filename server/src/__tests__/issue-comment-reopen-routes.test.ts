@@ -1189,8 +1189,7 @@ describe("issue comment reopen routes", () => {
     );
   });
 
-  // Same guard on cancelled status — explicit resume must use `resume: true`,
-  // a log-class self-comment with `reopen: true` is not a reopen signal.
+  // A bare reopen is still a control request, not a note.
   it("rejects bare agent reopen requests on cancelled issues before writing a comment", async () => {
     const assigneeAgentId = "22222222-2222-4222-8222-222222222222";
     mockIssueService.getById.mockResolvedValue(makeIssue("cancelled"));
@@ -3066,7 +3065,7 @@ describe("issue comment reopen routes", () => {
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 
-  it("honors explicit resume intent on cancelled issues", async () => {
+  it("keeps even the assignee's explicit follow-up as a note when cancellation history is missing", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("cancelled"));
     mockIssueService.update.mockImplementation(
       async (_id: string, patch: Record<string, unknown>) => ({
@@ -3080,22 +3079,11 @@ describe("issue comment reopen routes", () => {
       .send({ body: "please resume", resume: true });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
-    expect(mockIssueService.addComment).toHaveBeenCalled();
-    expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
-      "22222222-2222-4222-8222-222222222222",
-      expect.objectContaining({
-        requestedByActorType: "agent",
-        reason: "issue_reopened_via_comment",
-        payload: expect.objectContaining({
-          reopenedFrom: "cancelled",
-          resumeIntent: true,
-        }),
-      }),
-    );
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    expect(res.body.delivery).toMatchObject({ woken: false, reason: "issue_cancelled",
+      message: expect.stringMatching(/nobody was woken.*unknown.*restore/i) });
   });
 
   it("interrupts an active run before a combined comment update", async () => {
