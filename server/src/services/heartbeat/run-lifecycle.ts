@@ -2958,6 +2958,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     run: typeof heartbeatRuns.$inferSelect,
     agent: typeof agents.$inferSelect,
     presentationDecision?: RunPresentationDecision | null,
+    /** Fork: this turn ended waiting, so it needs no comment: the agent is never started again to write one. */
+    commentOptional = false,
   ) {
     const contextSnapshot = parseObject(run.contextSnapshot);
     // The explicit receipt admitted one turn. A prose-only follow-up cannot
@@ -3067,7 +3069,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     // prose-only retry here can seize the issue execution lock before the
     // authoritative continuation is materialized, replacing real recovery
     // with a cheap status-only turn.
-    if (run.status !== "succeeded") {
+    if (run.status !== "succeeded" || commentOptional) {
       await patchRunIssueCommentStatus(run.id, {
         issueCommentStatus: "not_applicable",
         issueCommentSatisfiedByCommentId: null,

@@ -4,7 +4,7 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { activeIssueInteractionCondition, governedActionPayloadSql, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import { columnPlaceholder, preparedStatement } from "../prepared-statements.js";
-import { readNativeBoardResponseWaitOrigin } from "./native-board-response-wait.js";
+import { directBoardWake, readNativeBoardResponseWaitOrigin } from "./native-board-response-wait.js";
 import type { NativeGovernanceGate } from "./status-arbiter.js";
 
 /** Cards that hold a task for access but leave the turn's written reply as its answer. */
@@ -257,6 +257,27 @@ export async function conversationTurnPresentsAnswer(input: {
   // A turn left waiting on an approval, an execution stage or a blocker still
   // answered the person. Only its own question card presents it instead.
   return input.finalizationPhase === "committed" && await conversationTurnAnswered(input);
+}
+
+/**
+ * Fork: whether a task's turn that ended waiting shows what its agent wrote at the end. A card that this turn didn't put up,
+ * a blocker or an awaited message holds the task, but none of them presents that answer. Turns that a person's comment
+ * started and that wait for a reply keep the rule below, whatever else they report, such as a request for a review.
+ */
+export async function waitingTurnPresentsAnswer(input: Parameters<typeof boardResponseWaitPresentsAnswer>[0]): Promise<boolean> {
+  if (input.finalizationPhase !== "committed") return false;
+  if (["governed_gate_pending", "response_wake_waiting_for_input", "durable_dependency_blocker_bound"].includes(String(input.finalizationReasonCode))) return true;
+  // The second one is a turn whose own card was answered before the turn had ended.
+  return ["governed_response_waiting", "governance_response_continuation_queued"].includes(String(input.finalizationReasonCode))
+    && !(await personAsked(input));
+}
+
+/** Fork: whether a person's comment on the task started this very run. */
+export async function personAsked(input: { db: Db; companyId: string; issueId: string; runId: string; agentId: string }): Promise<boolean> {
+  const [run] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(agentWakeupRequests, directBoardWake(input, heartbeatRuns.wakeupRequestId))
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
+  return Boolean(run);
 }
 
 /**
