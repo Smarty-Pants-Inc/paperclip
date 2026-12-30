@@ -135,6 +135,21 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       .orderBy(heartbeatRunEvents.seq)).map(event => event.payload?.state)).toEqual(["saving_last_turn", "restored"]);
   }, 280_000);
 
+  boxIt("counts the wait once for a sandbox, from the end of its run, and not anew for each start", async () => {
+    keptPredecessorStop.leastMs = 3_000;
+    const { asked, owing } = await fallen(async () => "no");
+    const { heartbeatRunId } = await owing();
+    let began = 0;
+    await minutes(started, t.heartbeat.wakeup, { sweep: async () => undefined, beforeStart: async () => {
+      await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - keptPredecessorStop.waitMs + 20_000) }).where(eq(heartbeatRuns.id, heartbeatRunId!));
+      began = Date.now();
+    } });
+    expect(Date.now() - began, "twenty seconds were left of its time").toBeLessThan(120_000);
+    expect(asked.every(method => method === STOP)).toBe(true);
+    await minutes(answered, t.heartbeat.wakeup);
+    expect(await t.heard(WORDS), `the message reaches the model once: ${JSON.stringify(await t.turns())}`).toBe(1);
+  }, 280_000);
+
   boxIt.each((["says no", "never answers"] as const).flatMap(how => SERVERS.map(which => [how, which] as const)))(
     "changes nothing in the open stop when the provider %s, and the message is heard all the same: on %s", async (how, which) => {
     const wakeup = await server(which), { asked, owing } = await fallen(async () => how === "never answers" && await started() && asked.length === 1 ? "silence" : "no");

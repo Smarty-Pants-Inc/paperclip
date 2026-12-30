@@ -252,8 +252,16 @@ function formatProvisionFailureDetail(result: {
  */
 const PREDECESSOR_STOP_ARBITRATION_MS = 65_000;
 /** Fork: such a kept sandbox stops only once its files are fetched, and a crash in the opening can take six or seven minutes for that:
- * how long a start waits for it, and the pause before it asks again when its own request stayed without a confirmation. */
-export const keptPredecessorStop = { waitMs: 450_000, pauseMs: 10_000 };
+ * how long that takes from the end of its run, what a start waits at least, and the pause before it asks again when its own
+ * request stayed without a confirmation. */
+export const keptPredecessorStop = { waitMs: 450_000, leastMs: PREDECESSOR_STOP_ARBITRATION_MS, pauseMs: 10_000 };
+
+/** Fork: the wait counts once for a kept sandbox, from the end of its run. Counted anew by each start, a person who stopped a
+ * waiting start and wrote again would wait it all a second time. */
+function keptPredecessorWaitMs(endedAt: Date | null): number {
+  const { waitMs, leastMs } = keptPredecessorStop;
+  return endedAt ? Math.min(waitMs, Math.max(Math.min(leastMs, waitMs), endedAt.getTime() + waitMs - Date.now())) : waitMs;
+}
 
 export type PredecessorStopPlan = {
   companyId: string; environmentId: string; heartbeatRunId: string; agentId: string;
@@ -269,7 +277,7 @@ type PredecessorStopScope = Pick<PredecessorStopPlan, "companyId" | "environment
 
 async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
   const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, policy: environmentLeases.leasePolicy, metadata: environmentLeases.metadata,
-    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
+    runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status, runEndedAt: heartbeatRuns.finishedAt }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
       eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(
@@ -540,7 +548,7 @@ export function environmentRunOrchestrator(
       if (!newest?.pendingStop || !newest.runId) return null;
       return { ...scope, leaseId: newest.id, predecessorRunId: newest.runId,
         kept: newest.policy === "retain_on_failure",
-        enteredAt, deadlineAt: enteredAt + (newest.policy === "retain_on_failure" ? keptPredecessorStop.waitMs : PREDECESSOR_STOP_ARBITRATION_MS) };
+        enteredAt, deadlineAt: enteredAt + (newest.policy === "retain_on_failure" ? keptPredecessorWaitMs(newest.runEndedAt) : PREDECESSOR_STOP_ARBITRATION_MS) };
     } catch (error) {
       logger.warn({ err: error, runId: input.heartbeatRunId }, "predecessor sandbox stop check failed; acquiring as before");
       return null;
