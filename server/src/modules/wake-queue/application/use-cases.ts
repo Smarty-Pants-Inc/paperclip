@@ -1104,6 +1104,9 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         ...(input.payload ?? {}),
         issueId: input.issueId,
         [DEFERRED_WAKE_CONTEXT_KEY]: mergedDeferredContext,
+        // A person's request without a message leaves no receipt of its own here; the free places ask who waits (queued-run-line.ts).
+        ...(input.requestedByActorType === "user" && !input.durableReceipt && !input.wakeCommentId && !existingDeferred.payload?.personAskedAt
+          ? { personAskedAt: new Date().toISOString() } : {}),
       };
       await deps.writer.mergeIntoExistingDeferredWake({
         companyId: input.companyId,

@@ -806,6 +806,8 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 export interface WakeupOptions {
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
+  /** A person asked for this wake although the system is its requester. Set only by server code; it orders, it authorizes nothing. */
+  personAsked?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
   onSkip?: (reason: string) => void;
   /** The issue queue committed this wake without assigning a run yet. */

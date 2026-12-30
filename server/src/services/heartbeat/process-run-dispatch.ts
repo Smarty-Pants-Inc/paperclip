@@ -8,6 +8,7 @@ import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
 import { memberOwnAgentSql, readReservedRunIds, reservedRunSql } from "./run-slot-admission.js";
+import { RUN_SLOT_ANSWER_MS, runSlotShare } from "./run-slot-priority.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
 import { logger } from "../../middleware/logger.js";
 
@@ -86,6 +87,9 @@ function createProcessRunDispatch(db: Db) {
   const affinityDeadlines = new Map<string, { at: number; hint: string }>();
   const deadlineListeners = new Set<() => void>();
   let claims: Promise<void> | null = null;
+  // Runs whose claim is not finished, and how many of them hang: the other claims no longer wait for those.
+  const unfinished = new Set<string>();
+  let hanging = 0;
   let settlements = 0;
   let capacityOverflow = false;
   let rampTimer: ReturnType<typeof setTimeout> | undefined;
@@ -155,15 +159,43 @@ function createProcessRunDispatch(db: Db) {
     return row.full;
   }
 
+  function settled() {
+    if (cap === null) return;
+    settlements++;
+    const scopes = capacityOverflow ? ["*"] : [...capacityRefusals];
+    capacityOverflow = false;
+    capacityRefusals.clear();
+    for (const hint of scopes) wakeScope(hint);
+  }
+
+  // While places go by priority, a claim that hangs keeps its own place and lets the claims behind it go on.
+  async function claimInLine<T>(attempt: () => Promise<T>, letOthersGoOn: () => void) {
+    if (runSlotShare() === null) return attempt();
+    let hangs = false;
+    const timer = setTimeout(() => { hangs = true; hanging++; letOthersGoOn(); }, RUN_SLOT_ANSWER_MS);
+    try {
+      return await attempt();
+    } finally {
+      clearTimeout(timer);
+      if (hangs) { hanging--; settled(); }
+    }
+  }
+
   return {
     /** True when PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS limits this process's running runs. */
     capped: cap !== null,
-    async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
+    async claim<T>(scope: DispatchScope, canClaim: () => boolean, claimRun: () => Promise<T>) {
+      // One claim of a run at a time: a second one would hang behind the first and take another place.
+      if (unfinished.has(scope.id) && runSlotShare() !== null) return { full: false as const, result: null };
+      const attempt = async () => {
+        unfinished.add(scope.id);
+        try { return await claimRun(); } finally { unfinished.delete(scope.id); }
+      };
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
       // Keep the separate reservation read for the entire lifetime of a
       // configured ramp. A primary agent and a chat follow different rules
       // there. Only combine on an idle, unramped lane, before any await.
-      const combine = ramp === null && claims === null;
+      const combine = ramp === null && claims === null && hanging === 0;
       const reserved = !combine && (await readReservedRunIds(db, [scope.id])).has(scope.id);
       const memberOwnKey = `${scope.companyId}:${scope.id}`; // Fork: the deadline below belongs to one run of one company.
       // Fork: a member-own-agent run rides the active start ramp too; other
@@ -180,7 +212,10 @@ function createProcessRunDispatch(db: Db) {
         if (ramp !== null && result !== null && result !== undefined) startsSinceBoot++;
         return { full: false as const, result };
       }
+      let letOthersGoOn!: () => void;
+      const othersGoOn = new Promise<void>(resolve => { letOthersGoOn = resolve; });
       const next = (claims ?? Promise.resolve()).then(async () => {
+        const attemptInLine = () => claimInLine(attempt, letOthersGoOn);
         if (!canClaim()) return { full: false as const, result: null };
         const hint = JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId });
         const now = Date.now();
@@ -189,7 +224,7 @@ function createProcessRunDispatch(db: Db) {
           if (!binding) {
             // Fork: once the ramp reaches the owned cap, member-own runs pass as reserved.
             memberOwnDeadlines.delete(memberOwnKey);
-            const result = canClaim() ? await attempt() : null;
+            const result = canClaim() ? await attemptInLine() : null;
             if (result !== null && result !== undefined) startsSinceBoot++;
             return { full: false as const, result };
           }
@@ -197,7 +232,7 @@ function createProcessRunDispatch(db: Db) {
           if (deadline !== undefined && now >= deadline) {
             // Fork: a member-own run the ramp refused is admitted at its next
             // step deadline whatever the start count.
-            const result = canClaim() ? await attempt() : null;
+            const result = canClaim() ? await attemptInLine() : null;
             if (result !== null && result !== undefined) {
               memberOwnDeadlines.delete(memberOwnKey);
               startsSinceBoot++;
@@ -215,10 +250,11 @@ function createProcessRunDispatch(db: Db) {
         // Fork: the ramp bounds starts since boot against start + step*k, not
         // running rows, so a run that finishes early cannot free another start
         // in the same step.
-        const rampFull = binding && startsSinceBoot >= rampEffectiveLimit(step!);
+        const rampFull = binding && startsSinceBoot + hanging >= rampEffectiveLimit(step!);
+        // A claim that hangs may still start.
         // Fork: the ramp never widens the owned cap. Runs this boot took over fill it without a start of
         // their own; a member-own run passes the cap, as it does without a ramp.
-        const full = rampFull || (!memberOwn && await atCapacity(cap, bootId, combine ? scope.id : undefined));
+        const full = rampFull || (!memberOwn && (hanging >= cap || await atCapacity(cap - hanging, bootId, combine ? scope.id : undefined)));
         if (full === null) return "reserved" as const;
         if (full) {
           if (settlements !== generation) wakeScope(hint);
@@ -240,7 +276,7 @@ function createProcessRunDispatch(db: Db) {
           return { full: true as const, result: null };
         }
         capacityRefusals.delete(hint);
-        const result = canClaim() ? await attempt() : null;
+        const result = canClaim() ? await attemptInLine() : null;
         if (result !== null && result !== undefined) {
           startsSinceBoot++;
           memberOwnDeadlines.delete(memberOwnKey);
@@ -251,21 +287,14 @@ function createProcessRunDispatch(db: Db) {
       // A combined reserved result is possible only without a ramp. Run it
       // outside the serial chain, just like a separately checked reservation.
       const release = () => { if (claims === tail) claims = null; };
-      const tail = next.then(release, release);
+      const tail = Promise.race([next, othersGoOn]).then(release, release);
       claims = tail;
       const outcome = await next;
       return outcome === "reserved"
         ? { full: false as const, result: canClaim() ? await attempt() : null }
         : outcome;
     },
-    settled() {
-      if (cap === null) return;
-      settlements++;
-      const scopes = capacityOverflow ? ["*"] : [...capacityRefusals];
-      capacityOverflow = false;
-      capacityRefusals.clear();
-      for (const hint of scopes) wakeScope(hint);
-    },
+    settled,
     async deferToWarmOwner(run: Run, adapterType: string) {
       if (deadlineListeners.size === 0 || run.startedAt ||
         shouldResetTaskSessionForWake(run.contextSnapshot)) return false;
