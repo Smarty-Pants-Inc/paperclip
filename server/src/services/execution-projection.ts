@@ -23,6 +23,7 @@ import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../sta
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
+import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-recovery-wait-codes.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
@@ -58,7 +59,7 @@ type Coordinator = Pick<
   | "failureDetail"
   | "controlDeadlineAt"
   | "nextAttemptAt"
->;
+> & Pick<ExecutionProjection, "turnStart">;
 const coordinatorColumns = {
   runId: nativeRunFinalizations.runId,
   issueId: nativeRunFinalizations.issueId,
@@ -71,6 +72,14 @@ const coordinatorColumns = {
   failureDetail: nativeRunFinalizations.failureDetail,
   controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
   nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+  // Re-checks change the lease, not the wait. Carry the latest receipt on the same read, even on another server.
+  turnStart: sql<ExecutionProjection["turnStart"]>`case when phase = 'observed' or failure_code = ${NATIVE_RETAINED_OWNER_WAIT} then
+    (select case when e.event_type = 'turn.started' or (e.event_type = 'native.runner_connection'
+        and e.payload->>'state' in ('saving_last_turn', 'restored', 'save_not_finished'))
+      then json_build_object('seq', e.seq, 'saving', e.event_type = 'native.runner_connection' and e.payload->>'state' = 'saving_last_turn') end
+      from heartbeat_run_events e where e.run_id = native_run_finalizations.run_id and e.company_id = native_run_finalizations.company_id
+        and (e.event_type = 'native.runner_connection' or e.payload ? 'prpEvent')
+      order by e.seq desc limit 1) end`,
 };
 
 const executionProjectionRunsStatement = preparedStatement((db: Db) =>
@@ -722,6 +731,12 @@ export function projectExecution(
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === "workspace_busy") {
     projection.nextAction = "Waiting for the live workspace holder to finish; the scheduled check will revalidate ownership.";
     return set("retry_scheduled", "Waiting for workspace");
+  }
+  if (run.status === "running" && run.runtimeMode === "native" && coordinator) {
+    const ownerWait = coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT;
+    if (coordinator.turnStart && (ownerWait || coordinator.phase === "observed")) projection.turnStart = coordinator.turnStart;
+    if (ownerWait) return Object.assign(set("working",
+      coordinator.turnStart?.saving ? "Waiting until your last turn is saved…" : "Starting"), { cause: null });
   }
   // Cleanup can fail before a finalization coordinator exists. The missing
   // row must not turn a quarantined native session into an ordinary Retry.
