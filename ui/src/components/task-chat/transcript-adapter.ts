@@ -1012,6 +1012,8 @@ export function reconcileSegmentRuntimeRequests(
  * "operation: …" input summary is never shown when canonical data exists.
  */
 function applyToolDetail(tool: TaskChatToolItem, detail: NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>) {
+  if (detail.transport) tool.transport = detail.transport;
+  if (detail.namespace) tool.namespace = detail.namespace;
   if (detail.operation) tool.operation = detail.operation;
   const subject = detail.operation === "read" || detail.operation === "list" || detail.operation === "edit"
     ? detail.target ?? detail.subject

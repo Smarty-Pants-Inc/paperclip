@@ -81,7 +81,7 @@ export function completedActivitySummary(items: readonly Activity[] | readonly R
       add(Object.hasOwn(providerLabels, family) ? providerLabels[family] : "Activity", Layers3, order);
     } else if (item.kind === "tool") {
       const p = toolActivityPresentation("status" in item
-        ? { name: item.rawName ?? item.name, target: item.target } : { name: item.name });
+        ? { name: item.rawName ?? item.name, transport: item.transport, namespace: item.namespace, target: item.target } : { name: item.name });
       tools.push({ ...p, order, completed: !("status" in item) || item.status === "completed" });
     } else if (item.kind === "protocol") {
       if (

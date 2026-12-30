@@ -600,6 +600,9 @@ function toolExecutionDetail(payload: Record<string, unknown>): TranscriptToolDe
   const status = text(payload.status);
   const number = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) ? value : null);
   return {
+    // An MCP source refines an earlier tool_use with the same id, even without a target. A progress
+    // record can come without the call's name and source: it says nothing new about the call.
+    ...(payload.transport === "mcp" && text(payload.namespace) ? { transport: payload.transport, namespace: text(payload.namespace)! } : {}),
     ...(text(payload.operation) ? { operation: text(payload.operation)! } : {}),
     ...(text(payload.subject) ? { subject: text(payload.subject)! } : {}),
     ...(text(payload.target) ? { target: text(payload.target)! } : {}),

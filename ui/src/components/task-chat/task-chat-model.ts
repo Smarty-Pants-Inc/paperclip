@@ -289,6 +289,8 @@ export interface TaskChatToolItem {
   finishedAtMs?: number;
   /** Raw ACP tool name pre-collapse ("mcp__server__tool") for taxonomy lookup. */
   rawName?: string;
+  transport?: string;
+  namespace?: string;
   /** The app tool a wrapper call runs (`paperclip_call_assigned_tool`'s `name`), for its progress. */
   appToolName?: string;
   /** ACP ToolKind. */
