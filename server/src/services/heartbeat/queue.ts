@@ -34,6 +34,7 @@ import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaiti
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
+import { agentRowIsFree } from "./run-slot-admission.js";
 import type { RunDispatchScope } from "../run-dispatch-notifications.js";
 import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
@@ -982,6 +983,7 @@ const QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS = 24;
 const QUEUED_RUN_CLAIM_BACKOFF_BASE_MS = 5_000;
 const QUEUED_RUN_CLAIM_BACKOFF_MAX_MS = 60_000;
 const QUEUED_PERSON_RUN_CLAIM_BACKOFF_MS = 2_000;
+const HELD_AGENT_RETRY_MS = 1_000;
 function dailyLimitConversationRefusal(cap: { reason: string; observed: number; limit: number }) {
   // No receipt is written, so the person's message stays owed in the outbox
   // until the limit resets (agent-conversations.ts conversationDeliveryHold).
@@ -1769,6 +1771,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const refreshing = refreshRunAdmission();
     if (refreshing) await refreshing;
     if (isRunAdmissionClosed(run.agentId)) return null;
+    if (slots && !(await agentRowIsFree(db, run.agentId))) {
+      logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, reason: "agent_row_held" },
+        "claimQueuedRun: queued run kept queued while somebody holds its agent");
+      slots.refused = "agent";
+      return null;
+    }
     // A system continuation queued while its task was open has nothing left to
     // do once another run finished or cancelled the task before this one
     // started. A person's message on a done task is not one of these reasons.
@@ -4153,6 +4161,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
   }
 
+  const askedAgain = new Set<string>();
+
+  // Nothing tells the queue when somebody lets go of an agent's row.
+  function askAgainSoon(agentId: string) {
+    if (askedAgain.has(agentId)) return;
+    askedAgain.add(agentId);
+    outsideAgentDispatch(() => setTimeout(() => {
+      askedAgain.delete(agentId);
+      startNextQueuedRunForAgent(agentId).catch(err => logger.warn({ err, agentId }, "could not ask again for an agent's waiting run"));
+    }, HELD_AGENT_RETRY_MS).unref());
+  }
+
   async function queuedRunDispatcherForAgent(
     agent: typeof agents.$inferSelect,
     queuedRuns: QueuedRunCandidate[],
@@ -4492,7 +4512,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         if (!claimed) {
           await start.release();
-          if (slots.refused === "agent") break;
+          if (slots.refused === "agent") {
+            askAgainSoon(agentId);
+            break;
+          }
           if (slots.refused === "server") {
             // A capacity miss is not a declined claim; keep looking for a reserved run.
             slots.refused = null;
