@@ -11,12 +11,12 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 import {
-  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
+  activityLog, companies, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
@@ -255,6 +255,44 @@ export class RemoteWorkspaceWriterActiveError extends HttpError {
   }
 }
 
+/** Fork: the folder of a new task whose earlier starts all ended without a sandbox. Nothing was ever put into it, so the
+ * next start is still its first one and may begin its turn before the first save. The caller holds the folder's lock and
+ * knows that its last writer has ended. Anything in doubt answers false: then the epoch rises and the save comes first.
+ *
+ * The lease table decides. Files reach a folder only through a run with an active lease row, the row is never deleted or
+ * given to another folder or run, and writing one needs a share of the lock held here. Only its two columns count: after
+ * a refused start the cleanup may record the provider's stopped sandbox in a row that names the run in its metadata. */
+async function isFolderWithoutSandboxYet(tx: Transaction, workspace: typeof executionWorkspaces.$inferSelect,
+  authority: RemoteWorkspaceAuthority, issue: typeof issues.$inferSelect) {
+  const { id, companyId, metadata } = workspace;
+  if (issue.executionWorkspaceId !== id || workspace.sourceIssueId !== issue.id
+    || workspace.status !== "active" || workspace.mode !== "isolated_workspace"
+    || authority.epoch !== 1 || !authority.writerRunId || authority.location || authority.snapshotId || authority.dirty
+    || workspace.providerRef || workspace.cwd !== `/workspaces/${id}`
+    // Every other record about a folder's files (recipe, save, import, recovery, abandoned epoch) has a key of its own.
+    || Object.entries(metadata ?? {}).some(([key, value]) => value != null && key !== "remoteWorkspace"
+      && (key.startsWith("remoteWorkspace") || key === "nativeWorkspaceMigration" || key === "workspaceFilesUnavailable"))) return false;
+  const origins = await tx.select({ action: activityLog.action, runId: heartbeatRuns.id, issueId: heartbeatRuns.issueId }).from(activityLog)
+    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, activityLog.runId), eq(heartbeatRuns.companyId, companyId)))
+    .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "execution_workspace"), eq(activityLog.entityId, id),
+      inArray(activityLog.action, ["workspace.remote_created", "workspace.remote_epoch_abandoned"])));
+  const maker = origins.length === 1 && origins[0]!.action === "workspace.remote_created" && origins[0]!.issueId === issue.id ? origins[0]!.runId : null;
+  if (!maker) return false;
+  const [used] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+    or(eq(environmentLeases.executionWorkspaceId, id), inArray(environmentLeases.heartbeatRunId, [maker, authority.writerRunId])))).limit(1);
+  if (used) return false;
+  const [saved] = await tx.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+    eq(executionWorkspaceSnapshots.companyId, companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, id))).limit(1);
+  if (saved) return false;
+  // The settings check of an ordinary start is the only operation that says nothing about files.
+  const [worked] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(eq(workspaceOperations.companyId, companyId),
+    eq(workspaceOperations.executionWorkspaceId, id), ne(workspaceOperations.phase, "workspace_config_freshness"))).limit(1);
+  if (worked) return false;
+  const [requested] = await tx.select({ id: executionWorkspaceRepositories.id }).from(executionWorkspaceRepositories).where(and(
+    eq(executionWorkspaceRepositories.companyId, companyId), eq(executionWorkspaceRepositories.executionWorkspaceId, id))).limit(1);
+  return !requested;
+}
+
 export async function reserveRemoteWorkspace(input: {
   db: Db; companyId: string; issueId: string; runId: string; agentId: string; environmentId: string;
   projectId: string | null; projectWorkspaceId: string | null; existingWorkspaceId: string | null;
@@ -362,7 +400,11 @@ export async function reserveRemoteWorkspace(input: {
       if (hold.kind === "held") throw new RemoteWorkspaceWriterActiveError(existing.id, hold.writer);
       if (hold.kind === "unattributed") throw conflict(REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, { code: "remote_workspace_writer_pending" });
       if (authority.writerRunId === input.runId) return existing;
-      const next: RemoteWorkspaceAuthority = { ...authority, source, epoch: authority.epoch + 1, writerRunId: input.runId };
+      // Fork: after starts that never got a sandbox this one is still the folder's first, and keeps its epoch. A late answer of
+      // an earlier run is refused all the same: publishing, provisioning and saving compare the writer as well as the epoch.
+      const stillFirst = !input.fresh && !input.recoverySourceRunIds?.length && bindIssueWorkspace
+        && await isFolderWithoutSandboxYet(tx, existing, authority, issue);
+      const next: RemoteWorkspaceAuthority = { ...authority, source, epoch: stillFirst ? authority.epoch : authority.epoch + 1, writerRunId: input.runId };
       // A failed checkout can leave the originals as the final save. Transfer
       // the unfinished work only when this writer takes that exact snapshot.
       const receipt = object(existing.metadata?.remoteWorkspaceSnapshotRepositories);
