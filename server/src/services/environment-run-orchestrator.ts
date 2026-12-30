@@ -250,6 +250,8 @@ function formatProvisionFailureDetail(result: {
 const PREDECESSOR_STOP_ARBITRATION_MS = 65_000;
 /** Fork: such a kept sandbox stops only once its files are fetched, and a crash in the opening can take six or seven minutes for that. */
 const KEPT_PREDECESSOR_STOP_ARBITRATION_MS = 450_000;
+/** Between two stops that a waiting start asks for itself, when the first one stayed without a confirmation. */
+const KEPT_PREDECESSOR_STOP_PAUSE_MS = 10_000;
 
 export type PredecessorStopPlan = {
   companyId: string; environmentId: string; heartbeatRunId: string; agentId: string;
@@ -557,17 +559,16 @@ export function environmentRunOrchestrator(
     let last: string | null = null;
     let declined = false;
     // Fork: a kept sandbox can take minutes to stop. After a few seconds the person reads that this turn waits for the last one.
-    let said = false, stopped = false;
-    const waiting = { companyId: plan.companyId, agentId: plan.agentId, runId: plan.heartbeatRunId };
-    const waitLine = async (state?: "restored" | "save_not_finished") => {
-      const { endSaidWait, ownerWaitLine, writeSaveWait } = await import("./native-runtime/owner-wait-line.fork.js");
-      if (state) return endSaidWait(db, waiting, state);
-      if (elapsed() < ownerWaitLine.afterMs) return;
-      said = true;
-      await writeSaveWait(db, waiting, "saving_last_turn");
+    const kept = plan.deadlineAt - plan.enteredAt > PREDECESSOR_STOP_ARBITRATION_MS;
+    let stopped = false, askAgainAt = 0, line: Promise<void> | undefined;
+    const say = async (state: "saving_last_turn" | "restored" | "save_not_finished") => {
+      const { endSaidWait, writeSaveWait } = await import("./native-runtime/owner-wait-line.fork.js");
+      const waiting = { companyId: plan.companyId, agentId: plan.agentId, runId: plan.heartbeatRunId };
+      await (state === "saving_last_turn" ? writeSaveWait(db, waiting, state) : endSaidWait(db, waiting, state));
     };
     const lineFailed = (error: unknown) => { logger.warn({ ...log, err: error }, "could not say that a run waits for its predecessor's sandbox"); };
-    for (;;) {
+    const saysSo = setTimeout(() => { line = say("saving_last_turn").catch(lineFailed); }, 5_000);
+    try { for (;;) {
       options.signal?.throwIfAborted();
       const observed = await observePredecessorStop(db, plan);
       const remaining = plan.deadlineAt - performance.now();
@@ -576,7 +577,7 @@ export function environmentRunOrchestrator(
       last = observed;
       if (observed === "settled") stopped = true;
       if (observed === "superseded" || observed === "settled" || remaining <= 0) break;
-      if (observed === "missed" && !declined) {
+      if (observed === "missed" && !declined && performance.now() >= askAgainAt) {
         const claim = await options.claimFence(async () => {
           const newest = await newestScopedReusableLease(db, plan);
           if (newest?.id !== plan.leaseId || !newest.pendingStop || newest.inFlight || plan.deadlineAt <= performance.now()) return null;
@@ -603,13 +604,14 @@ export function environmentRunOrchestrator(
           });
           stopped = confirmed;
           logger.info({ ...log, confirmed, atMs: elapsed() }, "predecessor sandbox stop settled");
+          // Fork: the sandbox still gives its files away. Ask again after a pause, until the deadline; meanwhile the clean-up may confirm it.
+          if (!confirmed && kept) { askAgainAt = performance.now() + KEPT_PREDECESSOR_STOP_PAUSE_MS; continue; }
         }
         break;
       }
-      if (!said) await waitLine().catch(lineFailed);
       await delay(Math.min(500, remaining), undefined, options.signal ? { signal: options.signal } : undefined);
-    }
-    if (said) await waitLine(stopped ? "restored" : "save_not_finished").catch(lineFailed);
+    } } finally { clearTimeout(saysSo); }
+    if (line) { await line; await say(stopped ? "restored" : "save_not_finished").catch(lineFailed); }
     options.signal?.throwIfAborted();
     // Selection rechecks that this lease is still the scope's newest before the arbitration counts.
     return { deadlineAt: plan.deadlineAt, leaseId: plan.leaseId };
