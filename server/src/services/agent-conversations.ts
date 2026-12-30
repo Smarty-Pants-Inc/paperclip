@@ -4,6 +4,7 @@ import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/native-terminal-hold.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
@@ -809,6 +810,23 @@ async function rememberExplicitSteer(tx: Db, issue: { id: string; companyId: str
       and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`));
 }
 
+// A wake needs the main pool too. When PostgreSQL refuses new sessions, let only
+// one chat per pool borrow a lock connection; the rest wait outside the pool.
+const pooledDeliveryTurns = new WeakMap<Db, Promise<void>>();
+async function withPooledDeliveryTurn<T>(db: Db, attempt: (connection: Db) => Promise<T>) {
+  const previous = pooledDeliveryTurns.get(db);
+  let release!: () => void;
+  const turn = new Promise<void>(resolve => { release = resolve; });
+  pooledDeliveryTurns.set(db, turn);
+  await previous;
+  try {
+    return await attempt(db);
+  } finally {
+    if (pooledDeliveryTurns.get(db) === turn) pooledDeliveryTurns.delete(db);
+    release();
+  }
+}
+
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
@@ -842,8 +860,9 @@ export async function deliverConversationComments(
     if (block.retryAt !== undefined) options.onDeferredDeadline?.(block.retryAt);
     return { invokable: false, reason: block.reason };
   };
-  const attemptDelivery = (lockDb: Db) => {
+  const attemptDelivery = (lockDb: Db, onBegin?: () => void) => {
     return lockDb.transaction(async (tx) => {
+      onBegin?.();
       const locks = await tx.execute(
         sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
       );
@@ -901,10 +920,24 @@ export async function deliverConversationComments(
     });
   };
   const useDedicatedConnection = dedicatedDbConnectionStats(db) !== null;
+  let refusedConnection = false;
+  const tryDelivery = async () => {
+    if (!useDedicatedConnection) return attemptDelivery(db);
+    if (!refusedConnection) {
+      // The driver connects lazily at BEGIN. Never replay a failure from inside
+      // the transaction (a wake may already have committed), or borrow the only slot.
+      let began = false;
+      try {
+        return await withDedicatedDbConnection(db, lockDb => attemptDelivery(lockDb, () => { began = true; }));
+      } catch (err) {
+        if (began || postgresErrorCode(err) !== "53300" || (db.$client.options.max ?? 1) < 2) throw err;
+        refusedConnection = true;
+      }
+    }
+    return withPooledDeliveryTurn(db, attemptDelivery);
+  };
   for (;;) {
-    const delivered = useDedicatedConnection
-      ? await withDedicatedDbConnection(db, attemptDelivery)
-      : await attemptDelivery(db);
+    const delivered = await tryDelivery();
     if (delivered !== "retry") {
       if (delivered === "delivered") {
         const { closeConversationResetHold, reconsiderQueuedCommentSteering } = await import("../modules/wake-queue/index.js");
