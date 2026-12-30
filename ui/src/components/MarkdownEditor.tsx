@@ -65,7 +65,7 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { isSafeMarkdownLinkUrl, markdownEditorPlugins } from "../lib/markdown-editor-plugins";
-import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, readPlainCaret } from "../lib/plain-text-editor";
+import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, prependPlainText, readPlainCaret } from "../lib/plain-text-editor";
 import { $getRoot, $getSelection, $isRangeSelection, type LexicalEditor } from "lexical";
 import { cn } from "../lib/utils";
 import { useOptionalToastActions } from "../context/ToastContext";
@@ -1023,6 +1023,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     // with their text (a Stop can return a message mid-word).
     const lexical = plainTextRef.current ? lexicalEditorRef.current : null;
     const old = latestValueRef.current, caret = lexical ? readPlainCaret(lexical) : null;
+    if (lexical?.isComposing() && insertedAt === 0 && next.endsWith(old)) {
+      prependPlainText(lexical, next.slice(0, next.length - old.length));
+      latestValueRef.current = next;
+      return;
+    }
     setEditorContent(next);
     if (lexical && caret !== null) {
       lexical.update(() => $selectPlainOffset(movedPlainOffset(old, next, caret, insertedAt)), { discrete: true });
