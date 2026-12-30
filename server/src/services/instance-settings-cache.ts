@@ -33,6 +33,13 @@ function subscribeToChanges(db: object) {
   }
 }
 
+/** What a read would answer from memory right now, or undefined. Never starts or awaits a load. */
+export function peekInstanceSettings<T>(db: object): T | undefined {
+  const current = entries.get(db);
+  if (!current || current.generation !== generation || !("value" in current)) return undefined;
+  return Date.now() - current.at < INSTANCE_SETTINGS_CACHE_TTL_MS ? (current.value as T) : undefined;
+}
+
 export async function readThroughInstanceSettings<T>(
   db: object,
   load: () => Promise<T>,

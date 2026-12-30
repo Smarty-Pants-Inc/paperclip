@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, externalObjectMentions, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { INSTANCE_SETTINGS_CACHE_TTL_MS } from "../services/instance-settings-cache.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { automaticSteeringInput } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
@@ -246,6 +247,62 @@ const support = await getEmbeddedPostgresTestSupport();
       await pool.$client.end({ timeout: 0 });
     }
   });
+
+  // Her waiting message names /old. A second connection holds the settings table while its links are looked at. What the
+  // server remembers of the link switch, on or off, is taken without a question, so nothing waits. If that memory is too old
+  // the question fails: her edit or cancel is saved, the links stay. If the settings were just changed, the new value counts.
+  it.each([
+    { on: true, memory: "fresh", action: "edit", body: "PEAR https://example.org/new", asked: 0, left: ["https://example.org/new"] },
+    { on: true, memory: "fresh", action: "edit", body: "PEAR", asked: 0, left: [] },
+    { on: true, memory: "fresh", action: "discard", body: null, asked: 0, left: [] },
+    { on: false, memory: "fresh", action: "edit", body: "PEAR https://example.org/new", asked: 0, left: ["https://example.org/old"] },
+    { on: false, memory: "fresh", action: "discard", body: null, asked: 0, left: ["https://example.org/old"] },
+    { on: true, memory: "too old", action: "edit", body: "PEAR", asked: 1, left: ["https://example.org/old"] },
+    { on: true, memory: "too old", action: "discard", body: null, asked: 1, left: ["https://example.org/old"] },
+    { on: false, memory: "overtaken", action: "edit", body: "PEAR https://example.org/new", asked: 1, left: ["https://example.org/new"] },
+  ] as const)("asks for the link switch only without a memory of it (on: $on, memory: $memory, $action: $body)", async ({ on, memory, action, body, asked, left }) => {
+    const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
+    const f = await seed({ kiwiAfterMs: 70_000 });
+    await db.update(issueComments).set({ body: "KIWI https://example.org/old" }).where(eq(issueComments.id, f.kiwiId));
+    await externalObjectService(db, { github: false }).syncComment(f.kiwiId);
+    const board = await readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
+    await instanceSettingsService(db).updateExperimental({ enableExternalObjects: on });
+    const pool = createDb(temporary.connectionString, { maxConnections: 1 });
+    const settings = instanceSettingsService(pool), references = issueReferenceService(pool);
+    const links = externalObjectService(pool, { github: false,
+      enabled: async connection => (await settings.getExperimental({ db: connection })).enableExternalObjects === true });
+    const sent: string[] = [];
+    const queues = createQueuedCommentQueue(pool, {
+      syncCommentReferences: references.syncComment,
+      deleteCommentReferenceSource: references.deleteCommentSource,
+      syncCommentExternalObjectsSafely: async (id, tx) => {
+        await tx.execute(sql`set local lock_timeout = '200ms'`);
+        if (memory === "too old") vi.setSystemTime(Date.now() + INSTANCE_SETTINGS_CACHE_TTL_MS);
+        if (memory === "overtaken") await instanceSettingsService(db).updateExperimental({ enableExternalObjects: true });
+        await db.transaction(async other => {
+          if (memory !== "overtaken") await other.execute(sql`lock table instance_settings in access exclusive mode`);
+          pool.$client.options.debug = (_connection, query) => { sent.push(query); };
+          try { await links.syncCommentSafely(id, tx); } finally { pool.$client.options.debug = false; }
+        });
+      },
+    });
+    // The clock stands still, so a slow machine can't make the memory too old.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      expect((await settings.getExperimental()).enableExternalObjects).toBe(on);
+      const input = { issue: f.issue, actor, commentId: f.kiwiId, queueId: board.queueId!, revision: board.revision, now: new Date() };
+      if (body) await queues.editQueuedComment({ ...input, body });
+      else await queues.discardQueuedComment({ ...input, logActivity: true });
+      expect(sent.filter(query => query.includes('"instance_settings"'))).toHaveLength(asked);
+      if (!on && memory === "fresh") expect(sent).toEqual([]);
+      expect(await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.id, f.kiwiId))).toEqual(body ? [{ body }] : []);
+      const mentions = await db.select().from(externalObjectMentions).where(eq(externalObjectMentions.sourceRecordId, f.kiwiId));
+      expect(mentions.map(row => row.sanitizedDisplayUrl)).toEqual(left);
+    } finally {
+      vi.useRealTimers();
+      await pool.$client.end({ timeout: 0 });
+    }
+  }, 60_000);
 
   // The edit response and the board read must agree.
   it("carries no hold on the queue an edit returns", async () => {

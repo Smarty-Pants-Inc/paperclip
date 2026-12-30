@@ -20,6 +20,7 @@ import type { PluginExternalObjectRecordSnapshot, PluginExternalObjectResolveRes
 import { notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, type LogActivityInput } from "./activity-log.js";
+import { instanceSettingsService } from "./instance-settings.js";
 import { createGitHubExternalObjectProvider, type GitHubExternalObjectProviderOptions } from "./github-external-object-provider.js";
 import { notifyExternalObjectRefresh, type ExternalObjectRefreshIdentity } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -528,7 +529,8 @@ export function externalObjectService(
     resolvers?: ExternalObjectResolver[];
     pluginWorkerManager?: PluginWorkerManager;
     github?: GitHubExternalObjectProviderOptions | false;
-    /** Asked on the given connection. Inside a transaction that is the transaction's own; a second one could wait for good. */
+    /** Asked on the given connection. Inside a transaction that is the transaction's own; a second one could wait for good.
+     * A function reads the instance's own switch: inside a transaction it is called only if this process doesn't remember that switch. */
     enabled?: boolean | ((connection: Db) => boolean | Promise<boolean>);
   } = {},
 ) {
@@ -581,9 +583,14 @@ export function externalObjectService(
     )!;
   }
 
+  /** The switch as this process still remembers it, else undefined. Neither asks nor waits: a person's transaction may hold locks. */
+  function rememberedSwitch(): boolean | undefined {
+    return typeof opts.enabled === "function" ? instanceSettingsService(db).peekExperimental()?.enableExternalObjects : undefined;
+  }
+
   async function isEnabled(connection: Db = db) {
-    if (typeof opts.enabled === "function") return await opts.enabled(connection);
-    return opts.enabled ?? true;
+    if (typeof opts.enabled !== "function") return opts.enabled ?? true;
+    return (connection === db ? undefined : rememberedSwitch()) ?? await opts.enabled(connection);
   }
 
   function emptySummary() {
@@ -737,9 +744,11 @@ export function externalObjectService(
 
   async function syncComment(commentId: string, dbOrTx: any = db) {
     // A cached off switch needs no transaction. Recheck on the connection after waiting for it.
-    if (dbOrTx === db && !(await isEnabled())) return;
+    // In the caller's transaction what is remembered now, on or off, counts for the whole sync.
+    const known = dbOrTx === db ? undefined : rememberedSwitch();
+    if (known === false || (dbOrTx === db && !(await isEnabled()))) return;
     const runSync = async (tx: any) => {
-      if (!(await isEnabled(tx))) return;
+      if (!known && !(await isEnabled(tx))) return;
       const comment = await tx
         .select({
           id: issueComments.id,
