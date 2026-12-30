@@ -5,7 +5,7 @@ import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
-import { readSystemRecovery } from "../system-recovery-state.js";
+import { readSystemRecovery, reserveSystemRecoveryAttempt } from "../system-recovery-state.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -13,6 +13,8 @@ import { hasNativeExecutionStartEvidence } from "./native-execution-start-eviden
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./predecessor-retirement.js";
 import { NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE } from "./failed-before-provider-turn.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { verifiedWorkspaceRepairReceipt } from "../workspace-recovery-receipt.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { logActivity } from "../activity-log.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
@@ -27,6 +29,7 @@ import { preserveRemoteWorkspacePreparationFailure } from "./native-workspace-fi
 import { pinFailedObservedWorkspace } from "./native-observed-workspace-preservation.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
+import { awaitingWorkspaceAdoption, workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
 import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
@@ -55,7 +58,34 @@ function workspaceRecoveryReference(profile: Record<string, unknown> | null | un
   return readNativeWorkspaceSyncReference(profile?.nativeWorkspaceSync) ?? (remote.success ? remote.data : null);
 }
 
+/** Fork: earlier versions recorded a second hold when a person wrote while an answered turn's files were still being rescued. The
+ * rescue made that turn a success, and nothing settled the hold. Her next message does. It counts only with the committed, accepted
+ * success and the verified save of exactly this turn's files. A cancelled or failed turn's hold stays. */
+async function settleRescuedTurnHold(db: Db, companyId: string, issueId: string) {
+  const held = and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+    eq(issueRecoveryActions.cause, "native_continuation_requires_reconciliation"), eq(issueRecoveryActions.outcome, "blocked"),
+    sql`${issueRecoveryActions.evidence}->>'originalFailureCode' = 'native_workspace_sync_out_retry_exhausted'`,
+    sql`${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'`);
+  const rows = await db.select({ holdId: issueRecoveryActions.id, id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+    nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, contextSnapshot: heartbeatRuns.contextSnapshot,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.status, "succeeded"), sql`${issueRecoveryActions.fingerprint} = 'native-workspace:' || ${heartbeatRuns.id}::text`))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "committed")))
+    .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId), eq(nativeRunResults.runId, heartbeatRuns.id),
+      eq(nativeRunResults.schemaStatus, "accepted"))).where(held);
+  for (const { holdId, ...run } of rows) {
+    if (!await verifiedWorkspaceRepairReceipt(db, run)) continue;
+    await db.update(issueRecoveryActions).set({ outcome: "restored", updatedAt: new Date(),
+      resolutionNote: "The files of this run are saved and its result is accepted. This hold holds nothing any more.",
+      evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', '"conversation_continuation"'::jsonb)`,
+    }).where(and(held, eq(issueRecoveryActions.id, holdId)));
+    await notifyDeferredWakesForIssue(db, { companyId, issueId });
+  }
+}
+
 export async function preserveTaskRemoteWorkspaceWriter(db: Db, companyId: string, issueId: string) {
+  await settleRescuedTurnHold(db, companyId, issueId);
   const [bound] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
     .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.id, issues.executionWorkspaceId),
       eq(executionWorkspaces.companyId, issues.companyId)))
@@ -105,6 +135,21 @@ async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$infe
     eq(workspaceOperations.companyId, run.companyId), eq(workspaceOperations.heartbeatRunId, run.id),
     eq(workspaceOperations.phase, "workspace_finalize"), eq(workspaceOperations.status, "failed"))).limit(1);
   return Boolean(failed);
+}
+
+/** Fork: whether the file worker still saves this run's files under the hold of its spent copy-back. The worker's own questions decide, so
+ * nobody leaves files to a hold which the worker passes over: it must be able to adopt the hold, or to take a try from its record. */
+async function workerStillSavesRunFiles(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, issueId: string) {
+  const holds = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, run.id)))
+    .where(and(eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"), sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
+      or(awaitingWorkspaceAdoption("restore_or_export"), workspaceRecoverySourceEligible())));
+  return holds.some(({ evidence }) => {
+    if (!("systemRecovery" in evidence)) return true;
+    const recovery = readSystemRecovery(evidence);
+    return recovery !== null && reserveSystemRecoveryAttempt(recovery, Math.max(Date.now(), recovery.nextAttemptAt ?? 0)) !== null;
+  });
 }
 
 export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeof heartbeatRuns.$inferSelect,
@@ -171,6 +216,9 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
         || run.runnerProfileJson?.nativeWorkspaceSync != null || !remote.success || remote.data.state !== "prepared"
         || !hasConfirmedSandboxStopAndRetain(source)
         || !await preparedRemoteWorkspaceSource(tx as unknown as Db, source)) return;
+      // Fork: the hold which the failed save left already rescues these files. A second one for the same files would outlive
+      // that rescue: nothing settles it once the run has succeeded, and a person's message would wait on it for good.
+      if (!supersededExport && await workerStillSavesRunFiles(tx as unknown as Db, run, issueId)) return;
       const [accepted] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
         eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.issueId, issueId),
         eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId!),
