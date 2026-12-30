@@ -288,9 +288,8 @@ function automaticRetryActor(input: Pick<TaskRetryRequest, "initiatedBy" | "acto
       : input.initiatedBy === "person_comment" ? "person-comment-retry" : "provider-limit-reset" };
 }
 
-/** Waits a person's message clears by the same Retry a click sends: a save the
- * workspace's Git state refuses, where Retry continues from the last saved state. */
-export const PERSON_COMMENT_RETRY_WAITS: ReadonlySet<string> = new Set(["saved_work_user_action_required"]);
+/** A message asks for the same Retry as a click after a Git refusal or a spent provider save. */
+export const PERSON_COMMENT_RETRY_WAITS: ReadonlySet<string> = new Set(["saved_work_user_action_required", "spent_workspace_export"]);
 
 /** R53: a person's comment held by such a wait asks for the Retry that clears
  * it, for that person, under the same task-change authority a Retry click

@@ -24,7 +24,7 @@ import { GIT_STATE_RESTORED_KEY } from "./git-state-restore.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
-import { pendingFailedWriterCapture, preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
+import { pendingFailedWriterCapture, preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter, spentProviderSave } from "./native-runtime/native-failed-workspace-recovery.js";
 import { createHash } from "node:crypto";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { canContinueCancelledRun, readRunCancellation, recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
@@ -626,16 +626,22 @@ export async function admitExplicitNativeContinuation(input: {
         if (gitRests.length === live.length)
           return blocked("saved_work_user_action_required",
             `${gitStateSaveRestCauseText(gitRests[0]!)} ${CONTINUE_FROM_SAVED_STATE_TEXT} Your message is saved.`);
+        // Fork: only a new message asks for another save. A message already waiting when the provider
+        // exhausted the rescue must still go on from the last save, not restart the rescue on every pass.
+        const retrySave = !newer && comment && liveHold && comment.createdAt > liveHold.updatedAt && live.length === 1
+          && action.cause === "native_workspace_sync_out_retry_exhausted" && coordinator.failureCode === action.cause
+          && run.runnerProfileJson?.remoteWorkspace && liveRest?.sourceRunId === run.id && spentProviderSave(liveRest);
         if (!freshIntent || !live.every(row => savedFilesUnrecoverable(readSystemRecovery(row.evidence))))
           return live.some(row => row.retryClass === "service_required")
             ? blocked("saved_work_recovery_refused", "Paperclip refused to recover the saved files because a safety check on them cannot pass. Your Retry is saved.")
-            : blocked("saved_work_recovery_failed", "Saving the agent's files failed. Retry to try again.");
+            : blocked(retrySave ? "spent_workspace_export" : "saved_work_recovery_failed", "Saving the agent's files failed. Retry to try again.");
       }
     }
     // A repaired export no longer blocks execution. Its machine receipt still
     // binds the saved user turn; finalized file state alone is insufficient.
     if (["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"].includes(action.cause)
-      && !superseded.has(run.id) && !freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) return blocked("workspace_repair_required",
+      && !superseded.has(run.id) && (!freshIntent || (action.cause === "native_workspace_sync_out_retry_exhausted"
+        && await pendingFailedWriterCapture(db, run))) && !await hasVerifiedWorkspaceRepair(db, run)) return blocked("workspace_repair_required",
       "Paperclip is recovering saved work before continuing. Your message is saved.");
     if ((run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson))
       && !freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) {

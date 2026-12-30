@@ -217,7 +217,18 @@ export function gitStateRetryHoldSql() {
 
 export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
   return and(
-      or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), gitStateRetryHoldSql()),
+      or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), gitStateRetryHoldSql(),
+        // Fork: a spent remote save no longer has a second reconciliation hold. The same bounded
+        // fallback takes its original hold, never a generation that is still trying to get the files.
+        and(eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"),
+          sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
+          sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = 'retry_transient'`,
+          sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,code}' in ('export_interrupted', 'provider_unavailable')`,
+          sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,freshAttemptRunId}' is null`,
+          sql`exists (select 1 from ${heartbeatRuns} writer where writer.company_id = ${issueRecoveryActions.companyId}
+            and writer.id = ${sourceRunKey(heldRunIdSql())} and writer.native_issue_id = ${issues.id}
+            and writer.id::text = ${issueRecoveryActions.evidence}#>>'{systemRecovery,sourceRunId}'
+            and writer.error_code = ${issueRecoveryActions.cause} and writer.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared')`)),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
       sql`${issueRecoveryActions.evidence}->'freshContinuation' is null`,
       sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') is not null`,

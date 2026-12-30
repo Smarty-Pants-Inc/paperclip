@@ -5,7 +5,7 @@ import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
-import { readSystemRecovery, reserveSystemRecoveryAttempt } from "../system-recovery-state.js";
+import { readSystemRecovery, reserveSystemRecoveryAttempt, type SystemRecoveryState } from "../system-recovery-state.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -137,19 +137,27 @@ async function provedFailedCopyBack(tx: Db, run: Pick<typeof heartbeatRuns.$infe
   return Boolean(failed);
 }
 
-/** Fork: whether the file worker still saves this run's files under the hold of its spent copy-back. The worker's own questions decide, so
- * nobody leaves files to a hold which the worker passes over: it must be able to adopt the hold, or to take a try from its record. */
-async function workerStillSavesRunFiles(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, issueId: string) {
+/** Fork: a provider outage spent this save. Only new input may renew it, on the original hold. */
+export function spentProviderSave(recovery: SystemRecoveryState | null) {
+  return recovery?.state === "exhausted" && !recovery.freshAttemptRunId && recovery.failure?.retryClass === "retry_transient"
+    && (recovery.failure.code === "export_interrupted" || recovery.failure.code === "provider_unavailable");
+}
+
+/** Use the worker's own eligibility. A renewable hold still owns the files, but while spent it must not delay fallback. */
+async function workerStillSavesRunFiles(tx: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
+  issueId: string, includeSpent = false) {
   const holds = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, run.id)))
     .where(and(eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"), sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
       or(awaitingWorkspaceAdoption("restore_or_export"), workspaceRecoverySourceEligible())));
-  return holds.some(({ evidence }) => {
-    if (!("systemRecovery" in evidence)) return true;
+  for (const { evidence } of holds) {
+    if (!("systemRecovery" in evidence)) return { nextAttemptAt: null };
     const recovery = readSystemRecovery(evidence);
-    return recovery !== null && reserveSystemRecoveryAttempt(recovery, Math.max(Date.now(), recovery.nextAttemptAt ?? 0)) !== null;
-  });
+    if (recovery && ((includeSpent && spentProviderSave(recovery))
+      || reserveSystemRecoveryAttempt(recovery, Math.max(Date.now(), recovery.nextAttemptAt ?? 0)))) return recovery;
+  }
+  return null;
 }
 
 export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeof heartbeatRuns.$inferSelect,
@@ -218,7 +226,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
         || !await preparedRemoteWorkspaceSource(tx as unknown as Db, source)) return;
       // Fork: the hold which the failed save left already rescues these files. A second one for the same files would outlive
       // that rescue: nothing settles it once the run has succeeded, and a person's message would wait on it for good.
-      if (!supersededExport && await workerStillSavesRunFiles(tx as unknown as Db, run, issueId)) return;
+      if (!supersededExport && await workerStillSavesRunFiles(tx, run, issueId, true)) return;
       const [accepted] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
         eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.issueId, issueId),
         eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId!),
@@ -512,8 +520,13 @@ const failedWriterOwesSave = (run: Pick<typeof heartbeatRuns.$inferSelect, "id" 
  * only, on the sandbox its own lease names), and whether a save of them is recorded. `none`: it holds nothing,
  * has no workspace access, or no lease of its own names that sandbox, so no save of these files can be recorded.
  */
-export async function failedWriterWorkspaceSave(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">):
-  Promise<"none" | "owed" | "recorded"> {
+export async function failedWriterWorkspaceSave(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) {
+  const save = await failedWriterSave(db, run);
+  return typeof save === "string" ? save : "recorded";
+}
+
+async function failedWriterSave(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">):
+  Promise<"none" | "owed" | "recorded" | { nextAttemptAt: number | null }> {
   const [held] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
     eq(heartbeatRuns.id, run.id), failedWriterHoldsDirtyEpoch()));
   const reference = held ? workspaceRecoveryReference(held.runnerProfileJson) : null;
@@ -522,6 +535,11 @@ export async function failedWriterWorkspaceSave(db: Pick<Db, "select">, run: Pic
     eq(environmentLeases.companyId, held.companyId), eq(environmentLeases.id, reference.leaseId),
     eq(environmentLeases.heartbeatRunId, held.id), eq(environmentLeases.providerLeaseId, reference.providerLeaseId))).limit(1);
   if (!source) return "none";
+  // Retry and a fallback listed before the Retry both recheck this save under the task lock.
+  if (held.errorCode === "native_workspace_sync_out_retry_exhausted" && held.nativeIssueId) {
+    const capture = await workerStillSavesRunFiles(db, held, held.nativeIssueId);
+    if (capture) return capture;
+  }
   return failedWriterOwesSave(held) ? "owed" : hasRequiredWorkspaceRecovery(held.resultJson) ? "recorded" : "none";
 }
 
@@ -530,7 +548,9 @@ export async function failedWriterWorkspaceSave(db: Pick<Db, "select">, run: Pic
  * epoch: its `systemRecovery` while not yet settled (scheduled, running or awaiting evidence), else null.
  */
 export async function pendingFailedWriterCapture(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) {
-  if (await failedWriterWorkspaceSave(db, run) !== "recorded") return null;
+  const save = await failedWriterSave(db, run);
+  if (typeof save !== "string") return save;
+  if (save !== "recorded") return null;
   const [hold] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.fingerprint, `native-workspace:${run.id}`)))
     .orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
