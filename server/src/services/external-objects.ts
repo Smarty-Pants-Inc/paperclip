@@ -398,7 +398,7 @@ function objectSnapshot(object: ExternalObjectRecord): PluginExternalObjectRecor
   };
 }
 
-async function readyObjectReferencePlugins(db: Db, companyId?: string) {
+async function readyObjectReferencePlugins(db: Pick<Db, "select">, companyId?: string) {
   return db
     .select({
       id: plugins.id,
@@ -425,7 +425,11 @@ function createPluginProviderDetector(
   return {
     key: "plugin-object-reference-providers",
     async detect(input) {
-      const providers = await readyObjectReferencePlugins(input.connection ?? db, input.companyId);
+      // The registry catches detector errors and continues with ordinary links.
+      // Roll back a failed lookup before those detectors use the same transaction.
+      const providers = input.connection
+        ? await input.connection.transaction(tx => readyObjectReferencePlugins(tx, input.companyId))
+        : await readyObjectReferencePlugins(db, input.companyId);
       const detections: ExternalObjectDetection[] = [];
 
       for (const provider of providers) {
@@ -732,8 +736,10 @@ export function externalObjectService(
   }
 
   async function syncComment(commentId: string, dbOrTx: any = db) {
-    if (!(await isEnabled(dbOrTx))) return;
+    // A cached off switch needs no transaction. Recheck on the connection after waiting for it.
+    if (dbOrTx === db && !(await isEnabled())) return;
     const runSync = async (tx: any) => {
+      if (!(await isEnabled(tx))) return;
       const comment = await tx
         .select({
           id: issueComments.id,
@@ -758,12 +764,15 @@ export function externalObjectService(
         text: comment.body,
       }, tx);
     };
-    return dbOrTx === db ? db.transaction(runSync) : runSync(dbOrTx);
+    // On the caller's transaction this is a savepoint. Even a failed switch
+    // read must roll back before safeSync catches it and the edit continues.
+    return dbOrTx.transaction(runSync);
   }
 
   async function syncDocument(documentId: string, dbOrTx: any = db) {
-    if (!(await isEnabled(dbOrTx))) return;
+    if (dbOrTx === db && !(await isEnabled())) return;
     const runSync = async (tx: any) => {
+      if (!(await isEnabled(tx))) return;
       const document = await tx
         .select({
           documentId: documents.id,
