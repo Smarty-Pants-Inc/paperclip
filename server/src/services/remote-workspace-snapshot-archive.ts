@@ -763,7 +763,13 @@ export async function workspaceArchive(input: {
         const updates = refs.split("\n").filter(Boolean).map(row => {
           const [object, ref] = row.split(" "); return `update ${ref} ${object}\n`;
         }).join("");
-        if (updates) await git(restoredRepo, ["update-ref", "--stdin"], updates);
+        // All refs go into one file, without a reflog line for each ref that this copy writes: with thousands of
+        // refs, those files were half of the archive's entries. The copy is scratch, so nothing is flushed to disk.
+        const scratchRefs = ["-c", "core.logAllRefUpdates=false", "-c", "core.fsync=none"];
+        if (updates) {
+          await git(restoredRepo, [...scratchRefs, "update-ref", "--stdin"], updates);
+          await git(restoredRepo, [...scratchRefs, "pack-refs", "--all"]);
+        }
         const operation = await assertGitOperationComplete(repo);
         for (const entry of operation?.metadata ?? []) {
           if (await gitStateHash(restoredRepo, entry.name) !== entry.sha256) failChanged("git_state", "sha256", relative);
