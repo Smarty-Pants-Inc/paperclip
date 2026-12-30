@@ -79,6 +79,16 @@ addressed to a person stays even after their own messages, also when the field i
 or when the task closes. If company policy narrows who may answer, a dismissal alone
 does not remove the question; it leaves once any person has also commented.
 
+One question outlives its task: one that an agent asked and left open when it
+finished the task itself. Its answer opens the task again and starts a turn, so it
+stays in the Inbox as a current card, also after a comment. It leaves when it is
+answered, cancelled, withdrawn or dismissed, or when the task is cancelled. Unlike on
+an open task, the agent isn't told when its question is cancelled there. The question
+also leaves while the finished task belongs to somebody else, and when its agent is
+retired, because its answer would start nothing. An answer that comes all the same is
+refused. If a person or another agent closes the task, the question goes with it. A
+question asked before this rule leaves with its task.
+
 `view=mine` also includes receipts when someone else handles the viewer's request.
 Receipts expire after seven days. They do not count as decisions or in the badge.
 Every approval-linked task must remain readable to return an approval receipt.

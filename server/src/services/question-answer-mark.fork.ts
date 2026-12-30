@@ -1,6 +1,6 @@
-import { and, eq, sql } from "drizzle-orm";
-import { issueThreadInteractions } from "@paperclipai/db";
-import { hasGovernedPayload, ordinaryQuestionCondition } from "./issue-question-context.js";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { agents, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { hasGovernedPayload, listedForPersonCondition, ordinaryQuestionCondition } from "./issue-question-context.js";
 
 /**
  * Ours: an agent goes on after its question, so it can finish its task while the question is open. The answer to such a question starts a turn, also on a
@@ -25,6 +25,8 @@ export function payloadOfNewCard<C extends Card>(card: C, actor: Actor): C["payl
 export const markOf = (payload: unknown): Record<string, true> =>
   payload && typeof payload === "object" && (payload as Record<string, unknown>)[MARK] === true ? { [MARK]: true } : {};
 
+export const hasMark = (payload: unknown) => Object.keys(markOf(payload)).length > 0;
+
 /** A stored payload as its maker sent it and as it's handed out: without the server's own marks. For every comparison of the stored one with either. */
 export function withoutMarks(payload: unknown): unknown {
   if (!payload || typeof payload !== "object" || Array.isArray(payload) || !(MARK in payload || PAGE_MARK in payload)) return payload;
@@ -35,6 +37,16 @@ export function withoutMarks(payload: unknown): unknown {
 /** On a finished task, an answer to this question would start a turn: it has the mark, and the task is still with the agent that asked. */
 export const answerWouldStartTurn = (card: { payload: unknown; createdByAgentId: string | null }, assigneeAgentId: string | null) =>
   card.createdByAgentId !== null && card.createdByAgentId === assigneeAgentId && Object.keys(markOf(card.payload)).length > 0;
+
+/** The agents that asked these questions and are retired now. Their finished tasks stay with them, but nobody can give them work. It reads nothing without a marked question. */
+export async function retiredAskers(db: Pick<Db, "select">, questions: ReadonlyArray<{ payload: unknown; createdByAgentId: string | null }>): Promise<ReadonlySet<string>> {
+  const askers = [...new Set(questions.flatMap(question => question.createdByAgentId && hasMark(question.payload) ? [question.createdByAgentId] : []))];
+  return new Set(askers.length ? (await db.select({ id: agents.id }).from(agents).where(and(inArray(agents.id, askers), eq(agents.status, "terminated")))).map(agent => agent.id) : []);
+}
+
+/** The question that an agent left open on its finished task still waits for a person: its answer would start a turn, and its agent isn't retired. The Inbox asks the same in listedInInboxCondition. */
+export const stillWaitsOnFinishedTask = (card: { payload: unknown; createdByAgentId: string | null }, assigneeAgentId: string | null, retired: ReadonlySet<string>) =>
+  answerWouldStartTurn(card, assigneeAgentId) && !retired.has(card.createdByAgentId!);
 
 /** A person has given that answer. */
 export const personsAnswerStartsTurn = (card: { payload: unknown; createdByAgentId: string | null; resolvedByUserId: string | null }, assigneeAgentId: string | null) =>
@@ -47,4 +59,18 @@ export const answerStartsTurnCondition = () => and(ordinaryQuestionCondition(), 
 export function staysOpenOnDone(closedBy: Actor) {
   if (closedBy.userId) return sql`false`;
   return and(answerStartsTurnCondition(), closedBy.agentId ? eq(issueThreadInteractions.createdByAgentId, closedBy.agentId) : undefined)!;
+}
+
+/**
+ * Over issue_thread_interactions: what a person's Inbox lists. On a finished task, a question with the mark is still a decision its agent needs: it's listed as
+ * long as it waits there (stillWaitsOnFinishedTask) and nobody has dismissed it, also after a person's comment. Once the task belongs to somebody else, or its
+ * agent is retired, it isn't. Everything else follows listedForPersonCondition.
+ */
+export function listedInInboxCondition() {
+  const finished = (withItsAgent = "") => sql.raw(`exists (select 1 from issues finished where finished.id = issue_thread_interactions.issue_id
+    and finished.company_id = issue_thread_interactions.company_id and finished.status = 'done' ${withItsAgent})`);
+  return sql<boolean>`(case when ${answerStartsTurnCondition()} and ${finished()}
+    then ${issueThreadInteractions.dismissedAt} is null and ${finished(`and finished.assignee_agent_id = issue_thread_interactions.created_by_agent_id
+      and not exists (select 1 from agents retired where retired.id = finished.assignee_agent_id and retired.status = 'terminated')`)}
+    else ${listedForPersonCondition()} end)`;
 }
