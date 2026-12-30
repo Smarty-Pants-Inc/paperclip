@@ -49,7 +49,8 @@ export type NativeStatusReassessmentSource = {
   answeredConversationStatus?: boolean;
 };
 
-type Outcome = { kind: "unchanged" | "superseded" } | { kind: "deferred"; retry?: boolean } | {
+/** `evidenceLooked`: the evidence was read and changes nothing. The same evidence gives the same answer again. */
+type Outcome = { kind: "unchanged"; evidenceLooked?: true } | { kind: "superseded" } | { kind: "deferred"; retry?: boolean } | {
   kind: "committed";
   result: { runId: string; phase: "committed"; reconciliationAction: string | null;
     decisionId: string; reconciliationDecision: NativeStatusDecision };
@@ -369,5 +370,5 @@ export async function reassessNativeStatusFromSource(
       reconciliationDecision: decision,
     } };
   }
-  return { kind: "unchanged" };
+  return { kind: "unchanged", evidenceLooked: true };
 }

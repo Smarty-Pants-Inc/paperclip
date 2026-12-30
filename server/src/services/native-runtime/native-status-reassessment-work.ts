@@ -9,11 +9,41 @@ import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership
 import { answeredConversationStatusCondition, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
 import { nativeWorkspaceFinalizationNotDeferredCondition } from "./native-workspace-finalization-state.js";
 
-type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
+type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number;
+  /** What there was to see when this entry was loaded, so before its look. */
+  seen?: string };
 
 const MAX_INLINE_PENDING_EFFECT_DECISIONS = 500;
 
-export function nativeStatusReassessmentWork(db: Db) {
+export function nativeStatusReassessmentWork(db: Db, maxRemembered = 20_000) {
+  /** By run: what there was to see before its last look that changed nothing. Only this server's memory: after a start,
+   * or for the oldest runs beyond the bound, the next hint looks once more. */
+  const lookedAt = new Map<string, string>();
+
+  /** Everything that can turn `reassessNativeStatusFromSource`'s "evidence changes nothing" into another answer: the
+   * task's status, the run's own rows and events, and each work product, card, approval and attachment (xmin: any write
+   * to the row), and the status of subtasks and blockers. A chat has none: each hint looks at it, as before. */
+  async function readSeen(runIds: string[]) {
+    if (runIds.length === 0) return new Map<string, string>();
+    const rows = await db.execute<{ run_id: string; seen: string }>(sql`
+      with finalized as materialized (select run_id, issue_id, phase, result_id, assessment_id, decision_id
+        from native_run_finalizations where run_id = any(${sql.param(runIds)}::uuid[])),
+      task as materialized (select i.id, md5(concat_ws('|', i.status, i.status_version, i.last_status_decision_id,
+        (select string_agg(part, ',' order by part) from (
+          select concat(p.id, ':', p.xmin) as part from issue_work_products p where p.company_id = i.company_id and p.issue_id = i.id
+          union all select concat(t.id, ':', t.xmin) from issue_thread_interactions t where t.company_id = i.company_id and t.issue_id = i.id
+          union all select concat(a.id, ':', a.xmin) from issue_approvals l join approvals a on a.id = l.approval_id where l.issue_id = i.id
+          union all select concat(f.id, ':', f.xmin) from issue_attachments f where f.company_id = i.company_id and f.issue_id = i.id
+          union all select concat(c.id, ':', c.status) from issues c where c.company_id = i.company_id and c.parent_id = i.id
+          union all select concat(b.id, ':', b.status) from issue_relations r join issues b on b.id = r.issue_id
+            where r.company_id = i.company_id and r.related_issue_id = i.id and r.type = 'blocks') parts))) as seen
+        from issues i where i.id in (select issue_id from finalized) and i.conversation_agent_id is null)
+      select n.run_id, concat_ws('|', task.seen, n.phase, n.assessment_id, n.decision_id, h.next_event_seq, x.xmin) as seen
+      from finalized n join task on task.id = n.issue_id join heartbeat_runs h on h.id = n.run_id
+        join native_run_results x on x.id = n.result_id`);
+    return new Map(rows.map((row) => [row.run_id, row.seen]));
+  }
+
   /** Pre-read the tiny partial index `status_decision_effects_pending_delivery_idx`
    * once per scan so `candidates()` avoids probing `status_decision_effects` per
    * finalization row when zero or few pending effects exist. */
@@ -134,7 +164,11 @@ export function nativeStatusReassessmentWork(db: Db) {
     let after: string | undefined;
     while (canRun() && !signal?.aborted) {
       const rows = await candidates(scope, after, undefined, pendingEffectDecisionIds);
-      entries.push(...rows.map(entry));
+      const seen = await readSeen(rows.map((row) => row.runId));
+      for (const row of rows) {
+        const now = seen.get(row.runId);
+        if (now === undefined || lookedAt.get(row.runId) !== now) entries.push({ ...entry(row), seen: now });
+      }
       if (rows.length < 100) return entries;
       after = rows[rows.length - 1].runId;
     }
@@ -145,14 +179,19 @@ export function nativeStatusReassessmentWork(db: Db) {
     const scope = { companyId: current.companyId, issueId: current.issueId, runId: current.id };
     const [source] = await candidates(scope);
     if (!source) return null;
-    const due = entry(source);
+    const due = { ...entry(source), seen: current.seen };
     if (due.dueAt > Date.now()) return due;
     if (signal?.aborted) throw new Error("Native status reassessment stopped");
     const outcome = await reassessNativeStatusFromSource(db, source, { onlyWhenDue: true });
+    if (outcome.kind === "unchanged" && outcome.evidenceLooked && current.seen !== undefined) {
+      lookedAt.delete(current.id);
+      lookedAt.set(current.id, current.seen);
+      if (lookedAt.size > maxRemembered) lookedAt.delete(lookedAt.keys().next().value!);
+    }
     if (outcome.kind !== "deferred" || !outcome.retry) return null;
     const [remaining] = await candidates(scope);
     if (!remaining) return null;
-    const retry = entry(remaining);
+    const retry = { ...entry(remaining), seen: current.seen };
     return retry.dueAt > Date.now() ? retry : { ...retry, dueAt: Date.now() + 30_000 };
   }
   function register(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
