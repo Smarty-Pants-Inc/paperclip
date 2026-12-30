@@ -135,6 +135,26 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       .orderBy(heartbeatRunEvents.seq)).map(event => event.payload?.state)).toEqual(["saving_last_turn", "restored"]);
   }, 280_000);
 
+  boxIt.each([["the first start after it, however late, the whole wait", false], ["a later one what is left of it", true]] as const)(
+    "counts the wait once for a sandbox: %s", async (_name, waited) => {
+    keptPredecessorStop.waitMs = 40_000;
+    keptPredecessorStop.leastMs = 5_000;
+    const { owing } = await fallen(async () => "no"), { heartbeatRunId } = await owing();
+    const fell = (await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, heartbeatRunId!)))[0]!, ago = (ms: number) => new Date(Date.now() - ms);
+    let began = 0;
+    await minutes(started, t.heartbeat.wakeup, { sweep: async () => undefined, beforeStart: async () => {
+      if (began) return;
+      began = Date.now();
+      // The run ended an hour ago. Another start waited for its sandbox from the next minute on, and a person ended that one.
+      await t.db.update(heartbeatRuns).set({ startedAt: ago(3_700_000), finishedAt: ago(3_600_000) }).where(eq(heartbeatRuns.nativeIssueId, t.issueId));
+      if (waited) await t.db.insert(heartbeatRuns).values({ companyId: fell.companyId, agentId: fell.agentId, issueId: t.issueId, nativeIssueId: t.issueId,
+        runtimeMode: "native", status: "cancelled", createdAt: ago(3_540_000), startedAt: ago(3_540_000), finishedAt: ago(3_500_000), contextSnapshot: { issueId: t.issueId } });
+    } });
+    const took = Date.now() - began;
+    if (waited) expect(took, "only the least wait").toBeLessThan(35_000);
+    else expect(took, "the whole wait").toBeGreaterThan(40_000);
+  }, 280_000);
+
   boxIt.each((["says no", "never answers"] as const).flatMap(how => SERVERS.map(which => [how, which] as const)))(
     "changes nothing in the open stop when the provider %s, and the message is heard all the same: on %s", async (how, which) => {
     const wakeup = await server(which), { asked, owing } = await fallen(async () => how === "never answers" && await started() && asked.length === 1 ? "silence" : "no");
