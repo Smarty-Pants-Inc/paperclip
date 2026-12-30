@@ -58,7 +58,7 @@ const call = (name, args, id = 'tool-' + randomUUID()) => new Promise(resolve =>
   pending.set(id, resolve);
   send({ id, method: 'item/tool/call', params: { threadId, turnId, callId: id, tool: name, arguments: args } });
 });
-// Something to ask that a test left here, once.
+// Something to say or to ask that a test left here, once.
 const left = name => {
   if (!existsSync(root + '/' + name)) return undefined;
   const text = readFileSync(root + '/' + name, 'utf8');
@@ -124,10 +124,9 @@ async function turn(input) {
   if (raw.includes('READ-ANYWAY')) await read({ limit: 2 });
   else if (raw.includes('CHOOSE-MARKERS') && !offered && !existsSync(saved('asked'))) {
     // Only this conversation's transcript gets the markers: no reply, comment or summary carries them to a later input.
-    const first = 'first-' + randomUUID(), second = 'second-' + randomUUID();
+    const [first, second, ...more] = left('says') ?? ['first-' + randomUUID(), 'second-' + randomUUID()];
     record({ kind: 'markers', first, second });
-    said('assistant', first);
-    said('assistant', second);
+    for (const text of [first, second, ...more]) said('assistant', text);
     replies.push('Span inspected.');
   } else if (raw.includes('HOLD-TURN') && existsSync(root + '/turn')) {
     // Work that no sealed copy has: this turn ends with its Runner.
@@ -415,7 +414,7 @@ describe("previous session on a fresh native turn", () => {
     targetObject = undefined;
     versioned = false;
     for (const name of ["silent", "full"]) await rm(join(root, "boxes", name), { force: true });
-    for (const name of ["refuses", "raises", "unheard"]) await rm(join(root, name), { force: true });
+    for (const name of ["refuses", "raises", "says", "unheard"]) await rm(join(root, name), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
       const path = join(root, name);
@@ -1171,6 +1170,41 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(JSON.stringify(events).includes(markers.second!)).toBe(true);
   }, CASE_MS);
 
+  it("withholds a message that holds a token which nobody registered, and masks the name of the server's own user", async () => {
+    await api("PATCH", "/instance/settings/general", { censorUsernameInLogs: true });
+    try {
+      const c = await company(), first = "first-" + randomUUID(), second = "second-" + randomUUID();
+      // Put together here, so that no scanner takes this file for a leak.
+      const token = ["gh", "p_"].join("") + randomBytes(18).toString("hex");
+      await writeFile(join(root, "says"), JSON.stringify([first, second, `The sheet opens with ${token}.`, `The sheet is in ${root}/sheets.`]));
+      const run = await c.firstTurn();
+      await c.comment("Check the second span.");
+      const next = await c.ended(c.issueId, 2), { reads, opens } = await records(next.id);
+      const [, page] = reads.map(row => row.result as { entries: { text: string }[]; nextOffset: number | null });
+      expect(reads).toHaveLength(2);
+      expect(page!.entries.map(entry => entry.text.replace(/in \S+\.$/, "in …."))).toEqual([second, "The sheet is in ….", "Span inspected."]);
+      expect(page!.nextOffset).toBeNull();
+      const kept = JSON.stringify(reads) + await conversation(opens[0]!.threadId!);
+      expect(kept.includes(first), "the page did reach the conversation").toBe(true);
+      expect(kept.includes(token)).toBe(false);
+      expect(page!.entries[1]!.text.includes(root)).toBe(false);
+      expect(await c.audits(next.id)).toMatchObject([{ entityId: run.id }, { entityId: run.id }]);
+    } finally { await api("PATCH", "/instance/settings/general", { censorUsernameInLogs: false }); }
+  }, CASE_MS);
+
+  it("ends a page before it gets too large, and cuts a message that is too large for a page of its own", async () => {
+    const c = await company(), long = (words: number) => randomUUID() + " spans".repeat(words), says = [long(1), long(1), long(3_000), long(3_000), long(8_000)];
+    await writeFile(join(root, "says"), JSON.stringify(says));
+    await c.firstTurn();
+    await c.comment("Check the second span.");
+    const { reads } = await records((await c.ended(c.issueId, 2)).id);
+    const pages = reads.map(row => row.result as { entries: { text: string }[]; nextOffset: number | null });
+    expect(pages.map(page => page.nextOffset)).toEqual([2, 4, 5, null]);
+    expect(pages.map(page => page.entries.map(entry => entry.text)).slice(1)).toEqual([[says[1], says[2]], [says[3]],
+      [says[4]!.slice(0, 4_000) + " [message truncated]", "Span inspected."]]);
+    for (const page of pages) expect(Buffer.byteLength(JSON.stringify(page.entries))).toBeLessThan(33_000);
+  }, CASE_MS);
+
   it.each([
     ["damage", "verify_failed", "the backup failed verification"],
     ["away", "storage_unavailable", "storage is unavailable or the read timed out"],
@@ -1430,6 +1464,25 @@ process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => proces
     } finally { await lock.release(); }
     await verifyPages(c, first.id, (await c.ended(c.issueId, 2)).id, [first.id], { refused: [{ outcome: "failed", code: "read_unavailable",
       message: "The server cannot check this now; call this tool again in a minute." }] });
+  }, CASE_MS);
+
+  it("gives nothing out when another person joins the turn while a read is at work", async () => {
+    const c = await company(), first = await c.firstTurn(), ask = await gate("ask-0");
+    await c.comment("Check the second span.");
+    await ask.reached;
+    const live = (await c.runs(c.issueId)).at(-1)!, lock = await holdBackups();
+    try {
+      await ask.remove();
+      await lock.waiting(); // The read has passed its first check.
+      await c.comment("Here is the inspection sheet.", secondUser);
+      await waitForCondition("the second person's accepted steer", async () =>
+        (await c.runs(c.issueId)).find(row => row.id === live.id)?.responsibleUserId === secondUser.id, STEP_MS);
+    } finally { await lock.release(); }
+    const finished = await c.ended(c.issueId, 2), { reads, opens } = await records(finished.id), { markers } = await records(first.id);
+    expect(finished.id).toBe(live.id);
+    expect(reads.map(row => row.result)).toEqual([notYours]);
+    expect((await conversation(opens[0]!.threadId!)).includes(markers!.first!)).toBe(false);
+    expect(await c.audits(finished.id)).toHaveLength(0);
   }, CASE_MS);
 
   it("gives the same answer when there is no previous session as for somebody else's", async () => {
