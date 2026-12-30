@@ -123,21 +123,22 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     // An ordinary task that names both files: only the one of the ordinary task may travel with it.
     await server.db.update(issues).set({ description: [threadFile, openFile].map((id) => `[memo](/api/assets/${id}/content)`).join("\n") }).where(eq(issues.id, w.ordinary));
     await server.db.insert(companyLogos).values({ companyId: w.companyId, assetId: threadFile });
-    // An export needs no right beyond membership today: Ben, an ordinary member, asks for it, and so does the owner.
-    const ben = await signedIn(w.ben), include = { company: true, issues: true, projects: true };
+    // An export needs no right beyond membership: Ben, an ordinary member, asks for it, and so does the owner. It carries what its
+    // reader can open: Ada's ordinary task goes to Ivy, a server admin, and not to them.
+    const ben = await signedIn(w.ben), ivy = await signedIn(w.ivy), include = { company: true, issues: true, projects: true };
     for (const [name, selection, ordinaryThere] of [
       ["everything", {}, true], ["its project", { projectIssues: [w.project] }, true],
       ["its id", { issues: [w.thread] }, null], ["its identifier", { issues: [w.threadIdentifier, w.ordinary] }, true],
     ] as const) {
-      for (const [path, exporter] of [["exports", ben], ["exports/preview", ben], ["exports", await signedIn(w.olu)]] as const) {
+      for (const [path, exporter] of [["exports", ben], ["exports/preview", ben], ["exports", await signedIn(w.olu)], ["exports", ivy], ["exports/preview", ivy]] as const) {
         const answer = await call(exporter, `/api/companies/${w.companyId}/${path}`, { include, ...selection });
         const { warnings, ...exported } = answer.json as { warnings: string[]; files?: unknown; [key: string]: unknown };
         const text = JSON.stringify(exported);
         expect.soft({ name, path, status: answer.status, thread: holds(text) || text.includes("Messages with your other agent"), file: text.includes(sha256(memo)) })
           .toEqual({ name, path, status: 200, thread: false, file: false });
-        if (ordinaryThere) expect.soft({ name, path, ordinary: text.includes("Ada's ordinary private task") }).toEqual({ name, path, ordinary: true });
+        if (ordinaryThere) expect.soft({ name, path, ordinary: text.includes("Ada's ordinary private task") }).toEqual({ name, path, ordinary: exporter === ivy });
         expect.soft({ name, path, logo: Object.keys(exported.files ?? {}).some((file) => file.startsWith("images/company-logo")) }).toEqual({ name, path, logo: false });
-        if (ordinaryThere && path === "exports") expect.soft({ name, openFile: text.includes(sha256(open)) }).toEqual({ name, openFile: true });
+        if (ordinaryThere && path === "exports") expect.soft({ name, openFile: text.includes(sha256(open)) }).toEqual({ name, openFile: exporter === ivy });
         expect.soft({ name, path, said: warnings.filter((line) => line === "Private threads are left out of every export.").length }).toEqual({ name, path, said: 1 });
         // A selector that names the thread is answered as for a task that is not there.
         for (const warning of warnings.filter((line) => line.includes(w.thread) || line.includes(w.threadIdentifier))) {
