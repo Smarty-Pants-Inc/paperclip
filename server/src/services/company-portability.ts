@@ -132,6 +132,7 @@ import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions
 import { runWithImportRenameAuthority } from "../lib/request-attribution.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 import type { ExportReader } from "./export-reader.fork.js";
+import { assertMayAddWorkspaces, forgetClosedProjects, projectPlanNow, projectsClosedToImporter, replaceOpenProject } from "./import-projects.fork.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
 const EXPORT_ISSUE_READ_CONCURRENCY = 2;
@@ -5136,6 +5137,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService, read
         }
         existingProjectSlugs.add(existing.urlKey);
       }
+      // Fork: a project that the importer can't open is not there for him. Only its address stays taken.
+      for (const closed of await projectsClosedToImporter(db, input.target.companyId, existingProjects)) {
+        if (existingProjectSlugToProject.get(closed.urlKey)?.id === closed.id) existingProjectSlugToProject.delete(closed.urlKey);
+      }
 
       const existingSkills = await companySkills.listFull(input.target.companyId);
       const existingSkillKeys = new Set(existingSkills.map((skill) => skill.key));
@@ -5218,10 +5223,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService, read
       for (const manifestProject of manifest.projects) {
         const existing = existingProjectSlugToProject.get(manifestProject.slug) ?? null;
         if (!existing) {
+          // Fork: an address that is taken, though nobody is known to have it, is a closed project's. The plan says the new one, and not why.
+          const address = deriveProjectUrlKey(manifestProject.name, manifestProject.name);
+          const plannedName = existingProjectSlugToProject.has(address) ? manifestProject.name : uniqueProjectName(manifestProject.name, existingProjectSlugs);
+          if (plannedName !== manifestProject.name) existingProjectSlugs.add(deriveProjectUrlKey(plannedName, plannedName));
           projectPlans.push({
             slug: manifestProject.slug,
             action: "create",
-            plannedName: manifestProject.name,
+            plannedName,
             existingProjectId: null,
             reason: null,
           });
@@ -5452,6 +5461,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService, read
       .flatMap((entry) => entry.action === "update" && entry.existingAgentId ? [entry.existingAgentId] : []);
     if (options?.assertMayReplaceAgents && replacedAgentIds.length > 0 && input.target.mode === "existing_company") {
       await options.assertMayReplaceAgents(input.target.companyId, replacedAgentIds);
+    }
+    if (input.target.mode === "existing_company") {
+      const withWorkspaces = new Set(plan.source.manifest.projects.flatMap((project) => project.workspaces.length > 0 ? [project.slug] : []));
+      await assertMayAddWorkspaces(db, input.target.companyId, plan.preview.plan.projectPlans.flatMap((entry) => entry.action === "update" && entry.existingProjectId && withWorkspaces.has(entry.slug) ? [entry.existingProjectId] : [])); // Fork
     }
     if (
       mode === "agent_safe"
@@ -6120,9 +6133,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService, read
       }
 
       if (include.projects) {
-        for (const planProject of plan.preview.plan.projectPlans) {
-          const manifestProject = sourceManifest.projects.find((project) => project.slug === planProject.slug);
+        for (const planned of plan.preview.plan.projectPlans) {
+          const manifestProject = sourceManifest.projects.find((project) => project.slug === planned.slug);
           if (!manifestProject) continue;
+          const planProject = await projectPlanNow(db, targetCompany.id, planned, manifestProject.name); // Fork: it may be closed by now.
           if (planProject.action === "skip") {
             resultProjects.push({
               slug: planProject.slug,
@@ -6166,7 +6180,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService, read
 
           let projectId: string | null = null;
           if (planProject.action === "update" && planProject.existingProjectId) {
-            const updated = await projects.update(planProject.existingProjectId, projectPatch);
+            const updated = await replaceOpenProject(db, projects, targetCompany.id, planProject.existingProjectId, projectPatch); // Fork
             if (!updated) {
               warnings.push(`Skipped update for missing project ${planProject.existingProjectId}.`);
               resultProjects.push({
@@ -6308,6 +6322,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService, read
         const workProductRows: ImportIssueWorkProductRow[] = [];
         const attachmentRows: ImportIssueAttachmentRow[] = [];
 
+        await forgetClosedProjects(db, targetCompany.id, [importedSlugToProjectId, existingProjectSlugToId], importedProjectWorkspaceIdByProjectSlug); // Fork
         for (const manifestIssue of sourceManifest.issues) {
           const markdownRaw = readPortableTextFile(plan.source.files, manifestIssue.path);
           const parsed = markdownRaw ? parseFrontmatterMarkdown(markdownRaw) : null;
