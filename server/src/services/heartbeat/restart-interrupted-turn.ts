@@ -20,7 +20,7 @@ const REATTACHMENT_LOST_ERRORS = [NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, "native
 
 /** A failure message is one of the closed codes, optionally followed by
  * ": " and bounded diagnostic detail (for example, the archive's exit status). */
-function isReattachmentLoss(error: string | null): boolean {
+export function isReattachmentLoss(error: string | null): boolean {
   return error !== null && REATTACHMENT_LOST_ERRORS.some(code => error === code || error.startsWith(`${code}: `));
 }
 
