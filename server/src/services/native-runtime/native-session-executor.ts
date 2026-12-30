@@ -49,7 +49,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -123,7 +123,7 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, personsPiCrash, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -382,6 +382,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import {
+  agentTaskSessions,
   agentWakeupRequests,
   documentRevisions,
   environmentLeases,
@@ -22459,7 +22460,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       archivedStatePath,
     ],
     bypassSession: true,
-    timeoutMs: input.limitMs ?? 10_000,
+    timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS,
   });
   if (result.exitCode === 1 && !result.timedOut && input.priorIdentity) {
     const resolved = await resolveRunnerAuthorityCollision({ ...input, sourcePath, archivedStatePath,
@@ -27571,7 +27572,7 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
             current: { db: input.db, execution: input.execution },
-            limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
+            ...(newPackInKeptSandbox ? { limitMs: besideNewPackLimitMs(true) } : {}),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
@@ -28652,7 +28653,13 @@ async function createRunnerdBackendWithinSessionClaim(
           )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(allowed);
           const crashesBefore = nativeProviderCrashesOnSandbox(earlier, providerLeaseId);
           // A kept session has no replacement budget, including on a host without a sandbox lease.
-          const repeated = crashesBefore >= allowed && snapshot.providerRecoveryPolicy !== "same_session_only";
+          // Fork: a person's own run had its second try at the start that Pi did not answer. Don't leave their message
+          // waiting for a Retry: this run goes on in a new conversation, as it did before it could try again.
+          const [saved] = await input.db.select({ runId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+            eq(agentTaskSessions.companyId, input.execution.binding.companyId), eq(agentTaskSessions.agentId, input.execution.binding.agentId),
+            eq(agentTaskSessions.taskKey, input.execution.binding.issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"))).limit(1);
+          const secondForPerson = await personsPiCrash(input.db, input.execution.binding, saved?.runId) !== null;
+          const repeated = (secondForPerson || crashesBefore >= allowed) && snapshot.providerRecoveryPolicy !== "same_session_only";
           logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
             providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
             providerFailedStage: result.providerFailedStage ?? null,
