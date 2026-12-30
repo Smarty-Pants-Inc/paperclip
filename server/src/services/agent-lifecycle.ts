@@ -83,6 +83,8 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
         await readmitAgentContinuations(tx, { companyId, agentId });
         // Checks held while the agent was paused become due again.
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        // Fork: so do the saves of his files that waited for him (saveWaitsOnEmergencyStop).
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
         await notifyDeliveryWork(
           tx,
           DELIVERY_QUEUES.managedChannelPools,
