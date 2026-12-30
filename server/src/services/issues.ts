@@ -4500,6 +4500,8 @@ type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
 };
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
+  reason?: string | null;
+  status?: string | null;
 };
 type IssueBlockerAttentionAgentRow = {
   id: string;
@@ -4519,6 +4521,7 @@ export type PreloadedBlockerAttentionFacts = {
   activeWakes?: readonly {
     companyId: string;
     status: string;
+    reason?: string | null;
     runId: string | null;
     payloadIssueId?: string | null;
     recoveryActionId?: string | null;
@@ -5823,7 +5826,7 @@ async function readIssueBlockerAttentionBatch(
             if (!liveBlockerWake(row, preloadedLiveRunIdSet)) return [];
             const payloadIssueId = row.payloadIssueId ?? null;
             if (!payloadIssueId || !nodeIdSet.has(payloadIssueId)) return [];
-            return [{ issueId: payloadIssueId }];
+            return [{ issueId: payloadIssueId, reason: row.reason ?? null, status: row.status }];
           }),
         )
       : (async () => {
@@ -5835,6 +5838,8 @@ async function readIssueBlockerAttentionBatch(
                   issueId: sql<
                     string | null
                   >`${agentWakeupRequests.payload} ->> 'issueId'`,
+                  reason: agentWakeupRequests.reason,
+                  status: agentWakeupRequests.status,
                 })
                 .from(agentWakeupRequests)
                 .leftJoin(
@@ -6035,7 +6040,20 @@ async function readIssueBlockerAttentionBatch(
     if (issueId) activeIssueIds.add(issueId);
   }
   for (const row of activeWakeRows) {
-    if (row.issueId) activeIssueIds.add(row.issueId);
+    if (!row.issueId) continue;
+    const node = evidenceNodes.get(row.issueId);
+    const terminalStatus =
+      node?.status === "done" || node?.status === "cancelled";
+    // A queued status-change wake for a terminal dependency is a leftover of
+    // the transition, not active work on that dependency.
+    if (
+      terminalStatus &&
+      row.status === "queued" &&
+      row.reason === "issue_status_changed"
+    ) {
+      continue;
+    }
+    activeIssueIds.add(row.issueId);
   }
   for (const row of explicitInteractionRows) {
     const interactionHost = evidenceNodes.get(row.issueId);
