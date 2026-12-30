@@ -3,6 +3,7 @@ import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedComme
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
@@ -368,7 +369,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
     const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      contextSnapshot: heartbeatRuns.contextSnapshot })
+      contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "conversationSessionGeneration"]) })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");

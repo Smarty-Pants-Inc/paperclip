@@ -8391,7 +8391,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
-          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("update");
+          // Fork: not for update. An event append that holds the run row can need a key share of the task row.
+          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("no key update");
           // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
           const [owed] = settlement === "missed" ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
@@ -8400,7 +8401,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
           if (owed?.deferred && released) replay = released;
-          if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
+          // Fork: the turn's end was saved while this press waited for the run, and the run carries no mark of it. The receipt says that a person pressed.
+          const [late] = settlement === "release" || (confirmed && released) ? [] : await tx.select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "cancelled")));
+          if (late || (receipt && released)) await tx.insert(personStopReceipts).values({ runId })
             .onConflictDoNothing({ target: personStopReceipts.runId });
         });
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
