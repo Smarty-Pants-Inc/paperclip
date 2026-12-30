@@ -48,6 +48,20 @@ retain bottom-follow, while an upward gesture and Back reading anchors still win
 Mounted rows survive query-cache eviction. Expanding a cached preview restores
 the full projection before catch-up, including older rows and late events.
 
+### Replies and cards saved during a hard load
+
+Serve the **production build** on the disposable loopback instance above with
+its matching `_test` database. Keep both URL variables set, even for a retained
+fixture, and run `pnpm exec playwright test --config tests/perf/agent-chat/playwright.late-reply.fork.config.ts`.
+The cases hold the entry script until the early chat read finishes and save a
+reply, a pending confirmation, or a burst that grows the recent window past the
+50-comment saved-chat cap before the socket opens. The chat script then loads
+after subscription. The prior message and the new item must both appear, with
+one bootstrap, one ascending comment read after its cursor and one read of that
+conversation's cards. The interactions API does not support a cursor. After the
+burst, the persisted chat record must keep the chronological newest 50 comments,
+including the newest message.
+
 ### Local comparison, 2026-11-06
 
 Compared baseline `523818ea9bf81f96abf4e6b73e81c2ce87518c07` with the
