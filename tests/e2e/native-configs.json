@@ -16,6 +16,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-no-organization-sign-out.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-admin-sets-primary.config.ts",
       "mode": "strict"
     },
