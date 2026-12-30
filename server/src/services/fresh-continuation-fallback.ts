@@ -13,7 +13,7 @@ import {
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivity, logActivityAfterCommit } from "./activity-log.js";
-import { taskHistoryReadsForRun, undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
+import { taskHistoryReadsForRun, undeliveredLegacyUserCommentIds, undeliveredPersonCommentIds } from "./queued-comment-delivery.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
@@ -39,7 +39,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
+import { gitStateSaveRest, readSystemRecovery, spentProviderSave, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -1041,6 +1041,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // task. Workspace restore/repair holds stay with workspace recovery, and
   // resolved history is never rewritten.
   const ownedHolds = holds.filter(hold => hold === returnedHold || isOwnedReconciliationHold(hold, run));
+  // Fork: only the spent save of an answered turn still holds the task. Nothing is left to wait for, and only a person's own
+  // undelivered message or Retry may set its files aside (checked below, under the lock).
+  const spentHold = input.trigger === "held_recovery" && !returnedHold && !coordinator?.leaseOwner && holds.filter(blocksExecution)
+    .every(hold => hold.cause === "native_workspace_sync_out_retry_exhausted" && spentProviderSave(readSystemRecovery(hold.evidence)))
+    ? holds.find(blocksExecution) : undefined;
 
   const [refused] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
@@ -1067,7 +1072,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       sourceRunId: sql`${run.id}`, heldReview: supersededReview });
     const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
     personAsked = decision?.person === true;
-    if (!personAsked && !gitStateRetry && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
+    if (!personAsked && !gitStateRetry && !spentHold && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
   }
 
   // Every wait is bounded in time: about 10 minutes from the first pending
@@ -1096,7 +1101,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWorkAdvancing = progressing && savedWork.some(recovery => recovery!.state === "running");
   const boundedAfter = (waited: number) => savedWorkAdvancing ? waited >= FRESH_CONTINUATION_SAVED_WORK_BOUND_MS
     : waited >= FRESH_CONTINUATION_PROGRESS_BOUND_MS || (waited >= FRESH_CONTINUATION_PENDING_BOUND_MS && !progressing)
-      || ((personAsked || gitStateRetry) && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
+      || ((personAsked || gitStateRetry || spentHold !== undefined) && !savedWork.some(recovery => EXACT_RECOVERY_STATES.includes(recovery!.state)));
   const waitBounded = boundedAfter(waitedMs);
   const markerBounded = boundedAfter(pendingMarker ? waitedMs : 0);
   // Rechecks back off 1, 2, 3, 4 minutes, so the bound is reached on time.
@@ -1248,6 +1253,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       personInput ||= wake.personOwn === true && (undelivered.length > 0 || Boolean(object(wake.payload).taskRetry));
     }
   }
+  if (spentHold && !personAsked && !savedWakes.some(wake => wake.personOwn === true && object(wake.payload).taskRetry)
+    && !(await undeliveredPersonCommentIds(tx, companyId, issue.id, run.agentId,
+      savedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))).length) return { kind: "person_owned", reason: "retry_needed" };
 
   // A Pi provider crash the system holds continues only in its own saved session, and only while no input waits for the
   // task: decided here, under the task lock and before the delivery, so every carrier gets the same answer.
@@ -1590,6 +1598,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       details: { status, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
         _previous: { status: "blocked" } } });
   }
+  // Fork: the person reads what the agent's opening says: the answer's files are not here.
+  const missing = spentHold && fenced ? readSystemRecovery(spentHold.evidence)?.failure : null;
+  if (missing) await issueService(tx).addComment(issue.id, unrecoverableSavedFilesNotice(missing), {}, { authorType: "system",
+    presentation: { ...systemNoticePresentation({ tone: "warning", title: "Some files were not recovered" }), detailsDefaultOpen: true } });
   await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,
     action: "issue.continued_from_saved_work", entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
     details: { recoveryActionId: primaryId, sourceRunId: run.id, failureCode: run.errorCode ?? null, trigger: input.trigger,
