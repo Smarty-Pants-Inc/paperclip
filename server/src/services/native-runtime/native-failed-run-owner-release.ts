@@ -209,6 +209,8 @@ async function controllerMayBeLive(coordinator: Coordinator, fallbacks: Fallback
 const stoppedRetryClaim = () => and(
   eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "cancelled"),
   sql`${nativeRunFinalizations.phase} = 'observed'`, isNull(nativeRunFinalizations.resultId), retryStillPreparedCondition(),
+  // Said apart as well: only then does PostgreSQL see that the small index of open claims holds every such row.
+  isNotNull(nativeRunFinalizations.leaseOwner), isNotNull(nativeRunFinalizations.leaseExpiresAt),
 )!;
 
 /**
