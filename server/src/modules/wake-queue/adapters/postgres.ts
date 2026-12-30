@@ -2339,22 +2339,37 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // queued successor still owns the next turn, including during a late
         // finalization/stranded-queue retry under this issue lock. Another
         // agent's review participation retains its separate recovery path.
-        const [successor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        const successorScope = and(
           eq(heartbeatRuns.companyId, input.companyId),
-          input.resumeStrandedQueue ? undefined : handoffAssigneeAgentId
-            ? inArray(heartbeatRuns.agentId, [run.agentId, handoffAssigneeAgentId]) : eq(heartbeatRuns.agentId, run.agentId),
-          input.resumeStrandedQueue ? undefined : sql`${heartbeatRuns.id} <> ${run.id}`,
+          eq(boundRunIssueIdSql(), issueRow.id),
           // A cancelled attempt which returned this exact wake before handoff
           // has not consumed it. All other successors still own their place.
           settledHoldWakeIds?.length ? sql`(${heartbeatRuns.status} = 'cancelled'
             and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb
             and ${inArray(heartbeatRuns.wakeupRequestId, settledHoldWakeIds)}) is not true` : undefined,
-          eq(boundRunIssueIdSql(), issueRow.id),
-          or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-            input.resumeStrandedQueue ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (
-              SELECT source.created_at, source.id FROM heartbeat_runs source
-              WHERE source.company_id = ${input.companyId} AND source.id = ${run.id})` : undefined),
+        );
+        const active = tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          successorScope,
+          sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
+          input.resumeStrandedQueue ? undefined : handoffAssigneeAgentId
+            ? inArray(heartbeatRuns.agentId, [run.agentId, handoffAssigneeAgentId]) : eq(heartbeatRuns.agentId, run.agentId),
+          input.resumeStrandedQueue ? undefined : ne(heartbeatRuns.id, run.id),
+        ));
+        // Keep one snapshot, but let the active and later probes use separate indexes, the later one each task key's own.
+        // The timestamp alone bounds the scan; the pair breaks ties at full database precision.
+        const sourceTime = sql`(select source.created_at from heartbeat_runs source
+          where source.company_id = ${input.companyId} and source.id = ${run.id})`;
+        const later = (key: SQL) => tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          successorScope, key,
+          sql`${heartbeatRuns.createdAt} >= ${sourceTime}`,
+          sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${sourceTime}, ${run.id})`,
         )).limit(1);
+        const [successor] = input.resumeStrandedQueue
+          ? await active.unionAll(later(sql`${heartbeatRuns.nativeIssueId} = ${issueRow.id}`))
+              .unionAll(later(sql`${heartbeatRuns.issueId} = ${issueRow.id}`))
+              .unionAll(later(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`))
+              .unionAll(later(sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueRow.id}`)).limit(1)
+          : await active.limit(1);
         if (successor) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
 
         if (preDrain.kind === "blocked") {
