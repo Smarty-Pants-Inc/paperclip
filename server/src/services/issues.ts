@@ -9413,6 +9413,7 @@ export function issueService(db: Db) {
     actorAgentId: string;
     actorRunId: string;
     expectedCheckoutRunId: string;
+    forWrite?: boolean;
   }) {
     return db.transaction(async (tx) => {
       const lockedIssue = await tx
@@ -9455,9 +9456,9 @@ export function issueService(db: Db) {
           .where(eq(heartbeatRuns.id, input.expectedCheckoutRunId))
           .then((rows) => rows[0] ?? null),
         tx
-          .select({ status: heartbeatRuns.status })
+          .select({ status: heartbeatRuns.status, issueId: boundRunIssueIdSql() })
           .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, input.actorRunId))
+          .where(and(eq(heartbeatRuns.id, input.actorRunId), eq(heartbeatRuns.companyId, lockedIssue.companyId)))
           .then((rows) => rows[0] ?? null),
       ]);
       const stale =
@@ -9470,25 +9471,37 @@ export function issueService(db: Db) {
         const executionRun = await tx.select(explicitContinuationClaimRunColumns).from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("no key update")
           .then(rows => rows[0] ?? null);
+        if (input.forWrite && executionRun && executionRun.id !== input.actorRunId &&
+          !TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status)) {
+          return { adopted: null, latest: lockedIssue };
+        }
         if (isExplicitContinuationRetryClaim(lockedIssue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
           { companyId: lockedIssue.companyId, runId: lockedIssue.executionRunId, issueId: input.issueId })) {
           return { adopted: null, latest: lockedIssue };
         }
       }
-      const actorLive =
-        actorRun && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status);
-      if (!stale || !actorLive) {
+      if (!stale || !actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status)) {
         return { adopted: null, latest: lockedIssue };
       }
 
+      // A checkout takes the task. A write from another task only clears the ended owner's lock.
+      const release = input.forWrite && lockedIssue.executionRunId !== input.actorRunId &&
+        actorRun.issueId && actorRun.issueId !== input.issueId;
+      if (release) {
+        const scope = { companyId: lockedIssue.companyId, issueId: input.issueId };
+        await notifyUnsafeWorkspaceExportRecovery(tx, scope);
+        await notifyNativeStatusReassessment(tx, scope);
+      } else {
+        await notifyStatusCardIssueChange(tx, lockedIssue.companyId);
+      }
       const now = new Date();
-      await notifyStatusCardIssueChange(tx, lockedIssue.companyId);
       const adopted = await tx
         .update(issues)
         .set({
-          checkoutRunId: input.actorRunId,
-          executionRunId: input.actorRunId,
-          executionLockedAt: now,
+          checkoutRunId: release ? null : input.actorRunId,
+          executionRunId: release ? null : input.actorRunId,
+          executionLockedAt: release ? null : now,
+          ...(release ? { executionAgentNameKey: null } : {}),
           updatedAt: now,
         })
         .where(
@@ -9539,21 +9552,42 @@ export function issueService(db: Db) {
       // serializes them with each other and with row updates. FOR UPDATE also
       // blocks foreign-key checks, so a write that references the run and then
       // the issue (activity, comments) would deadlock with these locks.
-      await tx.execute(
-        sql`select ${issues.id} from ${issues} where ${issues.id} = ${input.issueId} for no key update`,
-      );
-      await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
-      );
-      const actorRun = await tx
-        .select({ status: heartbeatRuns.status, companyId: heartbeatRuns.companyId })
+      const [lockedIssue] = await tx
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          checkoutRunId: issues.checkoutRunId,
+          executionRunId: issues.executionRunId,
+        })
+        .from(issues)
+        .where(eq(issues.id, input.issueId))
+        .for("no key update");
+      if (!lockedIssue) return null;
+      const { companyId, ...issue } = lockedIssue;
+      if (
+        issue.status !== "in_progress" ||
+        issue.assigneeAgentId !== input.actorAgentId ||
+        issue.checkoutRunId != null ||
+        (issue.executionRunId != null && issue.executionRunId !== input.actorRunId)
+      ) return null;
+
+      const [actorRun] = await tx
+        .select({ status: heartbeatRuns.status, issueId: boundRunIssueIdSql() })
         .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, input.actorRunId))
-        .then((rows) => rows[0] ?? null);
+        .where(and(eq(heartbeatRuns.id, input.actorRunId), eq(heartbeatRuns.companyId, companyId)))
+        .for("no key update");
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
         return null;
 
-      await notifyStatusCardIssueChange(tx, actorRun.companyId);
+      // Fork: a run working on another task may write here without holding up this task's own turn.
+      // Decide from the locked rows: the task may have been claimed since the first read.
+      if (issue.executionRunId == null && actorRun.issueId && actorRun.issueId !== input.issueId) {
+        return issue;
+      }
+
+      await notifyStatusCardIssueChange(tx, companyId);
       const now = new Date();
       const adopted = await tx
         .update(issues)
@@ -9586,13 +9620,6 @@ export function issueService(db: Db) {
 
       return adopted;
     });
-  }
-
-  /** Whether this live run is bound to a task other than the given one. A run without a task of its own is not. */
-  async function liveRunOfAnotherTask(runId: string, issueId: string): Promise<boolean> {
-    const [run] = await db.select({ status: heartbeatRuns.status, issueId: boundRunIssueIdSql() }).from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId));
-    return Boolean(run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status) && run.issueId && run.issueId !== issueId);
   }
 
   async function clearExecutionRunIfTerminal(
@@ -13533,6 +13560,7 @@ export function issueService(db: Db) {
         expectedExecutionStageId?: string;
         expectedExecutionStageAttemptId?: string | null;
         expectedStatusVersion?: number;
+        expectedUnownedFields?: Partial<typeof issues.$inferSelect> & { labelIds?: string[]; blockedByIssueIds?: string[] };
         /**
          * The execution lock the caller checked before allowing a status change
          * that releases it. A run holding the lock under the row lock that the
@@ -13652,6 +13680,7 @@ export function issueService(db: Db) {
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
+        expectedUnownedFields,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
@@ -13913,6 +13942,17 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // A write allowed without checkout cannot rely on the task staying free until this save.
+        const fieldChanged = (field: string) => conflict(`The task's ${field} changed. Read the task again and retry.`, {
+          code: "issue_field_changed", issueId: id, field, status: receiptExisting.status,
+          checkoutRunId: receiptExisting.checkoutRunId, executionRunId: receiptExisting.executionRunId,
+        });
+        if (expectedUnownedFields) {
+          for (const field of Object.keys(issueData) as (keyof typeof issueData)[]) {
+            if (issueData[field] !== undefined && field in expectedUnownedFields &&
+                !isDeepStrictEqual(receiptExisting[field], expectedUnownedFields[field])) throw fieldChanged(field);
+          }
+        }
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
@@ -13967,6 +14007,8 @@ export function issueService(db: Db) {
             receiptExisting.kvLabels ?? {},
             existingLegacyMap.get(id) ?? [],
           );
+          if (expectedUnownedFields && Object.keys(kvLabelsPatch).some(key =>
+            mergedBase[key] !== expectedUnownedFields.kvLabels?.[key])) throw fieldChanged("kvLabels");
           patch.kvLabels = mergeIssueKvLabelsOrThrow(
             mergedBase,
             kvLabelsPatch,
@@ -14175,6 +14217,12 @@ export function issueService(db: Db) {
             ? getIssueRelationSummaryMap(existing.companyId, [id], tx)
             : Promise.resolve(new Map<string, IssueRelationSummaryMap>()),
         ]);
+        if (expectedUnownedFields?.labelIds && !isDeepStrictEqual(
+          new Set(previousEnrichedForLabels[0]?.labelIds), new Set(expectedUnownedFields.labelIds),
+        )) throw fieldChanged("labelIds");
+        if (expectedUnownedFields?.blockedByIssueIds && !isDeepStrictEqual(
+          new Set(previousRelationSummaries.get(id)?.blockedBy.map(row => row.id)), new Set(expectedUnownedFields.blockedByIssueIds),
+        )) throw fieldChanged("blockedByIssueIds");
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, existing.companyId);
         const [currentProjectGoalId, nextProjectGoalId] = await Promise.all([
           getProjectDefaultGoalId(tx, existing.companyId, existing.projectId),
@@ -15417,12 +15465,6 @@ export function issueService(db: Db) {
           return { ownership: sameRunOwnership, latest: null };
 
         if (canAdoptUnownedCheckout(candidate)) {
-          // Fork: a run takes a free task's lock only for its own task. A run that works on another task may write
-          // here, as before, but holding this task would keep the task's own runs waiting for it, and the task's
-          // idle session could not be saved when it closes.
-          if (candidate.executionRunId == null && await liveRunOfAnotherTask(actorRunId!, id)) {
-            return { ownership: { ...candidate, adoptedFromRunId: null as string | null }, latest: null };
-          }
           const adopted = await adoptUnownedCheckoutRun({
             issueId: id,
             actorAgentId,
@@ -15453,13 +15495,14 @@ export function issueService(db: Db) {
             actorAgentId,
             actorRunId,
             expectedCheckoutRunId: previousCheckoutRunId,
+            forWrite: true,
           });
 
           if (staleAdoption.adopted) {
             return {
               ownership: {
                 ...staleAdoption.adopted,
-                adoptedFromRunId: previousCheckoutRunId,
+                adoptedFromRunId: staleAdoption.adopted.checkoutRunId ? previousCheckoutRunId : null,
               },
               latest: null,
             };
