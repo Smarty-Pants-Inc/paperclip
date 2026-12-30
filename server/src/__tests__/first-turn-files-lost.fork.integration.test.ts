@@ -1,13 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, agentWakeupRequests, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
-import { createWakeQueue, handOverWaitingStarts, type WakeQueueDeps } from "../modules/wake-queue/index.js";
+import { activityLog, agents, agentWakeupRequests, assets, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { createWakeQueue, handOverWaitingStarts, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, readBoardQueuedComments, type WakeQueueDeps } from "../modules/wake-queue/index.js";
+import { toEnvironmentLease } from "../services/environments.js";
+import { buildExecutionContinuation } from "../services/execution-continuation.js";
+import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
-import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
+import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
+import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
+import { issueService } from "../services/issues.js";
 import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
+import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -31,17 +39,27 @@ const support = await getEmbeddedPostgresTestSupport();
     recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
   } as never).releaseIssueExecution({ ...input, now: new Date(), suppressImmediateRecovery: true });
 
-  async function lost(input: { file?: boolean; running?: boolean; stopped?: boolean; answered?: boolean; steered?: boolean; sealed?: boolean } = {}) {
+  async function lost(input: { owner?: string; beside?: "text" | "picture"; file?: boolean; running?: boolean; stopped?: boolean;
+    answered?: boolean; steered?: boolean; sealed?: boolean } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), taskId = randomUUID(), openingId = randomUUID(), messageId = randomUUID();
     const at = (seconds: number) => new Date(Date.now() - 600_000 + seconds * 1000);
     await db.insert(companies).values({ id: companyId, name: "Made-up", issuePrefix: companyId.slice(0, 8) });
     await db.insert(agents).values({ id: agentId, companyId, name: "Relay", status: "running", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } });
-    await db.insert(issues).values({ id: taskId, companyId, title: "Check March", status: "in_progress", workMode: "standard", assigneeAgentId: agentId });
-    await db.insert(issueComments).values([openingId, messageId].map((id, i) => ({ id, companyId, issueId: taskId, authorType: "user" as const, authorUserId: "sam",
-      body: i ? "What is wrong here?" : "Check March.", createdAt: at(i * 30), updatedAt: at(i * 30) })));
-    if (input.file !== false) {
-      const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: messageId, originalFilename: "total.png", contentType: "image/png", byteSize: 3, sha256: "0".repeat(64) }).returning();
-      await db.insert(issueAttachments).values({ companyId, issueId: taskId, assetId: asset!.id, issueCommentId: messageId });
+    await db.insert(issues).values({ id: taskId, companyId, title: "Check March", status: "in_progress", workMode: "standard", assigneeAgentId: agentId, responsibleUserId: input.owner });
+    const messageIds = [messageId];
+    const attach = async (id: string, name: string) => {
+      const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: id, originalFilename: name, contentType: "image/png", byteSize: 3, sha256: "0".repeat(64) }).returning();
+      await db.insert(issueAttachments).values({ companyId, issueId: taskId, assetId: asset!.id, issueCommentId: id });
+    };
+    await db.insert(issueComments).values([openingId, messageId].map((id, i) => ({ id, companyId, issueId: taskId, authorType: "user" as const,
+      authorUserId: i ? "sam" : input.owner ?? "sam", body: i ? "What is wrong here?" : "Check March.", createdAt: at(i * 30), updatedAt: at(i * 30) })));
+    if (input.file !== false) await attach(messageId, "total.png");
+    if (input.beside) {
+      const id = randomUUID();
+      await db.insert(issueComments).values({ id, companyId, issueId: taskId, authorType: "user", authorUserId: "sam",
+        body: "Compare with February.", createdAt: at(15), updatedAt: at(15) });
+      messageIds.unshift(id);
+      if (input.beside === "picture") await attach(id, "february.png");
     }
     const run = async (created: number, more: Partial<typeof heartbeatRuns.$inferInsert> = {}) => {
       const id = randomUUID();
@@ -62,17 +80,18 @@ const support = await getEmbeddedPostgresTestSupport();
     if (input.steered) await event(first, 1, "turn.started");
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution",
       requestedByActorType: "user", requestedByActorId: "sam", requestedAt: at(30), payload: { issueId: taskId, commentId: messageId, _paperclipWakeContext: { issueId: taskId, taskId,
-        source: "issue.comment", wakeReason: "issue_commented", commentId: messageId, wakeCommentId: messageId, wakeCommentIds: [messageId] } } }).returning();
+        source: "issue.comment", wakeReason: "issue_commented", commentId: messageId, wakeCommentId: messageId, wakeCommentIds: messageIds } } }).returning();
     const claim = (runId: string) => claimFirstTurnQueuedInput(db, { companyId, runId, issueId: taskId, agentId });
     if (!input.steered) {
       const text = await claim(first);
       expect(text).toContain("What is wrong here?");
-      if (input.file !== false) expect(text).toContain("artifactId:");
+      if (input.beside) expect(text).toContain("Compare with February.");
+      if (input.file !== false) expect(text?.match(/artifactId:/g)).toHaveLength(input.beside === "picture" ? 2 : 1);
       if (!input.sealed) await event(first, 1, "turn.started");
     }
     if (input.answered) await event(first, 2, "turn.completed");
     if (!input.running) await ends(first, "failed", input.stopped ? { personStop: { requestedAt: new Date().toISOString(), userId: "sam" } } : {});
-    return { companyId, taskId, agentId, messageId, openingId, wakeId: wake!.id, first, run, claim, event, ends, close: (runId: string) => release({ companyId, runId }),
+    return { companyId, taskId, agentId, messageId, messageIds, openingId, wakeId: wake!.id, first, run, claim, event, ends, close: (runId: string) => release({ companyId, runId }),
       delivered: async () => (await deliveredQueuedCommentIds(db, { companyId, issueId: taskId, agentId, commentIds: [messageId] })).has(messageId),
       /** The runs that the message opened, and the requests that still hold it. */
       async owners() {
@@ -180,21 +199,155 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.owners()).toEqual({ runs: which === "named" ? 0 : 1, waiting: 0 });
   });
 
+  async function handover(f: Awaited<ReturnType<typeof lost>>) {
+    const { companyId, taskId: issueId } = f;
+    const [next] = await db.insert(agents).values({ companyId, name: "Next", status: "idle", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning();
+    const move = (toAgentId: string | null) => db.transaction(async tx => {
+      const [task] = await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+      await handOverWaitingStarts(tx as never, { companyId, issueId, fromAgentId: task!.assigneeAgentId, toAgentId });
+      // As services/issues.ts does next: what was not handed over ends.
+      await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(agentWakeupRequests.agentId, f.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      await tx.update(issues).set({ assigneeAgentId: toAgentId, executionRunId: null }).where(eq(issues.id, issueId));
+    });
+    const waiting = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution")))).map(wake => [wake.agentId, wake.requestedByActorId, queuedCommentIdsFromWakePayload(wake.payload)]);
+    const close = () => releaseUncoveredSteeredWakes(db, { companyId, runId: f.first });
+    return { next: next!.id, move, waiting, close };
+  }
+
   // At the hand-over a message the turn has begun with counts as taken; one it had only sealed goes along at once.
   it.each(["after", "before"])("goes once to the agent who got the task %s the turn had begun with it", async when => {
     const f = await lost({ running: true, sealed: when === "before" });
-    const [next] = await db.insert(agents).values({ companyId: f.companyId, name: "Next", status: "idle", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning();
-    await db.transaction(async tx => {
-      await handOverWaitingStarts(tx as never, { companyId: f.companyId, issueId: f.taskId, fromAgentId: f.agentId, toAgentId: next!.id });
-      // As services/issues.ts does next: what was not handed over ends.
-      await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(agentWakeupRequests.agentId, f.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
-      await tx.update(issues).set({ assigneeAgentId: next!.id, executionRunId: null }).where(eq(issues.id, f.taskId));
-    });
+    const h = await handover(f);
+    await h.move(h.next);
     await f.ends(f.first, "failed");
     await f.close(f.first);
     await f.close(f.first);
-    const waiting = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
-    expect(waiting.map(wake => [wake.agentId, queuedCommentIdsFromWakePayload(wake.payload)])).toEqual([[next!.id, [f.messageId]]]);
+    expect(await h.waiting()).toEqual([[h.next, "sam", [f.messageId]]]);
+  });
+
+  it.each(["first turn", "steered"])("hands on both uncopied pictures from one request once: %s", async mode => {
+    const steered = mode === "steered";
+    const f = await lost({ running: true, beside: "picture", steered });
+    const h = await handover(f);
+    const now = new Date();
+    if (steered) await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, f.wakeId));
+    await h.move(h.next);
+    expect(await h.waiting()).toEqual([]);
+    await f.ends(f.first, "failed", steered ? { queuedSteeringAcknowledgements: Object.fromEntries(f.messageIds.map(id => [id, {
+      status: "acknowledged", queueId: f.wakeId, turnId: `turn-of-${f.first}`, afterEventSeq: 1, acknowledgedAt: now.toISOString() }])) } : {});
+    expect((await h.close()).sort()).toEqual([...f.messageIds].sort());
+    expect(await h.waiting()).toEqual([[h.next, "sam", f.messageIds]]);
+    expect(await h.close()).toEqual([]);
+    expect(await h.waiting()).toEqual([[h.next, "sam", f.messageIds]]);
+  });
+
+  it("keeps the text beside a picture while the task has no holder", async () => {
+    const f = await lost({ running: true, sealed: true, beside: "text" });
+    const h = await handover(f);
+    await h.move(null);
+    await f.ends(f.first, "failed");
+    expect(await h.close()).toEqual([f.messageId]);
+    expect(await h.waiting()).toEqual([]);
+    await h.move(h.next);
+    expect(await h.close()).toEqual([]);
+    expect(await h.waiting()).toEqual([[h.next, "sam", f.messageIds]]);
+  });
+
+  it("finishes a committed return on the next close without releasing it twice", async () => {
+    const f = await lost({ running: true });
+    const h = await handover(f);
+    await h.move(null);
+    await f.ends(f.first, "failed");
+    expect(await h.close()).toEqual([f.messageId]);
+    const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
+    expect(kept?.error).toBe(KEPT_FOR_NEXT_HOLDER);
+    // Recreate the gap: the task has a holder, the return committed, but the transfer never ran.
+    await db.update(issues).set({ assigneeAgentId: h.next }).where(eq(issues.id, f.taskId));
+    expect(await h.close()).toEqual([]);
+    expect(await h.waiting()).toEqual([[h.next, "sam", [f.messageId]]]);
+    expect(await h.close()).toEqual([]);
+    expect(await h.waiting()).toEqual([[h.next, "sam", [f.messageId]]]);
+  });
+
+  async function assignment(owner: string) {
+    const f = await lost({ owner, running: true, sealed: true, beside: "text" });
+    const { companyId, taskId: issueId } = f;
+    const h = await handover(f);
+    await h.move(h.next);
+    await f.ends(f.first, "failed");
+    expect(await h.waiting()).toEqual([[h.next, "sam", f.messageIds]]);
+    const [agent] = await db.update(agents).set({ status: "running" }).where(eq(agents.id, h.next)).returning();
+    const context = { issueId, taskId: issueId, wakeReason: "issue_assigned" };
+    const preparation = createHeartbeatRunPreparation(db);
+    const issueContext = await preparation.getIssueExecutionContext(companyId, issueId);
+    const responsibleUserId = await preparation.resolveResponsibleUserIdForRunSeed({ companyId, contextSnapshot: context, issueContext,
+      source: "assignment", requestedByActorType: "user", requestedByActorId: "dispatcher", routineEnvContext: await preparation.getRoutineEnvForExecutionIssue(companyId, issueContext) });
+    expect(responsibleUserId).toBe(owner);
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: h.next, nativeIssueId: issueId, invocationSource: "assignment", responsibleUserId,
+      status: "running", runtimeMode: "native", runtimeModeResolvedAt: new Date(), startedAt: new Date(), contextSnapshot: context }).returning();
+    const [issue] = await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, issueId)).returning();
+    return { f, h, run: run!, agent: agent!, issue: issue!, context, preparation, issueContext };
+  }
+
+  it("gives the assignment only the owner's request in the native completion contract", async () => {
+    const home = createIsolatedTestHome(), prior = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = home.home;
+    try {
+      const { f, run, agent, issue, context, preparation, issueContext } = await assignment("owner");
+      const issuesSvc = issueService(db);
+      const prepared = await prepareHeartbeatTaskContext(db, { run, agent, task: { issueRef: issueContext, issueContext, context, taskSession: null },
+        policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {}, recovering: false },
+        services: { issuesSvc, getPinnedSkillTestContext: preparation.getPinnedSkillTestContext } });
+      const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: issue.id, heartbeatRunId: run.id }).returning();
+      const selected = await selectHeartbeatRuntime(db, { run, agent, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run,
+        enabled: true, runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: null, workspaceId: null }),
+        task: { issueRef: issue, issueContext, context, ...prepared, acceptedPlanContinuationWake: false },
+        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: null, isFailedChatRunRetry: false, getFreshSessionHandoff: undefined },
+        workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home.home, repoUrl: null, repoRef: null, branchName: null },
+          executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: toEnvironmentLease(lease!) } },
+        config: { runtimeConfig: {}, runtimeSkillEntries: [], runScopedMentionedSkillKeys: [], instructionCopy: null, agentIdentity: undefined,
+          issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
+        recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc, runtimeEnv: {}, onAdapterEvent: async () => {},
+        onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {} });
+      if (!selected.selected || !selected.nativeExecution) throw new Error("Expected a native assignment");
+      expect(selected.nativeExecution.completionContract.contract.criteria.map(c => c.requirement)).toEqual(["Check March."]);
+      expect(prepared.executionContinuation?.objective).toBe("Check March.");
+      expect(prepared.executionContinuation?.messages.map(m => m.id)).toEqual([f.openingId]);
+    } finally {
+      if (prior === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = prior;
+      home.cleanup();
+    }
+  }, 60_000);
+
+  it("does not adopt a request refused on its writer's access", async () => {
+    const { f, run, agent, issue, context } = await assignment("owner");
+    await db.update(agentWakeupRequests).set({ status: "cancelled", error: NOT_ON_THEIR_ACCESS, finishedAt: new Date() })
+      .where(and(eq(agentWakeupRequests.agentId, agent.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+    const envelope = await buildExecutionContinuation({ db, companyId: f.companyId, issueId: issue.id, agentId: agent.id, runId: run.id,
+      context, summary: null, exposeLowTrustRaw: false });
+    expect(envelope.messages.map(m => m.id)).toEqual([f.openingId]);
+    expect(envelope.objective).toBe("Check March.");
+  });
+
+  it("includes both messages in the writer's own continuation after promotion", async () => {
+    const { f, agent, issue } = await assignment("owner");
+    const [promoted] = await db.update(agentWakeupRequests).set({ status: "queued" })
+      .where(and(eq(agentWakeupRequests.agentId, agent.id), eq(agentWakeupRequests.status, "deferred_issue_execution"))).returning();
+    const envelope = await buildExecutionContinuation({ db, companyId: f.companyId, issueId: issue.id, agentId: agent.id,
+      context: promoted!.payload!._paperclipWakeContext as Record<string, unknown>, summary: null, exposeLowTrustRaw: false });
+    expect(envelope.messages.map(m => m.id)).toEqual([f.openingId, ...f.messageIds]);
+    expect(envelope.objective).toBe("What is wrong here?");
+  });
+
+  it("leaves even the same writer's picture waiting in the board view and at the first-turn seal", async () => {
+    const { f, h, run, issue } = await assignment("sam");
+    const board = await readBoardQueuedComments({ executor: db, issue, activeRun: run, steeringDisposition: "temporarily_unavailable",
+      actor: { actorType: "user", actorId: "sam", agentId: null, runId: null, agentApiKeyId: null } });
+    expect(board.entries.map(entry => entry.comment.id)).toEqual(f.messageIds);
+    const joined = await claimFirstTurnQueuedInput(db, { companyId: f.companyId, issueId: issue.id, agentId: h.next, runId: run.id });
+    expect({ sent: board.firstTurnCommentIds ?? [], joined }).toEqual({ sent: [], joined: null });
+    expect(await h.waiting()).toEqual([[h.next, "sam", f.messageIds]]);
   });
 
   it("counts as taken while its run works", async () => {

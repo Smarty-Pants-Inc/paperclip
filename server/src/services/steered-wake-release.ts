@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { HANDED_ON_FOR, queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { HANDED_ON_FOR, KEPT_FOR_NEXT_HOLDER, queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
@@ -131,13 +131,13 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
   /** Why the message waits, on a wake that a hold's release admits. A chat receipt gets none: its own owner admits it again. */
   executionWait?: Record<string, unknown> }) {
   const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
-    idempotencyKey: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
+    error: agentWakeupRequests.error, idempotencyKey: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
   if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) return null;
-  // The wake takes the message back, in order. A wake that still waits (a merged wake that kept an older message when this one was steered out of it) keeps its pending messages; a cancelled
-  // wake's saved ids are stale (a Discard of the last one left empties it and keeps them), so it takes only the message this release owes. Either way the ids are rebuilt from the messages
-  // that still exist: a deleted message is never put back, and the rest are in creation order.
-  const wanted = [...new Set([...(wake.status === "deferred_issue_execution" ? queuedCommentIdsFromWakePayload(wake.payload) : []), input.commentId])];
+  // A hand-over parks the wake as cancelled between returns, but its earlier messages still wait.
+  // Other cancellations (including Discard) can leave stale ids: only restore what this release owes.
+  const waiting = wake.status === "deferred_issue_execution" || wake.error === KEPT_FOR_NEXT_HOLDER;
+  const wanted = [...new Set([...(waiting ? queuedCommentIdsFromWakePayload(wake.payload) : []), input.commentId])];
   const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
   if (!live.some(row => row.id === input.commentId)) return null;
@@ -470,7 +470,10 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     await tx.execute(sql`select id from issues where company_id = ${input.companyId}::uuid
       and id = (select coalesce(native_issue_id, issue_id) from heartbeat_runs where id = ${input.runId}::uuid) for key share`);
     // Then the messages' wakes before the run, by id, as a send's receipt takes them (queued-comment-board-postgres.ts): those that joined, and those of the first turn.
-    await tx.execute(sql`select w.id from agent_wakeup_requests w where w.company_id = ${input.companyId}::uuid and w.id in (
+    const locked = await tx.execute<{ id: string; keptIssueId: string | null }>(sql`select w.id,
+      case when w.status = 'cancelled' and w.error = ${KEPT_FOR_NEXT_HOLDER} and w.payload->>'steeredWakeReleasedFromRun' = ${input.runId}
+        then w.payload->>'issueId' end as "keptIssueId"
+      from agent_wakeup_requests w where w.company_id = ${input.companyId}::uuid and w.id in (
       select ${canonicalExecutionUuid(sql`taken.id`)} from heartbeat_runs r cross join lateral (
         select ack.value->>'queueId' as id from jsonb_each(case when jsonb_typeof(r.result_json->'queuedSteeringAcknowledgements') = 'object'
           then r.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
@@ -485,6 +488,9 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
     if (!run) return [];
+    // A previous close may have committed the return but not reached handOnToHolder. Retry just
+    // that transfer after commit, never the release itself. A completed transfer changed the reason.
+    for (const wake of locked) if (wake.keptIssueId) movedOn.push({ issueId: wake.keptIssueId, wakeId: wake.id });
     const context = record(run.contextSnapshot);
     const chatId = typeof context.issueId === "string" ? context.issueId : null;
     // Input an earlier turn of this chat held on its own card comes back once if that card has since closed unanswered.
@@ -573,7 +579,6 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       if (files?.movedOn) {
         // The task was handed on while this turn had the message. It waits for whoever holds the task, never for a turn of the former holder.
         // An external chat's own receipt stays as it is, as at the hand-over itself.
-        const { KEPT_FOR_NEXT_HOLDER } = await import("../modules/wake-queue/index.js");
         const kept = await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, error: KEPT_FOR_NEXT_HOLDER })
           .where(and(eq(agentWakeupRequests.id, wakeId), sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`))
           .returning({ id: agentWakeupRequests.id });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { agentWakeupRequests as wakes, agents, companyMemberships, heartbeatRuns, issueComments, issues, projects, type Db } from "@paperclipai/db";
 import { and, asc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { DEFERRED_WAKE_CONTEXT_KEY, HANDED_ON_FOR, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, HANDED_ON_FOR, KEPT_FOR_NEXT_HOLDER, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
@@ -13,9 +13,7 @@ import { secretService } from "../../../services/secrets.js";
 import { parseObject } from "../domain/values.js";
 
 const HANDED_OVER = "The task was handed on before this start began. What a person had written waits for the new holder.";
-/** No agent holds the task: the next one that gets it receives what a person had put into this request. */
-export const KEPT_FOR_NEXT_HOLDER = "The task was handed on before this start began. What a person had written waits for the next agent.";
-export const NOT_ON_THEIR_ACCESS = "The new holder can't work on this person's access: they are no longer a member, or a key of theirs is missing. Their words stay on the task.";
+export { KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS } from "../../../lib/queued-comment-context.js";
 
 /** A person's own words, given answer or question. A card that still waits for its answer stays where it is, and what an
  * approved tool or a new connection gave back stays with the agent that had asked for it. */
