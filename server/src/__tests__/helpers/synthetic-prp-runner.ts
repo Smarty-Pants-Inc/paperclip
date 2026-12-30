@@ -9,6 +9,7 @@ export interface SyntheticIdentity {
 }
 export interface SyntheticRunner {
   readonly received: Frame[];
+  readonly leaseToken: string | null;
   send(value: Frame): void;
   /** The next frame, or null once the controller closed the connection. */
   next(timeoutMs?: number): Promise<Frame | null>;
@@ -17,7 +18,7 @@ export interface SyntheticRunner {
   answer(command: Frame, result: Record<string, unknown>): void;
   /** Sends an event and waits until the controller's acknowledged cursor has reached it. */
   sendEvent(identity: SyntheticIdentity, sourceSeq: number, eventType: string, payload: Record<string, unknown>): Promise<void>;
-  close(): void;
+  close(): Promise<void>;
 }
 
 const framed = (domain: string, parts: readonly Buffer[]): Buffer => {
@@ -40,6 +41,7 @@ const nonce = (prefix: "P3C1" | "P3S1", counter: number): Buffer => {
 
 export async function connectSyntheticRunner(
   connectUrl: string, token: string, identity: SyntheticIdentity, runner: { version: string; digest: string }, acknowledgedSourceSeq = 0,
+  warmTransitionId?: string,
 ): Promise<SyntheticRunner> {
   const credential = Buffer.from(token);
   const authKey = digest("paperclip-runner-auth-key-v1", [credential]);
@@ -63,6 +65,7 @@ export async function connectSyntheticRunner(
   });
   socket.send(JSON.stringify({ protocol: "paperclip.runner", version: 1, kind: "auth_hello", payload: {
     credentialId, clientNonce: "client-nonce-synthetic", protocolMin: 1, protocolMax: 1, warmTransitionVersion: 1, recoveryCursorVersion: 1,
+    ...(warmTransitionId === undefined ? {} : { warmTransitionId }),
     resume: { ackedSourceSeq: acknowledgedSourceSeq, nextSourceEventSeq: acknowledgedSourceSeq + 1 }, ...identity, runnerVersion: runner.version, runnerDigest: runner.digest,
   } }));
   const challenge = (await nextRaw())!.payload as Frame;
@@ -95,6 +98,7 @@ export async function connectSyntheticRunner(
   };
   const welcome = await next();
   if (welcome?.kind !== "welcome") throw new Error("controller did not welcome the runner");
+  const leaseToken = ((welcome.payload as Frame).connectionLeaseToken as string | null | undefined) ?? null;
   const send = (value: Frame) => {
     const cipher = createCipheriv("aes-256-gcm", toCore, nonce("P3C1", sendCounter));
     cipher.setAAD(aad("client_to_core", sendCounter));
@@ -110,7 +114,7 @@ export async function connectSyntheticRunner(
     }
   };
   return {
-    received, send, next, nextCommand,
+    received, leaseToken, send, next, nextCommand,
     answer(command, result) {
       const body = command.payload as { commandId: string; type?: string; commandType?: string; controllerSeq: number };
       send({ protocol: "paperclip.runner", version: 1, kind: "command_result",
@@ -130,6 +134,10 @@ export async function connectSyntheticRunner(
         if (frame.kind === "ack" && ((frame.payload as { ackedSourceSeq?: number }).ackedSourceSeq ?? 0) >= sourceSeq) return;
       }
     },
-    close: () => socket.close(),
+    close: () => new Promise<void>(resolveClose => {
+      if (socket.readyState === WebSocket.CLOSED) { resolveClose(); return; }
+      socket.addEventListener("close", () => resolveClose(), { once: true });
+      socket.close();
+    }),
   };
 }
