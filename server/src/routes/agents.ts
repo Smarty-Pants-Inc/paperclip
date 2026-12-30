@@ -16,6 +16,7 @@ import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
+import { shownAgentSettings } from "../lib/hidden-agent-settings.fork.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
@@ -3471,19 +3472,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!agent || typeof agent !== "object") return agent;
     // A raw row must not carry the server-only harness verification digest.
     const { harnessVerifiedDigest: _digest, harnessVerifiedAt: _verifiedAt, ...publicAgent } = agent as Record<string, unknown>;
-    if (!agent.adapterConfig || typeof agent.adapterConfig !== "object") return publicAgent as T;
-    return {
-      ...publicAgent,
-      adapterConfig: redactAgentAdapterConfig(agent.adapterConfig as Record<string, unknown>),
-    } as T;
+    return shownAgentSettings(publicAgent) as T;
   }
 
   function redactAgentConfiguration(agent: Awaited<ReturnType<typeof svc.getById>>) {
     if (!agent) return null;
+    const shown = shownAgentSettings(agent);
     return {
       ...agentConfigurationSpec(agent),
       configurationRevision: agentConfigurationRevision(agent),
-      metadata: redactEventPayload(agent.metadata),
+      metadata: shown.metadata,
       id: agent.id,
       companyId: agent.companyId,
       name: agent.name,
@@ -3492,33 +3490,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
       status: agent.status,
       reportsTo: agent.reportsTo,
       adapterType: agent.adapterType,
-      adapterConfig: redactAgentAdapterConfig(agent.adapterConfig),
-      runtimeConfig: redactEventPayload(agent.runtimeConfig),
+      adapterConfig: shown.adapterConfig,
+      runtimeConfig: shown.runtimeConfig,
       permissions: agent.permissions,
       updatedAt: agent.updatedAt,
     };
   }
 
-  function restoreRedactedAgentEnv(
-    requestedConfig: Record<string, unknown>,
-    existingConfig: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const requestedEnv = asRecord(requestedConfig.env);
-    const existingEnv = asRecord(existingConfig.env);
-    if (!requestedEnv || !existingEnv) return requestedConfig;
-
-    const restoredEnv = { ...requestedEnv };
-    for (const [key, value] of Object.entries(requestedEnv)) {
-      const binding = asRecord(value);
-      if (
-        binding?.type === "plain"
-        && binding.value === REDACTED_EVENT_VALUE
-        && Object.prototype.hasOwnProperty.call(existingEnv, key)
-      ) {
-        restoredEnv[key] = existingEnv[key];
-      }
+  // Fork: settings that a page showed come back with each hidden value as it is saved; a mark that stands for none is refused.
+  function restoreShownSettings(input: Record<string, unknown>, saved: Parameters<typeof shownAgentSettings>[0] | null, sameHarness = true) {
+    const shown = saved && shownAgentSettings(saved);
+    for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
+      if (!hasOwn(input, key)) continue;
+      const known = key !== "adapterConfig" || sameHarness;
+      input[key] = restoreAgentConfigurationRedactions(input[key], known ? saved?.[key] : undefined, known ? shown?.[key] : undefined);
     }
-    return { ...requestedConfig, env: restoredEnv };
   }
 
   function redactRevisionSnapshot(snapshot: unknown): Record<string, unknown> {
@@ -3893,21 +3879,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // agent test, restore those display-only placeholders from the
       // server-side config before validating or resolving secrets; otherwise
       // the probe treats "***REDACTED***" as a value to persist.
-      let adapterConfigForTest = inputAdapterConfig;
-      if (savedAgent) {
-        const canRestoreEnv = agentHarnessType(savedAgent.adapterType, savedAgent.adapterConfig) === agentHarnessType(type, inputAdapterConfig);
-        // Permit testing a prospective adapter switch, but do not transfer
-        // hidden values from the saved adapter into an unrelated harness.
-        if (!canRestoreEnv && Object.values(parseObject(inputAdapterConfig.env)).some(value => {
-          const binding = asRecord(value);
-          return binding?.type === "plain" && binding.value === REDACTED_EVENT_VALUE;
-        })) {
-          throw unprocessable("Re-enter environment values when testing a different adapter");
-        }
-        adapterConfigForTest = canRestoreEnv
-          ? restoreRedactedAgentEnv(inputAdapterConfig, savedAgent.adapterConfig)
-          : inputAdapterConfig;
+      const canRestoreEnv = !!savedAgent && agentHarnessType(savedAgent.adapterType, savedAgent.adapterConfig) === agentHarnessType(type, inputAdapterConfig);
+      // Permit testing a prospective adapter switch, but do not transfer
+      // hidden values from the saved adapter into an unrelated harness.
+      if (savedAgent && !canRestoreEnv && Object.values(parseObject(inputAdapterConfig.env)).some(value => {
+        const binding = asRecord(value);
+        return binding?.type === "plain" && binding.value === REDACTED_EVENT_VALUE;
+      })) {
+        throw unprocessable("Re-enter environment values when testing a different adapter");
       }
+      const tested: Record<string, unknown> = { adapterConfig: inputAdapterConfig };
+      restoreShownSettings(tested, savedAgent, canRestoreEnv);
+      let adapterConfigForTest = tested.adapterConfig as Record<string, unknown>;
       // A saved adapter that cannot run on the requested environment re-resolves
       // its runner, so testing a Claude agent on a Runner-only environment
       // tests the Runner configuration a save would produce.
@@ -4711,7 +4694,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.json(result.map((agent) => redactAgentRowForResponse(agent)));
       return;
     }
-    res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
+    res.json(result.map((agent) => redactAgentRowForResponse(redactForRestrictedAgentView(agent))));
   });
 
   router.get("/instance/scheduler-heartbeats", async (req, res) => {
@@ -5320,11 +5303,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(200).json({ agent: redactAgentRowForResponse(setupAgent), approval, idempotent: true });
         return;
       }
-      if (hireInput.adapterConfig && agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig)
-        === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig)) {
-        hireInput.adapterConfig = restoreRedactedAgentEnv(hireInput.adapterConfig, setupAgent.adapterConfig);
-      }
-    }
+      restoreShownSettings(hireInput, setupAgent, agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig ?? {})
+        === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig));
+    } else restoreShownSettings(hireInput, null);
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
@@ -5729,6 +5710,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       runner: createRunner,
       ...createInput
     } = req.body;
+    restoreShownSettings(createInput, null);
     const agentId = setupId ?? randomUUID();
     const requestedCreateConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     if ((createInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
@@ -6466,13 +6448,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (expectedConfigurationRevision) {
       if (primaryPeer) await assertCanUpdateAgent(req, existing, "profile");
       else await assertCanConfigureAgentSetup(req, existing);
-      const displayed = redactAgentConfiguration(existing)!;
-      for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
-        if (hasOwn(patchData, key)) {
-          patchData[key] = restoreAgentConfigurationRedactions(patchData[key], existing[key], displayed[key]);
-        }
-      }
     }
+    restoreShownSettings(patchData, existing);
     const requestedStatus = patchData.status;
     delete patchData.status;
     if (requestedStatus !== undefined && !["paused", "idle", "terminated"].includes(String(requestedStatus))) throw badRequest("Use an agent lifecycle command to change status");
@@ -6619,7 +6596,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         await assertCanManageInstructionsPath(req, existing);
       }
       let rawEffectiveAdapterConfig = requestedAdapterConfig
-        ? restoreRedactedAgentEnv(requestedAdapterConfig, existingAdapterConfig)
+        ? requestedAdapterConfig
         : changingAdapterOrHarness ? {} : existingAdapterConfig;
       if (requestedAdapterConfig && !changingAdapterOrHarness && !replaceAdapterConfig) {
         rawEffectiveAdapterConfig = { ...existingAdapterConfig, ...rawEffectiveAdapterConfig };

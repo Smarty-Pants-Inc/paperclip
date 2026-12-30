@@ -499,6 +499,7 @@ import { isPersonalDashboardConversation } from "../services/responsibility-priv
 import { privateRequestActor } from "./private-request-actor.js";
 import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
+import { shownAgentSettings } from "../lib/hidden-agent-settings.fork.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
   deliverNativeQuestionResponse,
@@ -22723,7 +22724,7 @@ export function issueRoutes(
         ...publicAgent
       } = withoutAgentErrorForSupportSession(req.actor, fullAgent) as Record<string, unknown>;
       const restrictedAgent = {
-        ...publicAgent,
+        ...shownAgentSettings(publicAgent),
         adapterConfig: {},
         runtimeConfig: {},
       };
