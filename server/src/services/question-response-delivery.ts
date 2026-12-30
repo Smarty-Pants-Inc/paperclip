@@ -145,14 +145,21 @@ export async function takeHeldAnswers(tx: Db, next: { companyId: string; wakeId:
     if (!await readQueuedInteractionResponse(tx, next.companyId, issueId, answer.payload)) continue;
     // Try the bound run first, but a retry may have replaced the actual taker. Order only IDs,
     // then open one context at a time until we have proof (including on older, failed runs).
+    // A retry can renew the wake, not the answer. Allow a minute of clock skew and
+    // keep the entire history if the card has no usable resolution time.
+    const interactionId = String(answer.payload?.interactionId);
     const [taker] = await tx.execute(sql`
       with candidates as materialized (
         select id from heartbeat_runs where company_id = ${next.companyId} and context_snapshot->>'issueId' = ${issueId}
+          and (finished_at is null or finished_at >= coalesce((
+            select resolved_at - interval '1 minute' from issue_thread_interactions
+            where company_id = ${next.companyId} and issue_id = ${issueId}::uuid and id = ${interactionId}::uuid and isfinite(resolved_at)
+          ), '-infinity'::timestamptz))
         order by (id = ${answer.runId}::uuid) desc, created_at desc
       )
       select id from candidates c where exists (
         select 1 from heartbeat_runs h where h.company_id = ${next.companyId} and h.id = c.id
-          and h.context_snapshot->'interactionIds' ? ${String(answer.payload?.interactionId)}
+          and h.context_snapshot->'interactionIds' ? ${interactionId}
           and (h.status in ('queued', 'running', 'scheduled_retry', 'succeeded') or h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb
             or (h.runtime_mode is distinct from 'native' and h.runtime_mode_resolved_at is not null and h.started_at is not null)
             or exists (select 1 from heartbeat_run_events turn where turn.company_id = h.company_id
