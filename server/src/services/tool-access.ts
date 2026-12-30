@@ -3843,7 +3843,8 @@ export function toolAccessService(
       const [profile] = await db.select().from(toolProfiles).where(and(
         eq(toolProfiles.companyId, companyId), eq(toolProfiles.profileKey, `app:${connection.id}`),
       )).limit(1);
-      if (profile || !preservesCustomMcpAccess) {
+      // Rules that are archived or gone aren't in force: the save that follows makes them anew, or it would save nothing.
+      if (connection.status === "draft" ? profile || !preservesCustomMcpAccess : profile?.status === "active") {
         if (!profile) throw conflict("The saved connection permissions could not be found");
         const config = { ...connection.config };
         delete config.mcpPreserveAccess;
