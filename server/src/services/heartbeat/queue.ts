@@ -167,6 +167,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -593,8 +594,26 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
     .prepare(`heartbeat_deferred_stranded_queues_${shape}`),
 );
 
-const deferredLatestIssueRunStatement = preparedStatement<any, Db>((db) =>
-  db
+function deferredLatestIssueRunQuery(
+  db: Db,
+  companyId: string | ReturnType<typeof sql.placeholder>,
+  issueId: string | ReturnType<typeof sql.placeholder>,
+) {
+  // Each key has its own company/time index. Check binding precedence before taking a winner:
+  // a newer run can mention this task in its context but belong to another one.
+  const newest = (key: SQL) => sql`(select id, created_at from ${heartbeatRuns}
+    where company_id = ${companyId} and ${key} and ${boundRunIssueIdSql()} = ${issueId}
+    order by created_at desc, id desc limit 1)`;
+
+  // A context key with spaces around it, which the binding would trim, isn't found here. Nothing writes one,
+  // and looking for it would read every run without a task column.
+  const latestId = sql`select id from (
+    ${newest(sql`native_issue_id = ${issueId}`)} union all
+    ${newest(sql`issue_id = ${issueId}`)} union all
+    ${newest(sql`context_snapshot->>'issueId' = ${issueId}`)} union all
+    ${newest(sql`context_snapshot->>'taskId' = ${issueId}`)}
+  ) candidates order by created_at desc, id desc limit 1`;
+  return db
     .select({
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
@@ -606,12 +625,11 @@ const deferredLatestIssueRunStatement = preparedStatement<any, Db>((db) =>
       sourceVersion: sql<string>`${heartbeatRuns}.xmin::text`,
     })
     .from(heartbeatRuns)
-    .where(and(
-      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
-      eq(boundRunIssueIdSql(), sql.placeholder("issueId")),
-    ))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-    .limit(1)
+    .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} = (${latestId})`));
+}
+
+const deferredLatestIssueRunStatement = preparedStatement((db: Db) =>
+  deferredLatestIssueRunQuery(db, sql.placeholder("companyId"), sql.placeholder("issueId"))
     .prepare("heartbeat_deferred_latest_issue_run"),
 );
 
@@ -3577,19 +3595,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const issueIdStr = String(wake.payload?.issueId);
       const [latest] = usePrepared
         ? await deferredLatestIssueRunStatement(db).execute({ companyId: wake.companyId, issueId: issueIdStr })
-        : await db.select({
-            id: heartbeatRuns.id,
-            companyId: heartbeatRuns.companyId,
-            status: heartbeatRuns.status,
-            finishedAt: heartbeatRuns.finishedAt,
-            startedAt: heartbeatRuns.startedAt,
-            runtimeMode: heartbeatRuns.runtimeMode,
-            errorCode: heartbeatRuns.errorCode,
-            sourceVersion: sql<string>`${heartbeatRuns}.xmin::text`,
-          }).from(heartbeatRuns).where(and(
-            eq(heartbeatRuns.companyId, wake.companyId),
-            eq(boundRunIssueIdSql(), issueIdStr),
-          )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+        : await deferredLatestIssueRunQuery(db, wake.companyId, issueIdStr);
       if (!wake.idempotencyKey?.startsWith("chat-inbound:")) {
         const touchNow = new Date();
         if (usePrepared) {
