@@ -4591,7 +4591,7 @@ export function heartbeatService(
             activeEnvironmentLease,
             isDotRun,
             projectRepositoryPaths,
-            ...(conversationsGoBack() ? { inspectLease: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime) } : {}), // Fork
+            ...(conversationsGoBack() ? { inspectLease: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime), signal: executionControl.controller.signal } : {}), // Fork
             onCheckpoint: async (metrics) => {
               await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
                 message: "workspace_checkpoint", payload: { phase: "workspace_checkpoint", ...metrics } });

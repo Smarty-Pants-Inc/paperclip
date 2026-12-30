@@ -18,6 +18,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { cutOffTurn, itsSandboxesStandStill } from "./cut-off-turn.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 import { heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
@@ -138,10 +139,31 @@ type Inspect = ReturnType<typeof environmentRuntimeService>["inspectRunLeaseAllo
 
 /**
  * Called once by a start, when its sandbox is known and before it chooses the run it follows: the place for a conversation whose
- * newest turn was answered or cut in ANOTHER sandbox than this start's. Nothing goes back there yet: a new conversation begins, as before.
+ * newest turn was answered or cut in ANOTHER sandbox than this start's. It goes back behind a turn that the line to its sandbox cut off
+ * (cut-off-turn.fork.ts): nobody can save that one any more, whoever still holds its session. Only for the person it acted for, as in crashedTurn.
+ * Behind an answered turn nothing goes back there yet: a new conversation begins, as before.
  */
-export async function goBackToLastSavedTurn(_db: Db, _input: Session & { runId: string; createdAt: Date; context: Record<string, unknown>; target: AdapterExecutionTarget | null | undefined;
-  inspect?: Inspect; /** The agent's files are prepared; that closes the same session. */ prepared?: Promise<unknown> }): Promise<void> {}
+export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: string; createdAt: Date; context: Record<string, unknown>; target: AdapterExecutionTarget | null | undefined;
+  inspect?: Inspect; /** The agent's files are prepared; that closes the same session. */ prepared?: Promise<unknown>; signal?: AbortSignal }): Promise<void> {
+  const { companyId, agentId, issueId, sessionId, runId, target } = input;
+  const box = target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask ? target.sandboxLeaseAcquisition?.providerLeaseId : undefined;
+  if (!box) return;
+  // A start that went back before this one, and that fell or was refused, is no turn.
+  const newest = await newestRealTurn(db, { companyId, agentId, issueId, sessionId, runId });
+  if (newest?.driver !== "pi_rpc") return;
+  const cut = await cutOffTurn(db, { companyId, issueId, runId: newest.id, folder: target?.kind === "remote" ? target.remoteCwd : null });
+  if (!cut || cut.leases.some(lease => lease.providerLeaseId === box)) return;
+  const look = () => lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: newest.id, cut: true });
+  if (!await look() || !await actsForTheSamePerson(db, input, cut.actedFor)) return;
+  await input.prepared?.catch(() => undefined);
+  // Last of all, so that nothing takes time between this look and the decision.
+  const sandbox = await itsSandboxesStandStill(db, cut, input.inspect, runId, input.signal);
+  if (!sandbox) return;
+  const found = await look();
+  if (!found) return;
+  const { from, ...turns } = found;
+  await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: newest.id }, { ...turns, sandbox, cutOff: true }, from);
+}
 
 /** How a turn ends. When only the connection to its Runner broke, this server writes a "turn.failed" itself, in the Runner's name: that is no end. */
 const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"];
@@ -221,6 +243,11 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   // Not a turn that a person stopped.
   if (!cut.startedAt || !["failed", "interrupted", "timed_out"].includes(cut.status)) return no();
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, cut.id)));
+  // The line cut it off, and this start has another sandbox: it goes back once it chooses the run it follows (goBackToLastSavedTurn). So nobody
+  // has to ask for a new conversation, and a second try may do the same.
+  if (leases.length && leases.every(held => held.providerLeaseId !== lease.providerLeaseId)
+    && await cutOffTurn(db, { companyId, issueId, runId: cut.id, folder: input.target?.kind === "remote" ? input.target.remoteCwd : null })
+    && await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, cut: true })) return kept && !tries.length ? null : "again";
   if (!leases.length || leases.some(held => held.providerLeaseId !== lease.providerLeaseId)) return no();
   const found = await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, cut: true });
   if (!found || crash && found.retry?.failedRunId !== crash.sourceRunId) return no();
@@ -316,7 +343,8 @@ async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: st
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]))).returning({ id: heartbeatRuns.id });
   if (!bound) return false;
   await appendHeartbeatRunEvent(db, { companyId, runId, agentId, eventType: "native.last_saved_turn.selected", stream: "system", level: "warn",
-    message: pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
+    message: pin.cutOff ? "The line to the last turn's sandbox broke in the middle of it, and it is in no save. The conversation goes on from the last saved turn."
+      : pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
       : "The last turn was not saved and its sandbox can't be used any more. The conversation goes on from the last saved turn.",
     payload: { ...turns, from } });
   return true;

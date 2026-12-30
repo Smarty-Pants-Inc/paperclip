@@ -51,7 +51,7 @@ import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../enviro
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
-import { conversationsGoBack, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { conversationsGoBack, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -11279,7 +11279,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
 }, root: string): Promise<void> {
   // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
-  if (conversationsGoBack() && (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox === "restarted") return;
+  if (conversationsGoBack() && opensTheSaveInstead(await readLastSavedTurnPin(input.db, input.execution.binding))) return;
   const target = input.runnerExecutionTarget;
   const prior = readRunnerdDurableIdentity(root);
   // PRP and lifecycle evidence have different owners. A failed remote read can
@@ -26533,7 +26533,7 @@ async function createRunnerdBackendWithinSessionClaim(
    */
   const putCrashedSessionAside = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteSessionRoot
-      || (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox !== "restarted") return false;
+      || !opensTheSaveInstead(await readLastSavedTurnPin(input.db, input.execution.binding))) return false;
     const aside = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
       'set -eu; if test -e "$2" || test -L "$2"; then exit 0; fi; if test ! -e "$1" && test ! -L "$1"; then mkdir -p -- "$2"; echo moved; exit 0; fi; if test ! -d "$1" || test -L "$1"; then exit 1; fi; mv -- "$1" "$2"; echo moved',
       "paperclip-runner-crashed-session", remoteSessionRoot, `${remoteSessionRoot}.crashed-before-${input.execution.binding.runId}`],
@@ -28127,7 +28127,7 @@ async function createRunnerdBackendWithinSessionClaim(
           // place. So nothing in there may be settled one by one first, as the state of a start that a Stop ended would be: the move would take
           // the settled state away with it, and this run's Runner found none.
           const behindCutTurn = conversationsGoBack() && sandboxLeaseAcquisition?.outcome === "resumed"
-            && (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox === "restarted";
+            && opensTheSaveInstead(await readLastSavedTurnPin(input.db, input.execution.binding));
           const putAside = () => archiveRemoteRunnerAuthorityState({
             runner: remoteCommandRunner,
             remoteStateDirectory,

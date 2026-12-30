@@ -9,7 +9,8 @@ export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRu
   /** Skip these staged checkpoints, but don't replay them as missing turns. */ openingRunIds?: string[];
   /** Which opening went back to this save: retry its original writer, never the opening's archive. */
   retry?: { failedRunId: string; manifestSha256?: string };
-  /** Those of missingRunIds that were made after the saved run but ran before it. The conversation knows them: they are only passed over. */ rememberedRunIds?: string[] };
+  /** Those of missingRunIds that were made after the saved run but ran before it. The conversation knows them: they are only passed over. */ rememberedRunIds?: string[];
+  /** The line to its sandbox broke in the middle of the newest turn, and this run has another sandbox (cut-off-turn.fork.ts). */ cutOff?: true };
 
 export const runsPassedOver = (pin: LastSavedTurnPin) => [...pin.missingRunIds, ...(pin.openingRunIds ?? [])];
 
@@ -44,6 +45,23 @@ export async function wentBackUnheard(db: Pick<Db, "select">, run: Run): Promise
   return row?.heardNothing === true;
 }
 
+/**
+ * This run doesn't use what its sandbox holds of the conversation: that is moved aside, and the save is opened in its place. After a restart it was
+ * cut off in the middle of a turn. In another sandbox only a start that went back before this one can have left something there, and it fell or was
+ * refused; the history store has to be told the place again, and that is done when the save is opened.
+ */
+export const opensTheSaveInstead = (pin: LastSavedTurnPin | null) => pin?.sandbox === "restarted" || pin?.cutOff === true;
+
+/**
+ * Whether this run goes on behind a turn that was cut off, in another sandbox, and the run that holds the conversation's session has nothing
+ * for it: the session of that turn, or of one before it, whose Runner was stopped. A start that went back behind the same turn and fell is not
+ * meant: its Runner was in this run's own sandbox.
+ */
+export async function goesOnBehindCutOffTurn(db: Pick<Db, "select">, run: Run, holderRunId: string): Promise<boolean> {
+  const pin = await readLastSavedTurnPin(db, run);
+  return pin?.cutOff === true && (await readLastSavedTurnPin(db, { ...run, runId: holderRunId }))?.lostRunId !== pin.lostRunId;
+}
+
 const ONLY_AFTER_UNFINISHED_RUN = "freshOnlyAfterUnfinishedRun";
 
 /**
@@ -68,9 +86,11 @@ export function mergeAsksForNew(merged: Record<string, unknown>, ...wakes: Recor
 export async function lastSavedTurnNotice(db: Pick<Db, "select">, run: Run): Promise<string | null> {
   const pin = await readLastSavedTurnPin(db, run);
   if (!pin) return null;
-  if (pin.sandbox === "restarted") {
+  if (pin.sandbox === "restarted" || pin.cutOff) {
     const before = !pin.answers ? "" : pin.answers === 1 ? " You don't remember the answer before it either."
       : ` You don't remember the ${pin.answers} answers before it either.`;
+    if (pin.cutOff) return `The connection to your last turn broke in the middle of it, and you don't remember that turn.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
+      + "Its last commands may have run, and it may already have acted elsewhere: comments, pull requests, messages. Its files can be missing from your folder or be half done. Check both before you do any of it again.";
     return `Your last turn was cut off when the sandbox stopped, and you don't remember it.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
       + "The files of the turn that was cut off are in your folder and may be half done, and it may already have acted elsewhere: comments, pull requests, messages. Check both before you do any of it again.";
   }
@@ -86,7 +106,9 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, run: Run): Pro
  * is gone, so it only says what is true of both. `answeredAt`: when something else was written since the one
  * answer, it is named by its time. The page shows that in the reader's own zone (ui: notice-time.fork.ts).
  */
-export function lastSavedTurnPersonNotice({ answers, sandbox }: Pick<LastSavedTurnPin, "answers" | "sandbox">, answeredAt: Date | null = null): string {
+export function lastSavedTurnPersonNotice({ answers, sandbox, cutOff }: Pick<LastSavedTurnPin, "answers" | "sandbox" | "cutOff">, answeredAt: Date | null = null): string {
+  if (cutOff) return "The connection to the agent’s computer broke in the middle of the last answer. Your agent continues on another computer, but doesn’t remember what it did there"
+    + `${!answers ? "" : answers === 1 ? ", or the answer before that" : `, or the ${answers} answers before that`}. Some of its last files may be missing.`;
   if (sandbox === "restarted") return "The agent’s computer stopped in the middle of the last answer. Your agent goes on, but doesn’t remember what it did there"
     + `${!answers ? "" : answers === 1 ? ", or the answer before that" : `, or the ${answers} answers before that`}. The files are still in place, but some may be half done.`;
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";

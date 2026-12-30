@@ -8,6 +8,7 @@ import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from 
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
+import { goesOnBehindCutOffTurn } from "./last-saved-turn-pin.fork.js";
 import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
@@ -253,9 +254,15 @@ export async function liveWarmSessionOwnerRetryAt(input: {
  * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
  * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
  * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking. The run
- * that held the closed session is looked at again as well, once it was claimed anew after that close.
+ * that held the closed session is looked at again as well, once it was claimed anew after that close. Nor does a run wait that goes on behind a
+ * turn which the line to its sandbox cut off (cut-off-turn.fork.ts): nobody can hand that turn over any more.
  */
-export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
+export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: Parameters<typeof warmConversationHolder>[1]): ReturnType<typeof warmConversationHolder> {
+  const held = await warmConversationHolder(db, input);
+  return held && await goesOnBehindCutOffTurn(db, { companyId: input.owner.companyId, runId: input.waitingRunId }, held.runId) ? null : held;
+}
+
+async function warmConversationHolder(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
   finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
   /** The named run's own saved suspension. Like a close record, it cannot release a later owner. */
