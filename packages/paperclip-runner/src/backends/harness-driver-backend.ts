@@ -668,6 +668,10 @@ class HarnessNativeSession implements NativeSession {
           // The provider took this answer before the Stop reached it. Dropping the
           // receipt makes the answer look unread, and it is given a second time.
           (event.eventType === "runtime_request.resolved" && event.payload.action === "submit") ||
+          // The same for input steered into the turn: what was accepted and what was read,
+          // both, because the reads are matched to the accepted input by their order.
+          (event.eventType === "item.started" && event.payload.kind === "userMessage") ||
+          (event.eventType === "item.completed" && event.payload.kind === "steering_acknowledgement") ||
           (event.eventType === "run.terminal" && ["failed", "cancelled"].includes(String(event.payload.runTerminalState))) ||
           (event.eventType === "item.completed" &&
             event.payload.kind === "interrupt_acknowledgement");

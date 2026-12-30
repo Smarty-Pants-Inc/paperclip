@@ -542,6 +542,12 @@ const notAcceptedBy = (target: Target) => sql`not exists (select 1 from ${heartb
   where ${heartbeatRunEvents.companyId} = ${target.companyId} and ${heartbeatRunEvents.runId} = ${target.runId}
   and ${heartbeatRunEvents.sourceEventId} is not null and ${heartbeatRunEvents.eventType} in ('turn.started', 'turn.accepted'))`;
 
+/** What a hand-back names: the message an answer rode on, or an answer steered on its own. */
+const handedBackInput = (returned: string[]) => or(inArray(delivery.authorizingReceiptId, returned),
+  and(isNull(delivery.authorizingReceiptId), inArray(delivery.interactionId, returned)));
+/** Held, a steered answer keeps its turn: the report that the agent read it can come after the Stop (reserve reads it). */
+const ofSteeredTurn = <T>(column: T) => sql`case when ${delivery.deliveryMode} = 'steered' then ${column} end`;
+
 /** A late clear_queue may name a cancelled wake, or no wake (request.resolve).
  * A replay of that notice cannot revoke a newer authorization. */
 async function hold(tx: Store, target: Target, pressedAt: string, returned?: string[],
@@ -563,8 +569,8 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
       ? sql`case when ${inArray(delivery.authorizingReceiptId, readmittedIds)} then ${delivery.heldAt} else ${at.toISOString()}::timestamptz end`
       : at,
   })
-    .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
-      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
+    .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered", "held"]),
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), handedBackInput(returned)))
     .returning()) await project(tx, row, task.agentId);
   const rows = await tx.select({ row: delivery, author: issueThreadInteractions.resolvedByUserId })
     .from(delivery).innerJoin(issueThreadInteractions, cardScope).where(and(scoped(target), isNull(delivery.heldAt),
@@ -586,7 +592,8 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
     .orderBy(delivery.id).for("update", { of: delivery });
   for (const { row, author } of rows) {
     const [held] = await tx.update(delivery).set({ status: "held", heldAt: at, answeringUserId: author,
-      targetRunId: null, targetTurnId: null, authorizingReceiptId: null, acknowledgedAt: null,
+      ...(returned ? { targetRunId: null, targetTurnId: null }
+        : { targetRunId: ofSteeredTurn(delivery.targetRunId), targetTurnId: ofSteeredTurn(delivery.targetTurnId) }), authorizingReceiptId: null, acknowledgedAt: null,
       attemptCount: nextGeneration, updatedAt: new Date() }).where(and(eq(delivery.id, row.id), eq(delivery.companyId, row.companyId))).returning();
     await project(tx, held, task.agentId);
   }
@@ -599,7 +606,7 @@ async function pauseHandBack(tx: Store, target: Target, returned: string[], agen
   for (const row of await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null,
     authorizingReceiptId: null, acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
     .where(and(scoped(target), sql`${delivery.heldAt} is not null`, inArray(delivery.status, ["reserved", "delivered"]),
-      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), inArray(delivery.authorizingReceiptId, returned)))
+      eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, target.runId), handedBackInput(returned)))
     .returning()) await project(tx, row, agentId);
   await tx.update(delivery).set({ status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: null, targetTurnId: null,
     acknowledgedAt: null, attemptCount: nextGeneration, updatedAt: new Date() })
@@ -740,8 +747,8 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
   const stopUserId = typeof record(run.resultJson?.personStop).userId === "string"
     ? String(record(run.resultJson?.personStop).userId) : null;
   const rows = await tx.update(delivery).set({ status: "held", attemptCount: nextGeneration, updatedAt: new Date(),
-    authorizingReceiptId: canInherit ? sql`case when ${delivery.deliveryMode} <> 'steered' then ${delivery.authorizingReceiptId} end` : null,
-    targetTurnId: null, heldAt: sql`case when ${treePause} then coalesce(${delivery.heldAt}, now())
+    authorizingReceiptId: canInherit ? delivery.authorizingReceiptId : ofSteeredTurn(delivery.authorizingReceiptId),
+    targetTurnId: ofSteeredTurn(delivery.targetTurnId), heldAt: sql`case when ${treePause} then coalesce(${delivery.heldAt}, now())
       when ${stopUserId !== null} and ${delivery.deliveryMode} = 'steered' and ${delivery.heldAt} is not null
         and ${delivery.answeringUserId} is distinct from ${stopUserId} then ${delivery.heldAt}
       when ${dispatched} or ${delivery.deliveryMode} = 'steered'
@@ -790,9 +797,16 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
       inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out", "interrupted", "succeeded"]))).for("update", { of: heartbeatRuns });
   for (const { run } of abandoned) await release(tx, run);
   // An answer a successful turn of this task already read, and replied to, is delivered: never send it again.
+  // So is one that a stopped turn read just as the Stop held it. Its report only gets stored: settling it there would
+  // take the answer's wake after the run, the opposite order of the Stop's own locks.
+  const readAtStop: string[] = [];
+  for (const row of await tx.select().from(delivery).where(and(scoped(target), eq(delivery.status, "held"),
+    eq(delivery.answeringUserId, userId), eq(delivery.deliveryMode, "steered"))))
+    if (row.targetRunId && row.targetTurnId && (await readInTurn(tx, { companyId: row.companyId, runId: row.targetRunId },
+      row.targetTurnId, { stopped: true }))(row)) readAtStop.push(row.id);
   const read = await tx.update(delivery).set({ status: "delivered", acknowledgedAt: new Date(), updatedAt: new Date() })
-    .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId), sql`exists (select 1
-      from ${issueThreadInteractions} where ${cardScope} and ${consumedInteractionResponseExists(target.companyId, target.issueId)})`))
+    .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId), or(inArray(delivery.id, readAtStop), sql`exists (select 1
+      from ${issueThreadInteractions} where ${cardScope} and ${consumedInteractionResponseExists(target.companyId, target.issueId)})`)))
     .returning();
   for (const row of read) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(),
     error: "The agent already read this answer" }).where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -998,16 +1012,25 @@ async function submissionLostWithController(tx: Store, event: Evidence, claimedA
 /** A steer ACK only means queued. Use the Runner's FIFO read evidence for
  * this exact turn, including providers reporting a read before the ACK. */
 async function settleSteers(tx: Store, run: { companyId: string; runId: string }, turnId: string) {
+  // After a Stop, an answer with a saved wake waits for reserve, which holds the locks in the Stop's order.
   const pending = await tx.select().from(delivery).where(and(eq(delivery.companyId, run.companyId),
-    eq(delivery.targetRunId, run.runId), eq(delivery.targetTurnId, turnId), eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered")));
+    eq(delivery.targetRunId, run.runId), eq(delivery.targetTurnId, turnId), eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered"),
+    or(isNull(delivery.heldAt), sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.runId}
+      and ${heartbeatRuns.resultJson} ?| array['personStop', 'cancellation'])`)));
   if (!pending.length) return;
+  const read = await readInTurn(tx, run, turnId);
+  for (const row of pending) if (read(row)) await settle(tx, run, turnId, row.interactionId, row.attemptCount);
+}
+
+/** Which steered input this turn's own record shows as accepted and read. The end of a stopped turn proves no read. */
+async function readInTurn(tx: Pick<Store, "select">, run: { companyId: string; runId: string }, turnId: string, options: { stopped?: true } = {}) {
   const events = await tx.select({ eventType: heartbeatRunEvents.eventType,
     itemId: sql<string>`${heartbeatRunEvents.payload}#>>'{prpEvent,itemId}'`,
     kind: sql<string>`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,kind}'` })
     .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.runId),
       sql`${heartbeatRunEvents.sourceEventId} is not null`, sql`${heartbeatRunEvents.payload}#>>'{prpEvent,turnId}' = ${turnId}`,
       inArray(heartbeatRunEvents.eventType, ["turn.completed", "item.started", "item.completed"]))).orderBy(heartbeatRunEvents.seq);
-  const unread = unreadSteeredMessageIds(events);
+  const unread = unreadSteeredMessageIds(options.stopped ? events.filter(event => event.eventType !== "turn.completed") : events);
   // A message the provider handed back unread (a Stop or Pause) was not read, whatever the turn's end implies.
   const returned = await tx.select({ details: sql<unknown>`${heartbeatRunEvents.payload}#>'{prpEvent,payload,details}'` })
     .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.runId),
@@ -1016,11 +1039,11 @@ async function settleSteers(tx: Store, run: { companyId: string; runId: string }
   const handedBack = returned.flatMap(({ details }) => Array.isArray(details) ? details : [])
     .filter(detail => record(detail).name === "returnedCommentIds").flatMap(detail => String(record(detail).value ?? "").split(","))
     .map(id => id.trim().toLowerCase());
-  for (const row of pending) {
+  return (row: DeliveryRow) => {
     const carrier = row.authorizingReceiptId ?? row.interactionId;
-    if (!unread.includes(carrier) && !handedBack.includes(carrier.toLowerCase()) && events.some(event => event.kind === "steering_acknowledgement" &&
-        event.itemId?.endsWith(`:steer:${carrier}`))) await settle(tx, run, turnId, row.interactionId, row.attemptCount);
-  }
+    return !unread.includes(carrier) && !handedBack.includes(carrier.toLowerCase()) && events.some(event => event.kind === "steering_acknowledgement" &&
+        event.itemId?.endsWith(`:steer:${carrier}`));
+  };
 }
 
 async function queuedSteer(tx: Store, target: Target, interactionId: string, turnId: string) {
