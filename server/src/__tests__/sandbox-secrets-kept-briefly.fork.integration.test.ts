@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { companies, companySecretBindings, companySecrets, companySecretVersions, createDb, environments, plugins, secretAccessEvents } from "@paperclipai/db";
 import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -126,5 +126,60 @@ describe.skipIf(!support.supported)("the secrets of a sandbox from step to step"
     await f.step({ ...f.lease, status: "released", releasedAt: new Date() } as EnvironmentLease);
     await f.step();
     expect(await f.reads()).toBe(3);
+  });
+
+  /** Takes a step and holds up its read, at the row it writes into the access log, while `meanwhile` runs. */
+  async function slowStep(f: Awaited<ReturnType<typeof sandbox>>, meanwhile: () => Promise<unknown>) {
+    const holder = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      let step!: Promise<unknown>;
+      await holder.transaction(async (tx) => {
+        await tx.execute(sql`lock table ${secretAccessEvents} in exclusive mode`);
+        step = f.step();
+        const giveUpAt = performance.now() + 20_000;
+        while (!(await otherServer.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+          and wait_event_type = 'Lock' and query like 'insert into "secret_access_events"%'`)).length) {
+          if (performance.now() > giveUpAt) throw new Error("The read never came to the access log.");
+        }
+        await meanwhile();
+      });
+      await step;
+    } finally {
+      await holder.$client.end({ timeout: 1 });
+    }
+  }
+
+  it("aren't handed to a later step when their read took longer than 15 seconds", async () => {
+    const f = await sandbox();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    await slowStep(f, async () => {
+      await otherServer.update(companySecrets).set({ status: "disabled" }).where(eq(companySecrets.id, f.apiKey.id));
+      vi.setSystemTime(start + 60_000);
+    });
+    // The step that waited for the read got what it read.
+    expect(f.keys).toEqual(["api key 1"]);
+    vi.setSystemTime(start + 74_000);
+    await expect(f.step()).rejects.toThrow("Secret is not active");
+    expect(f.keys).toEqual(["api key 1"]);
+    // Nor is the refusal kept: once the other server has switched the secret on again, the next step has it.
+    await otherServer.update(companySecrets).set({ status: "active" }).where(eq(companySecrets.id, f.apiKey.id));
+    await f.step();
+    expect(f.keys).toEqual(["api key 1", "api key 1"]);
+  });
+
+  it("have their 15 seconds from before a slow read, not from its end", async () => {
+    const f = await sandbox();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    await slowStep(f, async () => {
+      await otherServer.update(companySecrets).set({ status: "disabled" }).where(eq(companySecrets.id, f.apiKey.id));
+      vi.setSystemTime(start + 10_000);
+    });
+    vi.setSystemTime(start + 14_999);
+    await f.step();
+    vi.setSystemTime(start + 15_000);
+    await expect(f.step()).rejects.toThrow("Secret is not active");
+    expect(f.keys).toEqual(["api key 1", "api key 1"]);
   });
 });

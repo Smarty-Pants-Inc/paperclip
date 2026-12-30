@@ -1964,6 +1964,8 @@ function createSandboxEnvironmentDriver(
     }
     const runtimeConfigCache = active() ? configCache : null;
     const secretWrites = finishedSecretWriteCount();
+    // Counted from before the read: a slow one doesn't lengthen the time in which later steps get what it read.
+    const reusableUntilMs = Date.now() + PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS;
     let secretBacked = false;
     const resolution = {
       readOnlyInspection: options.readOnlyInspection,
@@ -2011,7 +2013,7 @@ function createSandboxEnvironmentDriver(
           leaseId: input.lease.id,
           secretWrites,
           config: structuredClone(resolved),
-          expiresAtMs: Date.now() + PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS,
+          expiresAtMs: reusableUntilMs,
           peerEpoch,
         });
       }
@@ -4451,7 +4453,7 @@ function dropInternalPluginSandboxConfigKeys(
 
 // The resolved settings can hold the environment's secrets. A change made through this process drops them at once. No
 // server tells another of one (nothing attaches the bus's peer transport), so this time is also how long a secret that
-// was changed or taken away through another server goes on working here.
+// was changed or taken away through another server goes on working here. It counts from before the settings are read.
 const PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS = 15_000;
 const MAX_PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_ENTRIES = 256;
 const PLUGIN_SANDBOX_RUNTIME_CONFIG_MUTATION_TABLES = new Set<unknown>([
