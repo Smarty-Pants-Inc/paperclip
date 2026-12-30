@@ -407,6 +407,18 @@ A new review interaction requires an explicit attention request naming the
 reviewer's responsibility and the decision. The card displays that request.
 Waiting for CI remains agent work, not a human completion approval.
 
+A completion request does not make the task creator its reviewer. A standard
+worker can request review from the pool. For that worker, a claim or transfer
+names the reviewer for later submissions, even when a report asks a new question.
+
+A `low_trust_review` worker needs permission to ask a person and a responsible
+user on the task who can answer. Otherwise the report and request stay in a
+masked, quarantined comment on the same task. Links and mentions appear as
+literal text. On resubmission the worker must explicitly ask for a person
+again. A changed file alone is not an ask.
+Other reviewers and independent gates still apply. If no reviewer remains,
+Paperclip uses bounded incomplete-work recovery, not an implied approval.
+
 The native runner returns current approval/dependency constraints to the agent
 when it calls `paperclip_finish`. An empty `needs_review` report without an
 existing gate is rejected with instructions to correct it. The final reply must
