@@ -61,6 +61,8 @@ import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
+import { withoutClosedWords } from "../services/activity-task-text.js";
+import { taskReader } from "./task-reader-gate.fork.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
@@ -9569,7 +9571,8 @@ export function issueRoutes(
               db,
               req.actor,
               companyId,
-              await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
+              // Ours: the same entries as on the task's own activity page, by the same rule. So for a single task below.
+              await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, await withoutClosedWords(db, taskReader(req), companyId, flatRows)),
             ),
           )
         : [];
@@ -9749,11 +9752,11 @@ export function issueRoutes(
     };
     const readSingleRecentActivity = async () => {
       if (typeof activitySvc.forIssueWithActorNames === "function") {
-        const rows = await activitySvc.forIssueWithActorNames(issue.companyId, issue.id, 50);
+        const rows = await withoutClosedWords(db, taskReader(req), issue.companyId, await activitySvc.forIssueWithActorNames(issue.companyId, issue.id, 50));
         const filtered = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
         return redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
       }
-      const rows = await activitySvc.forIssue(issue.id, 50, issue.companyId);
+      const rows = await withoutClosedWords(db, taskReader(req), issue.companyId, await activitySvc.forIssue(issue.id, 50, issue.companyId));
       const filtered = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
       const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
       return activitySvc.withActorNames(redacted);
