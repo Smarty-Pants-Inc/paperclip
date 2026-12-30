@@ -241,6 +241,7 @@ import { besideNewPackLimitMs, isKeptSandbox, packCheckLimitMs, packReplacementL
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
+import { keepUntouchedConversation } from "./unanswered-first-read.fork.js";
 import { endSaidWait, writeSaveWait, type SaveWaitState } from "./owner-wait-line.fork.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
@@ -11150,8 +11151,20 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
       || retained.admittedBy === "model_refusal";
-    state = await readRemoteRunnerState({ runner: target.runner,
+    // Fork: the read changes nothing, so without an answer it is asked once more, with more time, unless the run was stopped.
+    const { binding } = input.execution;
+    const read = (limitMs?: number) => readRemoteRunnerState({ runner: target.runner!, limitMs,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
+    const unanswered = (err: unknown) => boxGaveNoAnswer(err) && !predecessorWaitStop(binding.runId)?.aborted;
+    state = await read().catch(err => {
+      if (!unanswered(err)) throw err;
+      logger.warn({ err, runId: binding.runId }, "the last turn's Runner state got no answer; asking once more");
+      return read(30_000).catch(async again => {
+        if (unanswered(again)) await keepUntouchedConversation(input.db, binding).catch(failure =>
+          logger.warn({ err: failure, runId: binding.runId }, "could not record that the saved conversation was not touched"));
+        throw again;
+      });
+    });
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,
@@ -22058,6 +22071,13 @@ export function isBoatCommandUnconfirmedReason(reason: string | undefined): bool
   const message = match[2];
   return BOAT_COMMAND_UNCONFIRMED.test(message)
     || /^runner_remote_provider_verification_unavailable: .* unconfirmed \(/s.test(message);
+}
+
+/** Fork: a command in the box ended without an answer: nobody could confirm it, the provider's own server did not respond, the line
+ * broke, or it was cut off. That says nothing about what the box holds. Only an exit code does. */
+function boxGaveNoAnswer(error: unknown): boolean {
+  return error instanceof Error && (boatCommandUnconfirmedEvidence(error) !== null || isTransientRemoteCheckpointReadFailure(error)
+    || /^(?:Boat API call failed \((?:unavailable|408|5\d\d)\)|runner_remote_state_unavailable: exit=(?:null\b|\S+ timedOut=true))/.test(error.message));
 }
 
 /** The refusal `inspectRemoteHarnessState` throws when the provider state
