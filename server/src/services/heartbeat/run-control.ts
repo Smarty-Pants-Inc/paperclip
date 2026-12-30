@@ -2661,7 +2661,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       /** Null when the run stopped, was kept by a pause, or is unsettled; otherwise why its Stop did not complete. */
       const attempt = async (runId: string, agentId: string, firstPass: boolean): Promise<{ error: unknown } | null> => {
         try {
-          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason)) {
+          // Only a single agent's Pause can hand a turn to its owner. Its deadline
+          // requests the same run Stop as this pass, never a new sweep of the agent.
+          const onExpiry = agentIds.length !== 1 ? undefined : () => cancelRunInternal(runId, reason, {
+            errorCode, expectedStatus: "running", nativeAckWaitMs: 0, deferNextRunStart: true,
+          }).catch(error => {
+            if (classifyRunStopFailure(error).reason !== "pending") throw error;
+          });
+          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason, onExpiry)) {
             // A live Pi turn: the pause defers its turn handling instead of cancelling the run.
             // Nothing here confirms the turn or the run has stopped.
             unsettled.push({ runId, agentId, reason: "turn_deferred", error: undefined });
