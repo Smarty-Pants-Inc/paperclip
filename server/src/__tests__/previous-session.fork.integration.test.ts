@@ -1438,7 +1438,7 @@ process.stdout.write("\\nREADER " + JSON.stringify(result) + "\\n", () => proces
       options: span.options.map(({ label }) => ({ label, description: label })) }] } } satisfies Card));
     await c.comment("CHOOSE-MARKERS for the first span.");
     await waitForCondition("the question", async () => (await cardOf(c))?.status === "pending", STEP_MS);
-    const asked = (await cardOf(c))!, [{ id: questionId, options }] = (asked.payload as { questions: [{ id: string; options: { id: string }[] }] }).questions;
+    const asked = (await cardOf(c))!, [{ id: questionId, options }] = (asked.payload as unknown as { questions: [{ id: string; options: { id: string }[] }] }).questions;
     await act("respond", { answers: [{ questionId, optionIds: [options[0]!.id] }] })(c, asked.id, secondUser);
     const first = await c.ended(c.issueId, 1);
     expect(JSON.stringify((await records(first.id)).raised)).toContain("North");
