@@ -2,18 +2,21 @@
 // that run waits for it, and it has to stay let in while it waits: it was refused at every re-check because the task is
 // blocked, although the other server had handed the conversation over, and ended after ten minutes without a turn. Real queue,
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
+// The same holds for a task that waits for another one and still says "in progress", "todo" or "in review".
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
-import { agents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { afterEach, beforeEach, expect, vi } from "vitest";
+import { agents, agentWakeupRequests, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
+import { requestedRunCancellation } from "../run-cancellation.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 
 const WORDS = "Can you look at April as well?";
+type Status = "todo" | "in_progress" | "in_review" | "blocked";
 
 describeEmbeddedPostgres("a comment on a blocked task whose conversation another server holds", () => {
   const fixture = nativeRestartFixture();
@@ -31,21 +34,29 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   });
   afterEach(async () => { await stopSignals?.(); await t?.close(); });
 
+  /** Another task that isn't finished, and that this one waits for. */
+  async function openBlocker() {
+    const blocker = randomUUID();
+    await t.db.insert(issues).values({ id: blocker, companyId: t.companyId, title: "Close March", status: "in_progress", responsibleUserId: t.owner });
+    await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: blocker, relatedIssueId: t.issueId, type: "blocks" });
+    return blocker;
+  }
+
   /** One turn on the other server, which keeps the session warm. Then a comment starts a run here, and it waits. */
-  async function commentWaits(status: "in_progress" | "blocked", dependency: boolean) {
+  async function commentWaits(status: Status, dependency: boolean, colleague = false) {
     const other = await t.otherServer();
     await t.say("Check March.", {}, other.wakeup);
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-    if (dependency) {
-      const blocker = randomUUID();
-      await t.db.insert(issues).values({ id: blocker, companyId: t.companyId, title: "Close March", status: "in_progress", responsibleUserId: t.owner });
-      await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: blocker, relatedIssueId: t.issueId, type: "blocks" });
-    }
+    const blocker = dependency ? await openBlocker() : randomUUID();
     await t.db.update(issues).set({ status, completedAt: null }).where(eq(issues.id, t.issueId));
-    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: WORDS }).returning();
+    const writer = colleague ? randomUUID() : t.owner;
+    if (colleague) await t.db.insert(agents).values({ id: writer, companyId: t.companyId, name: "Colleague", role: "engineer", status: "active",
+      adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: WORDS,
+      ...(colleague ? { authorType: "agent" as const, authorAgentId: writer } : { authorType: "user" as const, authorUserId: writer }) }).returning();
     await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-      requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+      requestedByActorType: colleague ? "agent" : "user", requestedByActorId: writer, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
     await t.drain();
     const second = (await t.runs())[1]!;
@@ -54,12 +65,14 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     // The other server hears the request, closes its session and says so on its run.
     await expect.poll(async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id)))[0]!.failureDetail,
       { timeout: 30_000, interval: 250 }).toMatchObject({ warmSessionClosed: {} });
-    return { comment: comment!, second, claim };
+    return { comment: comment!, second, claim, blocker };
   }
 
-  boxIt.each([["in progress", "in_progress", false], ["blocked by another task", "blocked", true]] as const)(
-    "is answered in the same conversation once the other server has closed it: the task is %s", async (_how, status, dependency) => {
-    const { second } = await commentWaits(status, dependency);
+  boxIt.each([["in progress", "in_progress", false, false], ["blocked by another task", "blocked", true, false],
+    ["in progress and waits for another task", "in_progress", true, false], ["in progress and waits, an agent wrote", "in_progress", true, true],
+    ["todo and waits for another task", "todo", true, false], ["in review and waits for another task", "in_review", true, false]] as const)(
+    "is answered in the same conversation once the other server has closed it: the task is %s", async (_how, status, dependency, colleague) => {
+    const { second } = await commentWaits(status, dependency, colleague);
     // The server's own re-check, as often as the wait is due. The bound of the wait is ten minutes away.
     for (const end = Date.now() + 45_000; Date.now() < end && (await t.runs())[1]!.status === "running";) {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
@@ -74,11 +87,26 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect(await t.heard(WORDS), "the comment reaches the model once").toBe(1);
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     // An answer on a blocked task checks nothing out: the task still waits for the other one.
-    if (dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });
+    const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    if (dependency) expect(task).toMatchObject({ status: status === "blocked" ? "blocked" : expect.not.stringMatching("done"), checkoutRunId: null });
   }, 200_000);
 
-  boxIt("keeps its run let in when a preparation fails, is refused as before when the comment is gone, and ends its wait when paused", async () => {
-    const { comment, second, claim } = await commentWaits("blocked", true);
+  boxIt("starts a run for an answer, too, when it was saved while the turn before still worked and the blocker came meanwhile", async () => {
+    // The turn at work takes no message in: the comment is saved, and the end of the turn starts its run.
+    vi.stubEnv("PAPERCLIP_AGENT_CHAT_STEERING", "false");
+    await t.say("Check March.");
+    await expect.poll(() => t.heard("Check March."), { timeout: 60_000, interval: 50 }).toBe(1);
+    await t.say(WORDS);
+    expect(await t.runs(), "the comment is saved behind the turn").toHaveLength(1);
+    const blocker = await openBlocker();
+    await expect.poll(async () => (await t.drain()).map(run => run.status), { timeout: 60_000, interval: 250 }).toEqual(["succeeded", "succeeded"]);
+    expect((await t.runs())[1]!.contextSnapshot).toMatchObject({ dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: [blocker], unresolvedBlockerCount: 1 });
+    expect(await t.heard(WORDS), "the comment reaches the model once").toBe(1);
+    expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.checkoutRunId).toBeNull();
+  }, 200_000);
+
+  boxIt.each(["blocked", "in_progress"] as const)("keeps its run let in when a preparation fails, is refused as before when the comment is gone, and ends its wait when paused: %s", async status => {
+    const { comment, second, claim, blocker } = await commentWaits(status, true);
     const due = (db: Db) => claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here",
       now: new Date(Date.now() + 60_000), deferIneligible: false, onError: error => { throw error; } });
     const rollback = new Error("end of a branch");
@@ -100,6 +128,34 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeReason: "issue_assigned" } }).where(eq(heartbeatRuns.id, second.id));
       expect(await due(db), "no comment started it").toEqual([]);
     });
+    if (status !== "blocked") {
+      const context = (change: Record<string, unknown>) => (db: Db) => db.update(heartbeatRuns)
+        .set({ contextSnapshot: { ...second.contextSnapshot, ...change } }).where(eq(heartbeatRuns.id, second.id));
+      const refused: Record<string, (db: Db) => Promise<unknown>> = {
+        "the comment was taken back": db => db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id)),
+        "the blocker came after the comment": context({ dependencyBlockedInteraction: undefined }),
+        "the agent's own booked check": context({ wakeReason: "issue_monitor_due", source: "issue.monitor" }),
+        "the server's own next start": context({ wakeReason: "issue_continuation_needed", source: "issue.continuation_recovery" }),
+        "a stalled blocker": context({ wakeReason: "issue_blocker_stalled" }),
+        "a retry, whose wake names no comment": db => db.update(agentWakeupRequests).set({ payload: { issueId: t.issueId } })
+          .where(eq(agentWakeupRequests.id, second.wakeupRequestId!)),
+        "a person stopped it": db => db.update(heartbeatRuns).set({ resultJson: { ...second.resultJson,
+          cancellation: requestedRunCancellation({ cancelledByUserId: t.owner }, "Stop") } }).where(eq(heartbeatRuns.id, second.id)),
+        "another run works on the task": async db => {
+          const [first] = await t.runs();
+          await db.update(issues).set({ checkoutRunId: first!.id }).where(eq(issues.id, t.issueId));
+        },
+      };
+      for (const [what, change] of Object.entries(refused)) await branch(async db => {
+        await change(db);
+        expect(await due(db), what).toEqual([]);
+      });
+      await branch(async db => {
+        await context({ dependencyBlockedInteraction: undefined })(db);
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, blocker));
+        expect(await due(db), "the blocker is done").toMatchObject([{ runId: second.id }]);
+      });
+    }
     // Let in and yet refused, because the agent or the task is paused: it waits, and it ends at the bound of its wait, with
     // the task's lock given back and the comment handed back to the task.
     const paused: Record<string, (db: Db) => Promise<unknown>> = {
@@ -115,8 +171,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
         const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
         return { status: run!.status, errorCode: run!.errorCode, heldByRun: issue!.executionRunId, task: issue!.status };
       };
-      expect(await look(5), what).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
-      expect(await look(11), what).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
+      expect(await look(5), what).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: status });
+      expect(await look(11), what).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: status });
     });
     const [taken] = await due(t.db);
     expect(taken).toMatchObject({ runId: second.id });

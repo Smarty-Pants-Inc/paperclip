@@ -90,7 +90,7 @@ import { retryDeadlockVictim } from "../../../services/transient-lock-contention
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
-import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
+import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
@@ -107,7 +107,7 @@ import {
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
+import { allowsIssueInteractionWake, CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
@@ -901,6 +901,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       delete input.contextSnapshot.savedPersonDecision;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
+      // Fork: a comment that was saved while the turn before still worked may meet a blocker which that turn put there.
+      // Its run gets the same mark as one that arrives now (heartbeat/queue.ts): an answer, not the blocked work.
+      if (allowsIssueInteractionWake(input.contextSnapshot, ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS)) {
+        const { isDependencyReady, unresolvedBlockerIssueIds, unresolvedBlockerCount } = await issuesSvc.getDependencyReadiness(input.issue.id, tx);
+        if (!isDependencyReady) Object.assign(input.contextSnapshot,
+          { dependencyBlockedInteraction: true, unresolvedBlockerIssueIds, unresolvedBlockerCount });
+      }
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
