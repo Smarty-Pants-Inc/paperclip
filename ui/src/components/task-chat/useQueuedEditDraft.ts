@@ -61,8 +61,10 @@ export function useQueuedEditDraft(userId?: string | null, companyId?: string | 
   }, [key, userId]);
 
   // The composer owns the live text. No thread redraw per keystroke.
+  // A save that just failed may have stored a newer revision than this render knows.
   const change = (body: string) => {
-    if (edit) remember({ ...edit, body }, false);
+    const current = edit && key && userId ? read(key, userId) : null;
+    if (current && current.commentId === edit?.commentId) remember({ ...current, body }, false);
   };
 
   // A late success or conflict must not replace a newer edit, even of the
