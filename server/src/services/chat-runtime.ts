@@ -5,6 +5,7 @@ import { createVoiceRuntime, type ChatEndpointRuntime, type CreateVoiceRuntimeOp
 /** One lifecycle registry for the Chat SDK and hosted voice transports. */
 export class ChatRuntime {
   private readonly endpoints = new Map<string, ChatEndpointRuntime>();
+  private readonly hiddenEndpoints = new Set<ChatEndpointRuntime>();
   private readonly retiringEndpoints = new Map<
     string,
     ChatEndpointRuntime
@@ -16,12 +17,25 @@ export class ChatRuntime {
 
   get(endpointId: string): ChatEndpointRuntime | null {
     if (this.shuttingDown) return null;
-    return this.endpoints.get(endpointId) ?? null;
+    const runtime = this.endpoints.get(endpointId) ?? null;
+    return runtime && !this.hiddenEndpoints.has(runtime) ? runtime : null;
   }
 
   list(): ChatEndpointRuntime[] {
     if (this.shuttingDown) return [];
-    return [...this.endpoints.values()];
+    return [...this.endpoints.values()].filter((runtime) => !this.hiddenEndpoints.has(runtime));
+  }
+
+  /** Whether this exact instance still owns the endpoint slot, visible or not. */
+  isCurrentEndpoint(endpointId: string, runtime: object): boolean {
+    return !this.shuttingDown && this.endpoints.get(endpointId) === runtime;
+  }
+
+  /** Make a deferred replacement visible after its caller's checks pass. */
+  publishEndpoint(endpointId: string, runtime: object): boolean {
+    if (this.shuttingDown || this.endpoints.get(endpointId) !== runtime) return false;
+    this.hiddenEndpoints.delete(runtime as ChatEndpointRuntime);
+    return true;
   }
 
   /** Exact normal retirement ownership, never inferred from get() absence. */
@@ -69,6 +83,7 @@ export class ChatRuntime {
     const hadAbort = this.constructionCleanup.has(endpointId), errors: unknown[] = [];
     if (previous) {
       this.endpoints.delete(endpointId);
+      this.hiddenEndpoints.delete(previous);
       this.retiringEndpoints.set(endpointId, previous);
       try { await previous.shutdown(); this.retiringEndpoints.delete(endpointId); }
       catch (error) { errors.push(error); }
@@ -100,6 +115,7 @@ export class ChatRuntime {
 
   async replaceEndpoint(
     options: CreateChatSdkEndpointRuntimeOptions,
+    visibility: { deferred?: boolean } = {},
   ): Promise<ChatEndpointRuntime> {
     const abort = (primary: unknown): Promise<never> => this.constructionCleanup.abort(options.endpointId, options.onConstructionAborted, primary);
     if (this.shuttingDown) {
@@ -115,6 +131,7 @@ export class ChatRuntime {
         constructionStarted = true;
         const next = createChatSdkEndpointRuntime(options);
         this.endpoints.set(options.endpointId, next);
+        if (visibility.deferred) this.hiddenEndpoints.add(next);
         // Caller installs context before initialize starts any provider intake.
         return next;
       } catch (error) {

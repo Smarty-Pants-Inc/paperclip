@@ -68,7 +68,7 @@ type OwnershipOptions = {
   discordGatewayOwnerships: Map<string, DiscordGatewayOwnership>;
   discordGatewayStopTasks: Set<Promise<void>>;
   isShuttingDown: () => boolean;
-  isRuntimeInitializing: (endpointId: string, context: RuntimeContext) => boolean;
+  isRuntimeInitializing: (endpointId: string, context: InboundRuntimeContext) => boolean;
   onStopped?: (endpointId: string) => void;
   readonly discordGatewayLeaseTtlMs?: number;
   readonly discordGatewayLeaseRenewalIntervalMs?: number;
@@ -176,6 +176,11 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
     return attempt;
   }
 
+  function localRuntimeIsCurrent(endpointId: string, context: InboundRuntimeContext): boolean {
+    return runtime.get(endpointId) === context.endpointRuntime ||
+      options.isRuntimeInitializing(endpointId, context);
+  }
+
   function canRenewLocalOwnership(ownership: DiscordGatewayOwnership): boolean {
     if (
       options.isShuttingDown() ||
@@ -186,9 +191,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       return false;
     }
     if (finiteLeaseOwners.has(ownership)) return true;
-    return ownership.context.endpointRuntime === undefined
-      ? options.isRuntimeInitializing(ownership.endpointId, ownership.context)
-      : runtime.get(ownership.endpointId) === ownership.context.endpointRuntime;
+    return localRuntimeIsCurrent(ownership.endpointId, ownership.context);
   }
 
   async function renewDiscordGatewayOwnership(
@@ -267,7 +270,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       ownership.context !== context ||
       context.discordGatewayOwned !== true ||
       context.endpointRuntime === undefined ||
-      runtime.get(endpointId) !== context.endpointRuntime
+      !localRuntimeIsCurrent(endpointId, context)
     ) {
       return {
         kind: "lost",
@@ -341,7 +344,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       ownership.context !== context ||
       context.discordGatewayOwned !== true ||
       context.endpointRuntime === undefined ||
-      runtime.get(endpointId) !== context.endpointRuntime
+      !localRuntimeIsCurrent(endpointId, context)
     ) {
       return false;
     }
@@ -357,7 +360,11 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       // the old listener remains fenced.
       await refreshDiscordGatewayOwnership(ownership);
     }
-    return discordGatewayRuntimeIsCurrent(endpointId, context);
+    const current = discordGatewayOwnerships.get(endpointId);
+    return current === ownership &&
+      !ownership.stopping &&
+      ownership.expiresAt.getTime() > Date.now() &&
+      localRuntimeIsCurrent(endpointId, context);
   }
 
   function startDiscordGatewayLeaseRenewal(
@@ -490,7 +497,8 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       ownership.expiresAt.getTime() > Date.now() &&
       context.discordGatewayOwned === true &&
       context.endpointRuntime !== undefined &&
-      runtime.get(endpointId) === context.endpointRuntime
+      (runtime.get(endpointId) === context.endpointRuntime ||
+        options.isRuntimeInitializing(endpointId, context))
     );
   }
   return { withReceiverLease, discordGatewayNotOwnedError, isDiscordGatewayNotOwnedError, releaseDiscordGatewayLeaseRow, stopDiscordGatewayOwnership, renewDiscordGatewayOwnershipForMessageAdmission, ensureDiscordGatewayRuntimeIsCurrent, acquireDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent };
