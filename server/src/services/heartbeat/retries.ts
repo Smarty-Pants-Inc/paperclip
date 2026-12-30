@@ -578,7 +578,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
-    if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+    // Fork: a refused resume of the saved sandbox takes part when its refusal can pass (it then names its environment).
+    if (!opts?.retryReason && (run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE || run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE)
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
           // The provider named when it starts sandboxes again, so the quick
@@ -709,7 +710,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const transfer = interruptedPreparationLane ? readPredecessorRetirementFallback(run.resultJson)?.transferRetryAfterMs : undefined;
     const transientRetryNotBefore = transfer !== undefined
       ? transferRetryAt({ failedAt: run.finishedAt ?? now, runId: run.id, attempt: nextAttempt, retryAfterMs: transfer })
-      : transientRecovery?.retryNotBefore ?? null;
+      // Fork: a refused resume that waits for the provider keeps the deadline of the sandbox's last writer.
+      : retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE
+        ? readTransientRetryNotBeforeFromRun(run)
+        : transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
