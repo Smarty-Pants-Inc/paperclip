@@ -5,6 +5,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { eq, sql } from "drizzle-orm";
+import { createDb, heartbeatRuns, issueAttachments, issueComments } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
@@ -56,7 +58,7 @@ class Person {
   }
 }
 
-/** The model's command. HOLD: the turn stays open. BLIND: it has accepted messages, but doesn't take them in yet. STARTING: its conversation doesn't open yet. */
+/** The model's command. STOP: it gives back what it hasn't taken in, as Pi does when a person stops its turn. HOLD: the turn stays open. BLIND: it has accepted messages, but doesn't take them in yet. STARTING: its conversation doesn't open yet. */
 function writeModel(dir: string) {
   const command = path.join(dir, "codex");
   writeFileSync(command, `#!${process.execPath}
@@ -83,6 +85,11 @@ const free = () => {
   lines.forEach(say);
 };
 const look = () => {
+  if (turn && steered.length && existsSync(dir + "/STOP")) {
+    const known = readFileSync(dir + "/said.jsonl", "utf8").trim().split("\\n").map(line => JSON.parse(line)).findLast(said => steered[0].includes(said.end));
+    steered = [];
+    say({ method: "warning", params: { threadId: thread, turnId: turn, code: "pi_stop_returned_input", message: "Given back.", returned: [{ commentId: known.id }] } });
+  }
   // The Runner gives Codex a message without its number. The test notes it, as Pi's driver would have it.
   while (turn && steered.length && !existsSync(dir + "/BLIND")) {
     const known = existsSync(dir + "/said.jsonl") ? readFileSync(dir + "/said.jsonl", "utf8").trim().split("\\n").map(line => JSON.parse(line)).findLast(said => steered[0].includes(said.end)) : null;
@@ -157,7 +164,7 @@ child.on("exit", code => process.exit(code ?? 0));
 describe("a message with a file while the agent works, on the real server (fork)", () => {
   const sam = new Person("sam"), pat = new Person("pat");
   let companyId = "", shared = { connectionId: "", grantId: "" };
-  const flag = (name: "HOLD" | "BLIND" | "STARTING", on: boolean) => on ? writeFileSync(path.join(model, name), "") : rmSync(path.join(model, name), { force: true });
+  const flag = (name: "HOLD" | "BLIND" | "STARTING" | "STOP", on: boolean) => on ? writeFileSync(path.join(model, name), "") : rmSync(path.join(model, name), { force: true });
   const heard = (): Heard[] => existsSync(path.join(model, "heard.jsonl")) ? readFileSync(path.join(model, "heard.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
 
   beforeAll(async () => {
@@ -210,7 +217,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     await sam.req("PATCH", "/api/instance/settings/experimental", { enableAgentChat: true });
   }, 600_000);
 
-  afterEach(() => { if (model) { flag("HOLD", false); flag("BLIND", false); flag("STARTING", false); } });
+  afterEach(() => { if (model) { flag("HOLD", false); flag("BLIND", false); flag("STARTING", false); flag("STOP", false); } });
   afterAll(async () => {
     try {
       for (const { child, exited } of servers) if (child.exitCode === null && child.signalCode === null) {
@@ -248,13 +255,15 @@ describe("a message with a file while the agent works, on the real server (fork)
     await until("its setup turn to end", async () => !(await sam.req<any[]>("GET", `/api/companies/${companyId}/live-runs`)).length);
     flag("HOLD", true); flag("STARTING", starting);
     const opening = `Check March ${tag}.`;
-    const say = async (person: Person, body: string, files: File[] = []) => {
+    const say = async (person: Person, body: string, files: File[] = [], asPage = false) => {
       const attachmentIds: string[] = [];
       for (const file of files) {
         const form = new FormData();
         form.append("file", new Blob([new Uint8Array(file.bytes)], { type: file.type }), file.name);
         attachmentIds.push((await person.req("POST", `/api/companies/${companyId}/issues/${taskId}/attachments`, form)).id);
       }
+      // The page also writes each file into the text, as a link.
+      if (asPage) body = [body, files.map((file, index) => `![${file.name}](/api/attachments/${attachmentIds[index]}/content)`).join("\n")].join("\n\n");
       const saved = await person.req("POST", `/api/issues/${taskId}/comments`, { body, clientRequestId: randomUUID(), ...(files.length ? { attachmentIds } : {}) });
       const id = (saved.comment ?? saved).id as string;
       writeFileSync(path.join(model, "said.jsonl"), `${JSON.stringify({ id, end: body.slice(-8) })}\n`, { flag: "a" });
@@ -460,6 +469,53 @@ describe("a message with a file while the agent works, on the real server (fork)
     console.log("OBS stop joined", where, what, JSON.stringify({ runs: last.map(row => row.status), steers: t.steers(words).length, turns: t.turns(words).length, opened: t.opened(shot) }));
     if (what === "picture") expect([t.turns(words).length > 0, t.opened(shot)]).toEqual([true, 1]);
   }, 600_000);
+
+  // The page puts the text of a message that a Stop gave back into her box, and deletes the message. That can be while the run still closes.
+  realProcessIt.each([["task", "after the run"], ["chat", "after the run"], ["task", "while the run closes"], ["chat", "while the run closes"]] as const)(
+    "her picture goes along when she sends again what a Stop gave back: %s, taken back %s", async (where, when) => {
+      const t = await atWork(where), shot = picture(), other = picture("other.png"), words = "What is wrong here?";
+      const db = createDb(postgres!.connectionString);
+      try {
+        const run = await t.began();
+        flag("BLIND", true);
+        const id = await t.say(sam, words, [other, shot], true);
+        await until("the message in the running turn", () => t.steers(words).length, 30_000);
+        await until("its receipt", async () => !(await t.queue()).entries.length, 30_000);
+        const [message] = await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.id, id));
+        // Only Pi has a Stop that ends just the turn. This is its mark, as the route writes it; what follows is the server's own.
+        await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+          personStop: { requestedAt: new Date().toISOString(), userId: sam.id } })}::jsonb` }).where(eq(heartbeatRuns.id, run));
+        flag("STOP", true);
+        await until("the message given back", async () => {
+          const [row] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run));
+          return (row!.result as any).personStop?.returned?.includes(id);
+        }, 30_000);
+        const takeBack = () => sam.req("DELETE", `/api/issues/${t.taskId}/comments/${id}`);
+        if (when === "while the run closes") await takeBack();
+        const stopped = await t.ends();
+        if (when === "after the run") await takeBack();
+        const quiet = { runs: stopped.length, opened: t.opened(shot) + t.opened(other) };
+        // She takes one of the two pictures out of the text and sends the rest.
+        const again = message!.body.split("\n").filter(line => !line.includes(other.name)).join("\n");
+        const next = await t.say(sam, again);
+        await until("the next turn", () => t.turns(words).length, 60_000);
+        await t.ends();
+        const bound = async (commentId: string) => (await db.select().from(issueAttachments).where(eq(issueAttachments.issueCommentId, commentId))).length;
+        const observed = { quiet, turns: t.turns(words).length, files: await bound(next), opened: t.opened(shot), other: t.opened(other) };
+        console.log("OBS again", where, when, JSON.stringify(observed));
+        expect(observed).toEqual({ quiet: { runs: 1, opened: 0 }, turns: 1, files: 1, opened: 1, other: 0 });
+        await t.say(sam, "And say it in one line.");
+        await until("the turn after it", () => t.turns("And say it in one line.").length, 60_000);
+        await t.ends();
+        expect(t.opened(shot)).toBe(1);
+        // A link to a file of a message that still stands, or of another person, takes nothing away from it.
+        const theirs = where === "task" ? await t.say(pat, "Mine.", [other]) : next;
+        const [file] = await db.select().from(issueAttachments).where(eq(issueAttachments.issueCommentId, theirs));
+        const quoting = await t.say(sam, `Look at ![it](/api/attachments/${file!.id}/content).`);
+        expect([await bound(theirs), await bound(quoting)]).toEqual([1, 0]);
+        await t.ends();
+      } finally { await db.$client.end({ timeout: 5 }); }
+    }, 600_000);
 
   realProcessIt.each(["task", "chat"] as const)("Steer works for a waiting picture, and isn't offered for a file that is too large: %s", async where => {
     await sam.req("PATCH", "/api/instance/settings/experimental", { enableQueuedMessageSteerCountdown: true });

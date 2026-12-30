@@ -16595,6 +16595,23 @@ export function issueService(db: Db) {
       }
       if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
 
+      // Fork: a Stop, or taking a waiting message back, puts its text into the person's box again and deletes the message. Her files stand in
+      // that text only as links. What she sends again takes them along: her own uploads, and never from a message that still stands.
+      const linked = authorType === "user" && actor.userId && !actor.agentId
+        ? [...new Set([...body.matchAll(/\]\(\/api\/attachments\/([0-9a-f-]{36})\/content/gi)].map(([, id]) => id!.toLowerCase()))]
+          .filter(id => CANONICAL_UUID_PATTERN.test(id) && !attachmentIds.includes(id)) : [];
+      if (linked.length > 0) {
+        const own: Array<{ id: string }> = await dbOrTx.select({ id: issueAttachments.id }).from(issueAttachments)
+          .innerJoin(assets, eq(assets.id, issueAttachments.assetId)).leftJoin(issueComments, eq(issueComments.id, issueAttachments.issueCommentId))
+          .where(and(eq(issueAttachments.companyId, issue.companyId), eq(issueAttachments.issueId, issueId), inArray(issueAttachments.id, linked),
+            eq(assets.createdByUserId, actor.userId!), isNull(issueAttachments.originatingRunId), eq(issueAttachments.issueLevel, false),
+            or(isNull(issueAttachments.issueCommentId), and(isNotNull(issueComments.deletedAt), eq(issueComments.authorUserId, actor.userId!)))))
+          .for("update", { of: issueAttachments });
+        const again = linked.filter(id => own.some(file => file.id === id)).slice(0, Math.max(0, maxChatAttachments - attachmentIds.length));
+        if (again.length > 0) await dbOrTx.update(issueAttachments).set({ issueCommentId: null }).where(inArray(issueAttachments.id, again));
+        attachmentIds.push(...again);
+      }
+
       const boundAttachments: Array<{
         id: string;
         commentId: string;
@@ -16793,7 +16810,7 @@ export function issueService(db: Db) {
         await dbOrTx.update(issues).set({ conversationState: "active" }).where(eq(issues.id, issueId));
       }
       if (options?.mirrorToSlack && actor.userId && authorType === "user") {
-        await mirrorSlackBoardComment(dbOrTx, comment, { attachmentIds: options.attachmentIds });
+        await mirrorSlackBoardComment(dbOrTx, comment, { attachmentIds: options.attachmentIds && attachmentIds });
       }
       if (authorType === "user" || actor.userId) {
         await resumeSlackConversation(dbOrTx, issue.companyId, issueId);
