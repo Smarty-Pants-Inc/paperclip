@@ -27,7 +27,8 @@ import {
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { crashDecisionCurrent, crashSourceStillSaved, unansweredPiStart } from "../native-runtime/native-terminal-hold.js";
+import { automaticCrashResume, crashDecisionCurrent, crashSourceStillSaved, unansweredPiStart } from "../native-runtime/native-terminal-hold.js";
+import { neverStartedDispatchCancellationPredicate } from "../pre-dispatch-review-wait.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
@@ -51,7 +52,7 @@ import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
-  notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
+  notifyDeferredExecutionWork, notifyDeferredWakesForIssue, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -1778,6 +1779,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
   }
 
+  // A message can join a queued crash restore before its old task decision is checked. If that start is withdrawn,
+  // give the person's own receipt back to the ordinary release below. Never replay the restore or copy its authority.
+  async function returnJoinedRestoreMessages(run: HeartbeatRun, issueId: string) {
+    await db.transaction(async tx => {
+      const [task] = await tx.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.assigneeAgentId, run.agentId),
+        isNull(issues.conversationAgentId), inArray(issues.status, ["todo", "in_progress"]),
+      )).for("update");
+      if (!task) return;
+      const w = agentWakeupRequests;
+      await tx.update(w).set({ status: "deferred_issue_execution", reason: "issue_execution_deferred", runId: null,
+        claimedAt: null, finishedAt: null, updatedAt: new Date() }).where(and(
+        eq(w.companyId, run.companyId), eq(w.agentId, run.agentId), eq(w.runId, run.id),
+        eq(w.status, "coalesced"), eq(w.reason, "issue_execution_same_name"), eq(w.requestedByActorType, "user"),
+        sql`${w.payload}->>'issueId' = ${issueId} and ${w.payload}#>>'{_paperclipWakeContext,wakeCommentIds,0}' is not null
+          and ${w.payload}#>>'{_paperclipWakeContext,wakeReason}' in ('issue_commented', 'issue_reopened_via_comment')
+          and coalesce(${w.payload}->>'mutation', 'comment') = 'comment'`,
+        sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${run.companyId}
+          and ${heartbeatRuns.id} = ${run.id} and ${neverStartedDispatchCancellationPredicate()})`,
+      ));
+      await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId });
+    });
+  }
+
   async function claimQueuedRun(
     run: typeof heartbeatRuns.$inferSelect,
     companyAgents?: AgentOrgRow[],
@@ -2354,6 +2379,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (staleness && (staleness.outcome === "cancelled" || staleness.outcome === "deferred")) {
       applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
       if (staleness.outcome === "cancelled" && staleness.errorCode !== "execution_reconciliation_required") {
+        if (issueId && !run.startedAt && staleness.errorCode === "issue_not_in_progress" && automaticCrashResume(context)) {
+          await returnJoinedRestoreMessages(run, issueId).catch(err => {
+            logger.warn({ err, runId: run.id, issueId }, "could not return messages joined to the cancelled restore");
+          });
+        }
         await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, deferredPostCommitEffects }).catch((err) => {
           logger.warn({ err, runId: run.id, issueId }, "claimQueuedRun: new owner's wake will be promoted by recovery");
         });

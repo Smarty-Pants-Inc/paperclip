@@ -3,7 +3,8 @@
 // Retry. Real queue, worker, PostgreSQL, executor and Runner; only the provider behind the Pi command is a stand-in.
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { agentWakeupRequests, issues } from "@paperclipai/db";
+import { agentWakeupRequests, issueComments, issues } from "@paperclipai/db";
+import { join } from "node:path";
 import { requestTaskRetry } from "../task-retry.js";
 import { readFile, writeFile } from "node:fs/promises";
 import { expect } from "vitest";
@@ -54,6 +55,48 @@ describeEmbeddedPostgres("a Pi crash in the automatic second try after a failed 
     expect(await t.cards()).toEqual([]);
     for (const minutes of [0, 5, 65]) await t.pass(minutes);
     expect(await t.runs(), "once").toHaveLength(4);
+  }, 180_000);
+
+  realProcessIt.each(["first", "second"] as const)("hears her once when the queued restore of the %s try is cancelled", async which => {
+    const t = which === "second" ? await crashedSecondTry("exit") : await open();
+    if (which === "first") {
+      await writeFile(t.mode, "exit");
+      await t.wake();
+    }
+    const before = await t.runs();
+    expect(before.at(-1)).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    await writeFile(t.mode, "ok");
+    t.edits.holdClaim = true;
+    await settleUnrecoverableExecutions(t.db, new Date());
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    const restore = (await t.runs()).at(-1)!;
+    expect(restore).toMatchObject({ status: "queued", startedAt: null, retryOfRunId: before.at(-1)!.id,
+      contextSnapshot: { wakeReason: "issue_recovery_action_restored", requireSameSession: true } });
+
+    // Her message and the move back to To do both land before claim. Either can reach the queue first.
+    const toDo = () => t.db.update(issues).set({ status: "todo" }).where(eq(issues.id, t.issueId));
+    if (which === "second") await toDo();
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId,
+      authorType: "user", authorUserId: t.owner, body: "Check the violet ledger" }).returning();
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    if (which === "first") await toDo();
+    const receipts = async () => (await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, t.companyId),
+      eq(agentWakeupRequests.agentId, t.agentId)))).filter(w => w.payload?.commentId === comment!.id);
+    const [saved] = await receipts();
+    expect(saved).toMatchObject({ status: "coalesced", runId: restore.id, requestedByActorType: "user", requestedByActorId: t.owner });
+    expect((await t.runs()).at(-1)).toMatchObject({ id: restore.id, status: "queued", startedAt: null });
+
+    t.edits.holdClaim = false;
+    await t.drain();
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    const after = (await t.drain()).slice(before.length);
+    expect(after[0]).toMatchObject({ id: restore.id, status: "cancelled", startedAt: null, errorCode: "issue_not_in_progress" });
+    expect(after.slice(1)).toMatchObject([{ status: "succeeded", wakeupRequestId: saved!.id, responsibleUserId: t.owner,
+      contextSnapshot: { wakeReason: "issue_commented", wakeCommentIds: [comment!.id] } }]);
+    expect(await receipts()).toMatchObject([{ id: saved!.id, status: "completed", runId: after[1]!.id }]);
+    expect(await readFile(join(t.root, "deliveries"), "utf8")).toBe(which === "second" ? "0\n0\n1\n" : "0\n1\n");
   }, 180_000);
 
   realProcessIt("the failed turn after the crash exhausts the one second try", async () => {
