@@ -21,6 +21,7 @@ import {
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";
+import { reviewPatchOnReopen } from "./issue-execution-policy.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import {
   ensureChannel,
@@ -890,6 +891,7 @@ export async function reopenTask(
       .update(issues)
       .set({
         status: targetStatus,
+        ...reviewPatchOnReopen(issue, targetStatus),
         completedAt: null,
         cancelledAt: null,
         checkoutRunId: null,

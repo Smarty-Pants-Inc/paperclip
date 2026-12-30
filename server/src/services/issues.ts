@@ -301,8 +301,10 @@ import {
   applyIssueExecutionPolicyTransition,
   assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
+  isIssueReopen,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
+  reviewPatchOnReopen,
 } from "./issue-execution-policy.js";
 import { scheduledIssueMonitorWait } from "./issue-monitors.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
@@ -14263,6 +14265,11 @@ export function issueService(db: Db) {
             ? patch.assigneeUserId
             : receiptExisting.assigneeUserId;
         const lockedNextStatus = patch.status ?? receiptExisting.status;
+        // A comment can reopen with just a status. Use the locked row, but
+        // leave a policy transition already computed by the caller intact.
+        if (patch.executionState === undefined) {
+          Object.assign(patch, reviewPatchOnReopen(receiptExisting, lockedNextStatus));
+        }
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: receiptExisting.assigneeAgentId,
           previousAssigneeUserId: receiptExisting.assigneeUserId,
@@ -15142,9 +15149,11 @@ export function issueService(db: Db) {
             throw conflict("Issue checkout conflict");
           }
         }
-        const checkoutPrevious = options.actorUserId
+        const checkoutPrevious = options.actorUserId || expectedStatuses.some(status => isIssueReopen(status, "in_progress"))
           ? await tx
               .select({
+                status: issues.status,
+                executionState: issues.executionState,
                 assigneeAgentId: issues.assigneeAgentId,
                 assigneeUserId: issues.assigneeUserId,
                 responsibleUserId: issues.responsibleUserId,
@@ -15157,7 +15166,7 @@ export function issueService(db: Db) {
               .for("update")
               .then((rows) => rows[0] ?? null)
           : null;
-        const claimedResponsibleUserId = checkoutPrevious
+        const claimedResponsibleUserId = options.actorUserId && checkoutPrevious
           ? resolveResponsibleUserIdForAssignmentUpdate({
               previousAssigneeAgentId: checkoutPrevious.assigneeAgentId,
               previousAssigneeUserId: checkoutPrevious.assigneeUserId,
@@ -15187,6 +15196,7 @@ export function issueService(db: Db) {
             checkoutRunId,
             executionRunId: checkoutRunId,
             status: "in_progress",
+            ...(checkoutPrevious && reviewPatchOnReopen(checkoutPrevious, "in_progress")),
             startedAt: options.continuationState ? issues.startedAt : now,
             updatedAt: now,
             ...(claimedResponsibleUserId !== undefined ? { responsibleUserId: claimedResponsibleUserId } : {}),
@@ -15366,8 +15376,10 @@ export function issueService(db: Db) {
           }
           const staleExecutionRunId = current.executionRunId;
           const adopted = await db.transaction(async tx => {
-            await tx.execute(sql`select ${issues.id} from ${issues} where ${issues.id} = ${id}
-              and ${issues.companyId} = ${companyId} for update`);
+            const [locked] = await tx.select({ status: issues.status, executionState: issues.executionState })
+              .from(issues).where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
+            if (!locked) return null;
+            Object.assign(adoptionSet, reviewPatchOnReopen(locked, "in_progress"));
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId, runId: staleExecutionRunId, issueId: id })) return null;
             await Promise.all([
