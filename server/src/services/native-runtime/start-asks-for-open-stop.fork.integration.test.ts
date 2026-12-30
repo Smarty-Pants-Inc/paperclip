@@ -7,7 +7,7 @@
 // Runner had signed in, and that start wrote no session record of its own. The next one goes on from the run that saved the conversation.
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, ne, sql, TransactionRollbackError } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentTaskSessions, companies, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -157,6 +157,8 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
 
   boxIt.each((["says no", "never answers"] as const).flatMap(how => SERVERS.map(which => [how, which] as const)))(
     "changes nothing in the open stop when the provider %s, and the message is heard all the same: on %s", async (how, which) => {
+    // Its time is over before it would ask again, on another server as well.
+    vi.stubEnv("TEST_KEPT_STOP_WAIT_MS", "5000");
     const wakeup = await server(which), { asked, owing } = await fallen(async () => how === "never answers" && await started() && asked.length === 1 ? "silence" : "no");
     const order = async () => {
       const { status, leasePolicy, cleanupStatus, providerLeaseId, heartbeatRunId, metadata } = await owing();
@@ -164,7 +166,6 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
       return { status, leasePolicy, cleanupStatus, providerLeaseId, heartbeatRunId, metadata: rest };
     };
     let before: Awaited<ReturnType<typeof order>> | undefined;
-    // Its time is over before it would ask again.
     keptPredecessorStop.waitMs = 5_000;
     await minutes(started, wakeup, { beforeStart: async () => { before = await order(); } });
     expect(before).toMatchObject({ status: "pending_cleanup", leasePolicy: "retain_on_failure" });
