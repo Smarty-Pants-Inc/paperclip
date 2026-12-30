@@ -527,7 +527,9 @@ export async function admitExplicitNativeContinuation(input: {
     const legacyUserTurn = failedPreparation || run.runtimeMode === "legacy" &&
       action.cause === "legacy_execution_requires_reconciliation" &&
       (isConversationAdapter(agent.adapterType) ||
-        (agent.adapterType === "paperclip_runner" && (freshIntent || await hasVerifiedWorkspaceRepair(db, run))));
+        // Fork: a start that a person stopped while its folder was being set up changed nothing there. Its own proof below decides.
+        (agent.adapterType === "paperclip_runner" && (await hasVerifiedWorkspaceRepair(db, run)
+          ? !await isCancelledNativeStartup(db, run, coordinator) : Boolean(freshIntent))));
     // Saved input is a request for a new turn, never permission to undo an
     // operator Stop or redeliver a message already consumed by this run.
     if (queuedRequest && !queuedInterrupt && (run.contextSnapshot?.wakeCommentId === commentId ||
