@@ -217,8 +217,9 @@ export function managedAgentProfileService(db: Db) {
         // A connection's sign-in token is named only by that connection, at
         // its own token path: a profile that held it would keep a reconnect
         // from rotating it in place, and the token it replaced would outlive
-        // the connection once the profile moved to another key.
-        isNoSignInToken(companySecrets.id, companyId),
+        // the connection once the profile moved to another key. The key the
+        // profile names already may stay: a connection can have named it since.
+        existing?.apiKeySecretId === apiKeySecretId ? undefined : isNoSignInToken(companySecrets.id, companyId),
       ))
       .limit(1);
     if (!secret[0]) throw unprocessable("Managed Agent API-key secret reference is invalid");

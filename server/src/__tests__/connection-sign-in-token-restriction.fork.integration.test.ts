@@ -980,6 +980,33 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
       }
     });
 
+    // A connection may name a secret at a token path that a profile has as its
+    // key already. The profile goes on with the key it has.
+    it.each(["shared", "per_user"] as const)("(%s) a Managed Agent profile whose key a connection has named at a token path since is saved with that key, under a new name too; another profile can't name it, nor can the profile come back to it", async (policy) => {
+      const service = await startSignInService();
+      try {
+        const { companyId } = await signIn("shared", "new", service);
+        const key = await createSecretThroughRoute(companyId, synthetic()), other = await createSecretThroughRoute(companyId, synthetic());
+        const own = `synthetic_profile_${randomUUID().slice(0, 8)}`;
+        const saveProfile = async (profileKey: string, displayName: string, apiKeySecretId: string) => (await request(boardApp(managedAgentProfileRoutes(db)))
+          .post(`/api/companies/${companyId}/managed-agent-profiles`).send({
+            profileKey, displayName, anthropicAgentId: "agent_synthetic", agentVersion: "1", environmentId: "env_synthetic", apiKeySecretId, enabled: false,
+          })).status;
+        const before = await saveProfile(own, "First name", key.id);
+        const named = await request(toolAccessApp()).post(`/api/companies/${companyId}/tools/connections`).send({
+          name: `Names the key ${randomUUID()}`, transport: "mcp_remote", authKind: "oauth", credentialPolicy: policy, status: "active", enabled: true,
+          config: { url: `${service.origin}/mcp` }, credentialSecretRefs: [{ secretId: key.id, versionSelector: "latest", configPath: "oauth.access_token", required: true }],
+        });
+        expect(named.status, JSON.stringify(named.body?.error ?? null)).toBe(201);
+        expect({
+          before, unchanged: await saveProfile(own, "First name", key.id), renamed: await saveProfile(own, "Second name", key.id),
+          another: await saveProfile(`${own}_2`, "Another profile", key.id), moved: await saveProfile(own, "Second name", other.id), back: await saveProfile(own, "Second name", key.id),
+        }).toEqual({ before: 201, unchanged: 201, renamed: 201, another: 422, moved: 201, back: 422 });
+      } finally {
+        await service.close();
+      }
+    });
+
     // A row written before this rule, by an earlier build of this change, can
     // already name the access token on a second header: what such a build's
     // accepted edit stored on the connection, its grant and its bindings.
