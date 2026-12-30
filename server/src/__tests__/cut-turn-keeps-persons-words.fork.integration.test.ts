@@ -34,7 +34,7 @@ describe("what a person put into a turn that was cut", () => {
   });
 
   /** A turn at work on another server; `joined` messages were taken into it. */
-  async function turnAtWork(chat: boolean, joined: number) {
+  async function turnAtWork(chat: boolean, joined: number, behind = 0) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), person = randomUUID(), startedAt = new Date(Date.now() - 20_000);
     await db.insert(authUsers).values({ id: person, name: "Ann", email: `${person}@example.test`, createdAt: startedAt, updatedAt: startedAt });
     await db.insert(companies).values({ id: companyId, name: "Test", issuePrefix: `C${companyId.slice(0, 6)}`, defaultResponsibleUserId: person });
@@ -55,16 +55,18 @@ describe("what a person put into a turn that was cut", () => {
     const opening = await write(-1000, { status: "claimed" });
     const messages = [];
     for (let n = 1; n <= joined; n++) messages.push(await write(n * 2000, { finishedAt: new Date() }));
+    for (let n = 1; n <= behind; n++) messages.push(await write((joined + n) * 2000, { status: "deferred_issue_execution" }));
+    const taken = messages.slice(0, joined);
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, scopeKind: "issue", status: "running", startedAt, nextEventSeq: 100,
       createdAt: startedAt, runtimeMode: "native", runtimeModeResolvedAt: startedAt, responsibleUserId: person, wakeupRequestId: opening.wakeId, contextSnapshot: opening.context,
-      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } }, resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(messages.map((m, n) =>
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } }, resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(taken.map((m, n) =>
         [m.id, { status: "acknowledged", queueId: m.wakeId, turnId: "turn-1", acknowledgedAt: new Date(startedAt.getTime() + n * 2000 + 2500).toISOString() }])) } });
     await db.update(agentWakeupRequests).set({ runId }).where(eq(agentWakeupRequests.id, opening.wakeId));
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", controllerBootId: randomUUID(), controllerGeneration: 1,
       leaseOwner: "the other server", leaseExpiresAt: new Date(Date.now() + 120_000) });
     await db.insert(heartbeatRunEvents).values([{ companyId, runId, agentId, seq: 1, eventType: "turn.started", payload: { prpEvent: { turnId: "turn-1" } } },
-      ...messages.map((m, n) => ({ companyId, runId, agentId, seq: n + 2, sourceEventId: `entered-${m.id}`, eventType: "item.started",
+      ...taken.map((m, n) => ({ companyId, runId, agentId, seq: n + 2, sourceEventId: `entered-${m.id}`, eventType: "item.started",
         payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${m.id}`, payload: { kind: "userMessage" } } } }))]);
     const heartbeat = heartbeatService(db), work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
     const run = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
@@ -142,6 +144,28 @@ describe("what a person put into a turn that was cut", () => {
         expect(heard.all).toEqual(kind === "chat" ? [f.messages[0]!.id, f.opening.id] : [f.messages[0]!.id]);
       } finally { await f.work.stop(); }
     }, 180_000);
+
+  it.each([["chat", "behind the turn"], ["task", "behind the turn"], ["task", "in line, never begun"]] as const)("the company's STOP: %s, a message %s is heard once after Resume", async (kind, where) => {
+    const inLine = where !== "behind the turn", f = await turnAtWork(kind === "chat", 0, inLine ? 0 : 1), actor = { actorType: "user" as const, actorId: f.person };
+    try {
+      // The agent's places are taken: his turn has a run, but no server has begun it.
+      if (inLine) {
+        await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+        await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId));
+        await db.update(heartbeatRuns).set({ status: "queued", startedAt: null, runtimeMode: "legacy", runtimeModeResolvedAt: null, nativeIssueId: null,
+          runnerProfileJson: null, resultJson: null }).where(eq(heartbeatRuns.id, f.runId));
+        await db.update(agentWakeupRequests).set({ status: "queued" }).where(eq(agentWakeupRequests.id, f.opening.wakeId));
+      }
+      await Promise.all([inLine ? undefined : f.ownerTakesTheStop(), emergencyStopCompany(db, f.companyId, { actor }, { cancelRun: f.heartbeat.cancelRun })]);
+      await f.reaches("paused");
+      await f.passes();
+      expect(await f.next(), "nothing begins before Resume").toEqual([]);
+      await f.companyResumes();
+      await f.reaches("ready");
+      await f.passes();
+      expect(await f.heard()).toMatchObject({ turns: 1, by: f.person, all: [inLine ? f.opening.id : f.messages[0]!.id] });
+    } finally { await f.work.stop(); }
+  }, 180_000);
 
   it.each([["one of two was answered in the turn", 2], ["nothing had joined", 0]] as const)("a task: %s", async (_scene, joined) => {
     const f = await turnAtWork(false, joined);
