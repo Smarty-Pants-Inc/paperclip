@@ -86,7 +86,7 @@ import {
   type DurableChatWakeupRequest,
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
-import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
+import { isRetiredExternalChatQuestionSource, takeHeldAnswers } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
@@ -897,6 +897,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // Only the settled-hold release can authorize a checked dependency continuation.
       delete input.contextSnapshot.settledDependencyDecision;
       delete input.contextSnapshot.savedPersonDecision;
+      const held = await takeHeldAnswers(tx, { companyId: input.companyId, wakeId: input.wakeId, context: input.contextSnapshot });
+      input.contextSnapshot = held.context;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
       const newRun = await tx
@@ -943,6 +945,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             isNull(agentWakeupRequests.runId),
           ),
         );
+      await held.bind(newRun.id);
 
       // Promoted mention wakes are issue-scoped, not issue ownership
       // transfers. The lock-clearing step earlier in this transaction
@@ -2431,9 +2434,11 @@ export function createFreshIssueRunStore(
     },
     async insertQueuedRun(seed) {
       await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
+      const held = await takeHeldAnswers(tx, { companyId, wakeId: seed.wakeupRequestId, context: seed.contextSnapshot });
       const [run] = await tx.insert(heartbeatRuns).values({
-        ...seed, companyId, status: "queued",
+        ...seed, contextSnapshot: held.context, companyId, status: "queued",
       }).returning();
+      await held.bind(run!.id);
       return run;
     },
     async bindReceipts({ wakeId, runId, failedChatRetryReceiptId, adopted }) {
