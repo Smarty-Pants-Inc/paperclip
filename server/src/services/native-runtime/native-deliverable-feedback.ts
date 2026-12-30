@@ -1,8 +1,10 @@
 import { NativePullRequestCompletionError, nativePullRequestCompletionKey, nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import type { SchemaBlock } from "@paperclipai/shared";
 import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
+import { DEFAULT_ATTACHMENT_CONTENT_TYPE, inferAttachmentContentTypeFromFilename } from "../../attachment-types.js";
 import { projectHumanInteractionResponse } from "../execution-continuation.js";
 import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
 import { workProductReferenceForms } from "../work-product-references.js";
@@ -363,6 +365,31 @@ async function completedChildAttachment(db: Db, binding: { companyId: string; is
   return attachment !== undefined;
 }
 
+/** The provider shows a refusal's first 1,024 characters. */
+const REFUSAL_MAX_CHARACTERS = 1_024;
+
+/**
+ * Hand over the register_deliverable call for the cited file, so that the agent need not look the tool up. The path is
+ * the agent's own words: it is quoted back, and nothing here opens the file.
+ */
+function workspaceOnlyFileRefusal(ref: string): string {
+  const cited = ref.replace(/^file:(?:\/\/)?/iu, "").replace(/:\d+(?::\d+)?$/u, "");
+  const contentRef = posix.normalize(cited);
+  const filename = posix.basename(contentRef);
+  const relative = !/^(?:\/|\.\.(?:\/|$)|[a-z]:)/iu.test(contentRef);
+  const shellPath = `'${cited.replaceAll("'", "'\\''")}'`;
+  const call = JSON.stringify({ idempotencyKey: `${filename} <sha256>`, filename, title: filename,
+    contentType: inferAttachmentContentTypeFromFilename(filename) ?? DEFAULT_ATTACHMENT_CONTENT_TYPE,
+    contentRef: relative ? contentRef : "<path relative to the task workspace>", sha256: "<sha256>", byteSize: 0 })
+    .replace(/0\}$/u, "<bytes>}");
+  const refusal = `Completion cites a workspace-only file that the user cannot download. Run: wc -c < ${shellPath}; sha256sum ${shellPath}. `
+    + `Call register_deliverable with ${call}. Do the same for any other file you cite. Then finish again: cite deliverable:<attachmentId> from the receipt `
+    + "and link /api/attachments/<attachmentId>/content. For repository changes, cite an accessible PR or registered work product instead. "
+    + "No human completion approval was created.";
+  if (!cited.includes("\\") && refusal.length <= REFUSAL_MAX_CHARACTERS) return refusal;
+  return "Completion cites a workspace-only file that the user cannot download. Before finishing, use register_deliverable for requested file outputs and cite deliverable:<attachmentId> from the receipt, with /api/attachments/<attachmentId>/content as the download link. For repository changes, cite an accessible PR or registered work product instead. No human completion approval was created.";
+}
+
 /** Files cited as completed output must be reachable outside the agent workspace. */
 export async function validateNativeDeliverableEvidence(
   db: Db,
@@ -445,7 +472,7 @@ export async function validateNativeDeliverableEvidence(
       throw new NativeDeliverableEvidenceError("The requested task document is only a workspace file. Publish it on this task with write_document, or attach the verified file with register_deliverable and cite deliverable:<attachmentId>. Reuse completed work; do not request a new completion approval.");
     }
     if (localFile && (fileRequested || artifactRefs.has(value))) {
-      throw new NativeDeliverableEvidenceError("Completion cites a workspace-only file that the user cannot download. Before finishing, use register_deliverable for requested file outputs and cite deliverable:<attachmentId> from the receipt, with /api/attachments/<attachmentId>/content as the download link. For repository changes, cite an accessible PR or registered work product instead. No human completion approval was created.");
+      throw new NativeDeliverableEvidenceError(workspaceOnlyFileRefusal(ref));
     }
   }
   if (taskDocumentRequested && !publishedTaskDocument && !registeredAttachment) {
