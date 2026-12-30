@@ -3,6 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createDb, toolActionRequests, toolInvocations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { freePort, signUp, startServerProcess, STARTUP_DEADLINE_MS, type ServerProcess } from "./helpers/private-work-switch.js";
 import { removeTestHome } from "./remove-test-home.js";
@@ -188,4 +189,39 @@ describe("the addresses of a private task", () => {
       expect.soft(JSON.stringify(await ok(read("POST", `/companies/${companyId}/exports`, { include: {}, projects: [project.id] }))).includes("words-of-project"), `${who}, project by id`).toBe(opens[3]);
     }
   }, 180_000);
+
+  it("A9 show what a private task's agent wants to send only to who can open the task", async () => {
+    const db = createDb(database.connectionString);
+    for (const [issueId, words] of [[openTask, "Open words"], [taskId, "Private words"]] as const) {
+      const [call] = await db.insert(toolInvocations).values({ companyId, issueId, agentId, toolName: "send-mail" }).returning();
+      await db.insert(toolActionRequests).values({ companyId, issueId, invocationId: call!.id, status: "approved", canonicalArgumentsHash: "example",
+        canonicalArgumentsSummary: { summary: words } as never, previewMarkdown: words, requestedByAgentId: agentId });
+    }
+    const list = `/companies/${companyId}/tools/action-requests?status=approved`;
+    expect(JSON.stringify(await ok(kim("GET", list))), "its owner").toContain("Private words");
+    for (const [who, read] of [["an operator", max], ["a viewer", vera], ["another agent", stranger]] as const) {
+      const { body } = await read("GET", list);
+      expect.soft(JSON.stringify(body), who).not.toContain("Private words");
+    }
+  }, 60_000);
+
+  it("A10 let nobody else decide what a private task's agent wants to send", async () => {
+    const db = createDb(database.connectionString);
+    const ask = async (issueId: string) => {
+      // The card as the gateway makes it: for a person, without a name.
+      const card = (await ok(kim("POST", `/issues/${issueId}/interactions`, { kind: "request_confirmation", title: "Approve tool action", resolverPolicy: "human_only", continuationPolicy: "none", payload: { version: 1, prompt: "Approve send-mail?" } })));
+      const [call] = await db.insert(toolInvocations).values({ companyId, issueId, agentId, toolName: "send-mail" }).returning();
+      const [request] = await db.insert(toolActionRequests).values({ companyId, issueId, invocationId: call!.id, interactionId: card.id, status: "pending", canonicalArgumentsHash: "example",
+        canonicalArgumentsSummary: { summary: "example" } as never, previewMarkdown: "example", requestedByAgentId: agentId }).returning();
+      return { id: request!.id };
+    };
+    for (const act of ["decline", "approve"]) for (const [who, person] of [["an operator", max], ["a viewer", vera], ["its owner", kim]] as const) {
+      const [closed, open] = [await ask(taskId), await ask(openTask)];
+      const mine = await person("POST", `/tool-gateway/action-requests/${closed.id}/${act}`, { companyId, reason: "example" });
+      const theirs = await person("POST", `/tool-gateway/action-requests/${open.id}/${act}`, { companyId, reason: "example" });
+      expect(theirs.status, `${who} ${act}, an open task's`).not.toBe(404);
+      if (person !== kim) expect.soft(mine.status, `${who} ${act}`).toBe(404);
+      else expect(mine.status, `${who} ${act}`).toBe(theirs.status);
+    }
+  }, 60_000);
 });

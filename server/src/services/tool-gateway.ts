@@ -67,6 +67,7 @@ import { isBrowserUseConnection } from "./browser-use-client.js";
 import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "./cognee-connection.js";
 import { HttpError } from "../errors.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor } from "./authorization.js";
+import { sessionReadableTasks } from "./session-tasks.fork.js";
 import { claimSlackRateLimitRetry } from "./connectors/slack-retry.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { SLACK_TOOLS } from "@paperclipai/shared";
@@ -5371,6 +5372,7 @@ export function createToolGatewayService(
           and(
             eq(issues.companyId, session.companyId),
             eq(issues.assigneeAgentId, session.agentId),
+            await sessionReadableTasks(db, session), // Fork: as the task's own page.
           ),
         )
         .orderBy(desc(issues.updatedAt))
@@ -5410,7 +5412,7 @@ export function createToolGatewayService(
         })
         .from(issues)
         .where(
-          and(eq(issues.companyId, session.companyId), eq(issues.id, issueId)),
+          and(eq(issues.companyId, session.companyId), eq(issues.id, issueId), await sessionReadableTasks(db, session)), // Fork: the same.
         )
         .limit(1);
       if (!issue) {

@@ -3,7 +3,8 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentTaskSessions, chatConversations, chatEndpoints, companyLogos, createDb, emailEndpoints, issueComments, routineRuns, statusCards, statusCardUpdates, toolApplications, toolConnections } from "@paperclipai/db";
+import { agentRuntimeState, agentTaskSessions, chatConversations, chatEndpoints, companyLogos, createDb, emailEndpoints, issueComments, issueThreadInteractions, routineRuns, statusCards, statusCardUpdates, toolApplications, toolConnections } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { freePort, signUp, startServerProcess, STARTUP_DEADLINE_MS, type ServerProcess } from "./helpers/private-work-switch.js";
 import { removeTestHome } from "./remove-test-home.js";
@@ -42,6 +43,15 @@ describe("the readers of a private task", () => {
   }, { timeout: 30_000, interval: 250 });
   const question = (title: string, addresseeUserId?: string) => ({ kind: "ask_user_questions", title, continuationPolicy: "none", ...(addresseeUserId ? { addresseeUserId } : {}),
     payload: { version: 1, questions: [{ id: "q", prompt: "Which?", selectionMode: "single", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }] } });
+  /** A tool session as an agent opens it in its run, or a person in an agent's. It answers with a function that calls a tool. */
+  const session = async (act: Actor, body: Record<string, unknown> = {}) => {
+    const { token } = await ok(act("POST", "/tool-gateway/sessions", { companyId, ...body }));
+    return async (tool: string, parameters = {}) => {
+      const answer = await fetch(`${origin}/api/tool-gateway/tools/call`, { method: "POST", headers: { "content-type": "application/json", "x-paperclip-tool-gateway-token": token },
+        body: JSON.stringify({ tool, parameters }) });
+      return { status: answer.status, body: await answer.json() as any };
+    };
+  };
   const answerIt = { answers: [{ questionId: "q", optionIds: ["a"] }] };
 
   beforeAll(async () => {
@@ -151,6 +161,34 @@ describe("the readers of a private task", () => {
     expect(JSON.stringify(await ok(guestAgent("GET", `/issues/${privateTask}/documents`)))).toContain("Log");
     expect(JSON.stringify(await ok(guestAgent("GET", `/issues/${privateTask}/comments`)))).toContain("Half done");
   }, 60_000);
+
+  it("B6 let the task's own person decide what its agent wants to do, and whoever the card names", async () => {
+    const sender = await hire("Sender", "sleep 120");
+    const own = await task("Private errand", "private", { assigneeAgentId: sender });
+    const act = await withKey(sender, await running(sender));
+    await ok(kim("POST", `/companies/${companyId}/tools/policies`, { name: "Ask first", policyType: "require_approval", priority: 1,
+      selectors: { agentId: sender, toolNames: ["paperclip-self:get_issue_context"] } }));
+    const call = await session(act);
+    const db = createDb(database.connectionString);
+    const ask = async (named?: string) => {
+      const { status, body } = await call("paperclip-self:get_issue_context", { issueId: own, note: randomUUID() });
+      expect(status, JSON.stringify(body)).toBe(409);
+      expect(body.interactionId, JSON.stringify(body)).toBeTruthy();
+      const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, body.interactionId));
+      expect(card!.addresseeUserId, "nobody is named").toBeNull();
+      if (named) await db.update(issueThreadInteractions).set({ addresseeUserId: named }).where(eq(issueThreadInteractions.id, body.interactionId));
+      return `/tool-gateway/action-requests/${body.actionRequestId}`;
+    };
+    const waiting = async (who: Actor) => (await ok(who("GET", `/companies/${companyId}/tools/action-requests`))).actionRequests.length;
+    for (const [decision, status] of [["approve", "executed"], ["decline", "rejected"]] as const) {
+      const [unnamed, forMax] = [await ask(), await ask(maxId)];
+      expect([await waiting(kim), await waiting(max), await waiting(vera)], "who sees how many").toEqual([2, 1, 0]);
+      expect((await max("POST", `${unnamed}/${decision}`, { companyId })).status, "not named").toBe(404);
+      expect((await ok(kim("POST", `${unnamed}/${decision}`, { companyId }))).status, "the task's own person").toBe(status);
+      expect((await ok(max("POST", `${forMax}/${decision}`, { companyId }))).status, "named on the card").toBe(status);
+      expect((await max("GET", `/issues/${own}`)).status, "still closed").toBe(404);
+    }
+  }, 90_000);
 
   it("C1 name no private task to others on a person's profile, in the audit or on a routine", async () => {
     await ok(itsAgent("POST", `/issues/${privateTask}/comments`, { body: "Private words" }));
@@ -306,5 +344,49 @@ describe("the readers of a private task", () => {
     expect.soft(theirs.counted, "an operator hears of none").toBe(0);
     // By its long id: alone, and beside an open one.
     for (const named of [[privateTask], [privateTask, numbers[0]!]]) expect.soft((await take(max, named)).text, `${named.length} named`).not.toMatch(/Private (work|words)/);
+  }, 60_000);
+
+  it("C9 give a tool session no more than its agent and whoever opened it can open", async () => {
+    const helper = await hire("Helper", "sleep 120");
+    const at = await task("Open errand", "open", { assigneeAgentId: helper });
+    const runId = await running(helper);
+    const hidden = await task("Private errand of a helper", "private", { assigneeAgentId: helper, description: "Private words" });
+    const [list, one] = ["paperclip-self:list_my_issues", "paperclip-self:get_issue_context"];
+    const itself = await withKey(helper, runId);
+    const [byAgent, byKim, byMax] = [await session(itself), await session(kim, { agentId: helper, runId }), await session(max, { agentId: helper, runId })];
+    for (const [who, call] of [["its agent", byAgent], ["its owner", byKim]] as const) {
+      expect(JSON.stringify((await call(list)).body), who).toMatch(/Open errand.*Private errand|Private errand.*Open errand/);
+      expect(JSON.stringify((await call(one, { issueId: hidden })).body), who).toContain("Private words");
+    }
+    const his = JSON.stringify((await byMax(list)).body);
+    expect(his).toContain("Open errand");
+    expect.soft(his, "an operator's list").not.toContain("Private errand");
+    expect((await byMax(one, { issueId: at })).status).toBe(200);
+    expect.soft(await byMax(one, { issueId: hidden }), "an operator").toMatchObject({ status: 404, body: { error: "Issue not found" } });
+    // An agent that neither works on a task nor is let in: its own page says 404, too.
+    expect((await itself("GET", `/issues/${privateTask}`)).status).toBe(404);
+    expect.soft(await byAgent(one, { issueId: privateTask }), "another task's agent").toMatchObject({ status: 404, body: { error: "Issue not found" } });
+  }, 60_000);
+
+  it("C10 tell nobody else of an agent's last run on it, and let nobody else open a tool session there", async () => {
+    const db = createDb(database.connectionString);
+    const [quiet, open] = [await hire("Quiet hand", "sleep 120"), await hire("Open hand", "sleep 120")];
+    const closed = await task("Private errand of a quiet hand", "private", { assigneeAgentId: quiet });
+    await task("Another open errand", "open", { assigneeAgentId: open });
+    const [closedRun, openRun] = [await running(quiet), await running(open)];
+    for (const [agentId, lastRunId, words] of [[quiet, closedRun, "Private words"], [open, openRun, "Open words"]] as const) {
+      await ok(kim("GET", `/agents/${agentId}/runtime-state`));
+      await db.update(agentRuntimeState).set({ lastRunId, lastRunStatus: "failed", lastError: words, stateJson: { note: words } }).where(eq(agentRuntimeState.agentId, agentId));
+    }
+    expect(await ok(kim("GET", `/agents/${quiet}/runtime-state`))).toMatchObject({ lastRunId: closedRun, lastError: "Private words" });
+    expect(await ok(max("GET", `/agents/${open}/runtime-state`))).toMatchObject({ lastRunId: openRun, lastError: "Open words" });
+    expect.soft(await ok(max("GET", `/agents/${quiet}/runtime-state`))).toMatchObject({ lastRunId: null, lastRunStatus: null, lastError: null, stateJson: {} });
+
+    expect((await kim("POST", "/tool-gateway/sessions", { companyId, agentId: quiet, runId: closedRun })).status).toBe(201);
+    expect((await max("POST", "/tool-gateway/sessions", { companyId, agentId: open, runId: openRun })).status).toBe(201);
+    for (const body of [{ agentId: quiet, runId: closedRun }, { agentId: open, runId: openRun, issueId: closed }])
+      expect.soft(await max("POST", "/tool-gateway/sessions", { companyId, ...body })).toMatchObject({ status: 404, body: { error: "Issue not found" } });
+
+    expect.soft(await ok(max("POST", `/agents/${quiet}/runtime-state/reset-session`, {}))).toMatchObject({ lastRunId: null, lastRunStatus: null, stateJson: {} });
   }, 60_000);
 });

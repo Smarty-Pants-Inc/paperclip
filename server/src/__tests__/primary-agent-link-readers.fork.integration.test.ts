@@ -185,16 +185,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       const runtime = await call(reader, `/api/agents/${adasAgent}/runtime-state`);
       expect.soft({ who, status: runtime.status, thread: holds(runtime.text), run: runtime.text.includes(w.threadRun) }).toEqual({ who, status: 200, thread: false, run: false });
     }
-    // The last run was the thread's and a later session an ordinary task's: that session stays readable.
+    // The last run was the thread's and a later session an ordinary task's: that session stays readable,
+    // for whoever can open the task. It is Ada's private one: an instance admin can, and the owner can't.
+    const [owner, , admin] = managers.map(([, reader]) => reader);
     await db.update(agentTaskSessions).set({ updatedAt: new Date(Date.now() + 180_000) }).where(eq(agentTaskSessions.taskKey, w.ordinary));
-    const later = await call(managers[0][1], `/api/agents/${adasAgent}/runtime-state`);
-    expect.soft({ thread: holds(later.text), display: later.json.sessionDisplayId, params: later.json.sessionParamsJson })
-      .toEqual({ thread: false, display: `${w.plain} session`, params: { note: w.plain } });
+    for (const [reader, opens] of [[admin!, true], [owner!, false]] as const) {
+      const later = await call(reader, `/api/agents/${adasAgent}/runtime-state`);
+      expect.soft({ opens, thread: holds(later.text), display: later.json.sessionDisplayId, params: later.json.sessionParamsJson })
+        .toEqual({ opens, thread: false, display: opens ? `${w.plain} session` : null, params: opens ? { note: w.plain } : null });
+    }
     // The last run was an ordinary task's: its state is told as before, and the thread's session is not.
     await db.update(agentRuntimeState).set({ lastRunId: w.ordinaryRun, lastRunStatus: "succeeded", lastError: w.plain, sessionId: null, stateJson: {} }).where(eq(agentRuntimeState.agentId, adasAgent));
     await db.update(agentTaskSessions).set({ updatedAt: new Date(Date.now() + 240_000) }).where(eq(agentTaskSessions.taskKey, w.thread));
-    const ordinary = await call(managers[0][1], `/api/agents/${adasAgent}/runtime-state`);
-    expect.soft({ thread: holds(ordinary.text), run: ordinary.json.lastRunId, error: ordinary.json.lastError }).toEqual({ thread: false, run: w.ordinaryRun, error: w.plain });
+    for (const [reader, opens] of [[admin!, true], [owner!, false]] as const) {
+      const ordinary = await call(reader, `/api/agents/${adasAgent}/runtime-state`);
+      expect.soft({ opens, thread: holds(ordinary.text), run: ordinary.json.lastRunId, error: ordinary.json.lastError })
+        .toEqual({ opens, thread: false, run: opens ? w.ordinaryRun : null, error: opens ? w.plain : null });
+    }
     // Resetting the sessions answers with the state that is left: nothing of the thread in it either.
     await db.update(agentRuntimeState).set(state).where(eq(agentRuntimeState.agentId, adasAgent));
     const reset = await call(await signedIn(w.ivy), `/api/agents/${adasAgent}/runtime-state/reset-session`, { taskKey: w.ordinary });
