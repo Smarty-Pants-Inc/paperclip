@@ -8,9 +8,13 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
   const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string; versionId: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
-  let headFailure: number | undefined;
+  let headFailure: number | undefined, dropReused = false;
+  const usedConnections = new WeakSet<object>();
   const xml = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const server = createServer(async (req, res) => {
+    const reused = usedConnections.has(req.socket); usedConnections.add(req.socket);
+    // A store can give up an idle connection in the very moment in which the next request arrives on it.
+    if (dropReused && reused && req.method === 'HEAD') { req.socket.destroy(); return; }
     const url = new URL(req.url!, 'http://fixture.invalid');
     const operation = { method: req.method!, path: url.pathname + url.search, status: 0 }; requests.push(operation);
     const reply = (status: number, body?: string | Buffer) => { operation.status = status; res.statusCode = status; res.end(body); };
@@ -84,7 +88,10 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
       if (!res.headersSent) { res.setHeader('content-type', 'application/xml'); reply(501, '<Error><Code>NotImplemented</Code></Error>'); } else res.destroy();
     }
   });
-  return { server, failHeads: (status: number | undefined) => { headFailure = status; }, snapshot: () => ({ boundary: 'Actual AWS SDK HTTP; bounded in-memory S3 protocol fixture, no IAM/SigV4/provider durability proof', requests: requests.map(request => ({ ...request })), errors: [...errors],
+  return { server, failHeads: (status: number | undefined) => { headFailure = status; },
+    /** Keep idle connections open, and drop one as soon as a HEAD arrives on it again. */
+    dropReusedConnections: (drop: boolean) => { dropReused = drop; server.keepAliveTimeout = drop ? 120_000 : 5_000; },
+    snapshot: () => ({ boundary: 'Actual AWS SDK HTTP; bounded in-memory S3 protocol fixture, no IAM/SigV4/provider durability proof', requests: requests.map(request => ({ ...request })), errors: [...errors],
     objects: [...objects].map(([key, object]) => ({ key, bytes: object.bytes.length, sha256: createHash('sha256').update(object.bytes).digest('hex') })) }) };
 }
 
