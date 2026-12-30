@@ -515,12 +515,16 @@ function recoveryPin(recipe: InitialRecipe, repository: NonNullable<RemoteWorksp
 // recovery keeps one repository at a time, as before.
 const REMOTE_REPOSITORY_PREPARE_CONCURRENCY = 4;
 
+// A sibling failed while this repository was being probed. Do not rank a cancellation as its own failure.
+class RepositoryCloneStopped extends Error {}
+
 /**
  * Prepare independent repositories with a fixed concurrency ceiling. On failure,
  * start no new preparation, let every started one settle, then throw the earliest
  * failing entry in input order so the reported error does not depend on timing.
  */
-async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: number, prepare: (item: T, index: number) => Promise<void>) {
+async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: number,
+  prepare: (item: T, index: number) => Promise<void>, onFailure?: () => void) {
   if (items.length === 1) {
     await prepare(items[0]!, 0);
     return;
@@ -532,7 +536,13 @@ async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: n
       const index = next++;
       if (index >= items.length) return;
       try { await prepare(items[index]!, index); }
-      catch (error) { failures[index] = { error }; failed = true; return; }
+      catch (error) {
+        if (error instanceof RepositoryCloneStopped) continue;
+        failures[index] = { error };
+        failed = true;
+        onFailure?.();
+        return;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
@@ -553,11 +563,12 @@ function earlyRepositoryClones(repositories: NonNullable<RemoteWorkspaceSource["
   clone: (repository: NonNullable<RemoteWorkspaceSource["repositories"]>[number], stagedPath: string) => Promise<void>) {
   const clones: EarlyClone[] = [];
   let open = true, failed = false;
+  const stop = () => { open = false; failed = true; };
   const worker = async () => {
     while (open && clones.length < repositories.length) {
       const index = clones.length, stagedPath = path.posix.join(stagingRoot, String(index));
       const settled = clone(repositories[index]!, stagedPath).then(() => null, (error: unknown) => {
-        open = false; failed = true;
+        stop();
         return { error };
       });
       clones.push({ path: stagedPath, settled });
@@ -566,7 +577,8 @@ function earlyRepositoryClones(repositories: NonNullable<RemoteWorkspaceSource["
   };
   const settle = async () => { await Promise.all(clones.map(entry => entry.settled)); };
   return {
-    clones,
+    clones, stop,
+    get failed() { return failed; },
     start() { for (let place = 1; place < REMOTE_REPOSITORY_PREPARE_CONCURRENCY; place++) void worker(); },
     /** Starts no further clone; the started ones go on. */
     close() { open = false; },
@@ -575,7 +587,10 @@ function earlyRepositoryClones(repositories: NonNullable<RemoteWorkspaceSource["
     async preparable() {
       if (!failed) return repositories.length;
       await settle();
-      for (const [index, entry] of clones.entries()) if (await entry.settled) return index + 1;
+      for (const [index, entry] of clones.entries()) {
+        const failure = await entry.settled;
+        if (failure && !(failure.error instanceof RepositoryCloneStopped)) return index + 1;
+      }
       return repositories.length;
     },
   };
@@ -742,17 +757,17 @@ export async function prepareRemoteWorkspace(input: {
   // Only a fresh Git folder: never a recovery, a migration, a restored save or a kept folder. Nor one that is fetched
   // again because its save is missing: there each repository goes to its last branch, and one that refuses is left out.
   const stagingRoot = `${remoteRoot}.staging-${randomUUID()}`;
-  let primaryFailed = false;
+  const beforeClone = async (): Promise<void> => {
+    await input.assertOwned?.();
+    if (early?.failed) throw new RepositoryCloneStopped("remote_workspace_preparation_stopped");
+  };
   let earlyGitAuth: ReturnType<typeof createRemoteWorkspaceGitAuth> | undefined;
   const early = !sameAllocation && !initial.snapshotId && !missing && !recovering && !migration && initial.source.kind === "git" && sourceRepositories.length
     ? earlyRepositoryClones(sourceRepositories, stagingRoot, (repository, stagedPath) =>
       measureRunPhase("workspace.remote.repositories_early", async () => {
         const resolveGitAuth = await (earlyGitAuth ??= createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId));
         await prepareRemoteRepository({ target, remoteCwd: stagedPath, repoUrl: repository.repoUrl, ref: repository.ref,
-          pinnedCommit: repository.pinnedCommit, resolveGitAuth, beforeClone: async () => {
-            await input.assertOwned?.();
-            if (primaryFailed) throw new Error("remote_workspace_preparation_stopped");
-          } });
+          pinnedCommit: repository.pinnedCommit, resolveGitAuth, beforeClone });
       })) : null;
   // Every started clone has settled before this attempt's own staging folder goes. Removal is best effort: a
   // command that timed out can still write there, and what is left has a name no later attempt uses.
@@ -877,7 +892,7 @@ export async function prepareRemoteWorkspace(input: {
         })) === true;
         early?.close();
       } catch (error) {
-        primaryFailed = true;
+        early?.stop();
         await finishEarlyClones();
         if (recovering) return refuseInitialRecovery(input, recovering, initial.epoch, { path: "." }, error);
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"
@@ -917,7 +932,7 @@ export async function prepareRemoteWorkspace(input: {
           const prepare = (again: MissingSave | null) => prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
             repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: again ? undefined : repository.pinnedCommit,
             restoreBranch: pin?.branch, pushedBranch: again?.branches[repository.relativePath], stagedClone: staged?.path,
-            ...(early ? { beforeClone: input.assertOwned } : {}),
+            ...(early ? { beforeClone } : {}),
             savedArchive: !again && isSavedWorkspaceRepository(input.workspace, initial, repository),
             resolveGitAuth });
           // Fork: it was added after the older save that this folder came from.
@@ -929,7 +944,7 @@ export async function prepareRemoteWorkspace(input: {
               if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
               leaveOut(repository.relativePath)(error);
             });
-        });
+        }, early?.stop);
         if (recovering) for (const repository of sourceRepositories) {
           if (!recoveryPin(recovering, repository)) additions.push(repository);
         }
