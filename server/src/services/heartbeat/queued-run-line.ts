@@ -184,6 +184,10 @@ export function askedByPersonSql(companyId: SQL, runId: SQL) {
       join issue_comments said on said.company_id = r.company_id and said.issue_id = coalesce(r.issue_id, r.native_issue_id)
         and said.created_at >= own.requested_at and r.context_snapshot->'wakeCommentIds' ? said.id::text
       where r.id = ${runId} and r.company_id = ${companyId} and said.author_user_id is not null and said.created_by_run_id is null and said.deleted_at is null
+        -- What an event of GitHub's wrote by itself [an automatic review] stands in a person's name, but it is nobody's word.
+        and not exists (select 1 from chat_message_links link join chat_deliveries delivery on delivery.id = link.delivery_id and delivery.company_id = link.company_id
+          where link.company_id = said.company_id and link.comment_id = said.id
+            and delivery.normalized_event ?| array['githubAutomatic', 'githubIssue'] and not delivery.normalized_event ? 'githubManual')
         and not exists (select 1 from companies c where c.id = ${companyId} and said.author_user_id = any(c.service_account_user_ids)))`;
 }
 
