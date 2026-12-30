@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { expect, test, type Frame, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Browser, type BrowserContextOptions, type Frame, type Locator, type Page } from "@playwright/test";
 
 // Only throwaway people and their own data. The test instance keeps both
 // organizations throughout, including when the operator restores the full UI.
@@ -18,6 +18,8 @@ const button = (scope: Page | Locator, name: string) => scope.getByRole("button"
 const more = (page: Page) => button(nav(page), "More workspace pages");
 const flyout = (page: Page) => page.getByRole("dialog", { name: "More workspace pages" });
 const account = (page: Page) => page.getByRole("dialog", { name: "Account" });
+const phoneSize = { isMobile: true, hasTouch: true, viewport: { width: 375, height: 812 } };
+type SavedBrowser = Exclude<BrowserContextOptions["storageState"], string | undefined>;
 
 async function api<T = unknown>(page: Page, method: string, url: string, data?: unknown): Promise<T> {
   const response = await page.request.fetch(url, { method, data, headers: { Origin: new URL(page.url()).origin } });
@@ -37,14 +39,36 @@ async function signIn(page: Page, who: typeof owner, create = false) {
   await expect(page).not.toHaveURL(/\/auth\b/, { timeout: 30_000 });
 }
 
-async function setup(page: Page) {
+// A browser that signed in once, before the server had any organization, and still has that empty list.
+async function browserWithoutOrganization(browser: Browser): Promise<SavedBrowser> {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.goto("/auth");
+    await signIn(page, owner);
+    await expect(page).toHaveURL("/onboarding");
+    // Nobody waits forever: with no organization at all, any address still ends where it does without the setting.
+    await page.goto("/NONE");
+    await expect(page).toHaveURL("/NONE/dashboard");
+    await page.goto("about:blank"); // Leaving the app saves what it has read.
+    const saved = await context.storageState();
+    const lists = saved.origins.flatMap(origin => origin.localStorage).filter(item => item.name.startsWith("paperclip:query-cache:") && item.name.endsWith(":root"));
+    expect(lists.map(item => item.value), "The browser saved its empty list").toEqual([expect.stringContaining('"companies":[]')]);
+    return saved;
+  } finally {
+    await context.close();
+  }
+}
+
+async function setup(page: Page, browser: Browser) {
   await signIn(page, owner, true);
   await api(page, "POST", "/api/bootstrap/claim", {});
-  const garden = await api<Company>(page, "POST", "/api/companies", { name: "Garden Studio" });
   await api(page, "PATCH", "/api/instance/settings/experimental", {
     enableAgentChat: true, enableClassicTaskInterface: false, enableRecords: true,
     enableIsolatedWorkspaces: true, enableCombinedInboxTasks: true,
   });
+  const withoutOrganization = await browserWithoutOrganization(browser);
+  const garden = await api<Company>(page, "POST", "/api/companies", { name: "Garden Studio" });
   const createAgent = (company: Company, name: string) => api<{ id: string }>(page, "POST", `${root(company)}/agents`, {
     name, adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
@@ -68,7 +92,7 @@ async function setup(page: Page) {
   });
   // Confirm the setup created a main agent before exercising the first redirect.
   expect(await api(page, "GET", `${root(garden)}/primary-agent/me`)).toMatchObject({ primaryAgentId: juniper.id });
-  return { garden, river, original, taskPath: `/${river.issuePrefix}/issues/${task.identifier}` };
+  return { garden, river, original, withoutOrganization, taskPath: `/${river.issuePrefix}/issues/${task.identifier}` };
 }
 
 async function picture(page: Page, name: string) {
@@ -143,6 +167,41 @@ async function destination(page: Page, target: string, action: () => Promise<unk
     expect(wrong, "no intermediate page before the destination").toEqual([]);
   } finally {
     page.off("framenavigated", track);
+  }
+}
+
+// Open the first organization's address in the browser that remembers none. `listLast` is a slow network: the
+// real answers with the list (the session brings it, too) wait until the settings have been read and drawn.
+async function openFirstOrganization(browser: Browser, saved: SavedBrowser, address: string, home: string, { phone = false, listLast = false } = {}) {
+  const context = await browser.newContext({ ...(phone ? phoneSize : {}), storageState: saved });
+  let release = () => {};
+  try {
+    const page = await context.newPage();
+    const lists = ["/api/auth/get-session", "/api/companies"];
+    const waiting = new Set<string>();
+    if (listLast) {
+      const held = new Promise<void>(resolve => { release = resolve; });
+      await page.route(url => lists.includes(url.pathname), async route => {
+        waiting.add(new URL(route.request().url()).pathname);
+        await held;
+        await route.continue();
+      });
+    }
+    await destination(page, home, async () => {
+      const settings = page.waitForResponse(/\/api\/instance\/settings\/experimental$/);
+      await page.goto(address);
+      if (!listLast) return;
+      await (await settings).finished();
+      await expect.poll(() => [...waiting].sort(), "Both ways to the list are held").toEqual(lists);
+      await expect(page.getByRole("main")).toBeVisible();
+      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      expect(new URL(page.url()).pathname, "Nothing is decided before the list is there").toBe(address);
+      await picture(page, `list-last-${phone ? "phone" : "desktop"}`);
+      release();
+    });
+  } finally {
+    release();
+    await context.close();
   }
 }
 
@@ -293,9 +352,19 @@ async function checkPageOrder(page: Page) {
 }
 
 test("Ava's pages, menus and home, Sam's first visit and the operator's rollback", async ({ page, browser }) => {
-  const { garden, river, original, taskPath } = await setup(page);
+  const { garden, river, original, withoutOrganization, taskPath } = await setup(page, browser);
   const home = `/${garden.issuePrefix}/chats/juniper`;
   const otherHome = `/${river.issuePrefix}/chats/willow`;
+  for (const phone of [false, true]) {
+    await test.step(`First organization, its list comes last, ${phone ? "phone" : "computer"}: own chat, never the Dashboard`, () =>
+      openFirstOrganization(browser, withoutOrganization, `/${garden.issuePrefix}`, home, { phone, listLast: true }));
+  }
+  await test.step("First organization, nothing held back: ten starts, by turns on the computer and the phone", async () => {
+    for (let start = 0; start < 10; start++) {
+      await openFirstOrganization(browser, withoutOrganization, `/${garden.issuePrefix}`, home, { phone: start % 2 === 1 });
+    }
+  });
+
   await test.step("New person: own chat and six pins without a heading", async () => {
     await destination(page, home, () => page.goto(`/${garden.issuePrefix}`));
     await shortPages(page, pages);
@@ -426,7 +495,7 @@ test("Ava's pages, menus and home, Sam's first visit and the operator's rollback
       await registration.close();
     }
     const phone = await browser.newContext({
-      isMobile: true, hasTouch: true, viewport: { width: 375, height: 812 },
+      ...phoneSize,
       recordVideo: { dir: test.info().outputPath("phone"), size: { width: 375, height: 812 } },
     });
     try {

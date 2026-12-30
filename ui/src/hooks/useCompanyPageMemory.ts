@@ -10,7 +10,7 @@ import {
   sanitizeRememberedPathForCompany,
 } from "../lib/company-page-memory";
 import { useCompanyHomePath } from "./useCompanyHomePath";
-import { useShortNavigation } from "./useShortNavigation";
+import { useShortMenus } from "./useShortMenus";
 
 /**
  * Remembers the last visited page per company and navigates to it on company switch.
@@ -23,7 +23,7 @@ export function useCompanyPageMemory() {
   const location = useLocation();
   const navigate = useNavigate();
   const { path: homePath } = useCompanyHomePath();
-  const short = useShortNavigation();
+  const { short } = useShortMenus();
   const prevCompanyId = useRef<string | null>(selectedCompanyId);
   const rememberedPathOwnerCompanyId = useMemo(
     () =>

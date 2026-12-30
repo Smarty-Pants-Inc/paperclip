@@ -6,7 +6,6 @@ import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useShortMenus } from "@/hooks/useShortMenus";
-import { useShortNavigation } from "@/hooks/useShortNavigation";
 import { PinnedNavigationContext, type PinUpdate } from "@/hooks/usePinnedNavigation";
 import { legacyPinKey } from "@/lib/navigation-pin-keys";
 import { retryTransientOnly } from "@/lib/query-client";
@@ -54,10 +53,8 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
   const { userId, current } = useAccountIdentity();
   const coordinatorWorkspace = useCoordinatorWorkspaceEnabled();
   // With the short menus everybody has all its pages. They are drawn at once, and saved with the first
-  // edit, which the effect below makes by itself once the server has said so.
-  const shortNavigation = useShortNavigation();
-  const menus = useShortMenus();
-  const adds = menus.loaded && menus.short;
+  // edit, which the effect below makes by itself.
+  const { short } = useShortMenus();
   const client = useQueryClient();
   const queryKey = useMemo(() => queryKeys.sidebarPreferences.pins(companyId, userId), [companyId, userId]);
   const cacheKey = `paperclip.coordinator.pins:${companyId}:${userId}`;
@@ -137,7 +134,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     return () => window.removeEventListener("storage", changed);
   }, [client, cacheKey, enabled, queryKey]);
 
-  const complete = (list: string[]) => adds ? withShortPages(list) : list;
+  const complete = (list: string[]) => short ? withShortPages(list) : list;
   const save = (update: PinUpdate) => {
     if (!canPin) return;
     void client.cancelQueries({ queryKey });
@@ -146,7 +143,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
   };
   // Once per person and company: after a refused save the next load tries again, not this one.
   const added = useRef<string | null>(null);
-  const due = adds && canPin && !!query.data && withShortPages(query.data) !== query.data;
+  const due = short && canPin && !!query.data && withShortPages(query.data) !== query.data;
   useEffect(() => {
     if (!due || added.current === cacheKey) return;
     added.current = cacheKey;
@@ -155,7 +152,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
 
   return <PinnedNavigationContext.Provider value={{
     userId,
-    pins: enabled ? pins && (shortNavigation ? withShortPages(pins) : pins) : undefined,
+    pins: enabled ? pins && complete(pins) : undefined,
     canPin,
     read: () => {
       const saved = canPin ? client.getQueryData<string[]>(queryKey) : undefined;

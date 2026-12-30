@@ -22,7 +22,7 @@ import { SIDEBAR_SCROLL_RESET_STATE } from "@/lib/navigation-scroll";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
-import { useShortNavigation } from "@/hooks/useShortNavigation";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { usePluginSlots } from "@/plugins/slots";
 import {
   companySettingsJoinsBadgeQueryOptions,
@@ -47,7 +47,7 @@ function isSandboxProviderOnly(plugin: PluginRecord): boolean {
 export function CompanySettingsSidebar() {
   const { selectedCompanyId } = useCompany();
   const { hidden: hiddenSettings } = useHiddenSettings();
-  const short = useShortNavigation();
+  const { short } = useShortMenus();
   const showPage = (pageKey: string) => !hiddenSettings.has(pageKey);
   const showPlugins = showPage("instance.plugins");
   // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the

@@ -247,6 +247,11 @@ Daytona snapshot for future leases.
   Experimental settings. The standard look and workspace apply without changing
   saved choices. It also hides the thumbs in chats, task threads and documents
   without deleting votes. This only changes the UI.
+  The sidebar shows Inbox, Projects, Tasks, Agents, Routines and Dashboard, which
+  each person can still move, unpin and pin again, and the organization and
+  account menus are shorter. The app opens with the person's own main agent, or
+  with the Dashboard if they have none. Every address still opens, and other pins
+  stay saved.
 - `routines.addWebhook` hides the "Add webhook" button in a routine's Edit
   window. Saved webhooks stay, and can still be opened, changed and removed. This
   key only controls UI visibility: the API still adds new webhooks.

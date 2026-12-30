@@ -21,7 +21,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
-import { useShortNavigation } from "../hooks/useShortNavigation";
+import { useShortMenus } from "../hooks/useShortMenus";
 import { MetricCard } from "../components/MetricCard";
 import { DashboardWorkNow } from "../components/DashboardWorkNow";
 import { EmptyState } from "../components/EmptyState";
@@ -173,7 +173,7 @@ export function Dashboard() {
 }
 
 function DashboardContent() {
-  const short = useShortNavigation();
+  const { short } = useShortMenus();
   const designSandbox = useDesignSandbox();
   const { selectedCompanyId, companies } = useCompany();
   const { openOnboarding } = useDialogActions();

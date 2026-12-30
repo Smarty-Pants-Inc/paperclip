@@ -15,7 +15,7 @@ import { taskStatusIconProps, type TaskStatusPresentationInput } from "../lib/ta
 import { RunChatSurface } from "./RunChatSurface";
 import { useLiveRunTranscripts } from "./transcript/useLiveRunTranscripts";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
-import { useShortNavigation } from "../hooks/useShortNavigation";
+import { useShortMenus } from "../hooks/useShortMenus";
 
 const MIN_DASHBOARD_RUNS = 4;
 const DASHBOARD_RUN_CARD_LIMIT = 4;
@@ -90,7 +90,7 @@ export function ActiveAgentsPanel({
 }: ActiveAgentsPanelProps) {
   const queryClient = useQueryClient();
   // With the short menus there is no way from here to `/dashboard/live`.
-  const short = useShortNavigation();
+  const { short } = useShortMenus();
   const effectiveFetchLimit = fetchLimit;
   const active = Boolean(companyId);
   const liveRunsQueryKey = [

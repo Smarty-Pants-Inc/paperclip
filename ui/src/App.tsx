@@ -664,7 +664,7 @@ function CompanyRootRedirect() {
   const home = useCompanyHomePath((selectedCompany ?? companies[0])?.id ?? null);
 
   if (!loading && home.error) {
-    return <QueryErrorState error={home.error} size="page" action="load your settings" onRetry={home.retry} />;
+    return <QueryErrorState error={home.error} size="page" action={home.action} onRetry={home.retry} />;
   }
   if (loading || !home.loaded) {
     return <PaperclipLoading />;

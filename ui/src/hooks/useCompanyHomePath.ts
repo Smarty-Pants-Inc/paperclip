@@ -10,7 +10,9 @@ import { useResponsibilitiesEnabled } from "./useResponsibilitiesEnabled";
  * Links keep the saved Responsibilities target while it is checked.
  * Redirects wait for `loaded` (or use `CompanyHomeRedirect`).
  */
-export function useCompanyHomePath(companyId?: string | null): { path: CompanyHomePath; loaded: boolean; error: unknown; retry: () => void } {
+export function useCompanyHomePath(companyId?: string | null): {
+  path: CompanyHomePath; loaded: boolean; error: unknown; action: string; retry: () => void;
+} {
   const flag = useResponsibilitiesEnabled({ forHome: true });
   const own = useOwnAgentHome(companyId, flag.loaded && !flag.enabled);
   const resolved = resolveCompanyHomePath(flag, own);
@@ -18,6 +20,7 @@ export function useCompanyHomePath(companyId?: string | null): { path: CompanyHo
     path: resolved ?? (flag.enabled ? RESPONSIBILITIES_HOME_PATH : DASHBOARD_HOME_PATH),
     loaded: resolved !== null,
     error: flag.error ?? own?.error ?? null,
+    action: (!flag.error && own?.action) || "load your settings",
     retry: () => { flag.retry(); own?.retry(); },
   };
 }

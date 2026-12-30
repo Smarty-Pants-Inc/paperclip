@@ -1,23 +1,27 @@
 import { useContext } from "react";
 import { QueryClientContext, useQuery } from "@tanstack/react-query";
+import { useCompanyListQuery } from "@/api/companies-query";
 import { useCompany } from "@/context/CompanyContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import type { OwnAgentHome } from "@/lib/company-home";
 import { useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { usePrimaryAgent } from "./usePrimaryAgent";
-import { useShortNavigation } from "./useShortNavigation";
+import { useShortMenus } from "./useShortMenus";
 
-type Answer = OwnAgentHome & { error: unknown; retry: () => void };
+/** `action` names what could not be read, for the error page. */
+type Answer = OwnAgentHome & { error: unknown; action?: string; retry: () => void };
 
 function useAnswer(companyIdGiven: string | null | undefined, wanted: boolean): Answer | undefined {
-  const short = useShortNavigation();
-  const { companies, selectedCompanyId, loading } = useCompany();
+  const { short } = useShortMenus();
+  const { selectedCompanyId, loading } = useCompany();
   const { companyPrefix } = useParams<{ companyPrefix?: string }>();
   // The company of the page's address comes first: the selected one follows it a moment later.
+  const prefix = companyIdGiven === undefined ? companyPrefix?.toUpperCase() : undefined;
+  const list = useCompanyListQuery({ enabled: short && wanted && !!prefix, retry: 1 });
   const companyId = companyIdGiven !== undefined ? companyIdGiven
-    : companyPrefix
-      ? companies.find((company) => company.issuePrefix.toUpperCase() === companyPrefix.toUpperCase())?.id ?? null
+    : prefix
+      ? list.data?.companies.find((company) => company.issuePrefix.toUpperCase() === prefix)?.id ?? null
       : selectedCompanyId;
   const asked = short && wanted ? companyId : null;
   const preference = usePrimaryAgent(asked);
@@ -29,6 +33,14 @@ function useAnswer(companyIdGiven: string | null | undefined, wanted: boolean): 
     if (asked && agentId) void roster.refetch();
   };
   const answer = (loaded: boolean, agentRef: string | null) => ({ loaded, agentRef, error: null, retry });
+  if (prefix && !companyId) {
+    // The list this browser saved can be older than the company in the address, so nothing is
+    // decided while the server is still being asked for it, or waits for the connection.
+    if (list.isFetching || list.isPaused) return answer(false, null);
+    if (list.error) {
+      return { loaded: false, agentRef: null, error: list.error, action: "load your organizations", retry: () => void list.refetch() };
+    }
+  }
   if (!companyId) return answer(!loading, null);
   // The restored agent or its URL can have changed since the last visit.
   if (preference.isFetching || (agentId && roster.isFetching)) return answer(false, null);
@@ -37,7 +49,7 @@ function useAnswer(companyIdGiven: string | null | undefined, wanted: boolean): 
     const agent = roster.data.find((item) => item.id === agentId && item.status !== "terminated");
     return answer(true, agent ? agentRouteRef(agent) : null);
   }
-  return { loaded: false, agentRef: null, error: preference.error ?? roster.error, retry };
+  return { loaded: false, agentRef: null, error: preference.error ?? roster.error, action: "load your main agent", retry };
 }
 
 /**
