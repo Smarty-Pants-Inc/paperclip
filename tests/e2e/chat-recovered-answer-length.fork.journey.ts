@@ -128,22 +128,57 @@ async function prepare(page: Page, surface: "chat" | "task") {
     startSecondTurn, endRun, wakeSettledAt, letRecoverySave, letTurnSave, turnSaved, close };
 }
 
-/** The page's reads of the task's runs, and a way to stop it hearing again that one of them has ended. */
+const RUNS_READ = /\/api\/issues\/[^/]+\/runs(\?|$)/;
+
+/**
+ * The page's reads of the task's runs, and when an answer's announcement reached it. `mute` stops the page hearing
+ * that a run has changed; `hold` keeps the answers to reads sent from then on, until `release`.
+ */
 async function watchRuns(page: Page) {
   const reading = new Set<unknown>();
-  const last = { startedAt: 0 };
-  const ofRuns = (url: string) => /\/api\/issues\/[^/]+\/runs\?/.test(url);
-  page.on("request", (request) => { if (ofRuns(request.url())) { reading.add(request); last.startedAt = Date.now(); } });
+  const last = { startedAt: 0, releasedAt: 0 };
+  const sent: string[] = [];
+  const announced = new Map<string, number>();
+  const ofRuns = (url: string) => RUNS_READ.test(url);
+  page.on("request", (request) => {
+    if (!ofRuns(request.url())) return;
+    reading.add(request);
+    last.startedAt = Date.now();
+    sent.push(request.url().replace(/.*\/api\/issues\/[^/]+/, ""));
+  });
   page.on("requestfinished", (request) => { reading.delete(request); });
   page.on("requestfailed", (request) => { reading.delete(request); });
   // The server's own live events pass through unchanged until `mute`, which drops only news of a run's status.
   let muted = false;
   await page.routeWebSocket(/\/events\/ws/, (socket) => {
     socket.connectToServer().onMessage((message) => {
-      if (!muted || !String(message).includes('"type":"heartbeat.run.status"')) socket.send(message);
+      const event = JSON.parse(String(message));
+      if (muted && event.type === "heartbeat.run.status") return;
+      socket.send(message);
+      if (event.payload?.action === "issue.comment_added") announced.set(event.payload.details?.commentId, Date.now());
     });
   });
-  return { reading, last, mute: () => { muted = true; } };
+  // The server answers a held read at once, with what it has then; only the page gets that answer late.
+  let holding = false;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const held: string[] = [];
+  await page.route(RUNS_READ, async (route) => {
+    if (!holding) return route.continue();
+    const response = await route.fetch();
+    held.push(route.request().url());
+    await released;
+    await route.fulfill({ response });
+  });
+  return { reading, last, sent, announced, held, mute: () => { muted = true; },
+    hold: () => { holding = true; }, stopHolding: () => { holding = false; },
+    release: () => { last.releasedAt ||= Date.now(); release(); } };
+}
+
+/** The answer's announcement reached the page, and the page has read no runs for a while, also since a release. */
+function heardAndQuiet(reads: Awaited<ReturnType<typeof watchRuns>>, commentId: string) {
+  const heard = reads.announced.get(commentId);
+  return heard !== undefined && Date.now() - Math.max(heard, reads.last.startedAt, reads.last.releasedAt) > 3_000;
 }
 
 /** The line under the saved answer: how long it took, when, and Copy. */
@@ -202,6 +237,7 @@ for (const view of VIEWS) {
         await shot("a-answer-comes");
 
         if (view.hidden) await setHidden(page, true);
+        const before = reads.sent.length;
         await turn.letRecoverySave();
         await expect.poll(async () => (await turn.replies()).length, WAIT).toBe(2);
         const reply = (await turn.replies())[1];
@@ -210,6 +246,8 @@ for (const view of VIEWS) {
         await expect.soft(footer(page, reply.id), "after the recovery step saved the answer").toContainText("Worked for");
         if (view.hidden) await setHidden(page, false);
         await shot("b-saved");
+        await expect.poll(() => heardAndQuiet(reads, reply.id), WAIT).toBe(true);
+        console.log("RUN READS", view.name, "nothing under way", JSON.stringify(reads.sent.slice(before)));
 
         await turn.letTurnSave();
         await turn.turnSaved(runId);
@@ -243,6 +281,62 @@ for (const view of VIEWS) {
       }
     });
   });
+}
+
+// A read of the runs from before the save can still be under way when the save is announced. What it brings has no
+// end time for the answer, so the page has to read once more after it, whoever saved the answer.
+for (const surface of ["chat", "task"] as const) {
+  for (const saver of ["recovery-step", "turn"] as const) {
+    for (const [size, screen] of [["desktop", DESKTOP], ["phone", PHONE]] as const) {
+      const name = `${size}-${surface}-older-read-${saver}-saves`;
+      test(`${name}: the length stays when an older read of the runs is under way`, async ({ browser }, info) => {
+        const context = await browser.newContext({ ...screen,
+          recordVideo: { dir: info.outputPath("film"), size: screen.viewport } });
+        const page = await context.newPage();
+        const reads = await watchRuns(page);
+        const turn = await prepare(page, surface);
+        try {
+          const runId = await turn.startSecondTurn();
+          reads.hold();
+          await turn.endRun();
+          const settledAt = await turn.wakeSettledAt(runId);
+          await expect.poll(() => reads.held.length > 0 &&
+            Date.now() - Math.max(reads.last.startedAt, settledAt) > 3_000, WAIT).toBe(true);
+          reads.mute();
+          reads.stopHolding();
+          const before = reads.sent.length;
+          if (saver === "turn") await turn.letTurnSave();
+          else await turn.letRecoverySave();
+          await expect.poll(async () => (await turn.replies()).length, WAIT).toBe(2);
+          const reply = (await turn.replies())[1];
+          await expect.poll(() => heardAndQuiet(reads, reply.id), WAIT).toBe(true);
+          // The reply is drawn. Until the page has read the run it may not know yet that the reply has a length to show.
+          await expect(page.locator(`#comment-${reply.id}`)).toBeVisible(WAIT);
+          // Only now do the older reads bring what they were answered with.
+          reads.release();
+          await expect.soft(footer(page, reply.id), "after the older read has ended").toContainText("Worked for", WAIT);
+          await expect.poll(() => reads.reading.size === 0 && heardAndQuiet(reads, reply.id), WAIT).toBe(true);
+          const sent = reads.sent.slice(before);
+          console.log("RUN READS", name, "older read under way", JSON.stringify(sent));
+          // The runs are slow to read: one more read of the history, for the older one, and no read sent twice.
+          expect.soft(sent.filter((read) => !read.includes("requestCommentIds=")).length, "history reads").toBeLessThanOrEqual(1);
+          expect.soft(new Set(sent).size, "reads sent once each").toBe(sent.length);
+          if (process.env.WC_SHOTS) await page.screenshot({ path: path.join(process.env.WC_SHOTS, `${name}.png`) });
+          // The other one finds the answer there and announces nothing more.
+          if (saver === "turn") await turn.letRecoverySave();
+          else await turn.letTurnSave();
+          await turn.turnSaved(runId);
+          expect(await turn.replies()).toHaveLength(2);
+          expect(await turn.announcements(reply.id)).toBe(1);
+        } finally {
+          reads.release();
+          await turn.close();
+          await context.close();
+          if (process.env.WC_SHOTS) await page.video()!.saveAs(path.join(process.env.WC_SHOTS, `${name}.webm`));
+        }
+      });
+    }
+  }
 }
 
 // Both reach the save at the same moment: the turn has already read that there is no answer yet, the recovery step
