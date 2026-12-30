@@ -7792,7 +7792,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
               && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
                 companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
-                sourceRunId: personRetryQuestionSource.sourceRunId }))
+                sourceRunId: personRetryQuestionSource.sourceRunId, pressed: true }))
             delete enrichedContextSnapshot.forceFreshSession;
 
           // Recovery, Retry and a person's follow-up meet here under the task lock. Only
