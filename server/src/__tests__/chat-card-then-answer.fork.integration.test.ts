@@ -833,7 +833,12 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
       word.resolve(); sandboxes.says = null;
       await tries();
       sandboxes.refuses = 0;
-      if (!heard(blue)) { await f.send("Are you there?"); await tries(); }
+      if (stop) {
+        // The stopped answer doesn't go to the agent by itself. It waits for the person's next message.
+        expect({ heard: heard(blue), waiting: await f.waiting(), open: await open() }).toEqual({ heard: 0, waiting: 1, open: [] });
+        await f.send("Are you there?");
+        await tries();
+      }
       // A Stop holds the answer until the person's next message. Its receipt closes on the Runner's report of the opening it sent, which this stand-in doesn't give.
       expect({ most, answer: heard(blue), message: stop ? 1 : heard("And the peas?"), waiting: stop ? 0 : await f.waiting(), unanswered: await unansweredHandedInputs(db, f.companyId, f.issueId, stop ? [] : [message]) })
         .toEqual({ most: 1, answer: 1, message: 1, waiting: 0, unanswered: [] });
