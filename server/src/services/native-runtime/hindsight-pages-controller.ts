@@ -3,7 +3,9 @@
 // against the off-box record; deception by root in the box is out of scope.
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, type Db } from "@paperclipai/db";
+import { agents, environmentLeases, type Db } from "@paperclipai/db";
+import { DEFAULT_TRUST_PRESET, LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { permissionsImplyLowTrust } from "../../lib/agent-permissions.js";
 import { hindsightPagesPublisherInvocation, loadHindsightPagesProgram, type HindsightPagesMode, type HindsightPagesProgram } from "./hindsight-pages-publisher-program.js";
 
 /** The one first-input line of every run with Pages: constant (cache-friendly), no digests, no claim of success. */
@@ -596,6 +598,12 @@ export async function prepareHindsightPagesTurnInput(input: {
   // Deployment switch (Core holds no provider policy): the sandbox provider keys whose boxes carry the add-on.
   const providers = input.providers ?? new Set((process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim()));
   if (!target.providerKey || !providers.has(target.providerKey)) return skip("provider_not_enabled", { providerKey: target.providerKey ?? null });
+  // A low-trust seat never receives the organization's memory pages, even when its box provider has the add-on and its
+  // assigned gateway exposes page tools. Check this before any gateway call, so no page tool is listed or called.
+  const [agent] = await input.db.select({ permissions: agents.permissions }).from(agents)
+    .where(and(eq(agents.id, input.binding.agentId), eq(agents.companyId, input.binding.companyId))).limit(1);
+  const preset = permissionsImplyLowTrust(agent?.permissions) ? LOW_TRUST_REVIEW_PRESET : DEFAULT_TRUST_PRESET;
+  if (preset === LOW_TRUST_REVIEW_PRESET) return skip("trust_preset", { preset });
   const box = target.sandboxLeaseAcquisition?.providerLeaseId, leaseId = target.leaseId, environmentId = target.environmentId;
   const gatewayPublicId = input.assignedMcp.url ? new URL(input.assignedMcp.url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
   if (!box || !leaseId || !environmentId) return skip("binding", { box: Boolean(box), leaseId: Boolean(leaseId), environmentId: Boolean(environmentId) });
