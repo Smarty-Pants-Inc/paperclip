@@ -257,7 +257,7 @@ describe("previous session on a fresh native turn", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let root = "", origin = "", env: NodeJS.ProcessEnv;
-  const storage = createMaintenanceS3Boundary();
+  const storage = createMaintenanceS3Boundary({ maxObjects: 16_384 });
   // Faults at the object store boundary only. Damage bytes in transit, never the sealed object.
   let fault: "refuse" | "away" | "damage" | "unconfirmed" | undefined, faultCount = 0;
   let targetObject: string | undefined;
@@ -434,6 +434,8 @@ describe("previous session on a fresh native turn", () => {
   });
 
   afterAll(async () => {
+    const { objects } = storage.snapshot();
+    console.info("the store at the end", { objects: objects.length, bytes: objects.reduce((sum, object) => sum + object.bytes, 0) });
     for (const child of running) await kill(child);
     // A Runner outlives its server. Every one that is left has a sandbox of this file in its command.
     if (root) spawnSync("pkill", ["-KILL", "-f", root]);
@@ -1620,19 +1622,18 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
   }
 
   it.each(each)("two tool calls whose reviews come back together, one of them decided by %s", async (_, who) => {
-    const c = await company(), turn = await gate("review"), ending = await gate("ending");
+    const c = await company(), turn = await gate("review");
     await writeFile(join(root, "raises"), JSON.stringify({ waits: true }));
     await c.comment("CHOOSE-MARKERS for the first span.");
     await turn.reached;
     const [live] = await c.runs(c.issueId), cards: string[] = [];
     for (const span of ["north", "south"]) cards.push(await toolReview(c, live!, span));
-    // The turn ends in the wait for both. Until the run has ended, nothing brings back a single decision.
     await turn.remove();
-    await ending.reached;
+    const first = await c.ended(c.issueId, 1);
+    // The server holds the first decision back until the second one is there.
     await act("reject")(c, cards[0]!, firstUser);
     await act("reject")(c, cards[1]!, who());
-    await ending.remove();
-    const first = await c.ended(c.issueId, 1), next = await c.ended(c.issueId, 2);
+    const next = await c.ended(c.issueId, 2);
     expect(next.contextSnapshot).toMatchObject({ interactionId: cards[0], interactionIds: cards });
     expect(await askedBy(next), "only the first decision asked for the turn").toEqual([firstUser.id]);
     expect(next.nativeSessionId).toBe(first.nativeSessionId);
@@ -1642,17 +1643,16 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
   }, CASE_MS);
 
   it("a review that expired without anybody's decision is nobody's part in the turn", async () => {
-    const c = await company(), turn = await gate("review"), ending = await gate("ending");
+    const c = await company(), turn = await gate("review");
     await writeFile(join(root, "raises"), JSON.stringify({ waits: true }));
     await c.comment("CHOOSE-MARKERS for the first span.");
     await turn.reached;
     const [live] = await c.runs(c.issueId), expired = await toolReview(c, live!, "north", new Date()), decided = await toolReview(c, live!, "south");
     await turn.remove();
-    await ending.reached;
+    const first = await c.ended(c.issueId, 1);
     await act("reject")(c, decided, firstUser); // The server looks at the deadlines whenever a review changes.
-    await waitForCondition("the review to expire", async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, expired)))[0]!.status === "expired", STEP_MS);
-    await ending.remove();
-    const first = await c.ended(c.issueId, 1), next = await c.ended(c.issueId, 2);
+    const next = await c.ended(c.issueId, 2);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, expired)))[0]).toMatchObject({ status: "expired", resolvedByUserId: null });
     expect(next.contextSnapshot).toMatchObject({ interactionIds: [expired, decided] });
     expect(await askedBy(next), "a word that is no person").toEqual(["board"]);
     await c.reset();
