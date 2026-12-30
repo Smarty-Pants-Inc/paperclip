@@ -53,11 +53,13 @@ export async function saveStartForPerson(tx: Db, start: typeof agentWakeupReques
 
 /** Whether a person's own message was merged into this saved start. */
 export async function holdsPersonsMessage(tx: Pick<Db, "select">, companyId: string, wakeId: string): Promise<boolean> {
+  // Any match suffices. Walk the company/agent/status index in agent order rather
+  // than narrowing by agent or payload issueId, which old receipts need not share.
   const [merged] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "coalesced"),
     eq(agentWakeupRequests.requestedByActorType, "user"),
     sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' = ${wakeId}`,
-  )).limit(1);
+  )).orderBy(agentWakeupRequests.agentId).limit(1);
   return Boolean(merged);
 }
 
