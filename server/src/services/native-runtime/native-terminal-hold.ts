@@ -117,7 +117,7 @@ export async function unansweredPiStart(db: Pick<Db, "select">, binding: RunBind
   const [row] = await db.select({ saved: sql<CrashSession>`${issueRecoveryActions.evidence}->'crashSession'` }).from(issueRecoveryActions)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.runId, binding.runId),
       eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.phase, "terminal_failure"),
-      sql`${nativeRunFinalizations.failureDetail}#>>'{providerCrash,failedStage}' = 'thread_open'`,
+      sql`${nativeRunFinalizations.failureDetail}#>>'{providerCrash,failedStage}' in ('initialize', 'thread_open')`,
       sql`${nativeRunFinalizations.failureDetail}->'providerEventsExist' = 'false'::jsonb`))
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
       sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)`,
