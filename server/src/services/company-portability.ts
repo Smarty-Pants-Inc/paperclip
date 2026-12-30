@@ -131,6 +131,7 @@ import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
 import { runWithImportRenameAuthority } from "../lib/request-attribution.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
+import type { ExportReader } from "./export-reader.fork.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
 const EXPORT_ISSUE_READ_CONCURRENCY = 2;
@@ -3593,7 +3594,7 @@ export function parseGitHubSourceUrl(rawUrl: string) {
 }
 
 
-export function companyPortabilityService(db: Db, storage?: StorageService) {
+export function companyPortabilityService(db: Db, storage?: StorageService, reader?: ExportReader /* Fork: who asks for an export. */) {
   const companies = companyService(db);
   const agents = agentService(db);
   const agentsLifecycle = () => createAgentLifecycle(db);
@@ -4047,11 +4048,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     }
 
     const projectsSvc = projectService(db);
-    const issuesSvc = issueService(db);
+    const issuesSvc = reader ? reader.issues(issueService(db)) : issueService(db); // Fork: as its reader sees them.
     const routinesSvc = routineService(db);
-    const allProjectsRaw = include.projects || include.issues ? await projectsSvc.list(companyId) : [];
+    const companyProjects = include.projects || include.issues ? await projectsSvc.list(companyId) : [];
+    const allProjectsRaw = reader ? await reader.projects(companyProjects) : companyProjects;
+    if (reader && (include.projects || include.issues)) warnings.push(...await reader.warnings());
     const allProjects = allProjectsRaw.filter((project) => !project.archivedAt);
-    const allRoutinesRaw = include.issues ? await routinesSvc.list(companyId) : [];
+    const companyRoutines = include.issues ? await routinesSvc.list(companyId) : [];
+    const allRoutinesRaw = reader ? await reader.routines(companyRoutines) : companyRoutines;
     const builtInRoutineRows = allRoutinesRaw.filter((routine) =>
       managedRoutineIds.has(routine.id) || routine.originKind === "built_in_agent_bundle"
     );
@@ -4217,7 +4221,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       if (!storage) {
         warnings.push("Skipped company logo from export because storage is unavailable.");
       } else {
-        const logoAsset = await assetRecords.getById(company.logoAssetId);
+        const savedLogo = await assetRecords.getById(company.logoAssetId);
+        const logoAsset = reader ? await reader.file(savedLogo) : savedLogo;
         if (!logoAsset) {
           warnings.push(`Skipped company logo ${company.logoAssetId} because the asset record was not found.`);
         } else if (await isLinkThreadAsset(db, logoAsset)) {
@@ -4768,7 +4773,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       warnings.push(`Skipped ${referencedEmbeddedAssetIds.length} embedded image asset${referencedEmbeddedAssetIds.length === 1 ? "" : "s"} because storage is unavailable.`);
     } else if (storage) {
       for (const assetId of referencedEmbeddedAssetIds) {
-        const asset = await assetRecords.getById(assetId);
+        const savedAsset = await assetRecords.getById(assetId);
+        const asset = reader ? await reader.file(savedAsset) : savedAsset;
         // Embedded references only pull bytes for assets owned by the
         // exporting company: a crafted URL naming another company's asset id
         // must not leak that asset's bytes into the bundle.

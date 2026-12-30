@@ -14,7 +14,7 @@ describe("the addresses of a private task", () => {
   let origin = "";
   let server: ServerProcess;
   type Reader = (method: string, path: string, body?: unknown) => Promise<{ status: number; body: any }>;
-  let kim: Reader, max: Reader, vera: Reader, nora: Reader, stranger: Reader, itsAgent: Reader;
+  let ada: Reader, kim: Reader, max: Reader, vera: Reader, nora: Reader, stranger: Reader, itsAgent: Reader;
   let companyId = "", agentId = "", openWorker = "", taskId = "", number = "", openTask = "";
   const NEVER = [401, 403, 404];
   const ok = async (answer: ReturnType<Reader>) => {
@@ -46,7 +46,7 @@ describe("the addresses of a private task", () => {
       const { cookie } = await signUp(server, name);
       return (method, path, body) => server.api(cookie, method, path, body) as ReturnType<Reader>;
     };
-    const ada = await person("ada");
+    ada = await person("ada");
     await ok(ada("POST", "/bootstrap/claim", {}));
     companyId = (await ok(ada("POST", "/companies", { name: "Example company" }))).id;
     [kim, max, vera, nora] = [await person("kim"), await person("max"), await person("vera"), await person("nora")];
@@ -147,6 +147,45 @@ describe("the addresses of a private task", () => {
         const { status } = await act(method.toUpperCase(), address, method === "get" || method === "delete" ? undefined : {});
         expect.soft([...NEVER, ...(method === "get" ? [] : [400, 409, 422])], `${who} ${method} ${path}: ${status}`).toContain(status);
       }
+    }
+  }, 180_000);
+
+  it("A6 let an export carry what its reader can open, and nothing else", async () => {
+    const ceo = await withKey((await ok(kim("POST", `/companies/${companyId}/agents`, { name: "Chief", role: "ceo", adapterType: "process", adapterConfig: { command: "true" } }))).id);
+    const project = await ok(kim("POST", `/companies/${companyId}/projects`, { name: "Quiet project", description: "words-of-project", visibility: "private" }));
+    await ok(kim("POST", `/companies/${companyId}/routines`, { title: "Quiet routine", description: "words-of-routine", projectId: project.id, assigneeAgentId: agentId }));
+    const inProject = await ok(kim("POST", `/companies/${companyId}/issues`, { title: "Task in it", description: "words-of-inner", projectId: project.id, assigneeAgentId: agentId }));
+    const maxs = await ok(max("POST", `/companies/${companyId}/issues`, { title: "Max's own", description: "words-of-max", visibility: "private" }));
+    await ok(kim("PATCH", `/issues/${taskId}`, { description: "words-of-kim" }));
+    await ok(kim("POST", `/issues/${taskId}/comments`, { body: "words-of-comment" }));
+    await ok(kim("PUT", `/issues/${taskId}/documents/plan`, { title: "Plan", format: "markdown", body: "words-of-document", baseRevisionId: null }));
+    const things = [[`/issues/${taskId}`, ["words-of-kim", "words-of-comment", "words-of-document", "Private work"]], [`/issues/${maxs.id}`, ["words-of-max", "Max's own"]],
+      [`/issues/${inProject.id}`, ["words-of-inner", "Task in it"]], [`/projects/${project.id}`, ["Quiet project", "words-of-project", "Quiet routine", "words-of-routine"]], [`/issues/${openTask}`, ["Open work"]]] as const;
+    const include = { company: true, agents: false, projects: true, issues: true, skills: false };
+    const sentence = "Private work of other people isn't in this export."; // It begins like the title of the private task.
+    const said = (warnings: string[]) => warnings.filter((line) => line === sentence).length;
+    // A company without any private work: whoever doesn't open everything is told the same there.
+    const { id: plainId } = await ok(ada("POST", "/companies", { name: "Plain company" }));
+    const { token } = await ok(ada("POST", `/companies/${plainId}/invites`, { allowedJoinTypes: "human", humanRole: "operator" }));
+    await ok(max("POST", `/invites/${token}/accept`, { requestType: "human" }));
+    const absent = number.replace(/\d+$/, "99999");
+    for (const [who, read] of [["a server admin", ada], ["the owner", kim], ["an administrator", nora], ["an operator", max], ["an agent with the role ceo", ceo]] as const) {
+      const opens = await Promise.all(things.map(async ([address]) => (await read("GET", address)).status === 200));
+      expect(opens.at(-1), `${who} opens the open task`).toBe(true);
+      for (const path of ["exports", "exports/preview", "export"]) {
+        const answer = await ok(read("POST", `/companies/${companyId}/${path}`, { include }));
+        const everything = JSON.stringify(answer).replaceAll(sentence, "");
+        expect.soft(said(answer.warnings), `${who}, ${path}, the sentence`).toBe(opens.includes(false) ? 1 : 0);
+        if (who === "a server admin" || who === "an operator") expect.soft(said((await ok(read("POST", `/companies/${plainId}/${path}`, { include }))).warnings), `${who}, ${path}, the sentence in a company without private work`).toBe(who === "an operator" ? 1 : 0);
+        for (const [index, [address, words]] of things.entries()) for (const word of words) expect.soft(everything.includes(word), `${who}, ${path}, ${address}: ${word}`).toBe(opens[index]);
+      }
+      // Named one by one: what can't be opened is answered like a number that isn't there.
+      const named = async (issue: string) => { const { warnings, ...rest } = await ok(read("POST", `/companies/${companyId}/exports`, { include: { company: true }, issues: [issue] }));
+        return { words: things[0][1].filter((word) => JSON.stringify(rest).includes(word)), warnings: JSON.stringify(warnings).replaceAll(issue, "N") }; };
+      const theirs = await named(number);
+      expect.soft(theirs.words, `${who}, by number`).toEqual(opens[0] ? things[0][1] : []);
+      if (!opens[0]) expect.soft(theirs.warnings, `${who}, by number`).toBe((await named(absent)).warnings);
+      expect.soft(JSON.stringify(await ok(read("POST", `/companies/${companyId}/exports`, { include: {}, projects: [project.id] }))).includes("words-of-project"), `${who}, project by id`).toBe(opens[3]);
     }
   }, 180_000);
 });

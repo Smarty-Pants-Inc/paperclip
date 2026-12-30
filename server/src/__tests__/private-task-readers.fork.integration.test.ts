@@ -1,9 +1,9 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentTaskSessions, chatConversations, chatEndpoints, createDb, emailEndpoints, routineRuns, statusCards, statusCardUpdates, toolApplications, toolConnections } from "@paperclipai/db";
+import { agentTaskSessions, chatConversations, chatEndpoints, companyLogos, createDb, emailEndpoints, issueComments, routineRuns, statusCards, statusCardUpdates, toolApplications, toolConnections } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { freePort, signUp, startServerProcess, STARTUP_DEADLINE_MS, type ServerProcess } from "./helpers/private-work-switch.js";
 import { removeTestHome } from "./remove-test-home.js";
@@ -259,5 +259,52 @@ describe("the readers of a private task", () => {
       expect.soft(text, `${who} ${path}`).not.toContain("Private work");
       if (path === overview) expect(text, who).toContain("Open work");
     }
+  }, 60_000);
+
+  it("C7 keep its file out of what others export, wherever it is named, and answer a closed project like one that isn't there", async () => {
+    const upload = async (id: string, text: string) => {
+      const form = new FormData();
+      form.append("file", new Blob([text], { type: "text/plain" }), "memo.txt");
+      return { assetId: (await ok(kim("POST", `/companies/${companyId}/issues/${id}/attachments`, form))).assetId as string, print: createHash("sha256").update(text).digest("hex") };
+    };
+    const [closed, open] = [await upload(privateTask, "Private memo"), await upload(openTask, "Open memo")];
+    await ok(kim("PATCH", `/issues/${openTask}`, { description: [closed, open].map(({ assetId }) => `[memo](/api/assets/${assetId}/content)`).join("\n") }));
+    await createDb(database.connectionString).insert(companyLogos).values({ companyId, assetId: closed.assetId });
+    const project = await ok(kim("POST", `/companies/${companyId}/projects`, { name: "Closed project", visibility: "private" }));
+    const take = (act: Actor, body: unknown) => ok(act("POST", `/companies/${companyId}/exports`, body));
+    for (const [who, act, reads] of [["its owner", kim, true], ["an operator", max, false]] as const) {
+      const all = await take(act, { include: { company: true, issues: true, projects: true } });
+      const text = JSON.stringify(all);
+      expect.soft([text.includes(open.print), text.includes(closed.print)], `${who}, the files`).toEqual([true, reads]);
+      expect.soft(Object.keys(all.files).some((file) => file.startsWith("images/company-logo")), `${who}, the logo`).toBe(reads);
+      expect.soft(all.warnings.filter((line: string) => line === "Private work of other people isn't in this export.").length, `${who}, the one line`).toBe(1);
+      const named = async (selector: string) => JSON.stringify((await take(act, { include: { company: false }, projects: [selector] })).warnings).replaceAll(selector, "P");
+      const absent = await named(randomUUID());
+      for (const selector of [project.id, project.urlKey]) expect.soft(await named(selector) === absent, `${who}, the project ${selector}`).toBe(!reads);
+    }
+  }, 60_000);
+
+  it("C8 tell nothing of it in others' export through a parent, a blocker, a comment's link or its long id", async () => {
+    const { identifier } = await ok(kim("GET", `/issues/${privateTask}`));
+    const child = (await ok(kim("POST", `/issues/${privateTask}/children`, { title: "Shared part" }))).id as string;
+    await ok(kim("POST", `/issues/${child}/access-grants`, { subjectType: "user", subjectId: maxId }));
+    await ok(kim("PATCH", `/issues/${openTask}`, { blockedByIssueIds: [privateTask] }));
+    // The server writes such a line itself when it tells of a blocker.
+    await createDb(database.connectionString).insert(issueComments).values({ companyId, issueId: openTask, body: "A notice", authorType: "system",
+      metadata: { version: 1, sections: [{ rows: [{ type: "text", text: "An open line" }, { type: "issue_link", issueId: privateTask, identifier, title: "Private work" }] }] } });
+    const numbers = await Promise.all([openTask, child].map(async (id) => (await ok(kim("GET", `/issues/${id}`))).identifier as string));
+    const take = async (act: Actor, named: string[]) => {
+      const { warnings, ...rest } = await ok(act("POST", `/companies/${companyId}/exports`, { include: { company: false, projects: false }, issues: named }));
+      return { text: JSON.stringify(rest), counted: warnings.filter((line: string) => /^\d+ (blocker|parent) relation/.test(line)).length };
+    };
+    const [mine, theirs] = [await take(kim, numbers), await take(max, numbers)];
+    for (const { text } of [mine, theirs]) for (const word of ["Open work", "Shared part", "An open line"]) expect(text).toContain(word);
+    expect(mine.text).toContain("Private work");
+    expect(mine.counted, "its owner hears of both").toBe(2);
+    expect.soft(theirs.text).not.toContain("Private work");
+    expect.soft(theirs.text).not.toMatch(new RegExp(`${identifier}\\b`));
+    expect.soft(theirs.counted, "an operator hears of none").toBe(0);
+    // By its long id: alone, and beside an open one.
+    for (const named of [[privateTask], [privateTask, numbers[0]!]]) expect.soft((await take(max, named)).text, `${named.length} named`).not.toMatch(/Private (work|words)/);
   }, 60_000);
 });
