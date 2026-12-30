@@ -1,4 +1,5 @@
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
+import { nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -845,6 +846,7 @@ export async function deliverReconciledExecutions(
             retryOfRunId: decision.runId,
             // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
             ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
+            ...(freshContinuationKeepsSession(action.evidence) ? {} : nobodyAsksForNew({})), // Fork
             ...(fresh?.refusedBackup ? { refusedBackupSourceRunId: decision.runId } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
