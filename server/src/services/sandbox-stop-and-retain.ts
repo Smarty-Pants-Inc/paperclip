@@ -257,7 +257,11 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
   const receipt = remoteTerminationReceipt(lease, options.receipt);
   const record = (connection: Db) => recordStopOnlyReceipt(connection, lease, options, intent, receipt);
   const runId = lease.heartbeatRunId;
-  if (!receipt || !runId || !readWarmCloseOwed(lease)?.borrowedCloseBootId) return record(db);
+  // Fork: so may the first settlement of any start that was stopped before its dispatch, on whatever computer.
+  const [stoppedStart] = receipt && runId ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+    eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
+    sql`${heartbeatRuns.resultJson}->>'preDispatchCancellationSettledAt' is not null`)) : [];
+  if (!receipt || !runId || !stoppedStart && !readWarmCloseOwed(lease)?.borrowedCloseBootId) return record(db);
 
   // The cancelled waiter's first settlement may have preceded this receipt. Retry in the
   // receipt transaction (task → run → lease), whether release or the cleanup sweep delivered it.
@@ -268,7 +272,7 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
     await lockWorkspaceRunParents(tx, lease.companyId, runId);
     const connection = tx as unknown as Db;
     const released = await record(connection);
-    if (!released || !readWarmCloseOwed(released)?.borrowedCloseBootId) return released;
+    if (!released || !stoppedStart && !readWarmCloseOwed(released)?.borrowedCloseBootId) return released;
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
       eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
       eq(heartbeatRuns.status, "cancelled")));
