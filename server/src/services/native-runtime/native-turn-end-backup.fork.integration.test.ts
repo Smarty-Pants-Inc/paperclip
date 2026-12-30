@@ -358,6 +358,18 @@ describeEmbeddedPostgres("one session backup a run", () => {
     expect(await verifyNativeHarnessBackupStampAsync(session.stamp, session.providerLeaseId, new AbortController().signal)).toBe(true);
   }, 120_000);
 
+  it("keeps the turn's backup when the store gives up the connection of an earlier question", async () => {
+    const since = await switchedOn();
+    store.dropReusedConnections(true);
+    try {
+      for (const _ of [1, 2]) {
+        const session = await warmSession({ since });
+        expect(session.after).toHaveLength(1);
+        expect(session.requests).toEqual(["HEAD"]);
+      }
+    } finally { store.dropReusedConnections(false); }
+  }, 120_000);
+
   it("sends a failing store three requests in all, whether closes come one by one or together", async () => {
     const since = await switchedOn();
     const heads = () => store.snapshot().requests.filter(request => request.method === "HEAD").length;

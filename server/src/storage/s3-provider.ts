@@ -273,10 +273,12 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   refreshS3CredentialsOnRejection(fileClient);
 
   // Neither the SDK nor the two helpers above repeat a request of this client. It shares the first client's credentials,
-  // and so their refresh after a rotation.
+  // and so their refresh after a rotation. Each request gets a connection of its own: the store can give up an idle one
+  // just as the next request goes out on it, and nothing here would send that request again.
   let singleAttemptClient: S3Client | undefined;
   const singleAttempt = () => singleAttemptClient ??= new S3Client({ region, endpoint: config.endpoint,
-    forcePathStyle: Boolean(config.forcePathStyle), maxAttempts: 1, credentials: client.config.credentials });
+    forcePathStyle: Boolean(config.forcePathStyle), maxAttempts: 1, credentials: client.config.credentials,
+    requestHandler: { httpAgent: { keepAlive: false }, httpsAgent: { keepAlive: false } } });
 
   async function listExactVersions(key: string, signal?: AbortSignal) {
     const versions = new Set<string>(), cursors = new Set<string>();
