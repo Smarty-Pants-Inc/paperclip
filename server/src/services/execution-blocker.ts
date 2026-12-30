@@ -29,8 +29,8 @@ import {
 } from "./execution-blocker-queries.js";
 import { and, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
-import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
+import { agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
+import { canContinueCancelledRun, readRunCancellation, userStopBoundaryAt } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
 import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
@@ -586,11 +586,40 @@ function recoveryGeneration(evidence: Record<string, unknown>): { generationId: 
   return typeof generationId === "string" && generationId ? { generationId } : {};
 }
 
+type StartAfterStop = "running" | "message" | "planned";
+const AUTOMATIC_MESSAGE_WAITS = new Set(["execution_recovery", "execution_settling", "controller_settling",
+  "cleanup_pending", "remote_cleanup", "local_cleanup", "process_running"]);
+
+// The queue sets executionRunId only at claim. Read the assignee's starts together, even before that lock exists.
+async function startsAfterStop(db: Db, companyId: string, issueIds: string[], waitingWakeIds: string[]) {
+  if (!issueIds.length) return new Map<string, StartAfterStop>();
+  const rows = await db.execute<{ id: string; start: StartAfterStop | null }>(sql`
+    select ${issues.id}, coalesce(
+      (select case when r.status = 'running' then 'running'
+          when r.context_snapshot->>'wakeCommentId' is not null then 'message' else 'planned' end
+       from ${heartbeatRuns} r
+       where r.company_id = ${issues.companyId} and r.agent_id = ${issues.assigneeAgentId}
+         and r.status in ('queued', 'running', 'scheduled_retry')
+         and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = ${issues.id}::text
+         and (${issues.conversationAgentId} is null or r.context_snapshot->>'conversationSessionGeneration' is null
+           or r.context_snapshot->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text)
+       order by (r.status = 'running') desc, r.created_at desc limit 1),
+      (select case when w.status = 'deferred_issue_execution' or w.payload->>'commentId' is not null then 'message' else 'planned' end
+       from ${agentWakeupRequests} w
+       where w.company_id = ${issues.companyId} and w.agent_id = ${issues.assigneeAgentId}
+         and w.payload->>'issueId' = ${issues.id}::text and w.run_id is null
+         and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+         and (w.status = 'queued' or (w.status = 'deferred_issue_execution' and w.requested_by_actor_type = 'user'
+           and ${inUuidArray(sql`w.id`, waitingWakeIds)})) limit 1)
+    ) as start from ${issues} where ${issues.companyId} = ${companyId} and ${inUuidArray(issues.id, issueIds)}`);
+  return new Map(rows.map(row => [row.id, row.start] as const));
+}
+
 function projectExecutionBlocker(input: {
   action: BlockerAction; restoreHold: BlockerAction | undefined; conversation: BlockerIssue | undefined;
   run: BlockerRun | undefined; runId: string | null; withoutWorkspace: boolean; workspaceRepairRequired: boolean;
   workspaceRecoveryState: ExecutionBlocker["workspaceRecovery"]; canReconstructWorkspace: boolean;
-  reconstructionPending: boolean; savedMessageCount: number; eligibleContinuation: boolean;
+  reconstructionPending: boolean; savedMessageCount: number; eligibleContinuation: boolean; startAfterStop: StartAfterStop | null | undefined;
   recoveredFailure: boolean; canRetry: boolean; chatBinding: BlockerChatBinding | undefined; heldRefusal: string | undefined;
 }): ExecutionBlocker {
   const {
@@ -627,7 +656,10 @@ function projectExecutionBlocker(input: {
       nextAction = "Send a new chat message to continue this conversation.";
     }
   } else if (!restoreHold && run?.status === "cancelled" && !eligibleContinuation && !canRetry && action.cause === "legacy_execution_requires_reconciliation") {
-    nextAction += " Inspect the run before sending a new message to request continuation.";
+    if (input.startAfterStop === "running") nextAction = "The agent is working on this task.";
+    else if (input.startAfterStop === "message") nextAction = "Your message is waiting. The agent starts automatically.";
+    else if (input.startAfterStop === "planned") nextAction = "The task continues automatically.";
+    else nextAction += " Inspect the run before sending a new message to request continuation.";
   }
   if (withoutWorkspace && (restoreHold || run?.status === "cancelled") && !run?.resultJson?.externalWorkspaceInspection) {
     nextAction = run?.driverKind === "grok_bot_mcp"
@@ -1056,6 +1088,23 @@ export async function listExecutionBlockersForIssues(
     if (savedIdsByIssue.get(row.issueId)?.has(row.id)) savedCountByIssue.set(row.issueId, (savedCountByIssue.get(row.issueId) ?? 0) + 1);
   }
 
+  // Saved input alone is not a start. Only count a person's still-unread follow-up waiting for the Stop to settle.
+  const stoppedIds: string[] = [], waitingWakeIds: string[] = [];
+  const unread = new Set(savedCommentRows.map(row => `${row.issueId}:${row.id}`));
+  for (const { issueId, action, restoreHold, run, conversation } of issueContexts) {
+    if (restoreHold || action.evidence.sshWorkspaceRepair || run?.status !== "cancelled" || action.cause !== "legacy_execution_requires_reconciliation"
+        || conversation?.assigneeAgentId !== run.agentId || heldIssueIds.has(issueId) || ["done", "cancelled"].includes(conversation.status)) continue;
+    stoppedIds.push(issueId);
+    const stop = userStopBoundaryAt(run);
+    if (!stop || !savedCountByIssue.has(issueId)) continue;
+    for (const wake of wakeupsByIssue.get(issueId) ?? []) {
+      if (wake.requestedAt <= stop || (wake.executionWaitReason !== null && !AUTOMATIC_MESSAGE_WAITS.has(wake.executionWaitReason))) continue;
+      const ids = Array.isArray(wake.wakeCommentIds) ? wake.wakeCommentIds : [];
+      if ([wake.commentId, wake.wakeCommentId, ...ids].some(id => isGuid(id) && unread.has(`${issueId}:${id}`))) waitingWakeIds.push(wake.id);
+    }
+  }
+  const starts = await startsAfterStop(db, companyId, stoppedIds, waitingWakeIds);
+
   const chatBindingByIssue = new Map<string, BlockerChatBinding>();
   for (const row of chatBindingRows) {
     if (!chatBindingByIssue.has(row.issueId)) {
@@ -1089,7 +1138,7 @@ export async function listExecutionBlockersForIssues(
       withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired,
       workspaceRecoveryState: ctx.workspaceRecoveryState, canReconstructWorkspace,
       reconstructionPending, savedMessageCount: savedCountByIssue.get(ctx.issueId) ?? 0,
-      eligibleContinuation, recoveredFailure,
+      eligibleContinuation, recoveredFailure, startAfterStop: starts.get(ctx.issueId),
       canRetry, chatBinding: eligibleContinuation || canRetry ? chatBindingByIssue.get(ctx.issueId) : undefined, heldRefusal,
     }));
   }
