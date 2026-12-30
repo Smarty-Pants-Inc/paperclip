@@ -23,6 +23,10 @@ const PUBLISHER_HEARTBEAT_MS = 5_000;
 const PUBLISHER_TIMEOUT_MS = 3 * PUBLISHER_HEARTBEAT_MS;
 const SHUTDOWN_FLUSH_MS = 5_000;
 const MAX_QUEUE_BYTES = 1024 * 1024;
+// Behind until most of the backlog is gone: one delivery that hangs must not keep every page without news.
+const CAUGHT_UP_BYTES = MAX_QUEUE_BYTES / 4;
+const BEHIND_RESYNC_MS = 15_000;
+const OVERFLOW_QUIET_MS = 1_000;
 const MAX_QUEUED_EVENTS = 4000;
 const MAX_PUBLISHERS = 1024;
 const eventTypes = new Set<string>(LIVE_EVENT_TYPES);
@@ -134,6 +138,8 @@ export function registerCrossProcessLiveEvents(db: Db) {
   const peers = new Map<string, number>();
   const queue: QueuedEvent[] = [];
   let queuedBytes = 0;
+  // Fork: what overflows of this queue have dropped since the pages were last told.
+  let lost: { companies: Set<string>; unknown: boolean; quietAt: number; tellBy: number } | undefined;
   let sequence = 0;
   let nextFlushAt: number | null = null;
   let retry: string[] | undefined;
@@ -146,7 +152,9 @@ export function registerCrossProcessLiveEvents(db: Db) {
   let reads = 0;
   let generation = 0;
   let pendingBytes = 0;
+  let behind: ReturnType<typeof setInterval> | undefined;
   let assembly: Assembly | undefined;
+  let torn: string | undefined;
 
   function resync(companyId?: string) {
     for (const listeners of companyId ? [clients.get(companyId)] : clients.values()) {
@@ -159,6 +167,22 @@ export function registerCrossProcessLiveEvents(db: Db) {
     assembly = undefined;
     seen.clear();
     resync();
+  }
+
+  // Fork: this process cannot keep up. Asking every page to read anew for each further packet made it slower still, so the
+  // packets are dropped until the backlog is gone, and then the pages are asked once. A backlog that stays asks now and then.
+  function fallBehind() {
+    generation++;
+    assembly = undefined;
+    seen.clear();
+    behind ??= setInterval(resync, BEHIND_RESYNC_MS);
+    behind.unref?.();
+  }
+
+  function catchUp() {
+    clearInterval(behind);
+    behind = undefined;
+    if (!stopped) reconnect();
   }
 
   function observePeer(peer: string) {
@@ -195,7 +219,23 @@ export function registerCrossProcessLiveEvents(db: Db) {
   presence.unref?.();
   const announced = announce();
 
+  // Fork: a queue that overflows again and again tells the pages once, when it has kept up for a moment and is empty, not
+  // for each overflow: every page then reads anew, and that is work for the same database. A queue that never keeps up tells
+  // them now and then.
+  function tellLost() {
+    if (!lost) return;
+    const now = Date.now(), overdue = stopped || now >= lost.tellBy;
+    if (!overdue && (now < lost.quietAt || packLiveEventBatch(publisher, sequence + 1, queue).length < queue.length)) return;
+    const marker = gap(lost.unknown ? undefined : [...lost.companies]);
+    lost = undefined;
+    // First, so that it goes out with this very batch. Behind a queue that fills one batch it would wait, and be carried on
+    // by every further overflow.
+    queue.unshift(marker);
+    queuedBytes += marker.bytes;
+  }
+
   async function flush() {
+    if (!retry) tellLost();
     if (!retry && queue.length) {
       const batch = packLiveEventBatch(publisher, ++sequence, queue);
       queue.splice(0, batch.length);
@@ -220,7 +260,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     async run() {
       if (nextFlushAt === null || Date.now() < nextFlushAt) return;
       try { await flush(); }
-      finally { nextFlushAt = retry || queue.length ? Date.now() + TICK_MS : null; }
+      finally { nextFlushAt = retry || queue.length ? Date.now() + TICK_MS : lost ? Math.max(Date.now() + TICK_MS, lost.quietAt) : null; }
     },
     hasPending: async () => false,
     nextRunAt: () => nextFlushAt,
@@ -248,17 +288,19 @@ export function registerCrossProcessLiveEvents(db: Db) {
     queue.length = 0;
     queuedBytes = 0;
     if (!unknown && !affected.size) return;
-    const marker = gap(unknown ? undefined : [...affected]);
-    queue.push(marker);
-    queuedBytes = marker.bytes;
-    if (nonStreaming) warnGap("publisher backlog", marker.companies?.length ?? null, bytes, streaming, nonStreaming);
+    const now = Date.now();
+    lost ??= { companies: new Set(), unknown: false, quietAt: now, tellBy: now + BEHIND_RESYNC_MS };
+    for (const id of affected) lost.companies.add(id);
+    lost.unknown ||= unknown;
+    lost.quietAt = now + OVERFLOW_QUIET_MS;
+    if (nonStreaming) warnGap("publisher backlog", unknown ? null : affected.size, bytes, streaming, nonStreaming);
   }
 
   function append(event: QueuedEvent) {
     if (queue.length >= MAX_QUEUED_EVENTS || queuedBytes + event.bytes > MAX_QUEUE_BYTES) dropBacklog();
     queuedBytes += event.bytes;
     queue.push(event);
-    if (nextFlushAt === null) nextFlushAt = Date.now() + TICK_MS;
+    if (nextFlushAt === null || nextFlushAt > Date.now() + TICK_MS) nextFlushAt = Date.now() + TICK_MS;
     // Fork: the flush's timer, and every retry it schedules, belongs to no call. Waking it inside a fenced run API call
     // made the flush run under that call's fence: 5 statements, a lock on its lease row, and no delivery once it was lost.
     outsideDatabaseRequestFence(() => sender.wake());
@@ -328,11 +370,15 @@ export function registerCrossProcessLiveEvents(db: Db) {
   function receive(payload: string) {
     if (stopped || !clients.size) return;
     const { publisher, sequence, index, count, entries } = readLiveEventPacket(payload);
+    if (behind) { observePeer(publisher); return; }
     const previous = seen.get(publisher);
     if (previous !== undefined && sequence <= previous) return;
+    // Fork: the pages were asked at the first part of a batch whose beginning is missing. Its other parts ask nothing more.
+    const batch = `${publisher}:${sequence}`;
+    if (batch === torn) return;
     if (assembly && (assembly.publisher !== publisher || assembly.sequence !== sequence)) reconnect();
     if (!assembly && index === 0) assembly = { publisher, sequence, count, items: [], bytes: 0 };
-    if (!assembly || assembly.count !== count || assembly.items.length !== index) { reconnect(); return; }
+    if (!assembly || assembly.count !== count || assembly.items.length !== index) { torn = batch; reconnect(); return; }
     assembly.items.push(entries);
     assembly.bytes += Buffer.byteLength(payload);
     if (index + 1 !== count) return;
@@ -341,7 +387,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     observePeer(publisher);
     if (pendingBytes + bytes > MAX_QUEUE_BYTES) {
       logger.warn({ reason: "receiver backlog", publisher, processId: process.pid, pendingBytes, bytes }, "cross-process live event gap");
-      reconnect();
+      fallBehind();
       return;
     }
     if (seen.size >= MAX_PUBLISHERS && !seen.has(publisher)) seen.delete(seen.keys().next().value!);
@@ -376,7 +422,10 @@ export function registerCrossProcessLiveEvents(db: Db) {
     void rows?.catch(error => logger.warn(failure(error), "could not read cross-process live event sources"));
     pendingBytes += bytes;
     void Promise.all(Array.from(companies, ([companyId, list]) => deliver(companyId, list, rows, epoch, publisher)))
-      .finally(() => { pendingBytes -= bytes; });
+      .finally(() => {
+        pendingBytes -= bytes;
+        if (behind && pendingBytes < CAUGHT_UP_BYTES) catchUp();
+      });
   }
 
   async function stop() {
@@ -386,6 +435,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     stopReceiving();
     stopWatching();
     clearInterval(expiry);
+    clearInterval(behind);
     clearInterval(presence);
     const deadline = AbortSignal.timeout(SHUTDOWN_FLUSH_MS);
     const expired = new Promise<never>((_, reject) => {
@@ -393,7 +443,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     });
     try {
       await Promise.race([coordinator.stop(), expired]);
-      while (retry || queue.length) await Promise.race([flush(), expired]);
+      while (retry || queue.length || lost) await Promise.race([flush(), expired]);
       await Promise.race([announcing, expired]);
       await Promise.race([publishPresence(`-${publisher}`), expired]);
     } catch (error) {

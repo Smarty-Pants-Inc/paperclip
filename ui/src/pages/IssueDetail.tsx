@@ -96,6 +96,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import { flushSync } from "react-dom";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
 import {
   Link,
@@ -1541,6 +1542,7 @@ type IssueDetailChatTabProps = {
   composerPause?: TaskComposerPause | null;
   composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
+  composerAvailabilityPending?: boolean;
   composerDisabledReason: string | null;
   composerHint: string | null;
   queuedCommentReason: "hold" | "active_run" | "other";
@@ -1707,6 +1709,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerPause,
   composerPausePending = false,
   composerAvailability,
+  composerAvailabilityPending = false,
   composerDisabledReason,
   composerHint,
   queuedCommentReason,
@@ -2091,6 +2094,28 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return discarded;
   }, [localDiscards, resolvedActivity, companyId, issueId]);
   const resolvedLinkedRuns = linkedRuns ?? [];
+  // A visible reply need not wait for request-comment metadata, even if its
+  // run is still live. An unanswered message needs that read for its status row.
+  const newestRequestCommentHasVisibleReply = useMemo(() => {
+    if (!conversationMode || historyExpanded || requestCommentIds.length === 0) return false;
+    const newestPersonComment = comments.reduce<IssueDetailComment | null>((latest, comment) => {
+      if (comment.authorType !== "user" || comment.deletedAt || !isUuidLike(comment.id)) return latest;
+      const at = new Date(comment.createdAt).getTime();
+      const latestAt = latest ? new Date(latest.createdAt).getTime() : Number.NaN;
+      return !latest || at > latestAt || (at === latestAt && comment.id > latest.id) ? comment : latest;
+    }, null);
+    if (!newestPersonComment) return false;
+    // Only a run that this message started answers it. A late answer of the previous turn is newer than a
+    // message that still waits its turn; there, as for a run not read yet, the runs read decides.
+    const answeringRuns = new Map(resolvedLinkedRuns.filter(run => [
+      ...(run.wakeCommentIds ?? []), run.wakeCommentId, run.contextCommentId, ...(run.firstTurnCommentIds ?? []),
+    ].includes(newestPersonComment.id)).map(run => [run.runId, run]));
+    return comments.some(comment => {
+      if (comment.authorType !== "agent" || comment.deletedAt || comment.presentation?.kind === "system_notice") return false;
+      const runId = comment.runId ?? comment.createdByRunId ?? comment.derivedCreatedByRunId;
+      return !!runId && answeringRuns.has(runId) && hasVisibleRunAnswer([comment], runId, answeringRuns.get(runId)?.resultJson);
+    });
+  }, [comments, conversationMode, historyExpanded, requestCommentIds.length, resolvedLinkedRuns]);
   useEffect(() => {
     recordIssueDetailReadiness({ activity: !activityPending, "linked-runs": !linkedRunsPending, runtime: runtimeSelectionKnown });
   }, [issueId, issueQueryRef, activityPending, linkedRunsPending, runtimeSelectionKnown]);
@@ -2166,16 +2191,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   [resolvedLiveRuns, polledRunMetaById]);
   const freshActiveRun = resolvedActiveRun && polledRunMetaById.has(resolvedActiveRun.id)
     ? { ...resolvedActiveRun, ...polledRunMetaById.get(resolvedActiveRun.id) } : resolvedActiveRun;
-  // A run's rows say `legacy` until runtime selection commits; its native event frames come
-  // after that commit. On such a frame, read the run rows again (one read at a time) until they say native.
+  // Rows say `legacy` until runtime selection commits. The turn starts after that commit and every page hears it;
+  // native frames reach only a page that asked for the run. On either, read the run rows again until they say native.
   const modeReadRunIds = useRef(new Set<string>());
   useCompanyLiveEvent((event) => {
-    const runId = event.payload.runId;
-    if (event.type !== "heartbeat.run.event" || typeof runId !== "string") return;
-    const inner = event.payload.payload;
-    if (!inner || typeof inner !== "object" || !("prpEvent" in inner)) return;
+    const { runId, payload: inner, stage, issueId: eventIssueId } = event.payload;
+    const turnStarted = event.type === "heartbeat.run.startup_stage" && stage === null && eventIssueId === issueId;
+    const nativeFrame = event.type === "heartbeat.run.event" && !!inner && typeof inner === "object" && "prpEvent" in inner;
+    if (typeof runId !== "string" || !(turnStarted || nativeFrame)) return;
     const row = freshLiveRuns.find((run) => run.id === runId) ?? (freshActiveRun?.id === runId ? freshActiveRun : null);
-    if (!row || row.runtimeMode === "native" || modeReadRunIds.current.has(runId)) return;
+    if ((row ? row.runtimeMode === "native" : !turnStarted) || modeReadRunIds.current.has(runId)) return;
     modeReadRunIds.current.add(runId);
     // A read already in flight may predate the selection commit: read again after it settles.
     void Promise.all([queryKeys.issues.liveRuns(issueQueryRef), queryKeys.issues.activeRun(issueQueryRef), queryKeys.issues.runs(issueQueryRef)]
@@ -3317,6 +3342,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              chatOwnerUserId: conversationUserId,
               secondaryQueriesReady: conversationMode ? secondaryQueriesReady : true,
               onStopDeferredRun: onStopResponse && issueAssigneeAgentId ? async (runId: string) => {
                 const agent = agentMap.get(issueAssigneeAgentId);
@@ -3359,7 +3385,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (includeCommentRuns && !conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
-              (conversationMode && requestCommentIds.length > 0 && requestRuns.isPending) ||
+              // An answered turn can skip the runs read, but its dock still needs
+              // the initial send-permission result or it moves the reply after paint.
+              (conversationMode && requestCommentIds.length > 0 && (newestRequestCommentHasVisibleReply
+                ? canReadConversationDetails && composerAvailabilityPending
+                : requestRuns.isPending)) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
@@ -6422,7 +6452,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (expectedSteer && clientRequestId) setExpectedSteerRequestRunIds(current => new Map(current).set(clientRequestId, queuedComment!.id));
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
+        // In the same paint that empties the box: a later commit left the message nowhere for a frame.
+        flushSync(() => setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]));
       }
       if (previousIssue) {
         queryClient.setQueryData(
@@ -10548,7 +10579,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={issue.conversationUserId ?? null}
+                  conversationUserId={agentChatOwnerId(issue) ?? null}
                   chatViewer={chatViewer}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
                   onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"
@@ -10566,6 +10597,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
+                  composerAvailabilityPending={availability.isLoading && !availability.failureCount && !availability.errorUpdateCount}
                   composerAvailability={!issue.conversationAgentId ? undefined : (availability.isError || availability.failureCount || (!availability.data && availability.errorUpdateCount)) ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data ?? { available: false }}
                   composerDisabledReason={
                     issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
