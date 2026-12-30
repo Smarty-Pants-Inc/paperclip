@@ -242,7 +242,9 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
       and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
   // Waiting again (queued, no run), it is saved below as a person's waiting message is.
-  await tx.update(agentWakeupRequests).set({ status: "queued", runId: null, finishedAt: null, error: null, updatedAt: new Date() })
+  await tx.update(agentWakeupRequests).set({ status: "queued", runId: null, finishedAt: null, error: null, updatedAt: new Date(),
+    // The wait of an earlier pause is over; kept, it would count as saved already and this pause would cancel the answer.
+    payload: sql`${agentWakeupRequests.payload} - 'executionWait'` })
     .where(and(answerStoppedBeforeItsRun, or(ordinaryCompanyPauseSql, otherTemporaryPauseSql)));
   const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
     .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(otherTemporaryPauseSql)))

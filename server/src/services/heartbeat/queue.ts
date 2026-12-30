@@ -6119,7 +6119,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let restartCommentIds: string[] = [];
           let savedPerson: SavedDecision | null = null;
           let afterSessionHandback = false;
-          let savedResultAnswerId: string | undefined, cameBackAnswerId: string | undefined;
+          let savedResultAnswerId: string | undefined, cameBackAnswerId: string | undefined, pausedAnswerId: string | undefined;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId), notStopHeldAnswer,
@@ -6200,6 +6200,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
             }
+            // Fork: the answer keeps its own wake, with its key: another pause or a Stop before its run begins finds it by that key.
+            if (!savedPerson && !savedResultAnswerId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !wakeCommentId &&
+                pending.idempotencyKey?.startsWith("question-response:")) pausedAnswerId = pending.id;
             // Fork: by-id workers can race the task-wide drain. Only the
             // reauthorized live review may take this reserved dispatch slot.
             const selected = await pendingHeldReview(tx as unknown as Db, agent.companyId, issueId, agentId);
@@ -8478,7 +8481,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               source,
               triggerDetail,
               reason,
-              payload,
+              payload: pausedAnswerId ? { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,
@@ -8486,12 +8489,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue) },
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
-            savedPersonId: savedPerson?.wakeId ?? savedResultAnswerId ?? cameBackAnswerId,
+            savedPersonId: savedPerson?.wakeId ?? savedResultAnswerId ?? cameBackAnswerId ?? pausedAnswerId,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
-            queuedCommentRequestId: opts.queuedCommentRequestId,
+            queuedCommentRequestId: opts.queuedCommentRequestId ?? pausedAnswerId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
             heldInputAuthorId,
