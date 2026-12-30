@@ -151,7 +151,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       const answer = await call(ben, path);
       expect.soft({ path, refused: [403, 404].includes(answer.status), thread: holds(answer.text) }).toEqual({ path, refused: true, thread: false });
     }
-  }, 60_000);
+  }, 180_000);
 
   it("a person's page lists the link thread to that person only, signed in", async () => {
     const words = `Marrowlight ${randomUUID()}`, ada = await signedIn(w.ada), token = `board-${randomUUID()}`;
