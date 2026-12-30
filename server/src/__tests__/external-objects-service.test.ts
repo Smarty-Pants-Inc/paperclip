@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, is, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import {
   companies,
   applyPendingMigrations,
+  documents,
+  issueDocuments,
   createDb,
   activityLog,
   externalObjectMentions,
@@ -28,6 +31,11 @@ import { canonicalizeExternalObjectUrl } from "@paperclipai/shared/external-obje
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createGitHubExternalObjectProvider } from "../services/github-external-object-provider.js";
+import { documentService } from "../services/documents.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { issueService } from "../services/issues.js";
+import { logger } from "../middleware/logger.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXTERNAL_OBJECTS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -827,6 +835,74 @@ describeEmbeddedPostgres("externalObjectService", () => {
       sanitizedDisplayUrl: "https://github.com/acme/app/pull/42",
       matchedTextRedacted: "https://github.com/acme/app/pull/42",
     });
+  });
+
+  it("takes no transaction for standalone comments or documents when links are off", async () => {
+    const begin = vi.spyOn(db, "transaction");
+    const svc = externalObjectService(db, { enabled: () => false });
+    await svc.syncComment(randomUUID());
+    await svc.syncDocument(randomUUID());
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it("rechecks an enabled switch inside each standalone comment and document transaction", async () => {
+    const reads: boolean[] = [];
+    const svc = externalObjectService(db, { enabled: connection => {
+      reads.push(is(connection, PgTransaction));
+      return true;
+    } });
+    await svc.syncComment(randomUUID());
+    await svc.syncDocument(randomUUID());
+    expect(reads).toEqual([false, true, false, true]);
+  });
+
+  // A second connection really holds the tables; the server's connection gives up its wait after 200 ms.
+  it.each([
+    { source: "comment", remembered: true, locked: ["instance_settings"], left: 0 },
+    { source: "document", remembered: true, locked: ["instance_settings"], left: 0 },
+    { source: "comment", remembered: false, locked: ["instance_settings"], left: 1 },
+    { source: "comment", remembered: true, locked: ["instance_settings", "external_object_mentions"], left: 1 },
+  ])("a $source is deleted while $locked can't be read (links on, remembered: $remembered): links left: $left", async ({ source, remembered, locked, left }) => {
+    const { companyId, issueId } = await createIssue();
+    const id = randomUUID(), userId = "made-up-person", body = "See https://example.com/spec";
+    if (source === "comment") await db.insert(issueComments).values({ id, companyId, issueId, authorType: "user", authorUserId: userId, body });
+    else {
+      await db.insert(documents).values({ id, companyId, latestBody: body });
+      await db.insert(issueDocuments).values({ companyId, issueId, documentId: id, key: "plan" });
+    }
+    await instanceSettingsService(db).updateExperimental({ enableExternalObjects: true });
+    const url = new URL(externalDatabaseUrl ?? tempDb!.connectionString);
+    url.searchParams.set("lock_timeout", "200");
+    const pool = createDb(url.toString(), { maxConnections: 1 });
+    const svc = externalObjectService(pool, { github: false,
+      enabled: async connection => (await instanceSettingsService(pool).getExperimental({ db: connection })).enableExternalObjects === true });
+    const links = () => db.select().from(externalObjectMentions).where(eq(externalObjectMentions.sourceRecordId, id));
+    const whileLocked = (sync: () => Promise<void>) => db.transaction(async other => {
+      for (const table of locked) await other.execute(sql`lock table ${sql.identifier(table)} in access exclusive mode`);
+      if (!remembered) invalidateInstanceSettingsCache();
+      await sync();
+    });
+    const warn = vi.spyOn(logger, "warn");
+    // The clock stands still, so a slow machine can't make the memory too old.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await (source === "comment" ? svc.syncComment(id) : svc.syncDocument(id));
+      expect(await links()).toHaveLength(1);
+      if (source === "comment") {
+        await issueService(pool).tombstoneComment(id, { actorType: "user", userId },
+          { afterTombstone: (_comment, tx) => whileLocked(() => svc.syncCommentSafely(id, tx)) });
+        expect(await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.id, id))).toEqual([{ body: "" }]);
+      } else {
+        await documentService(pool).deleteIssueDocument(issueId, "plan");
+        await whileLocked(() => svc.syncDocumentSafely(id));
+        expect(await db.select().from(documents).where(eq(documents.id, id))).toEqual([]);
+      }
+      expect(await links()).toHaveLength(left);
+      expect(warn.mock.calls.map(call => String(call[1])).filter(text => text.startsWith("external object "))).toEqual(left ? ["external object comment sync failed"] : []);
+    } finally {
+      vi.useRealTimers();
+      await pool.$client.end({ timeout: 0 });
+    }
   });
 
   it("no-ops detection and summaries when external objects are disabled", async () => {
