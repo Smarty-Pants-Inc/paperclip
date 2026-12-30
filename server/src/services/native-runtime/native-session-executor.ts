@@ -59,7 +59,7 @@ import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
-import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
+import { personStoppedRun, stalledTurnNeverEnded, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { startsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -29852,7 +29852,8 @@ async function createRunnerdBackendWithinSessionClaim(
                 }
                 const pi = input.execution.provider.kind === "pi_rpc";
                 if (pi) await restoreDurableHarnessForExecution(input.db, input.execution, root, interruptedStartDownloadLimits);
-                if (pi && !warm && existsSync(resolve(harnessBackupRoot(root), "current")) && await stoppedTurnNeverEnded(input.db, runCtx.execution.binding)) {
+                if (pi && !warm && existsSync(resolve(harnessBackupRoot(root), "current"))
+                  && (await stoppedTurnNeverEnded(input.db, runCtx.execution.binding) || await stalledTurnNeverEnded(input.db, runCtx.execution.binding))) {
                   await runCtx.onLog?.("stderr", "[paperclip-runner] The stopped turn never ended, so this copy still has it open; the last save of the conversation was kept.\n");
                   onBackupStored();
                   return;

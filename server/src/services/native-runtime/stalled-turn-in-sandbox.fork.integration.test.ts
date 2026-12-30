@@ -1,0 +1,90 @@
+// Fork: a turn stalls in a sandbox. The provider confirms the interrupt, and then the turn never ends, so the run is cancelled and its task is held.
+// The hold says that the conversation is saved. The Runner still has the turn open, and a copy of its files can't be opened again: the last good
+// save has to stay. The message of the conversation's person then goes on from it, also when the server went in the middle of the stop.
+// Real queue, routes, workers, watchdog, executor, Runner and store. The provider of the sandbox and the model are stand-ins.
+import { and, asc, eq, sql } from "drizzle-orm";
+import { afterEach, expect } from "vitest";
+import { heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
+import { instanceSettingsService } from "../instance-settings.js";
+
+const SETTINGS = ["PAPERCLIP_CROSS_PROCESS_WORK", "PAPERCLIP_SERVER_ROLE", "HEARTBEAT_SCHEDULER_ENABLED", "PAPERCLIP_STALLED_RUN_STOP_MINUTES"] as const;
+
+describeEmbeddedPostgres("a turn that stalls in a sandbox and never ends", () => {
+  let t: Awaited<ReturnType<typeof sandboxConversation>> | undefined;
+  const before = Object.fromEntries(SETTINGS.map(name => [name, process.env[name]]));
+  afterEach(async () => {
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    await t?.close();
+  });
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+
+  boxIt.each([
+    ["one server", false, false], ["one server, which goes in the middle of the stop", false, true], ["several servers, and the one with the run goes in the middle of the stop", true, true],
+  ])("leaves the last good save, and its person's message goes on from there: %s", async (_name, several, goes) => {
+    Object.assign(process.env, { PAPERCLIP_CROSS_PROCESS_WORK: String(several), PAPERCLIP_SERVER_ROLE: several ? "controller" : "all", HEARTBEAT_SCHEDULER_ENABLED: "true",
+      PAPERCLIP_STALLED_RUN_STOP_MINUTES: "0.5" });
+    t = await sandboxConversation(fixture);
+    const { db, companyId, issueId } = t;
+    await instanceSettingsService(db).updateExperimental({ enableStalledRunStop: true });
+    const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)).orderBy(asc(heartbeatRuns.createdAt));
+    const saves = async () => (await db.select({ runId: nativeHarnessBackups.runId, status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(and(eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId)))).filter(save => save.status !== "broken_off");
+    const first = await t.startController();
+    let servers = [first];
+    await first.work();
+    expect(await first.wake()).toMatchObject({ status: "succeeded" });
+    await first.pause();
+    await waitForCondition("the conversation to be saved", async () => (await saves()).some(save => save.status === "current"), 30_000);
+    if (several) servers.push(await t.startController());
+    await t.holdNext(["--accept-interrupt-without-terminal"]);
+    void first.say("Check April too.").catch(() => undefined);
+    await waitForCondition("the turn to write", async () => {
+      const run = (await runs())[1];
+      return run !== undefined && (await db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, run.id)))).filter(event => event.type === "item.delta").length >= 20;
+    }, 120_000);
+    if (several) await servers[1]!.work();
+    const [good, stalled] = await runs(), saved = [{ runId: good!.id, status: "current" }];
+    const stop = async () => (await runs())[1]!.resultJson?.stallTurnStop as { settlement?: { settled: boolean } } | undefined;
+    const pass = async (done: () => Promise<boolean>, ms: number) => {
+      for (const from = Date.now(); Date.now() - from < ms && !await done();) {
+        for (const server of servers) await server.pass().catch(() => undefined);
+        await new Promise(next => setTimeout(next, 1_000));
+      }
+    };
+    const seen = async () => JSON.stringify({ opens: await t!.opens(), stops: t!.stops.length, saves: await saves(), runs: (await runs()).map(run => [run.id, run.status, run.errorCode, run.error]), stop: await stop() });
+    if (goes) {
+      await pass(async () => Boolean(await stop()), 90_000);
+      await first.kill();
+      servers = servers.filter(server => server !== first);
+      if (!servers.length) { servers = [await t.startController()]; await servers[0]!.work(); }
+    }
+    const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.status, "active")));
+    await pass(async () => (await stop())?.settlement !== undefined && (await holds()).some(hold => hold.cause === "stalled_conversation_kept"), 300_000);
+    expect((await runs())[1], await seen()).toMatchObject({ id: stalled!.id, status: "cancelled", errorCode: "run_stalled" });
+    expect((await holds()).map(hold => hold.nextAction), await seen()).toEqual([expect.stringContaining("Its conversation is saved. A message from Owner continues it.")]);
+    // The files of the ended run are put away a moment later.
+    for (let n = 0; n < 15; n++) await pass(async () => false, 1_000);
+    expect(await saves(), await seen()).toEqual(saved);
+    expect(await runs(), "nothing goes on by itself").toHaveLength(2);
+
+    void servers[0]!.say("Please go on.").catch(() => undefined);
+    await pass(async () => (await runs()).length > 2 && !["queued", "running"].includes((await runs()).at(-1)!.status), 200_000);
+    const answered = await runs(), last = (await t.heard()).at(-1)!, opens = await t.opens();
+    expect(answered.map(run => run.status), await seen()).toEqual(["succeeded", "cancelled", "succeeded"]);
+    expect(opens.at(-1), await seen()).toEqual({ event: "resume", thread: opens[0]!.thread });
+    // From the last good turn: it doesn't know the stalled one, so it is told, and the files of that one are there.
+    expect(last).toMatchObject({ before: 1, files: ["march.txt"], text: expect.stringContaining("Please go on.") });
+    expect((await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))))[0]!.status).toBe("done");
+    const told = (await db.select().from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId))).orderBy(asc(issueComments.createdAt)))
+      .filter(comment => comment.authorType === "system").map(comment => comment.body);
+    expect(told.filter(body => body.startsWith("New session")), "no new conversation").toEqual([]);
+    console.info(`a stalled turn in a sandbox (${_name}): ${JSON.stringify(told)}`);
+  }, 900_000);
+});
