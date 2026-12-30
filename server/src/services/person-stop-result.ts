@@ -1,6 +1,8 @@
-import { heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
+import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 
 /** Seam 0233/0260: a turn-only Stop's outcome. Each press holds a claim in `pending` until it settles. A mark with no
  * `pending` is a confirmed Stop (or a bare mark written before claims existed): the person's move. An empty `pending`
@@ -31,4 +33,48 @@ export function preservePersonStopResultSql(incoming: SQL) {
     from jsonb_each(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)) as stop_field(key, value)
     where stop_field.key in ('personStop', 'startupCancellation'${crossProcessWorkEnabled() ? sql.raw(", 'personStopPresses', 'personStopAttempts'") : sql``})
   ))`;
+}
+
+/** Fork: stands before a taken-back message that stays in the account because an earlier turn had read it. */
+export const TAKEN_BACK_NOTE = "[Taken back by its sender with Stop: no longer a request] ";
+
+/** Fork: the messages of a task that a Stop gave back to their sender (`personStop.returned`) and that nobody has asked for
+ * since. They stay in the thread, but no turn may be told to do them. `unread`: no turn ever had them. `read`: one did and
+ * may have acted on them. In doubt a message counts as not taken back: a text changed after the Stop is new, and a start
+ * made after the Stop brings a message back when it carries it or is the person's Retry of the stopped start. A Pause of the task
+ * ends a turn by the same road and leaves the same receipt, but it takes nothing back: such a run (`treeHoldTurnStop`) doesn't count. */
+export async function takenBackByStop(db: Pick<Db, "select">, { companyId, issueId, agentId }: { companyId: string; issueId: string; agentId: string }) {
+  const unread = new Set<string>(), read = new Set<string>();
+  const context = heartbeatRuns.contextSnapshot, result = heartbeatRuns.resultJson;
+  const ofTask = and(eq(heartbeatRuns.companyId, companyId), or(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.issueId, issueId),
+    sql`${context}->>'issueId' = ${issueId}`));
+  const stops = await db.select({ id: heartbeatRuns.id,
+    stop: sql<{ requestedAt?: string; returned: unknown[]; returnedSentAt?: Record<string, string> }>`${result}->'personStop'` }).from(heartbeatRuns)
+    .where(and(ofTask, sql`${result}#>'{personStop,returned,0}' is not null`,
+      sql`${result}->'treeHoldTurnStop' is null`)).orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
+  const stopOf = new Map<string, { stoppedId: string; at: number }>(); // The last Stop that returned a message decides.
+  for (const { id: stoppedId, stop } of stops) for (const id of stop.returned) if (typeof id === "string" && isUuidLike(id))
+    stopOf.set(id, { stoppedId, at: Math.max(Date.parse(stop.requestedAt ?? ""), Date.parse(stop.returnedSentAt?.[id] ?? "") || 0) });
+  const messages = stopOf.size ? await db.select({ id: issueComments.id, updatedAt: issueComments.updatedAt }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, [...stopOf.keys()]), isNull(issueComments.deletedAt))) : [];
+  const returned = messages.filter(({ id, updatedAt }) => updatedAt.getTime() <= stopOf.get(id)!.at).map(({ id }) => id);
+  if (!returned.length) return { unread, read };
+  const runs = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
+    carried: sql<unknown[]>`jsonb_build_array(${context}->'wakeCommentId') || coalesce(${context}->'wakeCommentIds', '[]'::jsonb)
+      || case when ${context}#>>'{firstTurnQueuedInput,runId}' = ${heartbeatRuns.id}::text then coalesce(${context}#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb)
+        else '[]'::jsonb end`,
+    steered: sql<Record<string, unknown> | null>`${result}->'queuedSteeringAcknowledgements'`,
+    retried: sql<string | null>`case when ${context}->>'taskRetryRequestId' is not null then ${context}->>'previousRunId'
+      when ${context}->>'wakeReason' = 'retry_failed_run' then ${heartbeatRuns.retryOfRunId}::text end`,
+    turnBegan: sql<boolean>`exists (select 1 from ${heartbeatRunEvents} began where began.company_id = ${companyId}
+      and began.run_id = "heartbeat_runs"."id" and began.event_type in ('turn.accepted', 'turn.started'))` }).from(heartbeatRuns).where(ofTask);
+  const history = await readByEarlierTurnCommentIds(db, { companyId, issueId, agentId, commentIds: returned });
+  for (const id of returned) {
+    const { stoppedId, at } = stopOf.get(id)!;
+    if (runs.some(run => run.id !== stoppedId && run.createdAt.getTime() > at && (run.carried.includes(id) || run.retried === stoppedId))) continue;
+    // What was steered into the stopped turn itself came back unread.
+    const had = runs.some(run => run.turnBegan && (run.carried.includes(id) || run.id !== stoppedId && Object.hasOwn(run.steered ?? {}, id)));
+    (had || history.has(id) ? read : unread).add(id);
+  }
+  return { unread, read };
 }

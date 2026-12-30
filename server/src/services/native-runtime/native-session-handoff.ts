@@ -8,6 +8,7 @@ import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
+import { TAKEN_BACK_NOTE, takenBackByStop } from "../person-stop-result.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -96,6 +97,8 @@ export async function buildNativeSessionHandoff(input: {
   if (input.throughCommentId && !cutoff) return null;
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
     boundary ? sql`${date} > ${boundary.createdAt.toISOString()}::timestamptz` : undefined;
+  // Fork: what a Stop gave back to its sender is no request any more.
+  const takenBack = await takenBackByStop(db, input);
   const commentFields = {
     // The whole comment, masked before it is cut (maskedExcerpt): a comment can repeat a run's command or reply.
     id: issueComments.id, body: issueComments.body,
@@ -111,6 +114,7 @@ export async function buildNativeSessionHandoff(input: {
     sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${CHAT_CARD_WAIT_NOTICE_KEY_PREFIX}%`}`,
     lte(issueComments.createdAt, input.before),
     input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
+    takenBack.unread.size ? notInArray(issueComments.id, [...takenBack.unread]) : undefined,
     // A message moved to a later slot may be older than the active prompt.
     // Don't put still-waiting input in the handoff as if it were history.
     issue.conversationAgentId ? sql`not exists (select 1 from ${agentWakeupRequests}
@@ -130,6 +134,7 @@ export async function buildNativeSessionHandoff(input: {
     // Fork: in the thread of a primary agent link the original request is the person's own word, so a user wrote it: a link message or a
     // system line never stands there. Elsewhere the first word may have no author here: an email that came in is a system line.
     db.select(commentFields).from(issueComments).where(and(commentScope, isNull(issueComments.authorAgentId),
+      takenBack.read.size ? notInArray(issueComments.id, [...takenBack.read]) : undefined,
       issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND ? and(isNotNull(issueComments.authorUserId),
         sql`coalesce(${issueComments.authorType}, 'user') = 'user'`, sql`${issueComments.metadata} -> 'primaryAgentLink' is null`) : undefined))
       .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1),
@@ -203,7 +208,7 @@ export async function buildNativeSessionHandoff(input: {
     const { linkDirection, ...stored } = comment;
     const row = { ...stored, ...maskedExcerpt(comment.body) };
     const safe = sanitizeQuarantinedCommentForHigherTrust(row);
-    into.push({ ...safe, body: fastResponseHistoryBody(safe), kind,
+    into.push({ ...safe, body: (takenBack.read.has(comment.id) ? TAKEN_BACK_NOTE : "") + fastResponseHistoryBody(safe), kind,
       author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId === agentId ? "agent" : row.authorAgentId ? "other_agent"
         // Fork: the word of the person's agent in another company, never the person's own.
         : linkDirection === "inbound" ? "primary_agent_link" : "user" });
