@@ -1,3 +1,4 @@
+import { readProviderFailure } from "@paperclipai/shared";
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, agents, companies, heartbeatRuns, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -6,6 +7,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "../activ
 import { enqueueWake } from "../native-runtime/status-decision-committer.js";
 import { nativeReviewRepairKey } from "../deferred-execution-notifications.js";
 import { getNativeReviewAssignment } from "../native-runtime/native-review-participant.js";
+import { isOpenAiFlagRefusal, isPiPolicyRefusal } from "../native-runtime/native-provider-failure.js";
 
 export const NATIVE_REVIEW_REPAIR_GRACE_MS = 10 * 60 * 1000;
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -37,6 +39,11 @@ export function decideLostNativeReview(input: {
       ["user", "board"].includes(String((run.resultJson as { cancelledByActorType?: unknown } | null)?.cancelledByActorType)))))) {
     return { kind: "leave" };
   }
+  // The provider refused this review by its own rules: only a person asks it again. OpenAI's flag keeps its one more try.
+  if (input.runs.some(run => {
+    const failure = readProviderFailure((run.resultJson as { providerFailure?: unknown } | null)?.providerFailure);
+    return isPiPolicyRefusal(failure) && !isOpenAiFlagRefusal(failure);
+  })) return { kind: "leave" };
   if (input.issueExecutionHeld) return { kind: "wait", until: input.now.getTime() + graceMs };
   const until = Math.max(input.interactionCreatedAt.getTime(), ...input.runs.map(run => (run.finishedAt ?? run.createdAt).getTime()),
     ...input.wakes.map(wake => wake.createdAt.getTime())) + graceMs;

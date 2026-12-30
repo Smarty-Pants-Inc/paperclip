@@ -22,6 +22,7 @@ import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { heldReleaseRetry } from "../warm-close-owed.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -57,6 +58,7 @@ import {
   isAcknowledgedNativeStop,
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
+  hasAcknowledgedNativeRunStopRequest,
 } from "../acknowledged-native-stop.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -89,7 +91,7 @@ import {
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
-import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
+import { isTransientLockContention, postgresErrorCode, retryDeadlockVictim } from "../transient-lock-contention.js";
 import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
 import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
@@ -1143,9 +1145,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       });
     for (const lease of leases) {
       const previous = readLeaseReleaseDeferral(lease.metadata);
-      const attempts = (previous?.attempts ?? 0) + 1;
-      const deferral: LeaseReleaseDeferral = { reason, attempts,
-        retryAt: nextLeaseReleaseRetryAt(previous, attempts),
+      const { attempts, retryAt } = heldReleaseRetry(lease, previous?.attempts ?? 0, count => nextLeaseReleaseRetryAt(previous, count));
+      const deferral: LeaseReleaseDeferral = { reason, attempts, retryAt,
         failingSince: previous?.failingSince ?? new Date().toISOString(),
         triggers: nextLeaseReleaseTriggers(previous, input.trigger), attemptedByBootIds: nextLeaseReleaseBootIds(previous),
         providerResourceDisposition: providerResourceDisposition ?? null };
@@ -1278,7 +1279,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const stoppedBeforeFirstTurn = startup?.beforeFirstTurn && !coordinator?.resultId;
     // Ordinary admission still enforces task holds, ownership and session
     // cleanup. Neither branch may promote while the old executor owns work.
-    const stoppedNativeExecution = currentRun && isAcknowledgedNativeStop(currentRun) &&
+    // A start that fell while its Stop was under way left that Stop nothing to deliver, so the receipt says it was not
+    // dispatched. It counts as any other Stop once each of the run's sandboxes has confirmed its own end.
+    const acknowledgedStop = currentRun && (isAcknowledgedNativeStop(currentRun) || Boolean(stoppedBeforeFirstTurn &&
+      hasAcknowledgedNativeRunStopRequest(currentRun) && await remoteExecutionHasStopped(db, run.companyId, run.id)));
+    const stoppedNativeExecution = currentRun && acknowledgedStop &&
       !activeRunExecutions.has(run.id) && !coordinator?.leaseOwner &&
       ["terminal_failure", "applied"].includes(coordinator?.phase ?? "") &&
       (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
@@ -2229,7 +2234,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await retryDeadlockVictim(() => db.transaction(tx => fence(tx as unknown as Db)));
       } catch (error) {
         stopOwnership?.release();
         throw error;
@@ -2656,7 +2661,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       /** Null when the run stopped, was kept by a pause, or is unsettled; otherwise why its Stop did not complete. */
       const attempt = async (runId: string, agentId: string, firstPass: boolean): Promise<{ error: unknown } | null> => {
         try {
-          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason)) {
+          // Only a single agent's Pause can hand a turn to its owner. Its deadline
+          // requests the same run Stop as this pass, never a new sweep of the agent.
+          const onExpiry = agentIds.length !== 1 ? undefined : () => cancelRunInternal(runId, reason, {
+            errorCode, expectedStatus: "running", nativeAckWaitMs: 0, deferNextRunStart: true,
+          }).catch(error => {
+            if (classifyRunStopFailure(error).reason !== "pending") throw error;
+          });
+          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason, onExpiry)) {
             // A live Pi turn: the pause defers its turn handling instead of cancelling the run.
             // Nothing here confirms the turn or the run has stopped.
             unsettled.push({ runId, agentId, reason: "turn_deferred", error: undefined });

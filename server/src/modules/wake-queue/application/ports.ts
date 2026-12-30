@@ -31,11 +31,6 @@ export type ReleaseTransactionResult = {
   postCommitEffects: PostCommitEffect[];
 };
 
-/**
- * The three host callbacks the release use case needs. These members do
- * not run on the module's own transaction, which is why two of them take
- * the transaction-scoped issue snapshot instead of an issue id.
- */
 export interface WakeQueueHost {
   /**
    * Takes the transaction-scoped issue snapshot, not an issue id, so this
@@ -203,7 +198,8 @@ export interface WakeQueueTransaction {
     issueId: string;
     finishingRunId: string;
     commentIds: string[];
-  }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean }>;
+    systemWakeId?: string;
+  }): Promise<{ allSelfAuthored: boolean; includesPersonComment: boolean; agentResumeIds?: string[] }>;
   /** Proves all candidate comments only report completed child work in the finishing parent's own run. */
   isCompletedDelegationMention(input: {
     companyId: string;
@@ -445,6 +441,8 @@ export interface WakeAdmissionReader {
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
       durableActor?: { type: string | null; id: string | null };
+      /** An agent's follow-up cannot take over a person's or a channel's turn. */
+      agentResume?: boolean;
       /** Matches only a wake this user requested whose saved comments are all this user's (one person's input per turn). */
       onePersonAuthorId?: string;
     },
