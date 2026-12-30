@@ -22,6 +22,33 @@ export class AgentRunSlotsFull extends Error {
 
 export class ServerRunSlotsFull extends Error {}
 
+/** Somebody else holds the agent's row, for example to change or copy its files. The run stays in line, as for an agent
+ * that is full, and the queue asks for it again shortly. Only this agent's runs wait. */
+export class AgentRowHeld extends AgentRunSlotsFull {
+  constructor(agentId: string) {
+    super(agentId, 0, 0);
+    this.message = "Somebody else holds the agent's row.";
+  }
+}
+
+const AGENT_ROW_WAIT = "50ms";
+
+/** False when somebody holds the agent's row for longer than a moment. A claim asks before it takes any lock: one that waits
+ * for the row holds up every later claim of its server. So the moment is short: the queue asks again every second. */
+export async function agentRowIsFree(db: Pick<Db, "transaction">, agentId: string): Promise<boolean> {
+  try {
+    await db.transaction(async tx => {
+      await tx.execute(sql`select set_config('lock_timeout', ${AGENT_ROW_WAIT}, true)`);
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("share");
+    });
+    return true;
+  } catch (error) {
+    const { code, cause } = error as { code?: string; cause?: { code?: string } };
+    if ((cause?.code ?? code) !== "55P03") throw error;
+    return false;
+  }
+}
+
 /**
  * True when the agent is a company member's own agent: the agent an active member picked as primary
  * (`user_company_preferences.primary_agent_id`, the agent the sidebar shows as the member's own). A member has at
@@ -198,11 +225,17 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">,
   if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run);
 }
 
-export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id">) {
-  if (serverRunLimit() === null) return;
+export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id" | "agentId">) {
+  const limit = serverRunLimit();
+  if (limit === null) return;
   // A reserved run passes whether or not there is room, so it does not wait for the admission lock.
   if ((await readReservedRunIds(tx, [run.id])).has(run.id)) return;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
   // A separate READ COMMITTED statement sees claims committed while we waited.
-  if (await serverRunAtCapacity(tx)) throw new ServerRunSlotsFull("The server has no free run slots.");
+  // Every server's next claim waits for this lock until this transaction ends, and the writes of a claim refer to the
+  // agent, for which the database locks its row. Take that now or let go: nobody may wait for one agent under this lock.
+  const [slot] = await tx.execute<{ at_capacity: boolean; agent_id: string | null }>(sql`select not ${serverRunHasRoomSql(limit)} as at_capacity,
+    (select ${agents.id} from ${agents} where ${agents.id} = ${run.agentId} for key share skip locked) as agent_id`);
+  if (slot.at_capacity) throw new ServerRunSlotsFull("The server has no free run slots.");
+  if (!slot.agent_id) throw new AgentRowHeld(run.agentId);
 }
