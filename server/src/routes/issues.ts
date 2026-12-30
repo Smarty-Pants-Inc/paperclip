@@ -19197,6 +19197,9 @@ export function issueRoutes(
         requestedByActorId: actor.actorId,
       });
 
+      // Settled once the wakes are chosen, before the slow clean-up of a task that just ended. Unknown counts as woken.
+      let settleNobodyWoken!: (value: boolean) => void;
+      const nobodyWoken = new Promise<boolean>((resolve) => { settleNobodyWoken = resolve; });
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
         type WakeupRequest = NonNullable<
@@ -19547,6 +19550,7 @@ export function issueRoutes(
         const becameTerminal =
           !["done", "cancelled"].includes(existing.status) &&
           ["done", "cancelled"].includes(issue.status);
+        settleNobodyWoken(!wakeups.size && !becameTerminal);
         if (becameTerminal) {
           const expiredInteractions = await issueThreadInteractionService(
             db,
@@ -19640,30 +19644,35 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().finally(() => settleNobodyWoken(false));
 
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
+      // The same receipt as on the comment route, for a peer's comment sent with a change of a task that had already ended.
+      const peerNote = comment && actor.actorType === "agent" && isClosed && isClosedIssueStatus(issue.status) &&
+        !isConversation(issue) && !goalCommentSteered && !commentIsFromAssigneeRun && actor.actorId !== issue.assigneeAgentId;
+      const noteStatus = peerNote && await nobodyWoken ? issue.status : null;
+      const canResume = issueMutationAuthorizationReason !== "allow_direct_parent_report" && Boolean(issue.assigneeAgentId);
       if (prefersMinimalIssueUpdateResponse(req)) {
         res.setHeader("Preference-Applied", "return=minimal");
-        res.json({
+        res.json(withClosedTaskNoteReceipt({
           id: issueResponse.id,
           identifier: issueResponse.identifier,
           updatedAt: issueResponse.updatedAt,
           changes,
           comment,
           ...(parentAdjusted ? { parentAdjusted } : {}),
-        });
+        }, noteStatus, canResume));
         return;
       }
       const updatedChannelPath = await resolveVisibleChannelPathForIssue(req, issue);
-      res.json({
+      res.json(withClosedTaskNoteReceipt({
         ...stripIssueClaimTokenHash(issueResponse),
         channelPath: updatedChannelPath,
         changes,
         comment,
         ...(parentAdjusted ? { parentAdjusted } : {}),
-      });
+      }, noteStatus, canResume));
     },
   );
 
