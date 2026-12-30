@@ -62,13 +62,16 @@ const RECOVERY_ORIGIN_KIND_VALUES = new Set<string>(Object.values(RECOVERY_ORIGI
  * Fork: a native run's latest provider progress: the newest event the runner itself produced. A steered message's
  * acknowledgement answers an outside action (a person's steer), it is not work of the turn, so it never restarts the
  * clock; server-side records (no source event) are not progress either, but for one: a controller that attaches a running
- * session again starts the clock anew, because nothing was recorded while no server was there. Null for a run that is not
+ * session again starts the clock anew, because nothing was recorded while no server was there. So does the end of a card
+ * that the run put on its task, however it ends: the turn was quiet on purpose until then. Null for a run that is not
  * native, or that has no provider event yet (startup has its own owners).
  */
 // Qualified by name: drizzle leaves a one-table select's columns unqualified, and inside the subquery an unqualified
 // `id` or `company_id` would bind to the event row.
 export const nativeRunLastProgressAtSql = sql<Date | null>`case when "heartbeat_runs"."runtime_mode" = 'native'
-  then (select progress_event.created_at from heartbeat_run_events progress_event
+  then (select greatest(progress_event.created_at, (select max(coalesce(card.resolved_at, card.updated_at)) from issue_thread_interactions card
+      where card.company_id = "heartbeat_runs"."company_id" and card.issue_id = "heartbeat_runs"."native_issue_id"
+        and card.source_run_id = "heartbeat_runs"."id" and card.status <> 'pending')) from heartbeat_run_events progress_event
     where progress_event.run_id = "heartbeat_runs"."id" and progress_event.company_id = "heartbeat_runs"."company_id"
       and (progress_event.source_event_id is not null or progress_event.event_type = 'native.session_attached')
       and not (progress_event.event_type = 'item.completed'

@@ -431,7 +431,7 @@ child.on('exit', code => process.exit(code ?? 0));
       const moved = (value: unknown): unknown => typeof value === "string" && /^\d{4}-\d\d-\d\dT.*Z$/.test(value)
         ? new Date(Date.parse(value) - minutes * 60_000).toISOString() : Array.isArray(value) ? value.map(moved)
           : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, moved(entry)])) : value;
-      // The same minutes pass for the task's other runs and its messages: the server puts them in order by when they worked and came.
+      // The same minutes pass for the task's other runs and its messages and cards: the server puts them in order by when they worked and came.
       for (const run of await runs()) {
         const stop = run.resultJson?.stallTurnStop;
         await db.update(heartbeatRunEvents).set({ createdAt: sql`${heartbeatRunEvents.createdAt} - ${back}` }).where(ofRunEvents(run.id));
@@ -442,6 +442,8 @@ child.on('exit', code => process.exit(code ?? 0));
       }
       await db.update(issueComments).set({ createdAt: sql`${issueComments.createdAt} - ${back}` })
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId)));
+      await db.update(issueThreadInteractions).set({ createdAt: sql`${issueThreadInteractions.createdAt} - ${back}`, resolvedAt: sql`${issueThreadInteractions.resolvedAt} - ${back}`,
+        updatedAt: sql`${issueThreadInteractions.updatedAt} - ${back}` }).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId)));
     }
     /** One pass of the server's own background workers, in the order in which a server that starts makes it: the start
      * of queued runs, the recovery of runs, the watchdog of silent runs, the recovery of tasks, then the delivery of wakes. */
@@ -1782,6 +1784,71 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(opening).toContain("month-may");
     expect(await delivery()).toMatchObject({ status: "delivered", heldAt: null, targetRunId: next });
     expect(await t.runs()).toHaveLength(3);
+  });
+
+  /** A card of the run's open turn, and what its person sends to end it. */
+  async function cardOf(t: Task, run: string, kind = "ask_user_questions") {
+    const [card] = await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId, createdByAgentId: t.agentId, kind, status: "pending",
+      title: "Month", sourceRunId: run, payload: kind === "request_confirmation" ? { version: 1, prompt: "Send the report?", supersedeOnUserComment: true }
+        : { version: 1, questions: [{ id: "month", prompt: "Which month?", selectionMode: "single", options: [{ id: "month-may", label: "May" }, { id: "month-june", label: "June" }] }] } }).returning();
+    const url = `/api/issues/${t.issueId}`;
+    const send = async (path: string, body: object) => {
+      const response = await request(t.app).post(`${url}/${path}`).set("x-person", t.avery).send(body);
+      expect([200, 201], JSON.stringify(response.body)).toContain(response.status);
+      return (await t.db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, t.companyId), eq(issueThreadInteractions.id, card!.id))))[0]!;
+    };
+    return { act: (action: string, body: object) => send(`interactions/${card!.id}/${action}`, body), write: (body: string) => send("comments", { body }),
+      answer: () => send(`interactions/${card!.id}/respond`, { answers: [{ questionId: "month", optionIds: ["month-may"] }] }) };
+  }
+
+  scenario("a card gives its turn the full time again from the moment it ends, however it ends", async () => {
+    const t = await task();
+    const run = await t.openTurn();
+    type Card = Awaited<ReturnType<typeof cardOf>>;
+    const ends: Array<[string, string, (card: Card) => Promise<{ status: string }>]> = [
+      ["answered", "ask_user_questions", card => card.answer()],
+      ["cancelled", "ask_user_questions", card => card.act("cancel", {})],
+      ["cancelled", "ask_user_questions", card => card.act("skip", {})],
+      ["accepted", "request_confirmation", card => card.act("accept", {})],
+      ["rejected", "request_confirmation", card => card.act("reject", { reason: "Not yet." })],
+      ["expired", "request_confirmation", card => card.write("Wait for May first.")],
+    ];
+    for (const [status, kind, end] of ends) {
+      const card = await cardOf(t, run, kind);
+      await t.quiet(run, 100);
+      await t.workers();
+      expect(await t.read(run)).toMatchObject(running);
+      expect((await end(card)).status).toBe(status);
+      await t.workers();
+      expect((await t.read(run)).resultJson?.stallTurnStop, `once the card is ${status}`).toBeUndefined();
+    }
+    await t.quiet(run, 29);
+    await t.workers();
+    expect(await t.read(run)).toMatchObject(running);
+    // An answer is no progress of the turn: one that hangs all the same is stopped a full limit later.
+    await t.quiet(run, 2);
+    await t.workers();
+    expect((await t.read(run)).resultJson).toMatchObject({ stallTurnStop: { interrupt: { state: expect.any(String) } } });
+  });
+
+  scenario("the watchdog comes back by itself one full limit after the answer to a card", async () => {
+    const t = await task(), minutes = 0.1;
+    const run = await t.openTurn(), card = await cardOf(t, run);
+    await t.quiet(run, 100);
+    const { resolvedAt } = await card.answer() as { resolvedAt: Date };
+    process.env.PAPERCLIP_STALLED_RUN_STOP_MINUTES = String(minutes);
+    const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
+    try {
+      await t.startServer().registerActiveRunSilenceWork(coordinator, () => true).ready;
+      await waitForCondition("the watchdog stopped the turn", async () => Boolean((await t.read(run)).resultJson?.stallTurnStop), 20_000);
+    } finally {
+      delete process.env.PAPERCLIP_STALLED_RUN_STOP_MINUTES;
+      await coordinator.stop();
+    }
+    const { requestedAt } = (await t.read(run)).resultJson!.stallTurnStop as { requestedAt: string };
+    const waited = Date.parse(requestedAt) - resolvedAt.getTime();
+    expect(waited).toBeGreaterThanOrEqual(minutes * 60_000);
+    expect(waited).toBeLessThan(minutes * 60_000 + 10_000);
   });
 
   scenario("a steered message that Pi gave back before it hung waits in one place, and one run takes it", async () => {

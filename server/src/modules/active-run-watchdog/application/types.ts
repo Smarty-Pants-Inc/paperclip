@@ -76,7 +76,7 @@ export type ScanSilentActiveRunsResult = {
 
 /**
  * Fork: the latest progress of a native run's open turn: the newest event the runner itself produced, leaving out
- * steered messages' acknowledgements (an outside action, not work). The reader returns none for a run the stop never
+ * steered messages' acknowledgements (an outside action, not work), or the end of the run's last card on its task. The reader returns none for a run the stop never
  * applies to: not native, no provider work yet, or a result already proposed (finalization owns the run).
  */
 export type RunProgressSnapshot = {
