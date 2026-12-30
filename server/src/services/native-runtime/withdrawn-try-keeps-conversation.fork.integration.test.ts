@@ -340,4 +340,41 @@ describeEmbeddedPostgres("a start that never began", () => {
     if (before === "ended well") expect(last.nativeSessionId, await seen()).toBe(good.nativeSessionId);
     else expect(last.nativeSessionId, await seen()).not.toBe(good.nativeSessionId);
   }, 300_000);
+
+  boxIt("goes on in the same conversation when a blocker turned the try away after two starts fell", async () => {
+    const good = await twoTurns();
+    await twoStartsFall(MAY);
+    const done = await blocked();
+    outage(false);
+    await nextTry();
+    await t.drain();
+    expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked", startedAt: null });
+    await done();
+    const last = await takenUpAgain();
+    expect(last.nativeSessionId, await seen()).toBe(good.nativeSessionId);
+    expect(await conversations(), await seen()).toBe(1);
+    expect(await t.heard(MAY), "the message once").toBe(1);
+  }, 300_000);
+
+  boxIt("keeps the path it had before when a comment with a different record joins the start after a blocker", async () => {
+    const good = await twoTurns(), ben = await colleague();
+    await twoStartsFall(MAY);
+    const done = await blocked();
+    outage(false);
+    await nextTry();
+    await t.drain();
+    expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked", startedAt: null });
+    await whileBusy(async () => {
+      await done();
+      for (let round = 0; round < 80 && !(await t.runs()).some(run => run.status === "queued") && !(await t.holds()).length; round++) {
+        await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+        await advanceStoredTimeBesideWork(t.db, 30_000);
+      }
+      expect((await t.runs()).some(run => run.status === "queued") || (await t.holds()).length > 0, await seen()).toBe(true);
+      await write(ben, JUNE);
+    });
+    const last = await answered(JUNE);
+    expect(last.nativeSessionId, await seen()).not.toBe(good.nativeSessionId);
+    expect(await reached(JUNE), await seen()).toBe(0);
+  }, 300_000);
 });
