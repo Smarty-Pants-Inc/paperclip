@@ -86,14 +86,10 @@ export async function sessionRunOnBox(db: Db, lease: Box): Promise<string | null
   return (await lastSessionOnBox(db, lease))?.runId ?? null;
 }
 
-/**
- * Whether that controller can still close a session, or never will. The product's own proof decides: a quiet controller
- * lets its work lease run out while its dispatch lease shows that it lives, and a late one counts until it may be fenced.
- * Null: no such controller is known, which proves nothing.
- */
-async function controllerCanClose(db: Db, bootId: string): Promise<boolean | null> {
+/** A read-only expiry does not fence the owner. It can renew even while our Stop waits to be written. */
+async function controllerStoppedOrFenced(db: Db, bootId: string): Promise<boolean> {
   const state = await proveControllerInstance(db, bootId, new Date(0), { readOnly: true });
-  return state === null ? null : state === "live" || state === "grace";
+  return state === "stopped" || state === "fenced";
 }
 
 /** Where a run's session is or was warm, and whether that controller recorded that it closed it. */
@@ -109,7 +105,7 @@ export async function peerHoldingUnsavedSession(db: Db, lease: Box): Promise<{ r
   if (!runId || runId === lease.heartbeatRunId) return null;
   const owner = await sessionOwner(db, lease.companyId, runId);
   if (!owner?.controllerBootId || owner.closed || owner.controllerBootId === currentControllerBootId()
-    || await controllerCanClose(db, owner.controllerBootId) === false) return null;
+    || await controllerStoppedOrFenced(db, owner.controllerBootId)) return null;
   return { runId, controllerBootId: owner.controllerBootId };
 }
 
@@ -121,7 +117,7 @@ export function requestPeerClose(tx: Db, companyId: string, peer: { runId: strin
 /** Only the coordinator records a proven close. An absence reply ends this one
  * hold too, but it says nothing about a successful close, let alone a save. */
 export async function borrowedOwnerDone(db: Db, lease: Box & Parameters<typeof readWarmCloseOwed>[0], controllerBootId: string): Promise<boolean> {
-  if (await controllerCanClose(db, controllerBootId) === false) return true;
+  if (await controllerStoppedOrFenced(db, controllerBootId)) return true;
   const runId = await sessionRunOnBox(db, lease);
   if (!runId) return false;
   const owner = await sessionOwner(db, lease.companyId, runId);
