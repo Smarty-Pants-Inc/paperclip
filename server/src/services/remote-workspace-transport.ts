@@ -377,7 +377,8 @@ function remoteWorkspaceTreeSizeLimit() {
  * the capture's receipt, its manifest, and a fingerprint of the tree's metadata: for every file and link below
  * the workspace except `.paperclip-runtime` and Git's FETCH_HEAD (never saved), its path, mode, size,
  * modification and change times (ns), device, inode, link count and link target; for a folder its path and
- * mode, which is all the archive keeps of it. Whether the tree changed while the capture ran is decided with
+ * mode, which is all the archive keeps of it; for a repository's index what it says, without the times it
+ * keeps of the checked-out files. Whether the tree changed while the capture ran is decided with
  * the folders' times as well: a folder moved away and back leaves its files as they were, but the capture
  * may have missed them. No record is written while a process has a file of the workspace mapped for shared
  * writing: its next change need not move the file's times. The fingerprint covers more than the capture reads (Git internals,
@@ -403,13 +404,22 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     if(name==='commondir'&&s.isFile())return await inside(path.resolve(dir,(await fs.readFile(abs,'utf8')).trim()));
     if(name==='alternates'&&s.isFile()&&path.basename(dir)==='info'&&path.basename(path.dirname(dir))==='objects')return s.size===0n;
     return true;};
+  // Git's index holds, beside what is staged, the time and inode of every checked-out file. After a restore none fits, and the next
+  // "git status" writes it anew. So it counts by what it says: entries, stages and flags, and what is staged against HEAD.
+  const indexSays=async repo=>{const git=args=>require('node:util').promisify(require('node:child_process').execFile)('git',
+      ['-C',repo,'-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','protocol.allow=never',...args],{encoding:'buffer',maxBuffer:268435456,
+       timeout:Math.max(1,until-Date.now()),env:{PATH:process.env.PATH,GIT_OPTIONAL_LOCKS:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0',GIT_NO_LAZY_FETCH:'1'}});
+    const says=crypto.createHash('sha256').update((await git(['ls-files','-s','-v','-t','-z'])).stdout);
+    if(await git(['rev-parse','-q','--verify','HEAD^{commit}']).then(()=>true,()=>false))says.update((await git(['diff-index','--cached','--raw','-z','HEAD','--'])).stdout);
+    return says.digest('hex');};
   const walk=async rel=>{const dir=rel?path.join(root,rel):root;for(const name of (await fs.readdir(dir)).sort()){
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);
     const s=await fs.lstat(abs,{bigint:true}),folder=s.isDirectory(),of=[s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink];entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
     // The digest counts a folder by its name and mode only, as the saved archive does: its times also move when a file in it comes
     // and goes (every "git status" does that in .git), and whatever is in it has its own line. The whole digest counts them.
     if(name==='FETCH_HEAD'&&s.isFile()&&r.split('/').includes('.git')&&!r.split('/').includes('refs'))continue;
-    if(folder)add([r,s.mode,'folder'],of);else add([r,s.mode,...of,s.isSymbolicLink()?await fs.readlink(abs):''],[]);
+    const says=name==='index'&&s.isFile()&&path.basename(dir)==='.git'?await indexSays(path.dirname(dir)).catch(()=>null):null;
+    if(says)add([r,s.mode,'index',says],of);else if(folder)add([r,s.mode,'folder'],of);else add([r,s.mode,...of,s.isSymbolicLink()?await fs.readlink(abs):''],[]);
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
   if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');
