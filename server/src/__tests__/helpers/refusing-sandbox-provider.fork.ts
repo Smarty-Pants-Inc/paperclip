@@ -354,7 +354,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_CODEX_PATH", options.codex ? join(pack, "codex") : "");
 
-  const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
+  const boxes = new Map<string, Box>(), transfers: Transfer[] = [], launches: string[] = [];
   let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
@@ -423,6 +423,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const needed = await provider.needs?.([command, ...args].join(" "), timeoutMs ?? 30_000) ?? 0;
     if (needed > (timeoutMs ?? 30_000)) return { exitCode: null, stderr: "", stdout: "", signal: null, timedOut: true };
     if (refused) return { exitCode: refused === true ? 2 : refused, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
+    // Every command that starts a Runner carries the Runner's id.
+    if (args[2] === "paperclip-runner-launch") launches.push(args[5]!);
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
@@ -602,7 +604,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "steer"; thread: string; text?: string; before?: number }) : [];
-  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
+  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, launches, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
       const successor = await sealPack(join(root, "successor"), shared, pack);
