@@ -11,6 +11,7 @@ import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
@@ -2378,6 +2379,16 @@ function sameRunLock(checkoutRunId: string | null, actorRunId: string | null) {
   if (actorRunId) return checkoutRunId === actorRunId;
   return checkoutRunId == null;
 }
+
+/**
+ * Fork: what a priority change relies on: the priority itself, who may write, and what the execution policy's transition
+ * is worked out from and the route reports. A write that doesn't hold the task is refused if one of them changed.
+ */
+const FREE_TASK_WRITE_BASIS = [
+  "companyId", "assigneeAgentId", "assigneeUserId", "status", "priority",
+  "monitorNextCheckAt", "monitorWakeRequestedAt", "monitorLastTriggeredAt", "monitorAttemptCount",
+  "monitorNotes", "monitorScheduledBy", "executionPolicy", "executionState",
+] as const satisfies readonly (keyof typeof issues.$inferSelect)[];
 
 export const TERMINAL_HEARTBEAT_RUN_STATUSES = new Set([
   "succeeded",
@@ -9547,6 +9558,7 @@ export function issueService(db: Db) {
     issueId: string;
     actorAgentId: string;
     actorRunId: string;
+    leaveFree?: boolean;
   }) {
     return db.transaction(async (tx) => {
       // Lock the issue before the run, like the terminal-lock clears and stale
@@ -9569,6 +9581,23 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
         return null;
+
+      // Fork: the caller may pass here and leave this task free for its own next run.
+      if (input.leaveFree) {
+        const [task] = await tx
+          .select({
+            id: issues.id,
+            status: issues.status,
+            assigneeAgentId: issues.assigneeAgentId,
+            checkoutRunId: issues.checkoutRunId,
+            executionRunId: issues.executionRunId,
+          })
+          .from(issues)
+          .where(and(eq(issues.id, input.issueId), eq(issues.companyId, actorRun.companyId)));
+        if (!task) return null;
+        if (task.status === "in_progress" && task.assigneeAgentId === input.actorAgentId &&
+            !task.checkoutRunId && !task.executionRunId) return task;
+      }
 
       await notifyStatusCardIssueChange(tx, actorRun.companyId);
       const now = new Date();
@@ -13542,6 +13571,8 @@ export function issueService(db: Db) {
         expectedExecutionStageId?: string;
         expectedExecutionStageAttemptId?: string | null;
         expectedStatusVersion?: number;
+        /** The task as the caller read it, for a write allowed without holding the task (`leaveFree`). */
+        expectedFreeTask?: Pick<typeof issues.$inferSelect, (typeof FREE_TASK_WRITE_BASIS)[number]>;
         /**
          * The execution lock the caller checked before allowing a status change
          * that releases it. A run holding the lock under the row lock that the
@@ -13661,6 +13692,7 @@ export function issueService(db: Db) {
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
+        expectedFreeTask,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
@@ -13922,6 +13954,19 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // The caller didn't hold the task since it read it: what it relied on must still be true.
+        const changedField = expectedFreeTask && FREE_TASK_WRITE_BASIS.find(field =>
+          !isDeepStrictEqual(receiptExisting[field], expectedFreeTask[field]));
+        if (changedField) {
+          const { status, assigneeAgentId, assigneeUserId } = receiptExisting;
+          throw conflict(changedField === "status"
+            ? `This task is ${status.replaceAll("_", " ")} now. Nothing was saved. You can still comment on it.`
+            : changedField.startsWith("assignee")
+              ? `This task was handed on to ${assigneeUserId ? "a person" : assigneeAgentId ? "another agent" : "nobody"}. Nothing was saved. You can still comment on it.`
+              : `Somebody changed this task in the meantime (${changedField}). Nothing was saved; read it again first.`, {
+            code: "issue_changed_since_read", issueId: id, changed: changedField,
+          });
+        }
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
@@ -14186,19 +14231,19 @@ export function issueService(db: Db) {
         ]);
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, existing.companyId);
         const [currentProjectGoalId, nextProjectGoalId] = await Promise.all([
-          getProjectDefaultGoalId(tx, existing.companyId, existing.projectId),
+          getProjectDefaultGoalId(tx, existing.companyId, receiptExisting.projectId),
           getProjectDefaultGoalId(
             tx,
             existing.companyId,
             issueData.projectId !== undefined
               ? issueData.projectId
-              : existing.projectId,
+              : receiptExisting.projectId,
           ),
         ]);
 
         patch.goalId = resolveNextIssueGoalId({
-          currentProjectId: existing.projectId,
-          currentGoalId: existing.goalId,
+          currentProjectId: receiptExisting.projectId,
+          currentGoalId: receiptExisting.goalId,
           currentProjectGoalId,
           projectId: issueData.projectId,
           goalId: issueData.goalId,
@@ -15370,7 +15415,13 @@ export function issueService(db: Db) {
       id: string,
       actorAgentId: string,
       actorRunId: string | null,
+      // Fork: for a write that may pass without taking a free task away from its own next run.
+      options: { leaveFree?: boolean } = {},
     ) => {
+      // Fork: only a native run at work on another task leaves this one free. Every other run, the task's own too, takes it as with any write.
+      const [elsewhere] = options.leaveFree && actorRunId ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.runtimeMode, "native"), sql`${boundRunIssueIdSql()} <> ${id}`)) : [];
+      const leaveFree = Boolean(elsewhere);
       await clearExecutionRunIfTerminal(id);
       await clearCheckoutRunIfTerminal(id);
       const loadCurrent = () =>
@@ -15435,6 +15486,7 @@ export function issueService(db: Db) {
             issueId: id,
             actorAgentId,
             actorRunId: actorRunId!,
+            leaveFree,
           });
 
           if (adopted) {
@@ -15455,6 +15507,11 @@ export function issueService(db: Db) {
           candidate.checkoutRunId &&
           candidate.checkoutRunId !== actorRunId
         ) {
+          if (leaveFree) {
+            // The holder may have ended since the first look. Free the task, don't take it over; the caller looks again.
+            await clearCheckoutRunIfTerminal(id);
+            return { ownership: null, latest: null };
+          }
           const previousCheckoutRunId = candidate.checkoutRunId;
           const staleAdoption = await adoptStaleCheckoutRun({
             issueId: id,
@@ -15500,7 +15557,8 @@ export function issueService(db: Db) {
       // Name the run the ownership check compared (the checkout lock), else the
       // execution lock. The caller's change was not applied; that run may or
       // may not take a similar step, so the caller re-reads.
-      const ownerRunId = [refused.checkoutRunId, refused.executionRunId]
+      const ownerRunId = (leaveFree
+        ? [refused.executionRunId, refused.checkoutRunId] : [refused.checkoutRunId, refused.executionRunId])
         .find((runId) => runId && runId !== actorRunId) ?? null;
       throw conflict("Issue run ownership conflict", {
         issueId: refused.id,

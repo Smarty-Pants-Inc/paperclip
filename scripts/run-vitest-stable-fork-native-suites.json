@@ -185,5 +185,6 @@
   "server/src/services/native-runtime/only-an-answer-refuses.fork.integration.test.ts",
   "server/src/services/native-runtime/planned-continuation-cancelled.fork.integration.test.ts",
   "server/src/services/native-runtime/cut-turn-with-booked-check.fork.integration.test.ts",
-  "server/src/services/native-runtime/archived-folder-goes-on.fork.integration.test.ts"
+  "server/src/services/native-runtime/archived-folder-goes-on.fork.integration.test.ts",
+  "server/src/services/native-runtime/write-from-another-task.fork.integration.test.ts"
 ]
