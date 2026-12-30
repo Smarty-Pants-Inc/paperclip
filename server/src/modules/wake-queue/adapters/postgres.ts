@@ -1569,7 +1569,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
     },
 
     async findExistingDeferredWake(
-      { companyId, agentId, issueId, chatConversationId, durableActor, onePersonAuthorId },
+      { companyId, agentId, issueId, chatConversationId, durableActor, onePersonAuthorId, agentResume },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
       const row = await tx
@@ -1628,6 +1628,9 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
                       ),
                 ]
               : []),
+            // A finished task is taken up again for an agent only by that agent's own request or by a person's (promoteDeferredWake).
+            // Joined into the system's saved start, which stays the system's, the message would be closed out with it, unread.
+            ...(agentResume ? [inArray(agentWakeupRequests.requestedByActorType, ["agent", "user"])] : []),
             // One person's input per turn: join only this person's own wake, and only one that holds no other author's comment.
             ...(onePersonAuthorId
               ? [

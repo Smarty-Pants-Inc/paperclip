@@ -1077,6 +1077,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
             ...(input.onePersonAuthorId ? { onePersonAuthorId: input.onePersonAuthorId } : {}),
+            ...(input.requestedByActorType === "agent" && input.contextSnapshot.resumeIntent === true ? { agentResume: true } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {

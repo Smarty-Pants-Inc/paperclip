@@ -2331,6 +2331,46 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
     }
   }, 120_000);
 
+  it.each([false, true])("hears another agent that asks to take the task up again while a system start is saved and the run closes the task (a person wrote first: %s)", async personFirst => {
+    const gateway = await createControlledGatewayServer();
+    try {
+      const { companyId, agentId, issueId, heartbeat, firstRun, childCompletionWakeId } =
+        await startAssignedRunWithDeferredChildCompletion({ gateway, title: "Agent request behind a child result" });
+      const [asking] = await db.insert(agents).values({ companyId, name: "Asking Agent", role: "engineer", status: "idle",
+        adapterType: "process" }).returning();
+      const say = async (comment: typeof issueComments.$inferInsert, resume: Record<string, unknown>, by: { requestedByActorType: "user" | "agent"; requestedByActorId: string }) => {
+        const [said] = await db.insert(issueComments).values(comment).returning();
+        expect(await heartbeat.wakeup(agentId, {
+          source: "automation", triggerDetail: "system", reason: "issue_commented",
+          payload: { issueId, commentId: said!.id, mutation: "comment", ...resume },
+          contextSnapshot: { issueId, taskId: issueId, commentId: said!.id, wakeCommentId: said!.id, source: "issue.comment",
+            wakeReason: "issue_commented", ...resume },
+          ...by,
+        })).toBeNull();
+      };
+      if (personFirst) await say(wakeUserCommentRow(companyId, issueId, "user-1", "Also include the summary table"), {},
+        { requestedByActorType: "user", requestedByActorId: "user-1" });
+      await say({ companyId, issueId, authorType: "agent", authorAgentId: asking!.id, body: "Please take this up again: the totals are wrong" },
+        { resumeIntent: true, followUpRequested: true }, { requestedByActorType: "agent", requestedByActorId: asking!.id });
+      const own = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")))).find(wake => wake.id !== childCompletionWakeId);
+
+      await closeIssueAndFinishFirstRun(gateway, issueId, firstRun.id);
+      const turns = personFirst ? 3 : 2;
+      await waitFor(() => gateway.getAgentPayloads().length >= turns, 90_000);
+      if (personFirst) expect(String(gateway.getAgentPayloads()[1]?.message ?? "")).toContain("Also include the summary table");
+      expect(String(gateway.getAgentPayloads()[turns - 1]?.message ?? "")).toContain("the totals are wrong");
+      // Each saved start begins once, in the order it was saved; without a person's message in it the system's is closed out.
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt));
+      expect(runs.slice(1).map(run => run.wakeupRequestId)).toEqual(personFirst ? [childCompletionWakeId, own?.id] : [own?.id]);
+      if (!personFirst) expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, childCompletionWakeId)))[0])
+        .toMatchObject({ status: "cancelled", runId: null });
+    } finally {
+      gateway.releaseFirstWait();
+      await gateway.close();
+    }
+  }, 150_000);
+
   it("keeps a finished task closed when the only person comment in a deferred system wake was the run's own input", async () => {
     const gateway = await createControlledGatewayServer();
     try {

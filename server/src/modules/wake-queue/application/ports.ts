@@ -447,6 +447,8 @@ export interface WakeAdmissionReader {
       durableActor?: { type: string | null; id: string | null };
       /** Matches only a wake this user requested whose saved comments are all this user's (one person's input per turn). */
       onePersonAuthorId?: string;
+      /** The input is an agent's message that asks to take the task up again. */
+      agentResume?: boolean;
     },
   ): Promise<ExistingDeferredWake | null>;
 }
