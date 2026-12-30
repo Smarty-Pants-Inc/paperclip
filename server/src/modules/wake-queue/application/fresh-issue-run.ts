@@ -1,6 +1,7 @@
 import { isUuidLike } from "@paperclipai/shared";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  HANDED_ON_FOR,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInRunContext,
@@ -119,7 +120,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
-    payload.preDispatchInputOnly !== true &&
+    payload.preDispatchInputOnly !== true && !payload[HANDED_ON_FOR] &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
