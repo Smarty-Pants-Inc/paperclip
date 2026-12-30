@@ -434,13 +434,28 @@ export async function replacementRetryPin(db: Db, task: Task, parentId: string, 
   return { ...pin, failedStartId: parent.status === "failed" ? parentId : pin.failedStartId, receivingRunId: receiverId };
 }
 
+/** Fork: a start in place of one that never began. What was written while it waited has joined it, so the users are compared once more. */
+async function unbegunStartChangesUser(db: Db, binding: Required<Source>, context: Record<string, unknown>) {
+  const { companyId, runId, issueId } = binding, saved = context.forceFreshSession === true ? null : await savedTaskSession(db, binding);
+  const [run] = saved ? await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))) : [];
+  if (!run?.retryOfRunId) return false;
+  const [replaced] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.retryOfRunId)));
+  const { legacyExecutionNeedsReconciliation, sessionHasOneUser } = await import("../legacy-execution-recovery.js");
+  const neverBegan = replaced?.errorCode === "scheduled_retry_superseded" && legacyExecutionNeedsReconciliation(replaced);
+  return neverBegan && !(await sessionHasOneUser(db, { ...run, contextSnapshot: context }, issueId, saved));
+}
+
 // Recheck under the claim lock and again when the opening is prepared.
 // Losing proof of no work must take the exact-resume refusal path. A new
 // author instead requires a new conversation for this same input.
 export async function checkPreTurnOpening(db: Db, binding: Required<Source>, responsibleUserId: string | null,
   context: Record<string, unknown>) {
   const pin = record(context.preTurnRetrySession);
-  if (!pin.failedStartId || pin.receivingRunId !== binding.runId || pin.refused) return false;
+  if (!pin.failedStartId || pin.receivingRunId !== binding.runId || pin.refused) {
+    if (pin.failedStartId || !(await unbegunStartChangesUser(db, binding, context))) return false;
+    context.forceFreshSession = true;
+    return true;
+  }
   const verifiedRetrySourceId = (await failedStartChain(db, binding, pin, binding.runId))?.first;
   if (!verifiedRetrySourceId) {
     context.preTurnRetrySession = { ...pin, refused: true };

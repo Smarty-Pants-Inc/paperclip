@@ -35,6 +35,7 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { readRunFailureStage } from "./run-failure-stage.js";
 import { classifiedRunFailure } from "./recovery/stranded-notice.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { nativeSessionLineage } from "./managed-ai-session-personal-use.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
@@ -160,13 +161,33 @@ export function legacyExecutionNeedsReconciliation(
   );
 }
 
+/** Fork: this run, every run of the saved conversation and all that was written since its last one have the same user on record. */
+export async function sessionHasOneUser(db: Db, run: Pick<Run, "id" | "companyId" | "agentId" | "responsibleUserId" | "contextSnapshot">, issueId: string,
+  saved: { lastRunId: string | null; sessionId: string | null } | null | undefined) {
+  if (!saved?.lastRunId || !saved.sessionId) return false;
+  const { persons } = await nativeSessionLineage(db, { companyId: run.companyId, agentId: run.agentId, nativeSessionId: saved.sessionId });
+  const { restartInputChangesPerson } = await import("./fresh-continuation-fallback.js");
+  return persons.length === 1 && !(await restartInputChangesPerson(db, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id,
+    responsibleUserId: run.responsibleUserId, context: run.contextSnapshot ?? {}, verifiedRetrySourceId: saved.lastRunId }));
+}
+
+/** Fork: a withdrawn try leaves nothing to reconcile when it could have gone on in the saved conversation: it never began, each start
+ * since the last good turn fell before a turn of its own (preTurnRetrySession proves both), and the users on record are the same. */
+async function withdrawnTryLeftNoWork(db: Db, run: Run): Promise<boolean> {
+  const issueId = run.issueId ?? run.contextSnapshot?.issueId;
+  if (run.status !== "cancelled" || run.errorCode !== "scheduled_retry_superseded" || !run.retryOfRunId || typeof issueId !== "string"
+    || run.resultJson?.supersededByUserId !== run.responsibleUserId) return false;
+  const { preTurnRetrySession } = await import("./native-runtime/pre-turn-session.js");
+  return sessionHasOneUser(db, run, issueId, await preTurnRetrySession(db, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.retryOfRunId, retry: "detail" }));
+}
+
 /** Admission-wait receipts are only exempt after retained execution evidence agrees.
  * The synchronous classifier stays conservative for callers without a DB proof. */
 export async function legacyExecutionNeedsReconciliationWithEvidence(db: Db, run: Run): Promise<boolean> {
   if (await isInterruptedNativePreparation(db, run)) return false;
   return await hasUnrestoredRemoteWorkspace(db, run) ||
     (legacyExecutionNeedsReconciliation(run) && !(await isPreDispatchReviewWaitVerified(db, run))
-      && !(await isPreDispatchExecutionWaitVerified(db, run)));
+      && !(await isPreDispatchExecutionWaitVerified(db, run)) && !(await withdrawnTryLeftNoWork(db, run)));
 }
 
 async function findRecordedLegacyDecision(db: Db, run: Run, taskId: string, resultJson: Run["resultJson"]) {
