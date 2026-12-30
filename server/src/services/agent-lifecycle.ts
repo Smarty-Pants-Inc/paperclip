@@ -13,7 +13,7 @@ import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notific
 import { logger } from "../middleware/logger.js";
 import { afterTransactionCommit, agents, companies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
-import { persistActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, persistActivity, type ActivityPublication } from "./activity-log.js";
 import { publishLiveEvent } from "./live-events.js";
 import * as lifecycle from "../modules/agent-lifecycle/index.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
@@ -94,6 +94,21 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
       const code = lifecycle.lifecycleFailureCode(error);
       const failureReason = lifecycle.lifecycleFailureReason(error);
       logger.warn({ ...context, failureCode: code ?? "unclassified", ...(failureReason ? { failureReason } : {}) }, "Agent lifecycle operation failed");
+    },
+    // Fork: agent.lifecycle_verification_failed activity row (failure code, model, connection).
+    async recordLifecycleFailure(db, agent, context, error) {
+      const failureCode = lifecycle.lifecycleFailureCode(error) ?? null;
+      const adapterConfig = agent.adapterConfig && typeof agent.adapterConfig === "object" && !Array.isArray(agent.adapterConfig)
+        ? agent.adapterConfig as Record<string, unknown> : null;
+      const runtimeConfig = agent.runtimeConfig && typeof agent.runtimeConfig === "object" && !Array.isArray(agent.runtimeConfig)
+        ? agent.runtimeConfig as Record<string, unknown> : null;
+      const binding = runtimeConfig?.aiConnection && typeof runtimeConfig.aiConnection === "object" && !Array.isArray(runtimeConfig.aiConnection)
+        ? runtimeConfig.aiConnection as Record<string, unknown> : null;
+      const model = typeof adapterConfig?.model === "string" ? adapterConfig.model : null;
+      const connectionId = typeof binding?.connectionId === "string" ? binding.connectionId : null;
+      await logActivity(db, { companyId: agent.companyId, actorType: "system", actorId: "agent-lifecycle",
+        action: "agent.lifecycle_verification_failed", entityType: "agent", entityId: agent.id, agentId: agent.id,
+        details: { failureCode, model, connectionId, phase: context.phase ?? null, stage: context.stage } });
     },
     transaction: withAccountingTransaction,
     deleteDependencies: deleteAgentDependencies,

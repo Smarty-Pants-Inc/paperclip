@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { LifecycleDriver, LifecycleStore, LifecycleFailure } from "./ports.js";
+import type { LifecycleDriver, LifecycleStore, LifecycleFailure, LifecycleAgent } from "./ports.js";
 import { isLifecycleWorkPending } from "../domain/policy.js";
 import { lifecycleEnvironmentCheck, lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry } from "./failure.js";
 
@@ -9,7 +9,9 @@ const LIFECYCLE_CONCURRENCY = 4;
 
 export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDriver, reportFailure: (context: LifecycleFailure, error: unknown) => void, canRun = () => true,
   /** Called when work that `dispatch` started ends, so its owner looks for due work again. */
-  onSettled?: () => void) {
+  onSettled?: () => void,
+  /** Write the durable failure record after a failed verification or a retryRequired deferral commits. */
+  recordFailure?: (agent: LifecycleAgent, context: LifecycleFailure, error: unknown) => Promise<void>) {
   let stopped = false;
   const active = new Map<string, Promise<void>>();
   let running: Promise<void> | undefined;
@@ -102,9 +104,14 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         const environmentCheck = lifecycleEnvironmentCheck(error);
         // A deferral with options keeps its failure code (and the refusing environment check), with or
         // without retryRequired, so the reason survives automatic retries.
-        if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || environmentUnavailable
+        const deferred = await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || environmentUnavailable
           ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}), ...(verificationFailures !== undefined ? { verificationFailures } : {}), ...(environmentUnavailable ? { environmentUnavailable } : {}), ...(environmentCheck ? { environmentCheck } : {}) })
-          : store.defer(agent, owner, message, new Date()))) continue;
+          : store.defer(agent, owner, message, new Date()));
+        if (!deferred) continue;
+        // Fork: record the failure durably once the deferral has committed.
+        if (recordFailure && (retryRequired || (failureContext.stage === "host" && failureContext.phase === "verifying"))) {
+          await recordFailure(agent, failureContext, error).catch(() => undefined);
+        }
         return;
       } finally {
         clearInterval(renewal);
