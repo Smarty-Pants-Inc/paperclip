@@ -1,6 +1,6 @@
-import { and, eq, isNull } from "drizzle-orm";
-import { issueComments, type heartbeatRuns, type issues, type nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { allowsIssueInteractionWake, deriveCommentId } from "../../modules/run-dispatch/index.js";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, issueComments, type heartbeatRuns, type issues, type nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { allowsIssueInteractionWake, deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, isVerifiedIssueTreeControlInteractionWake } from "../issue-tree-control.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { carriedOwnerWait } from "./native-blocker-stall-resume.fork.js";
@@ -28,11 +28,24 @@ export async function readBlockedTaskComment(tx: Db, task: Task, run: Run, owner
     || run.contextSnapshot?.issueId !== task.id || !answersCommentOnBlockedTask(run)
     || owner.attempt !== 0 || owner.failureDetail?.providerEventsExist !== false
     || (owner.failureCode !== NATIVE_RETAINED_OWNER_WAIT && !carriedOwnerWait(owner))) return false;
+  const commentIds = [...new Set([...extractWakeCommentIds(run.contextSnapshot), deriveCommentId(run.contextSnapshot)!])];
   if (open) {
     const [comment] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, run.companyId),
-      eq(issueComments.issueId, task.id), eq(issueComments.id, deriveCommentId(run.contextSnapshot)!), isNull(issueComments.deletedAt)));
+      eq(issueComments.issueId, task.id), inArray(issueComments.id, commentIds), isNull(issueComments.deletedAt))).limit(1);
     if (!comment) return false;
   } else if (carriedOwnerWait(owner)) return true;
-  return isVerifiedIssueTreeControlInteractionWake(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId,
-    contextSnapshot: run.contextSnapshot, runId: run.id, wakeupRequestId: run.wakeupRequestId });
+  const verified = (asker: { requestedByActorType?: string } = {}) => isVerifiedIssueTreeControlInteractionWake(tx, { companyId: run.companyId,
+    issueId: task.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot, runId: run.id, wakeupRequestId: run.wakeupRequestId, ...asker });
+  if (await verified()) return true;
+  // Comments saved while a turn was at work are joined into one request. It names who asked first and carries the latest
+  // comment, so with two writers the two never match. Who asked must have written one of them: that one alone would do.
+  if (commentIds.length < 2 || !run.wakeupRequestId) return false;
+  const [joined] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).innerJoin(issueComments, and(
+    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, task.id), inArray(issueComments.id, commentIds),
+    or(and(eq(agentWakeupRequests.requestedByActorType, "user"), eq(issueComments.authorUserId, agentWakeupRequests.requestedByActorId)),
+      and(eq(agentWakeupRequests.requestedByActorType, "agent"), sql`${issueComments.authorAgentId}::text = ${agentWakeupRequests.requestedByActorId}`)),
+  )).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+    eq(agentWakeupRequests.agentId, run.agentId), sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`)).limit(1);
+  // The rest of the check stays: the reason, its source, and that the latest comment is on this task.
+  return Boolean(joined) && verified({ requestedByActorType: "system" });
 }
