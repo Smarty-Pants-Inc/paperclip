@@ -151,6 +151,8 @@ POST /api/routines/{routineId}/triggers
 
 ### Webhook
 
+When a person asks you to start a routine from an event in another app, add the webhook with `enabled: false` and never turn it on yourself; do not pause the routine for this, because that also stops its schedule. Then tell the person what to press, in this order: open the routine, press the webhook under Repeats, press Replace key, copy the new key (it is shown once) into the sending app, and only then press Resume in the webhook's window. Tell them that the event starts nothing until they press Resume.
+
 ```json
 {
   "kind": "webhook",
@@ -159,7 +161,7 @@ POST /api/routines/{routineId}/triggers
 }
 ```
 
-- `signingMode`: `bearer` (default) or `hmac_sha256`. Agents can only create authenticated webhook triggers; if a sender cannot authenticate, ask a person to set that trigger up on the board.
+- `signingMode`: use `app_webhook`, also for GitHub. It writes the event's contents into the task that the routine's agent gets; `bearer` (the default), `hmac_sha256` and `github_hmac` do not. The app sends `Authorization: Bearer <secret>` or signs the body with the secret in `X-Hub-Signature-256`. Only an app that can do neither and signs with `X-Paperclip-Timestamp` and `X-Paperclip-Signature` needs `hmac_sha256`. Agents can only create authenticated webhook triggers.
 - `replayWindowSec`: 30-86400 (default 300)
 - Response includes the webhook URL (`publicId`-based) and the signing secret
 - Fire externally: `POST /api/routine-triggers/public/{publicId}/fire`
@@ -213,7 +215,7 @@ POST /api/routines/{routineId}/run
 
 ## Updating a Routine
 
-All create fields are updatable. Agents cannot reassign a routine to another agent.
+All create fields are updatable. Agents can hand a routine to another agent only when the person who directed their run is responsible for the routine and may assign work.
 
 ```
 PATCH /api/routines/{routineId}

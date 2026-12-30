@@ -614,7 +614,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "PATCH /api/routines/{}": {
     "section": "Routines",
-    "description": "Update routine (agents: own only, cannot reassign)"
+    "description": "Update routine (agents: own, or those the person who directed their run is responsible for; handing one to another agent needs that person's right to assign work)"
   },
   "POST /api/routines/{}/triggers": {
     "section": "Routines",
