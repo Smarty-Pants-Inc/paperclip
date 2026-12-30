@@ -19,7 +19,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCo
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { personStopOutcome } from "./person-stop-result.js";
-import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
+import { isCompanyEmergencyStop, isOrdinaryCompanyPauseStop, isRunCutByPause } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -919,8 +919,14 @@ export async function freshContinuationIsolatesRun(db: Db, input: { companyId: s
 export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">,
   options: { skipFailureCode?: boolean } = {}): string | null {
-  if (!options.skipFailureCode && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
-    return run.errorCode!;
+  // Fork: the company's Emergency STOP only puts the work off, unless a person had stopped it herself just before. The server that
+  // carries it out can close the run as "cancelled", which is a person's own stop everywhere else. Such a run goes on after the
+  // Resume, as one does that the press itself closed.
+  const byCompanyStop = isCompanyEmergencyStop(run);
+  if (byCompanyStop && !isRunCutByPause(run)) return "stopped_on_request";
+  const errorCode = byCompanyStop && run.errorCode === "cancelled" ? "company_emergency_stop" : run.errorCode;
+  if (!options.skipFailureCode && (isPersonOwnedFailureCode(errorCode) || (errorCode && !continuationCauseIsSystemOwned({ ...run, errorCode }))))
+    return errorCode!;
   // A Stop a person (or an agent acting on the task) asked for is never undone.
   const cancellation = readRunCancellation(run.resultJson);
   if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
