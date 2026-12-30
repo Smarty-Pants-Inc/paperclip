@@ -27577,7 +27577,11 @@ async function createRunnerdBackendWithinSessionClaim(
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"),
                     backupRoot: harnessBackupRoot(root), pendingRoot: savedRoot,
                     stamp: remoteTarget?.transport === "sandbox" && remoteTarget.leaseId ? async currentRoot => {
-                      if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
+                      // Fork: a hand-over that asked during the upload reserved this owner; it began no turn, and its close
+                      // waits for this save. The upload is complete, so keep it. Any other change of owner still refuses it.
+                      const asked = warm.isIdle() ? undefined : currentHandoverCapture(sessionScopeId);
+                      if (!warm.isIdle() && !(asked?.runId === warm.runId && asked.ownerToken === captureToken
+                        && asked.epoch === currentAuthority)) throw new Error("runner_warm_checkpoint_owner_changed");
                       await recordHarnessBackupStampForCurrentLease({ root: currentRoot, manifest: saved,
                         bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
                     } : undefined,
