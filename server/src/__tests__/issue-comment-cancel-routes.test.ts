@@ -85,6 +85,7 @@ const mockExternalObjectService = vi.hoisted(() => ({
   })),
   listForIssue: vi.fn(async () => []),
   refreshIssueObjects: vi.fn(async () => []),
+  async prepareCommentSync() { return this.syncCommentSafely; },
   syncCommentSafely: vi.fn(async () => undefined),
   syncDocumentSafely: vi.fn(async () => undefined),
   syncIssueSafely: vi.fn(async () => undefined),
