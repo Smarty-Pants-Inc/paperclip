@@ -248,10 +248,9 @@ function formatProvisionFailureDetail(result: {
  * sandbox counts for its own task only.
  */
 const PREDECESSOR_STOP_ARBITRATION_MS = 65_000;
-/** Fork: such a kept sandbox stops only once its files are fetched, and a crash in the opening can take six or seven minutes for that. */
-const KEPT_PREDECESSOR_STOP_ARBITRATION_MS = 450_000;
-/** Between two stops that a waiting start asks for itself, when the first one stayed without a confirmation. */
-const KEPT_PREDECESSOR_STOP_PAUSE_MS = 10_000;
+/** Fork: such a kept sandbox stops only once its files are fetched, and a crash in the opening can take six or seven minutes for that:
+ * how long a start waits for it, and the pause before it asks again when its own request stayed without a confirmation. */
+export const keptPredecessorStop = { waitMs: 450_000, pauseMs: 10_000 };
 
 export type PredecessorStopPlan = {
   companyId: string; environmentId: string; heartbeatRunId: string; agentId: string;
@@ -259,6 +258,8 @@ export type PredecessorStopPlan = {
   leaseId: string; predecessorRunId: string;
   /** One deadline for the whole arbitration, `performance.now()` milliseconds. */
   deadlineAt: number; enteredAt: number;
+  /** Fork: its sandbox is kept for its files. */
+  kept?: boolean;
 };
 type PredecessorStopScope = Pick<PredecessorStopPlan, "companyId" | "environmentId" | "heartbeatRunId" | "agentId"
   | "issueId" | "executionWorkspaceId">;
@@ -534,7 +535,8 @@ export function environmentRunOrchestrator(
       const newest = await newestScopedReusableLease(db, scope);
       if (!newest?.pendingStop || !newest.runId) return null;
       return { ...scope, leaseId: newest.id, predecessorRunId: newest.runId,
-        enteredAt, deadlineAt: enteredAt + (newest.policy === "retain_on_failure" ? KEPT_PREDECESSOR_STOP_ARBITRATION_MS : PREDECESSOR_STOP_ARBITRATION_MS) };
+        kept: newest.policy === "retain_on_failure",
+        enteredAt, deadlineAt: enteredAt + (newest.policy === "retain_on_failure" ? keptPredecessorStop.waitMs : PREDECESSOR_STOP_ARBITRATION_MS) };
     } catch (error) {
       logger.warn({ err: error, runId: input.heartbeatRunId }, "predecessor sandbox stop check failed; acquiring as before");
       return null;
@@ -559,7 +561,6 @@ export function environmentRunOrchestrator(
     let last: string | null = null;
     let declined = false;
     // Fork: a kept sandbox can take minutes to stop. After a few seconds the person reads that this turn waits for the last one.
-    const kept = plan.deadlineAt - plan.enteredAt > PREDECESSOR_STOP_ARBITRATION_MS;
     let stopped = false, askAgainAt = 0, line: Promise<void> | undefined;
     const say = async (state: "saving_last_turn" | "restored" | "save_not_finished") => {
       const { endSaidWait, writeSaveWait } = await import("./native-runtime/owner-wait-line.fork.js");
@@ -589,7 +590,8 @@ export function environmentRunOrchestrator(
             heartbeatRunId: plan.predecessorRunId });
         });
         logger.info({ ...log, claimed: Boolean(claim), atMs: elapsed() }, "predecessor sandbox stop claim");
-        if (!claim) { declined = true; continue; }
+        // Fork: somebody else had the kept sandbox at that moment. It's asked again, or the start would wait its whole time in vain.
+        if (!claim) { if (plan.kept) askAgainAt = performance.now() + keptPredecessorStop.pauseMs; else declined = true; continue; }
         if (options.signal?.aborted || plan.deadlineAt <= performance.now()) {
           // The owned attempt is settled without a receipt before any exit: no call after abort or the deadline.
           await environmentRuntime.abandonClaimedStopOnly(claim);
@@ -605,7 +607,7 @@ export function environmentRunOrchestrator(
           stopped = confirmed;
           logger.info({ ...log, confirmed, atMs: elapsed() }, "predecessor sandbox stop settled");
           // Fork: the sandbox still gives its files away. Ask again after a pause, until the deadline; meanwhile the clean-up may confirm it.
-          if (!confirmed && kept) { askAgainAt = performance.now() + KEPT_PREDECESSOR_STOP_PAUSE_MS; continue; }
+          if (!confirmed && plan.kept) { askAgainAt = performance.now() + keptPredecessorStop.pauseMs; continue; }
         }
         break;
       }
