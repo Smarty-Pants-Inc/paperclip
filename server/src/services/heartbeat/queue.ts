@@ -1,5 +1,6 @@
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
+import { nobodyAsksForNew, somebodyAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
@@ -4786,8 +4787,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         taskRetryKeepsSession = await nativeSessionKeepForSourceRun(db, source);
       }
       startRefused = await refusedStartKeepsSession(db, source);
+      const unasked = retry.initiatedBy ? nobodyAsksForNew(enrichedContextSnapshot) : {}; // Fork: a person's own Retry asks for it.
       if (!taskRetryKeepsSession && !startRefused && (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)))
         enrichedContextSnapshot.forceFreshSession = true;
+      if (enrichedContextSnapshot.forceFreshSession === true) Object.assign(enrichedContextSnapshot, unasked); // Fork
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
@@ -7681,6 +7684,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const samePerson = await waitedRunActedForWriter(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId,
               personId: opts.requestedByActorId, byPerson: opts.requestedByActorType === "user", commentId: explicitContinuation.commentId ?? null });
             differentCommenter = !!explicitContinuation.commentId && !samePerson;
+            const unasked = nobodyAsksForNew(enrichedContextSnapshot); // Fork
             // Fork: waiting for the computer to save files can make the person's message an explicit continuation.
             // Don't add a reset for an unanswered opening of their saved conversation. Never undo a requested reset.
             const keepsOpening = samePerson && startupStopper && reason === "issue_commented" && !opts.queuedCommentInterruptId
@@ -7693,6 +7697,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
                 { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))
               enrichedContextSnapshot.forceFreshSession = true;
+            if (enrichedContextSnapshot.forceFreshSession === true) Object.assign(enrichedContextSnapshot, unasked); // Fork
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
@@ -7713,6 +7718,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ?? personRetryQuestionSource?.sourceRunId;
           // The owner's new message authorizes a new thread, not a pointer
           // that replaced the one the waiting comment could no longer verify.
+          if (afterSessionHandback) somebodyAsksForNew(enrichedContextSnapshot); // Fork
           if (afterSessionHandback) enrichedContextSnapshot.forceFreshSession = true;
           else if (failedSource && !taskRetryKeepsSession && !keptCrash && !failedChatRetry && !durableRequest && agent.adapterType === "paperclip_runner"
             && opts.contextSnapshot?.forceFreshSession !== true && enrichedContextSnapshot.previousRunId === failedSource) {
@@ -7877,6 +7883,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   parseObject(wake.payload), opts.taskRetryRequestId ? "retry" : "admission", wake.id);
                 if (session === "proceed") continue;
                 if (session === "fresh" && !runContext.preTurnRetrySession) {
+                  somebodyAsksForNew(runContext); // Fork
                   runContext.forceFreshSession = true;
                   continue;
                 }

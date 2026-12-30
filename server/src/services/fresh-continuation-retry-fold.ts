@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
@@ -199,6 +200,7 @@ export function undeliveredContinuationContext(continuation: UndeliveredContinua
   // reset) stays as it was.
   return { recoveryActionId: continuation.recoveryActionId, retryOfRunId: continuation.sourceRunId,
     ...(continuation.sessionKept ? {} : { forceFreshSession: true }),
+    ...(continuation.sessionKept ? {} : nobodyAsksForNew(context)), // Fork
     ...(typeof context.previousRunId === "string" ? {} : { previousRunId: continuation.sourceRunId }),
     ...(continuation.isolation === "fresh_isolated_workspace" ? { freshContinuationIsolation: continuation.recoveryActionId } : {}) };
 }

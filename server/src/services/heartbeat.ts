@@ -9,6 +9,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
+import { conversationsGoBack, nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -3818,9 +3819,37 @@ export function heartbeatService(
             preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
         if (reset) {
           delete context.preTurnRetrySession;
+          Object.assign(context, nobodyAsksForNew(context)); // Fork: the turn is only not saved.
           context.forceFreshSession = true;
           if (reset === "missing") context.unsavedOwnerHandoffRunId = run.id;
           preparedSession = await prepareSession();
+        }
+      }
+      // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
+      // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
+      if (conversationsGoBack() && acquired && !run.nativeSessionId && issueId && selectedEnvironmentForConfig && !context.requireSameSession) {
+        const cutSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+        const { crashedTurn, goOnFromCrashedTurn, turnBeforeWantsALook } = await import("./native-runtime/last-saved-turn.fork.js");
+        const session = { companyId: agent.companyId, agentId: agent.id, issueId, sessionId: cutSessionId ?? "", runId: run.id };
+        const { signal } = executionControl.controller;
+        const back = cutSessionId && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId || await turnBeforeWantsALook(db, session))
+          ? await crashedTurn(db, { ...session, context, lease: acquired, environment: selectedEnvironmentForConfig, target: preparedWorkspace.executionTarget, signal,
+            inspect: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime) }).catch(err => {
+            signal.throwIfAborted();
+            logger.warn({ err, runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
+            return null;
+          }) : null;
+        if (back) {
+          delete context.preTurnRetrySession;
+          delete context.forceFreshSession;
+          const { unsavedOwnerHandoffRunId } = context;
+          delete context.unsavedOwnerHandoffRunId;
+          if (back !== "given_up") preparedSession = await prepareSession();
+          if (back === "given_up" || context.forceFreshSession || preparedSession.resetTaskSession || back !== "again" && !await goOnFromCrashedTurn(db, session, back)) {
+            // The turn that is given up is in no save: the task's page says so.
+            Object.assign(context, { forceFreshSession: true, unsavedOwnerHandoffRunId: unsavedOwnerHandoffRunId ?? (back === "given_up" ? run.id : undefined) });
+            preparedSession = await prepareSession();
+          }
         }
       }
       const { sessionConfigMetadata, configuredModel, resetTaskSession, sessionResetReason, taskSessionForRun, getFreshSessionHandoff, previousSessionParams } = preparedSession;
@@ -4542,6 +4571,7 @@ export function heartbeatService(
             activeEnvironmentLease,
             isDotRun,
             projectRepositoryPaths,
+            ...(conversationsGoBack() ? { inspectLease: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime) } : {}), // Fork
             onCheckpoint: async (metrics) => {
               await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
                 message: "workspace_checkpoint", payload: { phase: "workspace_checkpoint", ...metrics } });
