@@ -4920,7 +4920,11 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   if (lease.status === "active" && !options.earlierRuns && run?.finishedAt) startedAt = run.finishedAt;
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
-  return !(Number.isFinite(completedAt) && completedAt >= startedAt.getTime());
+  if (!Number.isFinite(completedAt)) return true;
+  if (completedAt >= startedAt.getTime()) return false;
+  // Fork: a save that was kept because nothing had changed since is captured before the run's end, but holds everything up to its close.
+  const { backupSavedThrough } = await import("./native-runtime/native-backup-saved-through.fork.js");
+  return await backupSavedThrough(db, lease.companyId, stamp as unknown as import("./native-runtime/native-harness-backup-stamp.js").NativeHarnessBackupStamp) < startedAt.getTime();
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
