@@ -11099,8 +11099,14 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
       || retained.admittedBy === "model_refusal";
-    state = await readRemoteRunnerState({ runner: target.runner,
+    const read = (limitMs?: number) => readRemoteRunnerState({ runner: target.runner!, limitMs,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
+    state = await read().catch((error: unknown) => {
+      if (!boxGaveNoAnswer(error)) throw error;
+      // Fork: the read changes nothing, so it may be asked once more, whatever became of the first, and with more time.
+      logger.warn({ err: error, runId: input.execution.binding.runId, rereading: true }, "the last turn's Runner state got no answer");
+      return read(REREAD_LIMIT_MS);
+    });
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,
@@ -15652,11 +15658,22 @@ async function executePaperclipNativeSessionAttempt(
       });
     }
   }
+  // Fork: a start that falls here for want of an answer has no claim and no Runner, so the saved conversation is as it was. It
+  // says so on its own record: its recovery then goes on in that conversation, and no fresh session is opened in its place.
+  const keepUnclaimedConversation = async (error: unknown): Promise<never> => {
+    if (!boxGaveNoAnswer(error)) throw error;
+    await input.db.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+      || '{"beforeFirstTurn":true,"providerEventsExist":false,"savedConversationUntouched":true,"replacementDenied":"saved_conversation_untouched"}'::jsonb` }).where(and(
+      eq(nativeRunFinalizations.runId, input.execution.binding.runId), eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
+      eq(nativeRunFinalizations.attempt, 0), eq(nativeRunFinalizations.controllerGeneration, 0), isNull(nativeRunFinalizations.leaseOwner)))
+      .catch(err => logger.warn({ err, runId: input.execution.binding.runId }, "could not record that the saved conversation was not touched"));
+    throw error;
+  };
   if (input.useRunnerd) {
     await timeController("warm_restore", () => restoreWarmRunnerdController(
       replayPortablePreparation
         ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
-        : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
+        : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded })).catch(keepUnclaimedConversation);
   }
   // Snapshots and warm checkpoints use the identity redactor; it masks protected text too.
   const identityRedactor = attachRunOutputRedactor(input.execution.binding.runId,
@@ -21980,6 +21997,16 @@ export function isBoatCommandUnconfirmedReason(reason: string | undefined): bool
   const message = match[2];
   return BOAT_COMMAND_UNCONFIRMED.test(message)
     || /^runner_remote_provider_verification_unavailable: .* unconfirmed \(/s.test(message);
+}
+
+/** Fork: how long the second read may take after one without an answer. A computer that is slow now needs more time, not the same again. */
+const REREAD_LIMIT_MS = 30_000;
+const BOX_COMMAND_UNANSWERED = /^(?:Boat API call failed \((?:unavailable|408|5\d\d)\)|runner_remote_state_unavailable: exit=(?:null\b|\S+ timedOut=true))/;
+/** Fork: a command in the box ended without an answer: nobody could confirm it, the provider's own server did not respond, the line
+ * broke, or it was cut off. That says nothing about what the box holds. Only an exit code does. */
+function boxGaveNoAnswer(error: unknown): boolean {
+  return error instanceof Error && (boatCommandUnconfirmedEvidence(error) !== null || BOX_COMMAND_UNANSWERED.test(error.message)
+    || isTransientRemoteCheckpointReadFailure(error));
 }
 
 /** The refusal `inspectRemoteHarnessState` throws when the provider state
