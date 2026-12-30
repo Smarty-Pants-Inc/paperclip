@@ -117,6 +117,41 @@ export async function waitForRecordedNativeCancellation(db: Db, runId: string, t
   });
 }
 
+/** A Pause was taken by a server that does not run the turn: leave it on the run for the one that does, which ends the turn as a
+ * person's Stop does. False when no other live server holds the turn. If that one does not take it, the mark's grace period
+ * ends and the Pause cancels the run (pause-turn-before-cancel.ts). */
+export async function handPauseToTurnOwner(db: Db, run: { id: string; companyId: string }, turnId: string): Promise<boolean> {
+  const bootId = currentControllerBootId();
+  return db.transaction(async tx => {
+    await notifyNativeCancellation(tx, run.id);
+    const handed = await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{pauseTurnStop,handedTurnId}', to_jsonb(${turnId}::text))` })
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running"),
+        sql`jsonb_typeof(${heartbeatRuns.resultJson}->'pauseTurnStop') = 'object'`,
+        sql`exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+          and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.resultId} is null
+          and ${nativeRunFinalizations.controllerBootId} <> ${bootId} and ${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()
+          and ${nativeCancellationOwnerCondition(bootId)})`)).returning({ id: heartbeatRuns.id });
+    return handed.length > 0;
+  });
+}
+
+/** The Pauses handed to this server's own turns. Each is taken once: the interrupt is never sent a second time. */
+async function deliverHandedPauses(db: Db, runIds: string[], bootId: string, signal: AbortSignal) {
+  const handed = sql<string | null>`${heartbeatRuns.resultJson}#>>'{pauseTurnStop,handedTurnId}'`;
+  const rows = await db.select({ id: heartbeatRuns.id, turnId: handed }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(inArray(heartbeatRuns.id, runIds),
+      eq(heartbeatRuns.status, "running"), eq(nativeRunFinalizations.controllerBootId, bootId),
+      gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`), sql`${handed} is not null`));
+  for (const row of rows) {
+    signal.throwIfAborted();
+    const [taken] = await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} #- '{pauseTurnStop,handedTurnId}'` })
+      .where(and(eq(heartbeatRuns.id, row.id), eq(heartbeatRuns.status, "running"), sql`${handed} = ${row.turnId}`)).returning({ id: heartbeatRuns.id });
+    if (!taken) continue;
+    const { interruptNativeTurn } = await import("./native-session-executor.js");
+    await interruptNativeTurn({ runId: row.id, reason: "person_stop", expectedTurnId: row.turnId! }).catch(() => null);
+  }
+}
+
 /** Reconcile only this controller's live executions. Intent lives on the run;
  * no idle scan, new command table, or competing execution claim is introduced. */
 export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -148,6 +183,7 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
         });
       }
       // A person's Stop interrupts the live turn only; its attempt lives on the run.
+      if (crossProcessWorkEnabled()) await deliverHandedPauses(db, ids, identity.bootId, signal);
       if (crossProcessWorkEnabled()) personStopRecheck = await deliverOwnedPersonStops(db, ids, identity.bootId, signal, options.personStopRunCancellation);
     },
     // A held Stop waits for its turn to be published, or an owed run cancellation

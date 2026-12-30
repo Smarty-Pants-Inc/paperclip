@@ -24,6 +24,7 @@ import { notifyGitHubCompanyChange } from "./github-connection-notifications.js"
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { keptByCompanyStopSql, saveCompanyStopMessages } from "./pause-turn-before-cancel.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -250,7 +251,8 @@ export async function emergencyStopCompany(
 
     await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused");
 
-    // Cancel pending unstarted wakeup requests so nothing promotes after commit.
+    // Cancel pending unstarted wakeup requests so nothing promotes after commit. A person's messages wait for the Resume.
+    await saveCompanyStopMessages(tx as unknown as Db, companyId);
     await tx
       .update(agentWakeupRequests)
       .set({
@@ -264,6 +266,7 @@ export async function emergencyStopCompany(
           eq(agentWakeupRequests.companyId, companyId),
           inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
           isNull(agentWakeupRequests.runId),
+          sql`not ${keptByCompanyStopSql}`,
         ),
       );
 
