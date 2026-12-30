@@ -86,6 +86,7 @@ import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/wo
 import { handBackFailedReattachPreparation, handBackFailedResumePreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_RETIREMENT_BOUND_MS, RESUME_PREPARATION_RETRY_MS, dueHandedBackResumeAfterRetirement } from "./native-runtime/native-execution-lease.js";
 import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
+import { firstPreparedSandboxLease, preserveRemoteWorkspacePreparationFailure } from "./native-runtime/native-workspace-finalization-state.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime, resumeAuthorizationsFor, type ResumeAuthorizations } from "./heartbeat/runtime-selection.js";
@@ -5590,6 +5591,17 @@ export function heartbeatService(
         return;
       }
       if (latestRun) await reconcileMuseNativeTerminalRun(db, latestRun);
+      // A Stop before runtime selection leaves no native finalizer. Now that the preparation
+      // fence is down, settle its first remote folder even if the sandbox was already stopped.
+      if (latestRun?.status === "cancelled" && latestRun.runtimeMode === "legacy" && !latestRun.runtimeModeResolvedAt
+        && !legacyAdapterEntered && !nativeDispatchStarted) {
+        try {
+          const lease = await firstPreparedSandboxLease(db, latestRun);
+          if (lease) await preserveRemoteWorkspacePreparationFailure(db, lease);
+        } catch (error) {
+          logger.warn({ err: error, runId: run.id }, "Stopped preparation still holds its remote workspace");
+        }
+      }
       // Scratch preparation is optional. Its removal cannot be the only proof
       // that a local legacy adapter's closed-stdio descendants stopped.
       if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {

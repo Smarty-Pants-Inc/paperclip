@@ -2,13 +2,15 @@
 // server holds him, and also when that server is gone: his sandbox is down within a minute and keeps its disk, nobody wakes
 // before Resume, and afterwards the task goes on in the same sandbox, for an agent that waited in the same conversation. Real PostgreSQL, routes, queue, workers,
 // executor and Runner. The provider and the model are the stand-ins of refusing-sandbox-provider.fork.ts.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setInterval as samples } from "node:timers/promises";
 import { asc, eq } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { agents, companies, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, companies, environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { nativeRunNeverLaunchedRunner } from "../environment-lease-release-deferral.js";
 import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -20,6 +22,85 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+
+  boxIt.each([["task", "during"], ["task", "after"], ["chat", "after"]] as const)(
+    "the first %s message is heard once when STOP comes %s the initial save", async (kind, when) => {
+    const t = await refusingSandboxTask(fixture);
+    const initialSave = process.env.PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE;
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE", "");
+    registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
+    const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
+    const press = emergencyButton(t.db, t.companyId, t.owner);
+    let stopWorkers = async () => {}, held = false, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const words = "Check the April ledger.";
+    try {
+      const other = await t.otherServer();
+      t.provider.reopenRecordedFolder = true;
+      // Hold the capture or its cleanup on the provider side, after the dirty writer is published but before selection.
+      t.provider.before = async method => {
+        if (held || method !== "environmentExecute") return;
+        const [run] = await t.runs();
+        const ref = remoteWorkspaceRunReferenceSchema.safeParse(run?.runnerProfileJson?.remoteWorkspace);
+        if (!ref.success || ref.data.state !== "prepared" || Boolean(ref.data.snapshotId) !== (when === "after")) return;
+        held = true;
+        await gate;
+      };
+      if (kind === "chat") await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner,
+        conversationState: "active" }).where(eq(issues.id, t.issueId));
+      const working = t.say(words, kind === "chat" ? { conversationSessionGeneration: 0 } : {}, other.wakeup);
+      await expect.poll(() => held, { timeout: 60_000 }).toBe(true);
+      const [first] = await t.runs();
+      expect(first).toMatchObject({ status: "running", runtimeMode: "legacy", runtimeModeResolvedAt: null });
+      const ref = remoteWorkspaceRunReferenceSchema.parse(first!.runnerProfileJson?.remoteWorkspace);
+      const folder = async () => (await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, ref.workspaceId)))[0]!;
+      expect((await folder()).metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: first!.id, epoch: 1 });
+      // Model a file left by preparation. No Runner was needed to put it there.
+      if (!ref.snapshotId) writeFileSync(join(t.boxes.get(ref.providerLeaseId)!.outside(ref.remoteCwd), "prepared.txt"), "April");
+      stopWorkers = await startServerWorkers(t);
+      await press("emergency-stop");
+      await expect.poll(async () => (await t.runs())[0]!.status, { timeout: 60_000 }).toBe("cancelled");
+      release();
+      await working;
+      await expect.poll(async () => (await getCompanyStopStatus(t.db, t.companyId)).verifiedStopped, { timeout: 90_000 }).toBe(true);
+      expect(await nativeRunNeverLaunchedRunner(t.db, first!.id, t.companyId)).toBe(true);
+      expect(await t.turns()).toEqual([]);
+      expect(await t.runs()).toHaveLength(1);
+      await press("emergency-resume");
+      await expect.poll(async () => {
+        const runs = await t.drain();
+        return runs.map(run => run.errorCode === "workspace_busy" ? run.errorCode : run.status);
+      }, { timeout: 180_000, interval: 500 }).toEqual(["cancelled", "succeeded"]);
+      const [cut, next] = await t.runs();
+      const saved = remoteWorkspaceRunReferenceSchema.parse(cut!.runnerProfileJson?.remoteWorkspace);
+      expect(saved).toMatchObject({ state: "saved", workspaceId: ref.workspaceId, snapshotId: ref.snapshotId ?? expect.any(String) });
+      const used = remoteWorkspaceRunReferenceSchema.parse(next!.runnerProfileJson?.remoteWorkspace);
+      expect(used).toMatchObject({ workspaceId: ref.workspaceId, epoch: 2 });
+      expect((await folder()).metadata?.remoteWorkspaceAbandonedEpochs).toBeUndefined();
+      if (!ref.snapshotId) {
+        const operations = await t.db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, cut!.id));
+        expect(operations).toContainEqual(expect.objectContaining({ phase: "remote_workspace_snapshot", status: "succeeded",
+          metadata: expect.objectContaining({ boundary: "final", snapshotId: saved.snapshotId }) }));
+        expect(readFileSync(join(t.boxes.get(used.providerLeaseId)!.outside(used.remoteCwd), "prepared.txt"), "utf8")).toBe("April");
+      }
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      expect(await t.drain()).toHaveLength(2);
+      expect(await t.heard(words)).toBe(1);
+      expect(await t.turns()).toHaveLength(1);
+    } finally {
+      release();
+      t.provider.before = undefined;
+      await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+      await stopWorkers();
+      await t.db.update(companies).set({ status: "active", pauseReason: null, pausedAt: null, stopReason: null, stoppedAt: null })
+        .where(eq(companies.id, t.companyId));
+      await leave();
+      await t.close();
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
+      vi.stubEnv("PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE", initialSave);
+    }
+  }, 360_000);
 
   /** Where the agent is when she presses, and what goes wrong. */
   const cases = {
