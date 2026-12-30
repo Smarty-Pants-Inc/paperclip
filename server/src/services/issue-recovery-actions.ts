@@ -5,7 +5,7 @@ import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notificati
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { and, desc, eq, inArray, isNull, isNotNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -363,6 +363,52 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     };
   }
 
+  // A concurrent watchdog can create a twin after the run's own reconciliation
+  // hold was already settled by a fresh continuation. The twin must not keep the
+  // same run's wakes parked: resolve it with the settled continuation beside it.
+  async function coalesceSettledFreshContinuation(
+    tx: DbOrTransaction,
+    row: IssueRecoveryActionRow,
+    input: UpsertIssueRecoveryActionInput,
+  ): Promise<IssueRecoveryActionRow | null> {
+    const runId = input.evidence?.runId ?? input.evidence?.sourceRunId;
+    if (typeof runId !== "string" || !isUuidLike(runId)) return null;
+    const [prior] = await tx.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId),
+      eq(issueRecoveryActions.sourceIssueId, input.sourceIssueId),
+      ne(issueRecoveryActions.id, row.id),
+      eq(issueRecoveryActions.status, "resolved"),
+      eq(issueRecoveryActions.resolutionNote, "continued_fresh_from_last_saved"),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${runId}`,
+    )).orderBy(desc(issueRecoveryActions.resolvedAt), desc(issueRecoveryActions.createdAt)).limit(1);
+    if (!prior) return null;
+    const evidence = { ...(row.evidence ?? {}) };
+    const automaticRecovery = evidence.automaticRecovery;
+    delete evidence.automaticRecovery;
+    const priorEvidence = prior.evidence ?? {};
+    const [settled] = await tx.update(issueRecoveryActions).set({
+      status: "resolved",
+      outcome: prior.outcome ?? "restored",
+      resolvedAt: prior.resolvedAt ?? row.createdAt,
+      updatedAt: row.createdAt,
+      ownerType: "system",
+      ownerAgentId: null,
+      ownerUserId: null,
+      wakePolicy: null,
+      monitorPolicy: null,
+      nextAction: prior.nextAction,
+      resolutionNote: "continued_fresh_from_last_saved",
+      evidence: {
+        ...evidence,
+        ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
+        continuationDelivery: "coalesced",
+        coalescedIntoRecoveryActionId: prior.id,
+        ...(typeof priorEvidence.continuationRunId === "string" ? { continuationRunId: priorEvidence.continuationRunId } : {}),
+      },
+    }).where(eq(issueRecoveryActions.id, row.id)).returning();
+    return settled ?? null;
+  }
+
   // Resolve the prior active action, then insert a new one in one transaction.
   // The prior identity stays as a cancelled record and the new failure gets a
   // fresh action row with its own id. The partial unique index on the active
@@ -675,7 +721,12 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
           .insert(issueRecoveryActions)
           .values(buildInsertValues(input, ownerType, ownerUserId, now))
           .returning();
-        if (rows[0]) await logRecoveryAssignment(tx, rows[0]);
+        if (rows[0]) {
+          const settled = await coalesceSettledFreshContinuation(tx, rows[0], input);
+          const saved = settled ?? rows[0];
+          await logRecoveryAssignment(tx, saved);
+          return [saved];
+        }
         return rows;
       }, { companyId: input.companyId, issueId: input.sourceIssueId });
       return toReadModel(created!);
