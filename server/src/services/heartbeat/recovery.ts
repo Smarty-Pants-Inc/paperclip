@@ -26,6 +26,8 @@ import {
   PENDING_CLEANUP_ATTEMPTS_METADATA_KEY,
   PENDING_CLEANUP_SWEEP_ATTEMPT_CAP,
   pendingCleanupAttemptsSql,
+  pendingCleanupBackoffMsSql,
+  pendingCleanupBackoffUntilSql,
   pendingCleanupDeadlineSql,
   pendingCleanupMetadataObjectSql,
   recoveredCleanupFirstAttemptSql,
@@ -1983,9 +1985,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   // Retry the leases stranded in "pending_cleanup". A failed destroy leaves a
   // lease in that state forever without this sweep. The reaper tick runs the
-  // sweep. The backoff equals the reaper staleness threshold, so a lease waits
-  // for that period between attempts. The sweep reads and writes the attempt
-  // count in the lease metadata. It warns once when a lease reaches the attempt
+  // sweep. Emergency STOP shortens the normal backoff for that company's leases.
+  // The sweep counts attempts in the lease metadata. It warns once at the
   // threshold, then continues with slower retries. Live attempts renew their
   // cleanup claim; after controller loss, exact-resource destruction may repeat.
   async function sweepPendingCleanupLeases(opts?: {
@@ -2005,8 +2006,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     capped: number;
   }> {
     const backoffMs = opts?.backoffMs ?? 0;
-    const now = new Date();
-    const cutoff = new Date(now.getTime() - backoffMs);
+    const now = Date.now();
     const manualRetry = Boolean(opts?.explicitRetry || opts?.environmentRetry);
 
     let deferredFlushFailed = false;
@@ -2063,7 +2063,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           opts?.explicitRetry ? eq(environmentLeases.heartbeatRunId, opts.explicitRetry.runId) : undefined,
           opts?.environmentRetry ? eq(environmentLeases.environmentId, opts.environmentRetry.environmentId) : undefined,
           pendingCleanupRetryDueSql(manualRetry),
-          backoffMs > 0 ? or(lte(environmentLeases.updatedAt, cutoff), recoveredCleanupFirstAttemptSql()) : undefined,
+          backoffMs > 0 ? or(lte(pendingCleanupBackoffUntilSql(backoffMs), now), recoveredCleanupFirstAttemptSql()) : undefined,
         ),
       )
       .orderBy(asc(pendingCleanupAttemptsSql()), asc(environmentLeases.updatedAt))
@@ -2275,12 +2275,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       }
       // Persist the cooldown independently of process memory. A crash before
       // this write leaves the bounded in-flight lease for a later sweep.
+      const retryMs = escalated ? 30 * 60_000
+        : pendingCleanupBackoffMsSql(Math.min(30 * 60_000, Math.max(30_000, backoffMs)));
       await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
-        metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
-          pendingCleanupInFlight: false,
-          pendingCleanupRetryAfterMs: Date.now() + (escalated
-            ? 30 * 60_000 : Math.min(30 * 60_000, Math.max(30_000, backoffMs))),
-        })}::jsonb`,
+        metadata: sql`${pendingCleanupMetadataObjectSql()} || jsonb_build_object(
+          'pendingCleanupInFlight', false, 'pendingCleanupRetryAfterMs', ${Date.now()}::bigint + ${retryMs})`,
       }).where(and(eq(environmentLeases.id, lease.id),
         sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${claimed}`)), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
       if (lease.heartbeatRunId) {
