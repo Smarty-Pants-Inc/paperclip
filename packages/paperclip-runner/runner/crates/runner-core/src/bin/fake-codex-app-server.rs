@@ -22,7 +22,12 @@ struct FakeState {
     /// The turn's input asked for a reply marked as its final answer, as a real provider marks one.
     #[serde(default)]
     marks_final_answer: bool,
+    #[serde(default)]
+    emoji_answer: bool,
+    steered_comment: Option<String>,
 }
+
+const EMOJI_ANSWER: &str = "I counted the inkwells and checked the ledgers. Everything is in order, including the extra pens in the bottom drawer. 😀 The final count is twelve.";
 
 /// Every turn this thread accepted, oldest first, one per line, like the turn
 /// history a real Codex thread keeps across process loss. It sits beside the
@@ -155,10 +160,7 @@ fn load_state(path: &Path) -> io::Result<FakeState> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(FakeState {
             thread_id: "codex-thread-1".to_owned(),
-            active_turn_id: None,
-            next_turn: 0,
-            goal: None,
-            marks_final_answer: false,
+            ..FakeState::default()
         }),
         Err(error) => Err(error),
     }
@@ -359,7 +361,7 @@ fn monitor_report(state: &FakeState, id: &str, revision: &Value, criteria: &Valu
         "threadId": state.thread_id, "turnId": state.active_turn_id,
         "callId": id, "tool": "paperclip_finish", "arguments": {
             "schema": "paperclip.run_result.v1", "reportedWorkDisposition": "yielded",
-            "summary": "The ledgers are still being counted. I will look again later.",
+            "summary": if state.emoji_answer { EMOJI_ANSWER } else { "The ledgers are still being counted. I will look again later." },
             "completionClaim": {"contractRevision": revision, "objectiveSatisfied": false, "criteria": claims,
                 "remainingWork": [{"description": "Look at the ledgers again", "blocksCompletion": true}]},
             "continuation": {"kind": "monitor", "summary": "Look again later",
@@ -416,6 +418,12 @@ fn finish_turn_with_send(
     });
     if state.marks_final_answer {
         reply["phase"] = json!("final_answer");
+    }
+    if state.emoji_answer {
+        reply["text"] = json!(EMOJI_ANSWER);
+    }
+    if let Some(comment) = &state.steered_comment {
+        reply["answers"] = json!([comment]);
     }
     send(json!({
         "method": "item/completed",
@@ -1157,11 +1165,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &revision,
                         &criteria,
                     ))?,
-                    None => finish_turn(
-                        &state_path,
-                        &mut state,
-                        if success { "completed" } else { "failed" },
-                    )?,
+                    None => {
+                        // Only the monitor report carries the requested text, not the closing message.
+                        state.emoji_answer = false;
+                        finish_turn(
+                            &state_path,
+                            &mut state,
+                            if success { "completed" } else { "failed" },
+                        )?;
+                    }
                 }
                 continue;
             }
@@ -2095,9 +2107,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 };
                 state.active_turn_id = Some(provider_turn_id.clone());
-                state.marks_final_answer = message
+                let input = message
                     .pointer("/params/input")
-                    .is_some_and(|input| input.to_string().contains("FINAL-ANSWER"));
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                state.marks_final_answer = input.contains("FINAL-ANSWER");
+                state.emoji_answer = state.marks_final_answer && input.contains("EMOJI-ANSWER");
+                state.steered_comment = None;
                 record_turn(&state_path, &provider_turn_id)?;
                 save_state(&state_path, &state)?;
                 if hang_turn_start.as_deref() == Some("after") {
@@ -2578,18 +2594,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             "itemId": "held-output", "delta": format!("still computing {index} ")
                         }}))?;
                     }
-                } else if let Some(until) = message
-                    .pointer("/params/input")
-                    .map(Value::to_string)
-                    .and_then(|input| {
-                        let rest = input.split_once("WAIT-UNTIL:")?.1;
-                        Some(
-                            rest.chars()
-                                .take_while(|c| c.is_ascii_digit() || "-:.TZ".contains(*c))
-                                .collect::<String>(),
-                        )
-                    })
-                {
+                } else if state.marks_final_answer && input.contains("WAIT-FOR-STEER") {
+                    // Answer the opening, but leave the turn running for a second question.
+                    send(json!({"method": "item/completed", "params": {
+                        "threadId": state.thread_id, "turnId": provider_turn_id,
+                        "item": {"id": "inkwells", "type": "agentMessage", "status": "completed",
+                            "phase": "final_answer", "text": "There are six inkwells.", "answers": []}
+                    }}))?;
+                } else if let Some((_, rest)) = input.split_once("WAIT-UNTIL:") {
+                    let until: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || "-:.TZ".contains(*c))
+                        .collect();
                     send(
                         json!({"id": "monitor-request", "method": "item/tool/call", "params": {
                             "threadId": state.thread_id, "turnId": provider_turn_id,
@@ -2771,6 +2787,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "turn/steer" => {
                 send(json!({"id": id, "result": {"accepted": true}}))?;
+                if let Some(input) = message
+                    .pointer("/params/input/0/text")
+                    .and_then(Value::as_str)
+                    .and_then(|text| text.split_once("EMOJI-REPLY-TO:"))
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                {
+                    let (_, comment) = input.split_once(":input:").ok_or("missing comment id")?;
+                    send(json!({"method": "item/completed", "params": {
+                        "threadId": state.thread_id, "turnId": state.active_turn_id,
+                        "item": {"id": input, "type": "userMessage", "content": []}
+                    }}))?;
+                    state.steered_comment = Some(comment.to_owned());
+                    state.emoji_answer = true;
+                    finish_turn(&state_path, &mut state, "completed")?;
+                    continue;
+                }
                 if consume_steer {
                     for method in ["item/started", "item/completed"] {
                         send(json!({
@@ -2900,8 +2932,7 @@ mod state_persistence_tests {
             thread_id: "test-thread".to_owned(),
             active_turn_id: Some("provider-turn-1".to_owned()),
             next_turn: 1,
-            goal: None,
-            marks_final_answer: false,
+            ..FakeState::default()
         }
     }
 

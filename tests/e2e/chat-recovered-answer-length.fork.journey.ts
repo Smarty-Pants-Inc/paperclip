@@ -87,8 +87,11 @@ async function prepare(page: Page, surface: "chat" | "task") {
 
   /** Starts the second turn and holds it before its run is saved as ended, with both ways to save its answer shut. */
   const startSecondTurn = async (also = "") => {
-    if (surface === "chat") await send(page, `And the inkwells too. ${ASK}`);
+    if (surface === "chat") await send(page, `And the inkwells too. ${ASK} ${also}`.trim());
     else await json(await request.post(`/api/issues/${issue.id}/comments`, { data: { body: `And the inkwells too. ${ASK} ${also}`, reopen: true } }));
+    return holdEnding();
+  };
+  const holdEnding = async () => {
     await expect.poll(() => waiters(ENDING), WAIT).toBe(1);
     const [run] = await sql`select id from heartbeat_runs where company_id = ${company.id}::uuid and status = 'running'`;
     await rowLock`begin`;
@@ -129,7 +132,7 @@ async function prepare(page: Page, surface: "chat" | "task") {
   };
   const agentKey = async () => (await json(await request.post(`/api/agents/${agent.id}/keys`, { data: { name: "test" } }))).token as string;
   return { agentKey, sql, issueLock, issue: () => issue, route, first, replies, announcements, waiters, idle,
-    startSecondTurn, endRun, wakeSettledAt, letRecoverySave, letTurnSave, turnSaved, close };
+    startSecondTurn, holdEnding, endRun, wakeSettledAt, letRecoverySave, letTurnSave, turnSaved, close };
 }
 
 const RUNS_READ = /\/api\/issues\/[^/]+\/runs(\?|$)/;
@@ -449,3 +452,102 @@ test("an answer that both save at the same moment is announced once", async ({ p
     await turn.close();
   }
 });
+
+// The Codex protocol doesn't pass a steer's comment id to the provider. Queue a real second message, then
+// include its input id in the delivered text so the scripted final can name exactly the question it answers.
+async function steerSecondMessage(page: Page, turn: Awaited<ReturnType<typeof prepare>>) {
+  await send(page, `And the inkwells too. ${ASK} WAIT-FOR-STEER`);
+  await expect(page.getByText(INKWELLS, { exact: true }).first()).toBeVisible(WAIT);
+  const body = "And the pens?";
+  await page.getByRole("textbox", { name: "editable markdown" }).last().fill(body);
+  await page.getByTestId("task-chat-composer-send-menu").click();
+  await page.getByTestId("task-chat-send-mode-queue").click();
+  const url = `/api/issues/${turn.issue().id}/queued-comments`;
+  const read = async () => json(await page.request.get(url));
+  await expect.poll(async () => (await read()).entries[0]?.comment.body, WAIT).toBe(body);
+  const { queueId, revision, targetRunId, entries } = await read();
+  const commentId = entries[0].comment.id;
+  const [opening] = await turn.sql`select payload #>> '{prpEvent,turnId}' as turn_id from heartbeat_run_events
+    where run_id = ${targetRunId} and event_type = 'turn.started' order by seq limit 1`;
+  const edited = await json(await page.request.patch(`${url}/${commentId}`, { data: {
+    queueId, revision, body: `${body} EMOJI-REPLY-TO:${opening.turn_id}:input:${commentId}`,
+  } }));
+  await json(await page.request.post(`${url}/${commentId}/steer`, { data: {
+    queueId, revision: edited.revision, targetRunId,
+  } }));
+  return turn.holdEnding();
+}
+
+// A UTF-16 slice at 120 would leave a lone high surrogate in the activity and roll back the entire save.
+const EMOJI = "I counted the inkwells and checked the ledgers. Everything is in order, including the extra pens in the bottom drawer. 😀 The final count is twelve.";
+const INKWELLS = "There are six inkwells.";
+for (const kind of ["chat", "monitor", "steered"] as const) {
+  for (const [size, screen] of [["desktop", DESKTOP], ["phone", PHONE]] as const) {
+    const name = `${size}-${kind}-emoji`;
+    test(`${name}: recovery saves and announces the whole answer once`, async ({ browser }, info) => {
+      const context = await browser.newContext({ ...screen, recordVideo: { dir: info.outputPath("film"), size: screen.viewport } });
+      const page = await context.newPage();
+      const reads = await watchRuns(page);
+      const turn = await prepare(page, kind === "monitor" ? "task" : "chat");
+      const shot = async (stage: string) => {
+        if (process.env.WC_SHOTS) await page.screenshot({ path: path.join(process.env.WC_SHOTS, `${name}-${stage}.png`) });
+      };
+      const expected = kind === "steered" ? [INKWELLS, EMOJI] : [EMOJI];
+      try {
+        expect(EMOJI.indexOf("😀")).toBe(119);
+        const runId = kind === "steered" ? await steerSecondMessage(page, turn)
+          : await turn.startSecondTurn(kind === "monitor" ? `EMOJI-ANSWER ${inAnHour()}` : "EMOJI-ANSWER");
+        await turn.endRun();
+        await turn.wakeSettledAt(runId);
+        reads.mute();
+        expect(await turn.replies(null)).toHaveLength(1);
+        await shot("a-before-save");
+        const notices = await page.evaluateHandle(() => {
+          const seen: string[] = [];
+          new MutationObserver(() => {
+            if (document.querySelector('[aria-label="Dismiss notification"]')) seen.push("toast");
+          }).observe(document.body, { childList: true, subtree: true });
+          return seen;
+        });
+        // Only recovery can save until letTurnSave. Read back the comments, not the live preview.
+        await turn.letRecoverySave();
+        await expect.poll(async () => (await turn.replies(null)).slice(1).map(c => c.body),
+          { message: "answers committed by recovery", timeout: 30_000 }).toEqual(expected);
+        const answers = (await turn.replies(null)).slice(1);
+        const checkAnswers = async () => {
+          for (const answer of answers) {
+            const shown = page.locator(`#comment-${answer.id}`);
+            await expect(shown).toContainText(answer.body, WAIT);
+            await expect(shown).toBeVisible();
+            if (kind === "chat") await expect(footer(page, answer.id)).toContainText("Worked for", WAIT);
+            expect(await turn.announcements(answer.id)).toBe(1);
+          }
+        };
+        await checkAnswers();
+        for (const answer of answers) {
+          await expect.poll(() => reads.announced.has(answer.id), WAIT).toBe(true);
+          const [entry] = await turn.sql`select details from activity_log where run_id = ${runId}
+            and action = 'issue.comment_added' and details->>'commentId' = ${answer.id}`;
+          expect(entry.details).toEqual({ commentId: answer.id, authorizationReason: "internal_agent_write",
+            source: "run_presentation_resolver", presentationSource: kind === "monitor" ? "semantic_result_summary" : "final_agent_message" });
+        }
+        await shot("b-saved");
+        await turn.letTurnSave();
+        await turn.turnSaved(runId);
+        await checkAnswers();
+        expect(await notices.jsonValue()).toEqual([]);
+        await page.reload();
+        await checkAnswers();
+        expect(await turn.replies(null)).toHaveLength(1 + expected.length);
+        await shot("c-reloaded");
+      } catch (error) {
+        await shot("failure");
+        throw error;
+      } finally {
+        await turn.close();
+        await context.close();
+        if (process.env.WC_SHOTS) await page.video()!.saveAs(path.join(process.env.WC_SHOTS, `${name}.webm`));
+      }
+    });
+  }
+}
