@@ -147,7 +147,11 @@ function savedBehindRunSql(runId: SQL) {
       and saved.status = 'deferred_issue_execution' and saved.run_id is null
     join agents reader on reader.id = saved.agent_id and reader.company_id = saved.company_id
       and reader.lifecycle_state = 'ready' and reader.status not in ('paused', 'terminated', 'pending_approval')
-    where waits.id = ${runId} and saved.payload->>'executionWait' is null and saved.payload->>'preDispatchInputOnly' is distinct from 'true'
+    where waits.id = ${runId}
+      -- Not a wait for anything else: only for the run before to be settled, which names no recovery action, budget or pause.
+      and (saved.payload->>'executionWait' is null or (saved.payload#>>'{executionWait,reason}' = 'execution_recovery'
+        and saved.payload#>>'{executionWait,recoveryActionId}' is null))
+      and saved.payload->>'preDispatchInputOnly' is distinct from 'true'
       and (saved.agent_id = task.assignee_agent_id or saved.payload->>'mutation' = 'interaction' or coalesce(
         saved.payload#>>'{_paperclipWakeContext,wakeReason}', saved.reason, '') not in ('issue_commented', 'issue_reopened_via_comment'))
       and not exists (select 1 from heartbeat_runs held where held.id = task.execution_run_id and held.id <> waits.id
