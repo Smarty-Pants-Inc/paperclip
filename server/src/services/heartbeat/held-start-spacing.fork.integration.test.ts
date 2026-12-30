@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueWatchdogs, nativeRunFinalizations } from "@paperclipai/db";
+  environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueTreeHolds, issues, issueWatchdogs, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -329,6 +329,57 @@ describe.skipIf(!support.supported)("a start on hold that is tried again in vain
     await f.end();
     await passes(1);
     expect(await f.started()).toBe(1);
+  }, 60_000);
+
+  /** Another start than an agent's plain message, saved on the finished task: by whom, and why. */
+  const savedAs = (f: Awaited<ReturnType<typeof behindProcess>>, by: "agent" | "system", wakeReason: string) => db.update(agentWakeupRequests).set({
+    requestedByActorType: by, requestedByActorId: by === "system" ? "native-status-committer" : f.agentId, reason: "issue_execution_deferred",
+    payload: { issueId: f.issueId, ...(by === "agent" ? { commentId: f.wake.payload!.commentId } : {}), _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId, wakeReason,
+      ...(by === "agent" ? { wakeCommentIds: [f.wake.payload!.commentId], source: "comment.mention" } : {}) } } }).where(eq(agentWakeupRequests.id, f.wake.id));
+
+  it.each([["agent", "issue_comment_mentioned"], ["agent", "issue_assigned"], ["system", "issue_assigned"], ["system", "issue_children_completed"],
+    ["system", "issue_blockers_resolved"]] as const)("is closed out at the next pass once the way is clear: from %s, %s", async (by, wakeReason) => {
+    const f = await behindProcess("an earlier run", "done"), passes = server(f.companyId);
+    await savedAs(f, by, wakeReason);
+    const seen = (await passes(8)).releases;
+    expect(seen.every(count => count > 0), seen.join(" ")).toBe(true);
+    await f.end();
+    await passes(1);
+    expect((await f.readWake()).status).toBe("cancelled");
+  }, 60_000);
+
+  // An older start is saved on the finished task and what it waited for is gone. A person reopens the task, its agent's turn runs,
+  // somebody writes, and the turn closes the task without having read it.
+  it.each([["an agent that asks to take it up again", "system", "issue_children_completed"], ["a person, while the task's tree is paused", "agent", "issue_comment_mentioned"]] as const)(
+    "hears who writes during the turn after a reopening: %s", async (who, by, wakeReason) => {
+    const f = await behindProcess("an earlier run", "done"), passes = server(f.companyId), person = who.startsWith("a person");
+    await savedAs(f, by, wakeReason);
+    await passes(5);
+    await f.end();
+    await passes(1);
+    const [turn] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running", runtimeMode: "legacy",
+      issueId: f.issueId, responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId }, createdAt: new Date(), startedAt: new Date() }).returning();
+    await issueService(db).update(f.issueId, { status: "todo", actorUserId: f.userId });
+    await db.update(issues).set({ status: "in_progress", executionRunId: turn!.id, checkoutRunId: turn!.id }).where(eq(issues.id, f.issueId));
+    if (person) await db.insert(issueTreeHolds).values({ companyId: f.companyId, rootIssueId: f.issueId, mode: "pause", createdByActorType: "user", createdByUserId: f.userId });
+    const [asking] = await db.insert(agents).values({ companyId: f.companyId, name: "Asking", status: "idle", adapterType: "process" }).returning();
+    const id = randomUUID(), marks = person ? {} : { resumeIntent: true, followUpRequested: true };
+    await db.insert(issueComments).values({ id, companyId: f.companyId, issueId: f.issueId, body: "Please look at this once more",
+      ...(person ? { authorType: "user" as const, authorUserId: f.userId } : { authorType: "agent" as const, authorAgentId: asking!.id }) });
+    await heartbeatService(db).wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: person ? "user" : "agent", requestedByActorId: person ? f.userId : asking!.id,
+      payload: { issueId: f.issueId, commentId: id, mutation: "comment", ...marks },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: id, wakeCommentId: id, source: "issue.comment", wakeReason: "issue_commented", ...marks } });
+    const begun = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")));
+    await passes(1);
+    expect(await begun()).toEqual([]);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, turn!.id));
+    await db.update(issues).set({ status: "done", completedAt: new Date(), executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issueId));
+    await passes(3);
+    const runs = await begun();
+    expect(runs).toHaveLength(1);
+    expect(JSON.stringify(runs[0]!.contextSnapshot)).toContain(id);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "todo", completedAt: null });
   }, 60_000);
 
   // The watchdog's review of a finished task begins only when no start is saved there any more.

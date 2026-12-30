@@ -29,14 +29,18 @@ const VAIN_TRY_PAUSES_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
  * isn't the task's own. A release goes through all that waits on the task, so one of
  * these keeps the others beside it going too. Chats stay out as a whole, and so does
  * a company with a task watchdog: its review of a finished task (or of one above it)
- * waits until no start is saved there, so closing one out late would hold it up. */
+ * waits until no start is saved there, so closing one out late would hold it up.
+ * The one plain kind is an agent's message to the task's own agent. If the task is
+ * reopened while it rests, the next turn takes it along. A system's start, a mention
+ * or an assignment would stay saved behind that turn, a later message would be joined
+ * into it, and when the turn closes the task again the message would be closed out too. */
 const heldStartState = (() => {
   const wake = agentWakeupRequests;
-  const reasons = sql.raw("'issue_commented', 'issue_comment_mentioned', 'issue_assigned', 'issue_blockers_resolved', 'issue_children_completed'");
-  const PLAIN_START = sql`line.requested_by_actor_type in ('agent', 'system') and line.agent_id = task.assignee_agent_id
-        and line.reason in (${reasons}, 'issue_execution_deferred')
-        and coalesce(line.payload#>>'{_paperclipWakeContext,wakeReason}', line.reason) in (${reasons})
-        and coalesce(line.payload->>'mutation', 'comment') in ('comment', 'update', 'create', 'create_child', 'blocker_done')
+  const PLAIN_START = sql`line.requested_by_actor_type = 'agent' and line.agent_id = task.assignee_agent_id
+        and line.reason in ('issue_commented', 'issue_execution_deferred')
+        and coalesce(line.payload#>>'{_paperclipWakeContext,wakeReason}', line.reason) = 'issue_commented'
+        and line.payload#>'{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb
+        and coalesce(line.payload->>'mutation', 'comment') in ('comment', 'update')
         and coalesce(line.payload#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery'
         and line.payload#>'{_paperclipWakeContext,resumeIntent}' is null and line.payload->'queuedCommentInterrupt' is null
         and line.payload->'preDispatchInputOnly' is null and coalesce(line.idempotency_key, '') not like 'chat-inbound:%'`;
