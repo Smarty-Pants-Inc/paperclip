@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
+import { activityLog, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity } from "../activity-log.js";
@@ -35,7 +35,9 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   'pendingTerminalDelivery:state.pendingTerminalDelivery===null?null:true,',
   'pendingProviderCleanup:state.pendingProviderCleanup==null?undefined:true,warmTransition:state.warmTransition==null?undefined:true};',
   'const encodedState=compact?Buffer.from(JSON.stringify(compact)).toString("base64"):"";',
-  'const row=identity+"\\t"+encodedIdentity+"\\t"+encodedState+"\\n";hash.update(row);process.stdout.write(row);count++;',
+  'const nonce=Buffer.from(encodedIdentity,"base64").toString().trim().split("\\n")[0];',
+  'const pending=/^[a-zA-Z0-9_-]+$/.test(nonce)&&fs.lstatSync(identity+".reaping-"+nonce,{throwIfNoEntry:false})?"\\treaping":"";',
+  'const row=identity+"\\t"+encodedIdentity+"\\t"+encodedState+pending+"\\n";hash.update(row);process.stdout.write(row);count++;',
   '}',
   'process.stdout.write("END\\t"+count+"\\t"+hash.digest("hex")+"\\n");',
   "' -- \"$@\"",
@@ -52,6 +54,7 @@ export type SandboxRunnerHolder = {
   processStartFingerprint: string | null;
   runId: string | null;
   idle: boolean;
+  reaping?: boolean;
 };
 
 function decode(value: string | undefined): string | null {
@@ -70,7 +73,7 @@ function parseObject(value: string | null): Record<string, unknown> | null {
 export function parseSandboxRunnerHolders(stdout: string): SandboxRunnerHolder[] {
   const holders: SandboxRunnerHolder[] = [];
   for (const line of stdout.split("\n")) {
-    const [identityPath, encodedIdentity, encodedState] = line.split("\t");
+    const [identityPath, encodedIdentity, encodedState, pending] = line.split("\t");
     const identity = decode(encodedIdentity)?.trim().split("\n");
     if (!identityPath || !identity) continue;
     const [nonce, rawPid, startedAt, runnerInstanceId, fingerprint] = identity;
@@ -81,7 +84,8 @@ export function parseSandboxRunnerHolders(stdout: string): SandboxRunnerHolder[]
     const runId = typeof state?.runId === "string" && state.runnerInstanceId === runnerInstanceId ? state.runId : null;
     const idle = state !== null && Array.isArray(state.outbox) && state.outbox.length === 0
       && state.pendingTerminalDelivery === null && state.pendingProviderCleanup == null && state.warmTransition == null;
-    holders.push({ identityPath, nonce, pid, runnerInstanceId, processStartFingerprint: fingerprint ?? null, runId, idle });
+    holders.push({ identityPath, nonce, pid, runnerInstanceId, processStartFingerprint: fingerprint ?? null, runId, idle,
+      reaping: pending === "reaping" });
   }
   return holders;
 }
@@ -162,6 +166,19 @@ const BOOT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 type RunnerStart = { holder: SandboxRunnerHolder; boot: string; ticks: bigint };
 
+function runnerStart(holder: SandboxRunnerHolder): RunnerStart | null {
+  const started = /^linux:([^:]+):([0-9]+)$/.exec(holder.processStartFingerprint ?? "");
+  const boot = started?.[1]?.toLowerCase() ?? "";
+  return started && BOOT_ID_PATTERN.test(boot) ? { holder, boot, ticks: BigInt(started[2]!) } : null;
+}
+
+async function currentBoot(runner: CommandManagedRuntimeRunner) {
+  const boot = await runner.execute({ command: "cat", args: ["/proc/sys/kernel/random/boot_id"], bypassSession: true, timeoutMs: 10_000 })
+    .catch(() => null);
+  const current = boot && !boot.timedOut && boot.exitCode === 0 ? boot.stdout.trim().toLowerCase() : "";
+  return BOOT_ID_PATTERN.test(current) ? current : null;
+}
+
 /**
  * Every Runner recorded under `runtimeRoot` with the boot and clock tick it started on
  * (`linux:<boot id>:<start ticks>` in its identity), and the sandbox's current boot. Null when the
@@ -183,16 +200,13 @@ async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot
   // A row that does not parse is a Runner whose start this cannot read: it proves nothing.
   const holders = parseSandboxRunnerHolders(rows);
   if ((!allowEmpty && holders.length === 0) || holders.length !== count) return null;
-  const boot = await runner.execute({ command: "cat", args: ["/proc/sys/kernel/random/boot_id"], bypassSession: true, timeoutMs: 10_000 })
-    .catch(() => null);
-  const current = boot && !boot.timedOut && boot.exitCode === 0 ? boot.stdout.trim().toLowerCase() : "";
-  if (!BOOT_ID_PATTERN.test(current)) return null;
+  const current = await currentBoot(runner);
+  if (!current) return null;
   const starts: RunnerStart[] = [];
   for (const holder of holders) {
-    const started = /^linux:([^:]+):([0-9]+)$/.exec(holder.processStartFingerprint ?? "");
-    const bootId = started?.[1]?.toLowerCase() ?? "";
-    if (!started || !BOOT_ID_PATTERN.test(bootId)) return null;
-    starts.push({ holder, boot: bootId, ticks: BigInt(started[2]!) });
+    const start = runnerStart(holder);
+    if (!start) return null;
+    starts.push(start);
   }
   return { starts, current };
 }
@@ -327,59 +341,65 @@ async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; r
   runtimeRoot: string }): Promise<LineageRefusal | null> {
   const read = await readRunnerStarts(input.runner, input.runtimeRoot);
   if (!read) return { step: "runner_record_unreadable" };
-  const live = read.starts.filter(start => start.boot === read.current).map(start => start.holder);
+  const live = read.starts.filter(start => start.boot === read.current);
   if (!live.length) return null;
-  const ticksOf = new Map(read.starts.map(start => [start.holder, start.ticks]));
   // Never stop the Runner of a run that has not ended.
-  const runIds = [...new Set(live.map(holder => holder.runId))];
+  const runIds = [...new Set(live.map(({ holder }) => holder.runId))];
   if (runIds.some(runId => !runId || !RUN_ID_PATTERN.test(runId))) return { step: "runner_run_unknown" };
   const ended = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     inArray(heartbeatRuns.id, runIds as string[]), inArray(heartbeatRuns.status, ENDED_RUN_STATUSES)));
   if (ended.length !== runIds.length) return { step: "runner_run_not_ended" };
-  const binary = posix.join(input.runtimeRoot, "bin", "paperclip-runnerd");
-  for (const holder of live) {
-    let probe = await probeHolder(input.runner, holder, "TERM");
-    if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
-    if (probe === "alive") {
-      probe = await probeHolder(input.runner, holder, "KILL");
-      if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
-    }
-    const at = { runnerPid: holder.pid, runId: holder.runId };
-    if (probe !== "gone") return { step: "runner_not_stopped", ...at, reason: probe };
-    const state = posix.dirname(holder.identityPath);
-    const receipt = { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId,
-      runnerStartFingerprint: holder.processStartFingerprint };
-    // The journal's copy is named for this exact Runner: its pid, instance and start on this boot.
-    const kept = posix.join(state, "process-lineage-reaped", createHash("sha256")
-      .update(`${holder.pid}\n${holder.runnerInstanceId}\n${read.current}\n${ticksOf.get(holder)}`).digest("hex").slice(0, 32));
-    // A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt.
-    const recordReceipt = (reap: LineageReap, replayed: boolean) => persistActivity(input.db, { companyId: input.companyId,
-      actorType: "system", actorId: "workspace-recovery", action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run",
-      entityId: holder.runId!, runId: holder.runId!,
-      details: { ...receipt, journals: countForRecord(reap.journals), signalled: countForRecord(reap.signalled),
-        ...(replayed ? { replayed: true } : {}) } });
-    const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [binary, state, String(holder.pid), kept]);
-    if (!reaped) return { step: "reap_unanswered", ...at };
-    if (reaped.verified) {
-      await recordReceipt(reaped, false);
-      continue;
-    }
-    // The same Runner, gone on the same boot, whose lineage an earlier reap already proved gone.
-    if (reaped.reason !== "journal_unavailable")
-      return { step: "reap_refused", ...at, reason: reapReasonForLog(reaped.reason), remaining: reaped.remaining };
-    const [earlier] = await input.db.select({ id: activityLog.id }).from(activityLog).where(and(
-      eq(activityLog.companyId, input.companyId), eq(activityLog.action, LINEAGE_REAPED_ACTION),
-      eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, holder.runId!),
-      sql`${activityLog.details}->>'runnerPid' = ${receipt.runnerPid}`,
-      sql`${activityLog.details}->>'runnerInstanceId' = ${receipt.runnerInstanceId}`,
-      sql`${activityLog.details}->>'runnerStartFingerprint' = ${receipt.runnerStartFingerprint}`)).limit(1);
-    if (earlier) continue;
-    // No receipt: that reap's reply may have been lost after it removed the journal. Show the proof again on its copy.
-    const replayed = await reapLineage(input.runner, LINEAGE_REPLAY_SCRIPT, [binary, kept, String(holder.pid)]);
-    if (!replayed?.verified)
-      return { step: "replay_refused", ...at, reason: reapReasonForLog(replayed?.reason), remaining: replayed?.remaining };
-    await recordReceipt(replayed, true);
+  for (const start of live) {
+    const refusal = await runnerLineageRefusal(input, start);
+    if (refusal) return refusal;
   }
+  return null;
+}
+
+async function runnerLineageRefusal(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
+  runtimeRoot: string }, { holder, boot, ticks }: RunnerStart): Promise<LineageRefusal | null> {
+  const binary = posix.join(input.runtimeRoot, "bin", "paperclip-runnerd");
+  let probe = await probeHolder(input.runner, holder, "TERM");
+  if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
+  if (probe === "alive") {
+    probe = await probeHolder(input.runner, holder, "KILL");
+    if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
+  }
+  const at = { runnerPid: holder.pid, runId: holder.runId };
+  if (probe !== "gone") return { step: "runner_not_stopped", ...at, reason: probe };
+  const state = posix.dirname(holder.identityPath);
+  const receipt = { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId,
+    runnerStartFingerprint: holder.processStartFingerprint };
+  // The journal's copy is named for this exact Runner: its pid, instance and start on this boot.
+  const kept = posix.join(state, "process-lineage-reaped", createHash("sha256")
+    .update(`${holder.pid}\n${holder.runnerInstanceId}\n${boot}\n${ticks}`).digest("hex").slice(0, 32));
+  // A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt.
+  const recordReceipt = (reap: LineageReap, replayed: boolean) => persistActivity(input.db, { companyId: input.companyId,
+    actorType: "system", actorId: "workspace-recovery", action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run",
+    entityId: holder.runId!, runId: holder.runId!,
+    details: { ...receipt, journals: countForRecord(reap.journals), signalled: countForRecord(reap.signalled),
+      ...(replayed ? { replayed: true } : {}) } });
+  const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [binary, state, String(holder.pid), kept]);
+  if (!reaped) return { step: "reap_unanswered", ...at };
+  if (reaped.verified) {
+    await recordReceipt(reaped, false);
+    return null;
+  }
+  // The same Runner, gone on the same boot, whose lineage an earlier reap already proved gone.
+  if (reaped.reason !== "journal_unavailable")
+    return { step: "reap_refused", ...at, reason: reapReasonForLog(reaped.reason), remaining: reaped.remaining };
+  const [earlier] = await input.db.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.action, LINEAGE_REAPED_ACTION),
+    eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, holder.runId!),
+    sql`${activityLog.details}->>'runnerPid' = ${receipt.runnerPid}`,
+    sql`${activityLog.details}->>'runnerInstanceId' = ${receipt.runnerInstanceId}`,
+    sql`${activityLog.details}->>'runnerStartFingerprint' = ${receipt.runnerStartFingerprint}`)).limit(1);
+  if (earlier) return null;
+  // No receipt: that reap's reply may have been lost after it removed the journal. Show the proof again on its copy.
+  const replayed = await reapLineage(input.runner, LINEAGE_REPLAY_SCRIPT, [binary, kept, String(holder.pid)]);
+  if (!replayed?.verified)
+    return { step: "replay_refused", ...at, reason: reapReasonForLog(replayed?.reason), remaining: replayed?.remaining };
+  await recordReceipt(replayed, true);
   return null;
 }
 
@@ -517,21 +537,48 @@ export async function retireSandboxRunnerPortHolders(input: {
   }
   for (const [index, holder] of candidates.entries()) {
     const initial = probes[index];
-    if (initial === "gone") continue;
+    if (initial === "gone" && !holder.reaping) continue;
     const unproven = (reason: string) => new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId,
       new Error(`runner_port_holder_${reason}`));
     if (initial === "unproven") throw unproven("unverifiable");
-    if (holder.runId && await input.retireInProcess(holder.runId)) {
+    if (initial === "gone") {
+      const boot = await currentBoot(input.runner);
+      const start = runnerStart(holder);
+      if (!boot || !start) throw unproven("unverifiable");
+      if (boot !== start.boot) continue;
+    } else if (holder.runId && await input.retireInProcess(holder.runId)) {
       if (await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500) !== "gone") throw unproven("still_running");
-      retired.push(holder.runId);
-      continue;
+      if (!holder.reaping) {
+        retired.push(holder.runId);
+        continue;
+      }
     }
     if (!holder.runId || !RUN_ID_PATTERN.test(holder.runId)) throw unproven("unknown_owner");
-    const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+    const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
+      phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner }).from(heartbeatRuns)
+      .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+        eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
     if (!owner) throw unproven("unknown_owner");
-    if (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle) {
-      throw unproven("owner_not_settled");
+    if (owner.agentId !== input.agentId) throw unproven("owner_not_settled");
+    if (RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status)) {
+      if (!holder.idle || holder.reaping) throw unproven("owner_not_settled");
+    } else {
+      const start = runnerStart(holder);
+      if (!start || holder.runId === input.runId || holder.runId === input.adoptedRunId || !ENDED_RUN_STATUSES.includes(owner.status)
+        || owner.phase !== "terminal_failure" || owner.leaseOwner !== null) throw unproven("owner_not_settled");
+      // A stop can succeed and the reap fail. Keep this exact Runner in the next inventory's
+      // proof even with its port free, until its tools are accounted for too.
+      const pending = `${holder.identityPath}.reaping-${holder.nonce}`;
+      const mark = async (command: "mkdir" | "rmdir") => {
+        const result = await input.runner.execute({ command, args: [pending], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+        if (result?.exitCode !== 0 || result.timedOut) throw unproven("owner_not_settled");
+      };
+      if (!holder.reaping) await mark("mkdir");
+      if (await runnerLineageRefusal(input, start)) throw unproven("owner_not_settled");
+      await mark("rmdir");
+      retired.push(holder.runId);
+      continue;
     }
     let outcome: "stopped" | "killed" = "stopped";
     let probe = await probeHolder(input.runner, holder, "TERM");
