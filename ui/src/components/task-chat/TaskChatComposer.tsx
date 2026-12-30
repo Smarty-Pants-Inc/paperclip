@@ -1052,9 +1052,8 @@ export function TaskChatComposer({
         evt.target.value = "";
         return;
       }
-      void (async () => {
-        for (const file of Array.from(files)) await attachPickedFile(file);
-      })();
+      // All begin now: one that began after the person went to another task would be uploaded there.
+      for (const file of Array.from(files)) void attachPickedFile(file);
     }
     evt.target.value = "";
   }

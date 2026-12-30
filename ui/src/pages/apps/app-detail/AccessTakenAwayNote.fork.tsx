@@ -20,7 +20,7 @@ export function AccessTakenAwayNote({ missing, canConfigure }: {
   return (
     <InlineBanner tone="warning" title={missing === "archived" ? "Access was taken away here" : "This app has no access rules"}>
       {missing === "archived"
-        ? "This app’s access rules are archived, so they give nobody access. Refreshing or signing in again doesn’t change that."
+        ? "This app’s access rules are archived, so they give nobody access. Refreshing doesn’t change that."
         : "They were deleted or never saved, so they give nobody access."}
       {canConfigure ? " Saving a change here gives access back, with what you choose." : null}
     </InlineBanner>
