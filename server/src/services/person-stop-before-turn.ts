@@ -14,6 +14,7 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
+import { holdStoppedAnswers, isAnswerWake } from "./question-response-delivery.js";
 
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -113,16 +114,18 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   const received = Object.keys(asRecord(asRecord(run?.result)?.queuedSteeringAcknowledgements) ?? {}) // stock's first-turn receipt: sealed into its first prompt
     .concat(readFirstTurnQueuedInputReceipt({ id: runId, contextSnapshot: run?.context })?.commentIds ?? [])
     .concat(options.lockedWakeIds ? sendingCommentIds(run?.result) : []);
+  await holdStoppedAnswers(tx, wakes, { runId, userId, received,
+    pressedAt: String((options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt) ?? pressedAt) });
   // Keep UUID lock order; the stable sort retains it for equal request times.
   const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
-  const ids = orderedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));
+  const ids = orderedWakes.filter(wake => !isAnswerWake(wake)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));
   const eligible = new Set(ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
     .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), typedInPaperclip(), isNull(issueComments.deletedAt),
       // A routed press with its own record keeps its own cutoff; otherwise the run's first press's.
       sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : []);
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   if (!mine.length) return;
-  for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
+  for (const wake of wakes) { if (isAnswerWake(wake) || !queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
     const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
     // The wake that gave the person's held messages back carries their card's close, which is not one of the messages: it gets its own wake.
     if (!left.length) await saveReturnedCardClose(tx as unknown as Db, wake, "issue.person_stop");
@@ -223,6 +226,10 @@ export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
     const [current] = await tx.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, queued.companyId), eq(heartbeatRuns.id, queued.id))).for("no key update");
     const result = asRecord(current?.resultJson);
+    // The answers this run would have carried to the agent wait for the person's next step.
+    if (current?.status === "queued" && stop.userId) await holdStoppedAnswers(tx, await tx.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, current.companyId), eq(agentWakeupRequests.runId, current.id))).orderBy(agentWakeupRequests.id).for("update"),
+    { runId: current.id, userId: stop.userId, pressedAt: stop.pressedAt, received: [] });
     if (current?.status !== "running" || result?.personStop || result?.startupCancellation || result?.cancellation) return;
     await settleStartupStop(tx as unknown as Db, current, stop, lockedWakeIds);
   }), 3, { shouldRetry: error => postgresErrorCode(error) === "40P01" });
@@ -451,6 +458,8 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   )).orderBy(asc(agentWakeupRequests.id)).for("update") : [];
   const received = Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {})
     .concat(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []);
+  await holdStoppedAnswers(target, wakes, { runId, userId, received, pressedAt });
+  received.push(...wakes.filter(isAnswerWake).flatMap(wake => wakeIds(wake.payload)));
   // Keep UUID lock order; the stable sort retains it for equal request times.
   const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
   const ids = [...new Set([...contextIds(context), ...orderedWakes.flatMap(wake => wakeIds(wake.payload))])].filter(id => !received.includes(id));
@@ -462,7 +471,7 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   for (const wake of wakes) {
     const original = wakeIds(wake.payload);
-    if (!original.some(id => mine.includes(id))) continue;
+    if (isAnswerWake(wake) || !original.some(id => mine.includes(id))) continue;
     const left = original.filter(id => !mine.includes(id)), now = new Date();
     // A waiting wake that gave the person's held messages back: its card's close gets its own wake, as in returnQueuedStopInput.
     if (!left.length && !wake.runId) await saveReturnedCardClose(target, wake, "issue.person_stop");
