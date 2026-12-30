@@ -101,6 +101,70 @@ const support = await getEmbeddedPostgresTestSupport();
       } };
   }
 
+  async function releaseWithReads(f: Awaited<ReturnType<typeof lost>>) {
+    const { releaseUncoveredSteeredWakes } = await import("../services/steered-wake-release.js");
+    const { captureTransactionQueries } = await import("./helpers/query-plan.js");
+    return captureTransactionQueries(db, tx => releaseUncoveredSteeredWakes(tx, { companyId: f.companyId, runId: f.first }));
+  }
+
+  it.each(["older", "tied", "missing", "null"])("only a matching acknowledgement at or after the lost run takes the file: %s", async which => {
+    const f = await lost();
+    await f.run(which === "older" ? -1 : 0, { resultJson: which === "null" ? null : which === "missing" ? {} : {
+      queuedSteeringAcknowledgements: { [f.messageId]: { status: "acknowledged" } },
+    } });
+    expect((await releaseWithReads(f)).result).toEqual(which === "tied" ? [] : [f.messageId]);
+  });
+
+  it("ignores malformed, noncanonical, foreign and deleted file references on a stopped turn", async () => {
+    const f = await lost({ running: true, steered: true });
+    const foreign = await lost(), deleted = await lost();
+    await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, deleted.messageId));
+    const ids = ["not-an-id", f.messageId.toUpperCase(), f.messageId.replaceAll("-", ""), foreign.messageId, deleted.messageId, f.messageId];
+    const now = new Date().toISOString();
+    await f.ends(f.first, "failed", { personStop: { requestedAt: now }, queuedSteeringAcknowledgements: Object.fromEntries(
+      ids.map(id => [id, { status: "acknowledged", queueId: f.wakeId, acknowledgedAt: now }])) });
+    const { queries } = await releaseWithReads(f);
+    const matches = [];
+    for (const read of queries.filter(q => q.query.includes("issue_attachments file"))) {
+      const rows = await db.$client.unsafe(read.query, read.params as never[]);
+      if (rows.length) matches.push(read.params.find(value => ids.includes(String(value))));
+    }
+    expect(matches).toEqual([f.messageId]);
+  });
+
+  it("looks up the file by message without walking other tasks or the agent's later history", async () => {
+    const f = await lost();
+    await db.execute(sql`drop index if exists heartbeat_runs_company_bound_issue_updated_idx`);
+    await db.execute(sql`insert into issues (company_id, title) select ${f.companyId}, 'Other ' || n from generate_series(1, 2048) n`);
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, native_issue_id, status)
+      select company_id, ${f.agentId}, id, 'succeeded' from issues where company_id = ${f.companyId} and id <> ${f.taskId}`);
+    await db.execute(sql`with messages as (
+        insert into issue_comments (company_id, issue_id, body) select company_id, id, 'Other' from issues
+        where company_id = ${f.companyId} and id <> ${f.taskId} returning *
+      ), files as (
+        insert into assets (company_id, provider, object_key, content_type, byte_size, sha256)
+        select company_id, 'local_disk', id::text, 'image/png', 3, repeat('0', 64) from messages returning *
+      ) insert into issue_attachments (company_id, issue_id, issue_comment_id, asset_id)
+        select m.company_id, m.issue_id, m.id, a.id from messages m join files a on a.object_key = m.id::text`);
+    await db.execute(sql`analyze issue_comments, issue_attachments, heartbeat_runs`);
+    const { explainGenericPlanTree, flattenRawPlan } = await import("./helpers/query-plan.js");
+    const { result, queries } = await releaseWithReads(f);
+    expect(result).toEqual([f.messageId]);
+    const read = queries.find(q => q.query.includes("issue_attachments file"))!;
+    expect(read).toBeDefined();
+    const planDb = createDb(temporary.connectionString, { maxConnections: 1 });
+    try {
+      const [row] = await planDb.$client.unsafe(`explain (analyze, format json) ${read.query}`, read.params as never[]);
+      const custom = (row!["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan;
+      for (const plan of [custom, await explainGenericPlanTree(planDb, read)]) {
+        const scans = flattenRawPlan(plan).filter(n => ["issue_comments", "issue_attachments", "heartbeat_runs"].includes(String(n["Relation Name"])));
+        const visited = scans.reduce((sum, n) => sum + Number(n["Actual Loops"]) * (Number(n["Actual Rows"]) + Number(n["Rows Removed by Filter"] ?? 0)), 0);
+        expect(visited).toBeGreaterThan(0);
+        expect.soft(visited).toBeLessThan(100);
+      }
+    } finally { await planDb.$client.end(); }
+  });
+
   it("does not retire an uncopied picture when the only final names a different message", async () => {
     const f = await lost({ running: true });
     await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.first, agentId: f.agentId, seq: 2, eventType: "item.completed",

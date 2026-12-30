@@ -14,6 +14,7 @@ import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns } from "./native-runtime/live-native-finalization.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { isCanonicalUuid } from "../database-id-filter.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 
@@ -388,6 +389,8 @@ export async function answerStillBeingSaved(db: Db, input: { companyId: string; 
  */
 async function owedForItsFiles(tx: Tx, input: { companyId: string; runId: string; agentId: string; commentId: string; turnId: string | null; afterEventSeq: number; first: boolean;
   chat: boolean; stopped: boolean; answered: boolean }) {
+  // Keep the exact spelling of message.id::text: a UUID cast alone would also accept noncanonical receipts.
+  if (!isCanonicalUuid(input.commentId)) return null;
   // Only the last answer of the turn that took this message counts. Earlier unlabelled prose and a
   // later recovery turn must not override an answer that explicitly names other messages.
   const turn = input.first ? sql`(select began.payload#>>'{prpEvent,turnId}' from heartbeat_run_events began
@@ -415,7 +418,7 @@ async function owedForItsFiles(tx: Tx, input: { companyId: string; runId: string
           and installed.action = 'runner.artifact_install' and installed.details->>'outcome' = 'completed'
           and installed.details->>'artifactId' = file.asset_id::text) as copied
         from issue_attachments file where file.issue_comment_id = message.id and file.company_id = message.company_id) files on true
-    where message.id::text = ${input.commentId} and message.company_id = ${input.companyId}::uuid and message.deleted_at is null
+    where message.id = ${input.commentId}::uuid and message.company_id = ${input.companyId}::uuid and message.deleted_at is null
       and (task.conversation_agent_id is null or ${input.chat || input.stopped})
       and not exists (select 1 from agent_wakeup_requests handed where handed.company_id = message.company_id and handed.agent_id <> ${input.agentId}::uuid
         and handed.payload->>'issueId' = message.issue_id::text and handed.payload->>${HANDED_ON_FOR}::text is not null
