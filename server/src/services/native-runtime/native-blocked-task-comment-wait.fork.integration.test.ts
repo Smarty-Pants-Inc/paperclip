@@ -205,5 +205,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       failure: { step: "fixture", errorClass: "Error", errorCode: null } as never, nextAttemptAt: new Date() })).toMatchObject({ outcome: "handed_back" });
     expect((await claim()).failureCode).toBe("resume_preparation_failed");
     expect(await due(t.db), "the same run is taken once more").toMatchObject([{ runId: second.id }]);
+    // She takes her comment back after the preparation failed: nobody else would end this run, so it still has to be let in.
+    await t.db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
+    expect(await due(t.db), "taken back after a failed preparation").toMatchObject([{ runId: second.id }]);
   }, 200_000);
 });
