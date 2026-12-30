@@ -32,6 +32,13 @@ export async function readLastSavedTurnPin(db: Pick<Db, "select">, { companyId, 
   return run?.pin?.schema === "paperclip.last-saved-turn.v1" ? run.pin : null;
 }
 
+/** A start that went back and in which the agent heard nothing. It doesn't use up the one automatic start after a failed turn: at most two go back behind the same turn, and the third begins a new conversation. */
+export async function wentBackUnheard(db: Pick<Db, "select">, run: Run): Promise<boolean> {
+  if (!await readLastSavedTurnPin(db, run)) return false;
+  const [row] = await db.select({ heardNothing }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
+  return row?.heardNothing === true;
+}
+
 const ONLY_AFTER_UNFINISHED_RUN = "freshOnlyAfterUnfinishedRun";
 
 /**
