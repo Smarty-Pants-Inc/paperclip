@@ -41,7 +41,7 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
-import { stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
+import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
   hasStopOnlyCleanup,
@@ -1813,6 +1813,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
     if (!run || !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === run.status)) return false;
+    // Fork: waits for the run's own server. It is no attempt: after a few, the next one would come an hour later.
+    const peerHoldEnds = await peerWarmCloseHoldEnds(db, lease);
+    if (peerHoldEnds !== null) {
+      onDeferredDeadline?.(Math.min(Date.now() + 30_000, peerHoldEnds));
+      return false;
+    }
     // A cancelled preparation can still be legacy: it never entered native dispatch.
     const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
     if (!deferral && !borrowedClose && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
