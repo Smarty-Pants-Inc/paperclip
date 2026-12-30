@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, WAKE_COMMENT_IDS_KEY } from "../../lib/queued-comment-context.js";
@@ -39,13 +39,16 @@ export async function messagesKeptForTheirOwnRun(db: Pick<Db, "select">, input: 
 }): Promise<Set<string>> {
   const rows = await db.select({ id: issueComments.id }).from(heartbeatRuns)
     .innerJoin(issueComments, and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId)))
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId),
       or(isNotNull(heartbeatRuns.retryOfRunId), sql`${heartbeatRuns.contextSnapshot}->>'retryOfRunId' is not null`),
       writtenByAnother(heartbeatRuns.responsibleUserId),
-      sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${input.companyId}
-        and ${agentWakeupRequests.agentId} = ${input.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'
-        and ${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}
-        and (${agentWakeupRequests.payload}->>'commentId' = ${issueComments.id}::text
-          or ${agentWakeupRequests.payload}->${DEFERRED_WAKE_CONTEXT_KEY}::text->${WAKE_COMMENT_IDS_KEY}::text ? ${issueComments.id}::text))`));
+      // A different server can start the retry between the comment commit and its wake.
+      // Both creation times come from the database; older history still needs a waiting receipt.
+      or(gte(issueComments.createdAt, heartbeatRuns.createdAt),
+        sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${input.companyId}
+          and ${agentWakeupRequests.agentId} = ${input.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'
+          and ${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}
+          and (${agentWakeupRequests.payload}->>'commentId' = ${issueComments.id}::text
+            or ${agentWakeupRequests.payload}->${DEFERRED_WAKE_CONTEXT_KEY}::text->${WAKE_COMMENT_IDS_KEY}::text ? ${issueComments.id}::text))`)));
   return new Set(rows.map(row => row.id));
 }

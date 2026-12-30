@@ -238,7 +238,7 @@ async function findQueuedCommentWake(
 }
 
 type AutomaticSteeringRun = Pick<IssueQueueRun, "id" | "agentId" | "status" | "runtimeMode" | "contextSnapshot" | "runnerProfileJson" | "resultJson"
-  | "runnerInstanceId" | "nativeSessionId" | "createdAt">;
+  | "runnerInstanceId" | "nativeSessionId" | "createdAt" | "retryOfRunId" | "responsibleUserId">;
 type AutomaticSteeringIssue = Pick<IssueRow, "id" | "companyId" | "assigneeAgentId" | "executionRunId" | "status"> &
   Partial<Pick<IssueRow, "conversationAgentId">>;
 
@@ -432,10 +432,15 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
     : await executor.select({ conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
   if (!conversationAgentId) {
-    // On a task only a message's files decide. Never read the run's large snapshot for them: the page polls this.
+    // Keep the page's automatic countdown off for the same messages the worker leaves for the next run.
     if (queue.steeringDisposition !== "available") return;
+    const [retry] = await executor.select({ person: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, activeRunId), isNotNull(heartbeatRuns.retryOfRunId)));
     const files = await waitingFileCommentIds(executor, issue, activeRunId, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
-    for (const entry of queue.entries) if (files.has(entry.comment.id)) entry.automaticHold = "behind_held";
+    for (const entry of queue.entries) {
+      if (files.has(entry.comment.id)) entry.automaticHold = "behind_held";
+      else if (retry && !entry.source && entry.comment.authorUserId && entry.comment.authorUserId !== retry.person) entry.automaticHold = "next_run";
+    }
     return;
   }
   const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
@@ -570,6 +575,10 @@ export async function findAutomaticSteeringHead(
     for (const comment of ordered) {
       // Skip only this message, after checking the wake's reset, pause and interrupt barriers.
       if (files.has(comment.id) || heldForOwnRun.has(comment.id)) continue;
+      // Admission left this task message for its own author. Starting the retry or finishing a tool
+      // must not steer it back in. A deliberate Steer and parked input still have their usual routes.
+      if (mode === "automatic" && !issue.conversationAgentId && !parked && comment.authorUserId &&
+          (activeRun.retryOfRunId || activeRun.contextSnapshot?.retryOfRunId) && comment.authorUserId !== activeRun.responsibleUserId) continue;
       if (answerWaits && comment.authorAgentId) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       if (parkedCurrent && !parkedCurrent.has(comment.id)) continue;

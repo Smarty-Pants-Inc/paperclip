@@ -10,7 +10,9 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { errorHandler } from "../../middleware/index.js";
+import { findAutomaticSteeringHead, readBoardQueuedComments } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { heartbeatService } from "../heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 
@@ -142,6 +144,43 @@ describe.skipIf(!support.supported)("a message while another person's try waits"
     const own = await hasItsRun(c, his);
     expect((await opening(own)).messages.map(message => message.id)).toEqual(expect.arrayContaining([c.first, ...his]));
   }, 60_000);
+
+  it("a second server opens her retry after his comment commits but before its wake", async () => {
+    const c = await planned("in_progress");
+    const author = { companyId: c.companyId, issueId: c.issueId, authorType: "user" as const, authorUserId: c.he };
+    const [older, his] = await db.insert(issueComments).values([
+      { ...author, body: "Earlier context.", createdAt: new Date(0) }, { ...author, body: "His new request." },
+    ]).returning();
+    const other = createDb(temporary.connectionString);
+    try {
+      const [retry] = await other.update(heartbeatRuns).set({ status: "running", startedAt: new Date() })
+        .where(eq(heartbeatRuns.id, c.planId)).returning();
+      const opening = await buildExecutionContinuation({ db: other, companyId: c.companyId, issueId: c.issueId, agentId: c.agentId,
+        runId: c.planId, context: retry!.contextSnapshot!, summary: null, exposeLowTrustRaw: false });
+      expect(opening.messages.map(message => message.id)).toEqual([older!.id, c.first]);
+      expect(opening.objective).toBe("She asks.");
+      expect(JSON.stringify(opening)).not.toContain(his!.body);
+    } finally { await other.$client.end(); }
+  });
+
+  it("neither automatic steering nor a retry's saved history spends his waiting message", async () => {
+    const c = await planned("in_progress"), his = await c.writes(c.he, "He asks.");
+    const [issue] = await db.update(issues).set({ executionRunId: c.planId }).where(eq(issues.id, c.issueId)).returning();
+    const [retry] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", startedAt: new Date(Date.now() + 1000) })
+      .where(eq(heartbeatRuns.id, c.planId)).returning();
+    expect.soft(await findAutomaticSteeringHead(db, issue!, retry!, false)).toBeNull();
+    expect(await findAutomaticSteeringHead(db, issue!, { ...retry!, responsibleUserId: c.he }, false)).toMatchObject({ commentId: his });
+    const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: retry!, steeringDisposition: "available",
+      actor: { actorType: "user", actorId: c.he, agentId: null, agentApiKeyId: null, runId: null } });
+    expect.soft(board.entries[0]).toMatchObject({ comment: { id: his }, automaticHold: "next_run" });
+    // Even an older server that submitted the whole sentence did not start his run.
+    const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, his));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() + 2000),
+      contextSnapshot: { ...retry!.contextSnapshot, executionContinuation: { messages: [{ id: his, body: comment!.body }] } },
+      runnerProfileJson: { nativeDeliveredContinuationMessages: { [his]: comment!.updatedAt.toISOString() } },
+    }).where(eq(heartbeatRuns.id, c.planId));
+    expect(await deliveredQueuedCommentIds(db, { companyId: c.companyId, issueId: c.issueId, agentId: c.agentId, commentIds: [his] })).toEqual(new Set());
+  });
 
   it.each(roads)("still takes in her own second message by %s", async road => {
     const c = await planned("todo");

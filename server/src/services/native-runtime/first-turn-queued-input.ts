@@ -386,6 +386,26 @@ async function readQueuedMessages(
   });
 }
 
+/** A task retry can already carry its failed start's parked text in history. Seal it as opening
+ * input, not a second copy to append or steer. Either prompt may go out, so both must carry the
+ * current revision whole. Text alone cannot account for a file. */
+async function parkedInRetryHistory(tx: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; runId: string; responsibleUserId: string;
+}, ids: string[]) {
+  const profile = heartbeatRuns.runnerProfileJson;
+  const rows = await tx.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt,
+    delivered: sql<string | null>`${profile}->'nativeDeliveredContinuationMessages'->>(${issueComments.id}::text)`,
+    bootstrap: sql<string | null>`${profile}->'nativeBootstrapDeliveredContinuationMessages'->>(${issueComments.id}::text)`,
+  }).from(heartbeatRuns).innerJoin(issueComments, firstTurnEligibleComment({ ...input, chat: false })).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
+    sql`${profile}#>>'{nativeExecutionInput,binding,runId}' = ${heartbeatRuns.id}::text`,
+    inArray(issueComments.id, ids), eq(issueComments.authorType, "user"), isNull(issueComments.conversationSessionGeneration),
+    sql`not exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${input.companyId}
+      and ${issueAttachments.issueId} = ${input.issueId} and ${issueAttachments.issueCommentId} = ${issueComments.id})`,
+  )).orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+  return rows.filter(row => row.delivered === row.updatedAt.toISOString() && row.bootstrap === row.delivered);
+}
+
 /**
  * Seals the first provider turn's input. Returns the queued messages to add to
  * that turn, or null. Called once per turn start, immediately before
@@ -432,7 +452,7 @@ export async function claimFirstTurnQueuedInput(
     const [run] = await tx.select({
       id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
       runtimeMode: heartbeatRuns.runtimeMode, responsibleUserId: heartbeatRuns.responsibleUserId,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
+      retryOfRunId: heartbeatRuns.retryOfRunId, contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson,
       otherQuotaAuthor: quotaInputHasOtherAuthor(binding.companyId, binding.issueId, heartbeatRuns.responsibleUserId),
     }).from(heartbeatRuns).where(and(
@@ -456,10 +476,10 @@ export async function claimFirstTurnQueuedInput(
       record(run.contextSnapshot).wakeCommentId,
     ]);
     const bodySha256 = parkedInputBodySha256(run);
-    const stillParked = new Set(wakes.filter(wake => wake.runId === null && record(wake.payload).preDispatchInputOnly === true &&
-      wake.idempotencyKey === `continuous-unanswered:${String(record(wake.payload).preDispatchSourceRunId)}`)
-      .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+    const parked = wakes.filter(wake => wake.runId === null && record(wake.payload).preDispatchInputOnly === true &&
+      wake.idempotencyKey === `continuous-unanswered:${String(record(wake.payload).preDispatchSourceRunId)}`);
     if (opening.length) {
+      const stillParked = new Set(parked.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
       const current = await tx.select({ id: issueComments.id, body: issueComments.body, deletedAt: issueComments.deletedAt })
         .from(issueComments).where(and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
           inArray(issueComments.id, opening)));
@@ -468,6 +488,18 @@ export async function claimFirstTurnQueuedInput(
         return !stillParked.has(id) || !row || row.deletedAt !== null ||
           createHash("sha256").update(row.body, "utf8").digest("hex") !== bodySha256[id];
       })) throw new Error("parked_opening_changed");
+    }
+    const source = ownsIssue && !issue?.conversationAgentId && run.retryOfRunId && record(run.contextSnapshot?.parkedInputOpening).runId !== run.id
+      ? parked.find(wake => wake.payload?.preDispatchSourceRunId === run.retryOfRunId) : null;
+    const parkedIds = stringIds(queuedCommentIdsFromWakePayload(source?.payload));
+    const inHistory = parkedIds.length ? await parkedInRetryHistory(tx, { ...binding, responsibleUserId: run.responsibleUserId }, parkedIds) : [];
+    const historyOpening = inHistory.length ? { parkedInputOpening: {
+      runId: run.id, commentIds: inHistory.map(row => row.id),
+      bodySha256: Object.fromEntries(inHistory.map(row => [row.id, createHash("sha256").update(row.body).digest("hex")])),
+    } } : {};
+    for (const row of inHistory) {
+      opening.push(row.id);
+      ownInput.add(row.id);
     }
     const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
@@ -488,7 +520,7 @@ export async function claimFirstTurnQueuedInput(
       claimedAt: new Date().toISOString(),
     };
     await tx.update(heartbeatRuns).set({
-      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ [FIRST_TURN_QUEUED_INPUT_KEY]: sealed })}::jsonb`,
+      contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ ...historyOpening, [FIRST_TURN_QUEUED_INPUT_KEY]: sealed })}::jsonb`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, run.id));
     return text;

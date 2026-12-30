@@ -83,7 +83,7 @@ describeEmbeddedPostgres("a message for a waiting try that works for another per
   }
 
   const ids = (run: Run) => (run.contextSnapshot as { wakeCommentIds?: string[] }).wakeCommentIds ?? [];
-  /** The people a run acted for, from its opening on. */
+  /** All proposed identities, even a steer that was refused. */
   const actedFor = async (run: Run) => (await t.db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, run.id))
     .orderBy(runIdentityContexts.revision)).map(row => row.responsibleUserId);
   const seen = async () => (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} for=${run.responsibleUserId} retry=${run.scheduledRetryReason}/${Boolean(run.retryOfRunId)} session=${run.nativeSessionId} messages=${ids(run).length} ${run.error ?? ""}`).join("\n");
@@ -138,6 +138,13 @@ describeEmbeddedPostgres("a message for a waiting try that works for another per
         // Each message reached the model once, hers before his.
         expect.soft(turns, report).toHaveLength(3);
         expect.soft(turns.map(turn => [turn.text!.includes(HERS), turn.text!.includes(HIS)]).slice(1)).toEqual([[true, false], [expect.any(Boolean), true]]);
+        if (!healthy) {
+          const identities = await t.db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, last.id));
+          expect.soft(identities.find(row => row.id === last.activeIdentityContextId)).toMatchObject({ status: "accepted", responsibleUserId: him });
+          const [parked] = await t.db.select().from(agentWakeupRequests)
+            .where(eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${hersRun.retryOfRunId}`));
+          expect.soft(parked, "her opening settled her own input").toMatchObject({ status: "coalesced", runId: hersRun.id });
+        }
         const waiting = await t.db.select().from(agentWakeupRequests).where(inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]));
         expect.soft(waiting.filter(wake => wake.payload?.issueId === t.issueId), "nothing waits").toEqual([]);
         texts.push({ same: last.nativeSessionId === saved.nativeSessionId, before: turns.at(-1)!.before! });
