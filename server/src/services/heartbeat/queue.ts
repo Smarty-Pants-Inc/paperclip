@@ -380,9 +380,17 @@ const resolvedHoldHintsStatements = preparedStatements((db: Db, shape: DeferredS
 
 // Recovery can clear the task's execution pointer before the saved wake
 // drains. Use the same binding as admission, including column-only runs.
-const noActiveRunOnDeferredTask = sql`not exists (select 1 from ${heartbeatRuns}
-  where ${heartbeatRuns.companyId} = ${issues.companyId} and ${boundRunIssueIdSql()} = ${issues.id}::text
-    and ${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry'))`;
+// Read live bindings once per list, not once per waiting request. Both company IDs
+// are required, but an unbound run must be left out of NOT IN or it hides every task.
+function noActiveRunOnDeferredTask(companyId: HoldReadScope["companyId"]) {
+  return sql`(${issues.companyId}, ${issues.id}::text) not in (
+    with live as materialized (
+      select ${heartbeatRuns.companyId}, ${boundRunIssueIdSql()} as task from ${heartbeatRuns}
+      where ${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')
+        ${companyId ? sql`and ${heartbeatRuns.companyId} = ${companyId}` : sql``}
+    ) select company_id, task from live where task is not null
+  )`;
+}
 
 function settledHoldWakesQuery(db: Db, scope: HoldReadScope, cutoff: HoldReadCutoff) {
   return db.select({ wake: agentWakeupRequests, issue: issues,
@@ -411,7 +419,7 @@ function settledHoldWakesQuery(db: Db, scope: HoldReadScope, cutoff: HoldReadCut
       sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'reason', 'execution_recovery') = 'execution_recovery'`,
       sql`not exists (select 1 from issue_recovery_actions open_hold where open_hold.company_id = ${issues.companyId}
         and open_hold.source_issue_id = ${issues.id} and open_hold.status in ('active', 'escalated'))`,
-      noActiveRunOnDeferredTask,
+      noActiveRunOnDeferredTask(scope.companyId),
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(asc(agentWakeupRequests.updatedAt), asc(agentWakeupRequests.id), desc(issueRecoveryActions.createdAt)).limit(50);
 }
@@ -586,7 +594,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
-      noActiveRunOnDeferredTask,
+      noActiveRunOnDeferredTask(holdScopeParameters(shape).companyId),
       shape[2] === "t" ? gte(agentWakeupRequests.requestedAt, columnPlaceholder("cutoff", agentWakeupRequests.requestedAt)) : undefined,
     ))
     .orderBy(asc(agentWakeupRequests.updatedAt))
@@ -3579,7 +3587,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               dependencyResolvedWakePayloadSql, assignmentWakePayloadSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
-              noActiveRunOnDeferredTask,
+              noActiveRunOnDeferredTask(scope.companyId),
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();

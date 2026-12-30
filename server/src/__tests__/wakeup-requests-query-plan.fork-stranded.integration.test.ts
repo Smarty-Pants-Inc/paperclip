@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -85,6 +85,50 @@ describe("stranded wakes without the bound issue expression index", () => {
     const deps = createHeartbeatQueueTestDependencies(db);
     const { queries } = await captureClientQueries(db, () => createHeartbeatQueue(db, deps).resumeDeferredExecutionReceipts({ companyId, requestId }));
     await checkWork(queries.filter(q => q.query.includes("xmin") && q.query.includes("heartbeat_runs")));
+  });
+
+  it("reads live bindings once per list, without letting an unbound or foreign run hide a wake", async () => {
+    const foreign = randomUUID(), foreignAgent = randomUUID();
+    await db.insert(companies).values({ id: foreign, name: "Other", issuePrefix: "OTH" });
+    await db.insert(agents).values({ id: foreignAgent, companyId: foreign, name: "Other" });
+    const tasks = Array.from({ length: 36 }, () => ({ id: randomUUID(), wake: randomUUID(), hold: randomUUID() }));
+    await db.insert(issues).values(tasks.map(({ id }) => ({ id, companyId, title: id, status: "in_progress", assigneeAgentId: agentId })));
+    await db.insert(issueRecoveryActions).values(tasks.map(t => ({ id: t.hold, companyId, sourceIssueId: t.id,
+      kind: "active_run_watchdog", status: "resolved", cause: "seed", fingerprint: t.id, nextAction: "none" })));
+    await db.insert(agentWakeupRequests).values(tasks.map(t => ({ id: t.wake, companyId, agentId, source: "automation",
+      status: "deferred_issue_execution", updatedAt: new Date("2026-01-01"), payload: { issueId: t.id, mutation: "interaction",
+        executionWait: { reason: "execution_recovery", recoveryActionId: t.hold } } })));
+    const live = { companyId, agentId: peer, status: "running" };
+    const contextOnly = [randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(heartbeatRuns).values([
+      { ...live, nativeIssueId: tasks[0]!.id, issueId: tasks[4]!.id },
+      { ...live, status: "scheduled_retry", issueId: tasks[1]!.id, contextSnapshot: { issueId: tasks[5]!.id } },
+      { ...live, id: contextOnly[0], status: "queued", contextSnapshot: { issueId: ` ${tasks[2]!.id} `, taskId: tasks[6]!.id } },
+      { ...live, id: contextOnly[1], contextSnapshot: { issueId: " ", taskId: ` ${tasks[3]!.id} ` } },
+      { ...live, id: contextOnly[2], contextSnapshot: { issueId: "malformed", taskId: tasks[7]!.id } },
+      { ...live, companyId: foreign, agentId: foreignAgent, nativeIssueId: tasks[8]!.id },
+      { ...ended, issueId: tasks[9]!.id },
+      { ...live, contextSnapshot: { issueId: 42, taskId: null } },
+      ...Array.from({ length: 48 }, () => ({ ...live, contextSnapshot: null })),
+    ]);
+    for (const id of contextOnly) await db.update(heartbeatRuns).set({ issueId: null }).where(eq(heartbeatRuns.id, id!));
+    await db.execute(sql`analyze heartbeat_runs, agent_wakeup_requests, issue_recovery_actions, issues`);
+    for (const prepared of [true, false]) {
+      const client = prepared ? db : new Proxy(db, { has: (target, key) => key !== "_" && Reflect.has(target, key) });
+      const queue = createHeartbeatQueue(client, createHeartbeatQueueTestDependencies(client));
+      for (const scope of [{ companyId }, {}]) {
+        const { queries } = await captureClientQueries(db, () => queue.resumeDeferredExecutionReceipts(scope));
+        const lists = queries.filter(q => q.query.includes("btrim") && q.query.includes("scheduled_retry") &&
+          (q.query.includes("wakeCommentIds") || q.query.includes("retry_decision")));
+        expect(lists).toHaveLength(2);
+        for (const list of lists) {
+          const rows = await db.$client.unsafe(list.query, list.params as never[]).values();
+          const ids = rows.map(row => row[0]).filter(id => id !== requestId);
+          expect(ids.sort()).toEqual(tasks.slice(4).map(t => t.wake).sort());
+        }
+        await checkWork(lists);
+      }
+    }
   });
 
   async function release(resumeStrandedQueue = true) {
