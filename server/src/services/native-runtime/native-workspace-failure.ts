@@ -1,6 +1,6 @@
 import { classifyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE } from "../remote-workspace-transport.js";
-import { REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE, REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
+import { REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE, REMOTE_WORKSPACE_UNSUPPORTED_GIT_SETTING_CODE, remoteWorkspaceGitRepositoryRefusal, remoteWorkspaceGitSettingRefusal } from "../remote-workspace-snapshot-archive.js";
 
 export type NativeWorkspaceFailureCode =
   | "workspace_sync_out_failed"
@@ -11,6 +11,7 @@ export type WorkspaceSaveRestCause =
   | "sandbox_disk_full"
   | "git_operation_in_progress"
   | "git_object_missing"
+  | "git_repository_unreadable"
   | "unsupported_git_setting";
 
 export const REMOTE_WORKSPACE_GIT_OPERATION_IN_PROGRESS_CODE =
@@ -62,6 +63,8 @@ export function workspaceSaveRestCause(value: unknown): WorkspaceSaveRestCause |
   if (text.startsWith(`${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}:`)) return "sandbox_disk_full";
   if (isWorkspaceGitOperationInProgress(text)) return "git_operation_in_progress";
   if (isWorkspaceGitObjectMissing(text)) return "git_object_missing";
+  // Only a refusal that names the repository is final: the save has asked Git twice by then.
+  if (remoteWorkspaceGitRepositoryRefusal(text)) return "git_repository_unreadable";
   if (workspaceGitSettingRefusal(text)) return "unsupported_git_setting";
   return null;
 }

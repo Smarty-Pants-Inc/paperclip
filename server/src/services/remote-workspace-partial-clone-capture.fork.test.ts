@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { captureRemoteWorkspaceDirectory, remoteWorkspaceCheckScript, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
+import { captureRemoteWorkspaceDirectory, remoteWorkspaceCheckScript } from "./remote-workspace-snapshot-archive.js";
 
 const execute = promisify(execFile);
 const gitEnv = {
@@ -66,15 +66,14 @@ describe.skipIf(process.platform === "win32")("saving a partial clone's workspac
   }
 
   const capture = (cwd: string) => captureRemoteWorkspaceDirectory({ cwd, archivePath: path.join(root, "workspace.pcws") });
-  const refusal = async (cwd: string) => remoteWorkspaceGitSettingRefusal(await capture(cwd).then(() => null, (error: unknown) => error));
 
-  it("refuses at once, naming the filter, when only the clone's promisor mark was removed", async () => {
+  it("saves the clone when only its promisor mark was removed", async () => {
     // Git still counts origin as a promisor by its filter, and its history
-    // blobs are missing. The copy leaves the remote out, so Git's object check
-    // on the copy fails; that failure used to be retried as a transient fault.
+    // blobs are missing. The copy leaves the remote out, and its packs still
+    // say that these blobs were never fetched.
     const { workspace } = await partialClone();
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
-    expect(await refusal(workspace)).toMatch(/key=remote\.origin\.partialclonefilter reason=promisor_remote_url_not_portable$/);
+    await expect(capture(workspace)).resolves.toBeTruthy();
   }, 60_000);
 
   it("still saves that clone when none of the objects its filter promises is missing", async () => {
@@ -85,9 +84,9 @@ describe.skipIf(process.platform === "win32")("saving a partial clone's workspac
     await expect(capture(workspace)).resolves.toBeTruthy();
   }, 60_000);
 
-  it("still names the promisor mark when the remote's push target is not portable", async () => {
+  it("saves the clone without its remote when the remote's push target is not portable", async () => {
     const { workspace } = await partialClone();
-    expect(await refusal(workspace)).toMatch(/key=remote\.origin\.promisor reason=promisor_remote_url_not_portable$/);
+    await expect(capture(workspace)).resolves.toBeTruthy();
   }, 60_000);
 
   it("saves a marked partial clone whose push target is an unpushable https address", async () => {

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ENVIRONMENT_LEASE_POLICIES, WORKSPACE_SOURCE_VERIFICATION_REASONS, UNRECOVERED_FILES_NOTICE_PREFIX,
   type WorkspaceSourceVerificationFailure } from "@paperclipai/shared";
-import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION, remoteWorkspaceCaptureFailureMessage } from "./remote-workspace-snapshot-archive.js";
+import { REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION, refusedGitRepositoryInWords, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceGitRepositoryRefusal } from "./remote-workspace-snapshot-archive.js";
 
 export const SYSTEM_RECOVERY_POLICY_VERSION = 1;
 export const SYSTEM_RECOVERY_MAX_RETRIES = 5;
@@ -47,11 +47,11 @@ export const recoveryFailureCauseSchema = z.object({
 });
 export type RecoveryFailureCause = z.infer<typeof recoveryFailureCauseSchema>;
 
-/** A save's own refusal of a Git setting, kept word for word so the board sees
+/** A save's own refusal of a Git setting or a Git repository, kept word for word so the board sees
  * which repository and which setting. Only the archive's closed grammar fits:
  * a path inside the workspace and a setting's key or Git file, never a value. */
 export const recoveryRefusalSchema = z.string().max(1024).refine(value =>
-  value.startsWith("remote_workspace_archive_unsupported_git_setting")
+  (value.startsWith("remote_workspace_archive_unsupported_git_setting") || remoteWorkspaceGitRepositoryRefusal(value) !== null)
   && remoteWorkspaceCaptureFailureMessage({ message: value }) === value);
 
 export const systemRecoverySchema = z.object({
@@ -304,10 +304,10 @@ export function unrecoverableSavedFilesNotice(failure: RecoveryFailure) {
 /** A save refused by the workspace's own Git state on every try. A person cannot repair that state inside the
  * sandbox, so a person's Retry (or the Retry their message asks for) saves once more and, refused again,
  * continues from the last saved state (R53). */
-export function gitStateSaveRest(state: SystemRecoveryState | null | undefined): "git_operation_in_progress" | "git_object_missing" | "unsupported_git_setting" | null {
+export function gitStateSaveRest(state: SystemRecoveryState | null | undefined): "git_operation_in_progress" | "git_object_missing" | "git_repository_unreadable" | "unsupported_git_setting" | null {
   const label = state?.failure?.cause?.label;
   return state?.state === "exhausted" && state.failure?.retryClass === "user_action_required" && !state.freshAttemptRunId
-    && (label === "git_operation_in_progress" || label === "git_object_missing" || label === "unsupported_git_setting") ? label : null;
+    && (label === "git_operation_in_progress" || label === "git_object_missing" || label === "git_repository_unreadable" || label === "unsupported_git_setting") ? label : null;
 }
 
 /** The exact cause of a Git-state save refusal, in plain words. */
@@ -315,8 +315,11 @@ export function gitStateSaveRestCauseText(state: SystemRecoveryState) {
   if (gitStateSaveRest(state) === "git_operation_in_progress")
     return "Saving the agent's files stopped because a Git operation (such as a merge or rebase) was still in progress in the workspace.";
   if (gitStateSaveRest(state) === "git_object_missing")
-    return "Saving the agent's files stopped because a Git object is missing from a repository in the workspace. "
+    return `Saving the agent's files stopped because a Git object is missing from ${refusedGitRepositoryInWords(state.failure?.refusal)}. `
       + "Restore the missing object from a trusted copy, such as its remote, if you can.";
+  if (gitStateSaveRest(state) === "git_repository_unreadable")
+    return `Saving the agent's files stopped because Git cannot read ${refusedGitRepositoryInWords(state.failure?.refusal)}. `
+      + "Repair it from a trusted copy, or remove it if nobody needs it.";
   return "Saving the agent's files stopped because a Git repository in the workspace has a setting or file that the save does not carry"
     + (state.failure?.refusal ? `: ${state.failure.refusal}.` : ".");
 }

@@ -6,6 +6,7 @@ import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { refusedGitRepositoryInWords, remoteWorkspaceGitRepositoryRefusal } from "../remote-workspace-snapshot-archive.js";
 import { isWorkspaceGitObjectMissing, isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
@@ -349,13 +350,13 @@ async function claimCoordinator(input: {
  * A workspace copy-back cause is server-built text in a fixed grammar (see
  * remoteWorkspaceFailureCause and the native post-result diagnostic). Re-check the shape before it reaches the run:
  * no paths, no line breaks, bounded length. The one exception is a refused Git
- * setting, which names the repository's path inside the workspace in its own
- * closed grammar.
+ * setting or Git repository, which names the repository's path inside the
+ * workspace in its own closed grammar.
  */
 export function readWorkspaceFailureCause(value: unknown): string | null {
   return typeof value === "string" && value.length <= 1024
     && (/^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value)
-      || workspaceGitSettingRefusal(value) === value) ? value : null;
+      || workspaceGitSettingRefusal(value) === value || remoteWorkspaceGitRepositoryRefusal(value) === value) ? value : null;
 }
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
@@ -374,9 +375,14 @@ function terminalFinalizationFailureMessage(failureCode: string, failureScope: "
       + `Last cause: ${failureCause}`;
   }
   if (saveRestCause === "git_object_missing") {
-    return "Saving the workspace stopped because a Git object is missing from a repository in the workspace. "
+    return `Saving the workspace stopped because a Git object is missing from ${refusedGitRepositoryInWords(failureCause)}. `
       + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; restore the missing object "
       + `from a trusted copy of the repository, then follow the run's recovery action. Refused: ${failureCause}`;
+  }
+  if (saveRestCause === "git_repository_unreadable") {
+    return `Saving the workspace stopped because Git cannot read ${refusedGitRepositoryInWords(failureCause)}. `
+      + "The agent's result is kept. Paperclip does not repeat a save that fails the same way; repair the repository from a trusted copy, "
+      + `or remove it if it is not needed, then follow the run's recovery action. Refused: ${failureCause}`;
   }
   if (saveRestCause === "unsupported_git_setting") {
     return "Saving the workspace stopped because a Git repository in the workspace has a setting or file that the save does not carry. "
@@ -971,7 +977,9 @@ export async function recordNativeFinalizationFailure(input: {
             : isWorkspaceGitOperationInProgress(readWorkspaceFailureCause(input.failureCause))
               ? "Finish or abort the in-progress Git operation in the workspace, then retry saving the workspace; do not submit another provider turn."
             : isWorkspaceGitObjectMissing(readWorkspaceFailureCause(input.failureCause))
-              ? "Restore the missing Git object from a trusted copy of the repository, then retry saving the workspace; do not submit another provider turn."
+              ? `Restore the Git object missing from ${refusedGitRepositoryInWords(input.failureCause)}, from a trusted copy, then retry saving the workspace; do not submit another provider turn.`
+            : workspaceSaveRestCause(readWorkspaceFailureCause(input.failureCause)) === "git_repository_unreadable"
+              ? `Repair or remove ${refusedGitRepositoryInWords(input.failureCause)}, which Git cannot read, then retry saving the workspace; do not submit another provider turn.`
             : workspaceGitSettingRefusal(readWorkspaceFailureCause(input.failureCause))
               ? `Correct or remove the refused Git setting (${readWorkspaceFailureCause(input.failureCause)}), then retry saving the workspace; do not submit another provider turn.`
               // No page offers a separate export-retry control (paperclipai/paperclip#15824): name the task's own recovery path.

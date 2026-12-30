@@ -120,6 +120,12 @@ get the run's GitHub credential for these fetches through the managed launcher
 (see `doc/execution-github-identity.md`). Snapshots keep the promisor remote. A local path or `file://`
 origin is cloned in full, because a snapshot cannot keep a machine-local promisor.
 
+A repository in the workspace that was fetched only in part is saved with the files, refs, index and objects it
+has, also when its source was removed or exists only on that machine. Such a source is left out of the snapshot;
+Git still reports the objects that were never fetched as missing after a restore. An object that the repository
+had and lost, or a repository that Git cannot read, refuses the save on the first try, and the refusal names the
+repository.
+
 After enrollment, roll back only to binaries that understand the same remote
 workspace authority and saved-version format. Older local-only binaries are
 unsupported rollback targets.
