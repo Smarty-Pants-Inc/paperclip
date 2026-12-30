@@ -4351,14 +4351,15 @@ describe("runnerd provider runtime wiring", () => {
       // Boat's history showed the read-only inspection never ran: one re-run, inside the run's own recovery bound.
       await expect(recovery).resolves.toEqual({ recovered: false, reason: "prepared" });
     } else {
-      // Still unconfirmed (or ran/unknown, never re-run): the run fails and the
+      // Still unconfirmed: the run fails and the
       // saved conversation is kept for the product retry; it is never replaced.
       await expect(recovery).rejects.toThrow(
         `native_session_recovery_failed: JsonRpcCallError: Boat command result_unconfirmed, evidence=${evidence} (possibly ran).`);
     }
-    expect(inspections).toBe(evidence === "not_recorded" ? 2 : 1);
+    // The inspection changes nothing: it is asked once more whatever became of the first.
+    expect(inspections).toBe(2);
     expect(warn.mock.calls.filter(([, message]) => message === "remote harness state inspection unconfirmed")[0]).toEqual([
-      { err: expect.any(JsonRpcCallError), runId: current.binding.runId, rereading: evidence === "not_recorded" },
+      { err: expect.any(JsonRpcCallError), runId: current.binding.runId, rereading: true },
       "remote harness state inspection unconfirmed",
     ]);
     expect(syncIn).not.toHaveBeenCalled();
