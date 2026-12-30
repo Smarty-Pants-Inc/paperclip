@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, isUuidLike, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { isModelPolicyConfigured } from "./model-policy.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -4116,7 +4116,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService, read
     const resolveIssueBySelector = async (selector: string) => {
       const trimmed = selector.trim();
       if (!trimmed) return null;
-      return trimmed.includes("-")
+      return trimmed.includes("-") && !isUuidLike(trimmed) // Fork: a task's id has dashes, too.
         ? issuesSvc.getByIdentifier(trimmed)
         : issuesSvc.getById(trimmed);
     };
