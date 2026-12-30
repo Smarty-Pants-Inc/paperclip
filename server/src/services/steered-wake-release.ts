@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunFin
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { isRunCutByPause } from "./governance-pause-stop.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
@@ -395,8 +396,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
     // The messages' wakes before the run, by id, as a send's receipt takes them (queued-comment-board-postgres.ts).
-    await tx.execute(sql`select w.id from agent_wakeup_requests w where w.company_id = ${input.companyId}::uuid and w.id::text in (
-      select ack.value->>'queueId' from heartbeat_runs r cross join lateral jsonb_each(case when jsonb_typeof(r.result_json->'queuedSteeringAcknowledgements') = 'object'
+    await tx.execute(sql`select w.id from agent_wakeup_requests w where w.company_id = ${input.companyId}::uuid and w.id in (
+      select ${canonicalExecutionUuid(sql`ack.value->>'queueId'`)} from heartbeat_runs r cross join lateral jsonb_each(case when jsonb_typeof(r.result_json->'queuedSteeringAcknowledgements') = 'object'
         then r.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
       where r.id = ${input.runId}::uuid and r.company_id = ${input.companyId}::uuid) order by w.id for update of w`);
     const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
