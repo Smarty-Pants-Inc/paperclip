@@ -46,6 +46,7 @@ import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
+import { hasNewerIssueRun } from "../services/native-runtime/native-run-ownership.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueChanges, type IssueSummary } from "@paperclipai/shared";
@@ -5166,7 +5167,9 @@ export function issueRoutes(
     const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds
       || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
       || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
-    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) return activeRecoveryAction;
+    // Once a newer run exists there is nothing left to resume, and the hold would only turn away what wakes the agent next.
+    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction) && !(activeRecoveryAction.sourceRunId && await hasNewerIssueRun(dbOrTx as Db,
+      { companyId: input.issue.companyId, issueId: input.issue.id, runId: activeRecoveryAction.sourceRunId }))) return activeRecoveryAction;
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;
