@@ -27,6 +27,7 @@ import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { readReservedRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
+import { runSlotsByPriority } from "./heartbeat/run-slot-priority.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
   executionRunColumns,
@@ -866,6 +867,12 @@ export function projectExecution(
   }
   if (run.status === "queued" && !run.startedAt && agentQueue) {
     projection.cause = "agent_at_capacity";
+    // A place that frees may go to another agent's task, so the agent's own line tells no true number. Only the setting
+    // counts here: the limits of places are often set on the servers that start runs alone, not on the one with the page.
+    if (runSlotsByPriority() !== null) {
+      projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task waits for its turn.`;
+      return set("queued", `Waiting for ${agentQueue.agentName}`);
+    }
     projection.agentQueue = agentQueue;
     projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task is ${agentQueue.position} of ${agentQueue.queuedCount} in line and starts automatically when a slot frees.`;
     return set("queued", `Waiting for ${agentQueue.agentName}`);
