@@ -189,8 +189,9 @@ describe("manual Pause on another controller", () => {
       await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, t.runId)).for("update");
       owner.send({ deliver: true });
       // The owner saw its generation, but must check it under lock before sending.
-      await expect.poll(async () => (await tx.execute(sql`select exists(select 1 from pg_stat_activity
-        where pg_backend_pid() = any(pg_blocking_pids(pid))) as waiting`))[0]!.waiting, { timeout: 6_000 }).toBe(true);
+      // pg_locks is read anew each time; pg_stat_activity keeps its first look until the transaction ends, without connections opened since.
+      await expect.poll(async () => (await tx.execute(sql`select exists(select 1 from pg_locks
+        where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))) as waiting`))[0]!.waiting, { timeout: 6_000 }).toBe(true);
       await tx.update(nativeRunFinalizations).set({ controllerBootId: currentControllerBootId(), controllerGeneration: 3 })
         .where(eq(nativeRunFinalizations.runId, t.runId));
     });
