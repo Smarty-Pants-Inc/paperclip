@@ -1,3 +1,9 @@
+import {
+  checkMcpRemoteHeaderName,
+  checkMcpRemoteHeaderValue,
+  mcpRemoteHeaderNameFromConfigPath,
+  mcpRemoteHeaderRejectionMessage,
+} from "@paperclipai/shared";
 import { assertCredentialDestination } from "../connection-credential-destination.js";
 import { connectionActorUserId } from "./actor.js";
 import { isGitHubAppConnection, resolveGitHubAppCredential } from "../github-app-credentials.js";
@@ -243,12 +249,16 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     }
     const headers: Record<string, string> = {};
     const scope = credentialScope(connection);
+    const handledSecretConfigPaths = new Set<string>();
+    const setHeaderNames = new Set<string>();
     for (const ref of connection.credentialRefs) {
       if (ref.placement !== "header") continue;
       let value: string;
       const configPath = credentialRefConfigPath(ref);
+      handledSecretConfigPaths.add(configPath);
       try {
         const grantRef = grant ? connectionGrantCredentialRef(grant, ref) : undefined;
+        if (grantRef) handledSecretConfigPaths.add(grantRef.configPath);
         if (grant && !grantRef) throw unprocessable("Your credential is missing. Reconnect this connection.", {
           code: "grant_credential_invalid", connectionId: connection.id, grantId: grant.id, credential: configPath,
         });
@@ -295,13 +305,102 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         throw error;
       }
       if (ref.placement === "header") {
-        headers[ref.key] = `${ref.prefix ?? ""}${value}`;
+        const headerValue = `${ref.prefix ?? ""}${value}`;
+        const nameCheck = checkMcpRemoteHeaderName(ref.key);
+        if (!nameCheck.ok) {
+          throw badRequest(mcpRemoteHeaderRejectionMessage(ref.key, nameCheck.reason!), {
+            code: "mcp_header_rejected",
+            headerName: ref.key,
+            connectionId: connection.id,
+            credential: configPath,
+          });
+        }
+        const valueCheck = checkMcpRemoteHeaderValue(headerValue);
+        if (!valueCheck.ok) {
+          throw badRequest(mcpRemoteHeaderRejectionMessage(ref.key, valueCheck.reason!), {
+            code: "mcp_header_rejected",
+            headerName: ref.key,
+            connectionId: connection.id,
+            credential: configPath,
+          });
+        }
+        headers[ref.key] = headerValue;
+        setHeaderNames.add(ref.key.toLowerCase());
       }
     }
     const oauthAccessRef = grant?.credentialSecretRefs.find(
       (ref) => ref.configPath === "oauth.access_token",
     );
-    if (oauthAccessRef && headers.Authorization === undefined) {
+    if (connection.transport === "mcp_remote") {
+      const secretRefs = grant?.credentialSecretRefs ?? connection.credentialSecretRefs;
+      for (const secretRef of secretRefs ?? []) {
+        if (handledSecretConfigPaths.has(secretRef.configPath)) continue;
+        const headerName = mcpRemoteHeaderNameFromConfigPath(secretRef.configPath);
+        if (!headerName || setHeaderNames.has(headerName.toLowerCase())) continue;
+        // The Authorization header belongs to an existing OAuth sign-in. A
+        // stored headers.Authorization secret must never switch that identity.
+        if (oauthAccessRef && headerName.toLowerCase() === "authorization") continue;
+        const nameCheck = checkMcpRemoteHeaderName(headerName);
+        if (!nameCheck.ok) {
+          throw badRequest(mcpRemoteHeaderRejectionMessage(headerName, nameCheck.reason!), {
+            code: "mcp_header_rejected",
+            headerName,
+            connectionId: connection.id,
+            credential: secretRef.configPath,
+          });
+        }
+        let value: string;
+        try {
+          value = grant
+            ? (await resolveOAuthGrantSecret(connection, grant, secretRef, actor, undefined)).value
+            : await secrets.resolveSecretValue(
+                connection.companyId,
+                secretRef.secretId,
+                secretRef.versionSelector ?? "latest",
+                {
+                  consumerType: "tool_connection",
+                  consumerId: connection.id,
+                  configPath: secretRef.configPath,
+                  actorType: actor?.actorType ?? "system",
+                  actorId: actor?.actorId ?? null,
+                },
+              );
+        } catch (error) {
+          await audit({
+            companyId: connection.companyId,
+            connectionId: connection.id,
+            action: "tool_connection.credential_resolution",
+            outcome: "failure",
+            reasonCode:
+              error instanceof HttpError
+                ? String(asRecord(error.details).code ?? "secret_resolution_failed")
+                : "secret_resolution_failed",
+            details: {
+              credentialCount: connection.credentialRefs.length,
+              credentialSecretRefCount: connection.credentialSecretRefs.length,
+              credentialScopeType: scope.type,
+              credentialScopeHash: scope.hash,
+            },
+          });
+          throw error;
+        }
+        const valueCheck = checkMcpRemoteHeaderValue(value);
+        if (!valueCheck.ok) {
+          throw badRequest(mcpRemoteHeaderRejectionMessage(headerName, valueCheck.reason!), {
+            code: "mcp_header_rejected",
+            headerName,
+            connectionId: connection.id,
+            credential: secretRef.configPath,
+          });
+        }
+        headers[headerName] = value;
+        setHeaderNames.add(headerName.toLowerCase());
+      }
+    }
+    if (
+      oauthAccessRef &&
+      !Object.keys(headers).some((name) => name.toLowerCase() === "authorization")
+    ) {
       headers.Authorization = `Bearer ${
         (
           await resolveOAuthGrantSecret(
