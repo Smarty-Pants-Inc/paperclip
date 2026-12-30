@@ -43,6 +43,82 @@ suite("sandbox work during Emergency STOP", () => {
     expect((await getCompanyStopStatus(db, stopped)).verifiedStopped).toBe(true);
   });
 
+  it("reports old unanswered requests without waiting for another cleanup attempt", async () => {
+    // Anonymized pending requests, in minutes: created ago, run ended ago, last touched ago, next attempt in.
+    const ages = [
+      [27904, 27903, 6, -1], [27904, 27903, 5, 0], [27902, 27901, 6, -1], [27902, 27901, 5, 0],
+      [27902, 27901, 5, 0], [27900, 27899, 5, 0], [27900, 27898, 5, 0], [27900, 27898, 5, 0],
+      [27898, 27896, 5, 0], [27897, 27896, 6, -1], [27896, 27894, 6, -1], [27896, 27894, 5, 0],
+      [27895, 27894, 6, -1], [27894, 27892, 6, -1], [27894, 27892, 5, 0], [14387, 14387, 5, 0],
+      [14386, 14386, 5, 0], [14386, 14386, 5, 0], [14385, 14385, 5, 0], [14384, 14384, 5, 0],
+      [14384, 14384, 5, 0], [14384, 14384, 6, -1], [13134, 13132, 5, 0], [11676, 11676, 6, -1],
+      [11676, 11676, 6, -1], [11675, 11675, 6, -1], [11675, 11675, 5, 0], [11674, 11674, 6, -1],
+      [11673, 11673, 6, -1], [11673, 11673, 5, 0], [11673, 11673, 6, -1], [11671, 11669, 6, -1],
+      [10490, 10488, 6, -1], [10487, 10486, 5, 0], [10487, 10485, 5, 0], [10486, 10484, 6, -1],
+      [10479, 10478, 5, 0], [10479, 10478, 6, -1], [8570, 8568, 6, -1], [8567, 8565, 5, 0],
+      [8565, 8564, 5, 0], [8565, 8563, 6, -1], [8565, 8563, 6, -1], [8565, 8563, 6, -1],
+      [8563, 8561, 4, 1], [8563, 8561, 3, 2], [8563, 8561, 4, 1], [8520, 8519, 1, 4],
+      [8512, 8510, 4, 1], [8512, 8510, 3, 2], [8510, 8509, 5, 0], [8502, 8501, 4, 1],
+      [8390, 8388, 5, 0], [8385, 8384, 4, 1], [8383, 8382, 3, 2], [8383, 8382, 4, 1],
+      [8374, 8372, 3, 2], [8374, 8372, 5, 0], [8372, 8371, 4, 1], [8369, 8367, 4, 1],
+      [8367, 8365, 6, -1], [8366, 8365, 5, 0], [8365, 8363, 3, 2], [8364, 8363, 5, 0],
+      [8363, 8362, 3, 2], [8363, 8362, 4, 1], [8363, 8362, 4, 1], [8363, 8361, 4, 1],
+      [8362, 8360, 3, 2], [8362, 8360, 6, -1], [8359, 8357, 4, 1], [8358, 8357, 5, 0],
+      [8356, 8354, 3, 2], [8355, 8354, 3, 2], [8354, 8352, 4, 1], [8350, 8348, 5, 0],
+      [8348, 8347, 3, 2], [8343, 8341, 3, 2], [8335, 8333, 3, 2], [8333, 8331, 3, 2],
+      [8332, 8330, 5, 0], [8330, 8329, 4, 1], [8330, 8329, 4, 1], [8330, 8328, 3, 2],
+      [8326, 8325, 5, 0], [8326, 8325, 5, 0], [8325, 8323, 4, 1], [8315, 8314, 4, 1],
+      [8313, 8312, 3, 2], [8220, 8219, 3, 2], [8219, 8217, 1, 4],
+    ];
+    const now = Date.now(), agentId = randomUUID();
+    const ago = (minutes: number) => new Date(now - minutes * 60_000);
+    const requests = ages.map(([made, ended, touched, next]) => ({
+      runId: randomUUID(), createdAt: ago(made), finishedAt: ago(ended), updatedAt: ago(touched), nextAttemptAt: ago(-next),
+    }));
+    await db.insert(agents).values({ id: agentId, companyId: stopped, name: "Worker", role: "engineer" });
+    await db.insert(heartbeatRuns).values(requests.map(({ runId, createdAt, finishedAt }) => ({
+      id: runId, companyId: stopped, agentId, invocationSource: "on_demand", status: "failed", createdAt, finishedAt,
+    })));
+    await db.insert(sandboxCreationOperations).values(requests.map(({ runId, createdAt, updatedAt, nextAttemptAt }) => ({
+      id: randomUUID(), companyId: stopped, originalEnvironmentId: randomUUID(), runId, createdAt, updatedAt, nextAttemptAt,
+      provider: "fake", driverKey: "sandbox", config: {}, metadata: { creationControllerLost: true }, state: "pending",
+    })));
+    expect(await getCompanyStopStatus(db, stopped)).toMatchObject({ verifiedStopped: true, olderPendingCreationCount: 91 });
+  });
+
+  it("waits ten minutes from creation even if the run has already ended", async () => {
+    const now = Date.now(), createdAt = new Date(now), runId = randomUUID(), agentId = randomUUID();
+    vi.useFakeTimers({ toFake: ["Date"], now });
+    await db.insert(agents).values({ id: agentId, companyId: stopped, name: "Worker", role: "engineer" });
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId: stopped, agentId, invocationSource: "on_demand", status: "cancelled", finishedAt: createdAt,
+    });
+    await db.insert(sandboxCreationOperations).values({
+      id: randomUUID(), companyId: stopped, originalEnvironmentId: randomUUID(), runId, createdAt, nextAttemptAt: createdAt,
+      provider: "fake", driverKey: "sandbox", config: {}, metadata: {}, state: "pending",
+    });
+    const status = () => getCompanyStopStatus(db, stopped);
+    expect((await status()).verifiedStopped).toBe(false);
+    vi.setSystemTime(now + 10 * 60_000 - 1);
+    expect.soft(await status()).toMatchObject({ verifiedStopped: false, olderPendingCreationCount: 0 });
+    vi.setSystemTime(now + 10 * 60_000);
+    expect(await status()).toMatchObject({ verifiedStopped: true, olderPendingCreationCount: 1 });
+  });
+
+  it("still waits for an old request while its run is at work", async () => {
+    const runId = randomUUID(), agentId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId: stopped, name: "Worker", role: "engineer" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: stopped, agentId, invocationSource: "on_demand", status: "running" });
+    await db.insert(sandboxCreationOperations).values({
+      id: randomUUID(), companyId: stopped, originalEnvironmentId: randomUUID(), runId, createdAt: new Date(Date.now() - 60 * 60_000),
+      provider: "fake", driverKey: "sandbox", config: {}, metadata: {}, state: "pending", nextAttemptAt: new Date(),
+    });
+    const running = await getCompanyStopStatus(db, stopped);
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    expect.soft(running).toMatchObject({ verifiedStopped: false, olderPendingCreationCount: 0 });
+    expect(await getCompanyStopStatus(db, stopped)).toMatchObject({ verifiedStopped: true, olderPendingCreationCount: 1 });
+  });
+
   it.each([
     { reason: "emergency_stop", companyId: stopped, waitMs: 30_000 },
     { reason: "manual", companyId: paused, waitMs: 300_000 },

@@ -41,6 +41,8 @@ const TERMINAL_BROWSER_SESSION_STATUSES = ["stopped", "closed", "failed", "cance
 const TERMINAL_BROWSER_RUN_STATUSES = ["completed", "succeeded", "stopped", "failed", "cancelled"] as const;
 const TERMINAL_FINALIZATION_PHASES = ["done", "completed", "failed", "cancelled", "terminal"] as const;
 const UNCONFIRMED_LEASES_LIMIT = 25;
+// Allow twice the five-minute provider timeout for a late reply, even after the run ends.
+const SANDBOX_CREATION_GRACE_MS = 10 * 60_000;
 
 export interface EmergencyStopDependencies {
   cancelRun?: (runId: string, reason?: string, options?: { errorCode?: string; nativeAckWaitMs?: number; finishRecordedStop?: boolean }) => Promise<unknown>;
@@ -68,6 +70,8 @@ export function unconfirmedCompanyLease(companyId: string) {
 
 export async function getCompanyStopStatus(db: Db, companyId: string): Promise<CompanyStopStatus> {
   const checkedAt = new Date();
+  const unfinishedRun = inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]);
+  const recentCreation = gt(sandboxCreationOperations.createdAt, new Date(checkedAt.getTime() - SANDBOX_CREATION_GRACE_MS));
   // Fork: a wake that is on its way counts here, and not where a company is deleted.
   const unconfirmedLeaseWhere = or(unconfirmedCompanyLease(companyId), and(eq(environmentLeases.companyId, companyId),
     exists(db.select({ id: companies.id }).from(companies).where(and(eq(companies.id, companyId), sandboxWakeUnsettled())))));
@@ -92,12 +96,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
         running: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'running')::int`,
       })
       .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
-        ),
-      )
+      .where(and(eq(heartbeatRuns.companyId, companyId), unfinishedRun))
       .then((rows) => rows[0] ?? { queued: 0, scheduledRetry: 0, running: 0 }),
     db
       .select({ value: count() })
@@ -121,11 +120,20 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
         ),
       )
       .then((rows) => rows[0] ?? { value: 0 }),
-    // The provider can still create a sandbox after the run ends, before there is a lease to count.
-    db.$count(sandboxCreationOperations, and(
-      eq(sandboxCreationOperations.companyId, companyId),
-      eq(sandboxCreationOperations.state, "pending"),
-    )),
+    // Cleanup can keep retrying an unanswered request. Only its original creation time and run matter here.
+    db
+      .select({
+        total: count(),
+        blocking: sql<number>`count(*) filter (where ${recentCreation} or ${heartbeatRuns.id} is not null)::int`,
+      })
+      .from(sandboxCreationOperations)
+      .leftJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.companyId, sandboxCreationOperations.companyId),
+        eq(heartbeatRuns.id, sandboxCreationOperations.runId),
+        unfinishedRun,
+      ))
+      .where(and(eq(sandboxCreationOperations.companyId, companyId), eq(sandboxCreationOperations.state, "pending")))
+      .then(([counts]) => counts),
     db
       .select({
         id: environmentLeases.id,
@@ -180,7 +188,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     activeRuns === 0 &&
     activeBrowserSessions === 0 &&
     activeControllerLeases === 0 &&
-    pendingCreations === 0 &&
+    pendingCreations.blocking === 0 &&
     liveProviderSandboxes === 0 &&
     unconfirmedLeaseCount === 0;
 
@@ -199,6 +207,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     activeControllerLeases,
     liveProviderSandboxes,
     terminationReceipts,
+    olderPendingCreationCount: pendingCreations.total - pendingCreations.blocking,
     unconfirmedLeaseCount,
     unconfirmedLeases: activeLeaseRows.map((lease) => ({
       leaseId: lease.id,
