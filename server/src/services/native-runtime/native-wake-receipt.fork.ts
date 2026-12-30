@@ -59,9 +59,11 @@ function knownRecoveries(receipt: unknown, succeeded: boolean): Ledger | undefin
   const saved = parseObject(receipt);
   const { before, sent } = saved;
   if (!validLedger(before)) return undefined;
-  if (!succeeded) return sent === "fresh" ? {} : before;
   if (!saved.prepared) return before;
+  // Even a failed attempt may have opened a replacement. Without a receipt
+  // we cannot attribute the earlier conversation's ledger to this one.
   if (sent !== "fresh" && sent !== "long" && sent !== "short") return undefined;
+  if (!succeeded) return sent === "fresh" ? {} : before;
   const prepared = parseObject(saved.prepared);
   const shown = sent === "short" ? prepared.resume : prepared.bootstrap;
   if (typeof prepared.compact !== "boolean" || !validLedger(shown)) return undefined;
@@ -124,11 +126,36 @@ export function recoveryPlan(snapshot: RecoverySnapshot | undefined, base: { id:
 }
 export type RecoveryPlan = ReturnType<typeof recoveryPlan>;
 
-// Keep the selected form, not another copy of the ledger. Acceptance and
-// successful completion are checked when the next wake consumes this receipt.
+// The whole best-effort write, including pool acquisition, shares one budget.
+// Leave scheduling room inside the one-second end-to-end limit.
+const DELIVERY_BUDGET_MS = 900;
+
 export async function recordRecoveryDelivery(db: Db, binding: { companyId: string; runId: string }, form: "fresh" | "long" | "short") {
-  await db.update(heartbeatRuns).set({
-    runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWake,sent}', to_jsonb(${form}::text))`,
-  }).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
-    sql`${heartbeatRuns.runnerProfileJson} #> '{nativeWake,prepared}' is not null`));
+  const deadline = performance.now() + DELIVERY_BUDGET_MS;
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>(resolve => {
+    timer = setTimeout(() => { expired = true; resolve(); }, DELIVERY_BUDGET_MS);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([timeout, db.transaction(async tx => {
+      // A queued transaction can acquire its connection after the caller has
+      // moved on. Never start its update then, or extend a tighter DB limit.
+      const remaining = Math.floor(deadline - performance.now());
+      if (expired || remaining <= 0) return;
+      await tx.execute(sql`select set_config('statement_timeout', least(${remaining}::int,
+        (select nullif(setting::int, 0) from pg_settings where name = 'statement_timeout'))::text, true)`);
+      if (expired || performance.now() >= deadline) return;
+      // Patch only this run's note on the current row, not a saved profile.
+      await tx.update(heartbeatRuns).set({
+        runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWake,sent}', to_jsonb(${form}::text))`,
+      }).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
+        sql`${heartbeatRuns.runnerProfileJson} #> '{nativeWake,prepared}' is not null`,
+        sql`${heartbeatRuns.runnerProfileJson} #> '{nativeWake,sent}' is null`));
+      if (expired || performance.now() >= deadline) tx.rollback();
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

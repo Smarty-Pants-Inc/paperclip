@@ -156,6 +156,194 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     return id;
   }
 
+  // A real database refusal, only for this agent's first attempted delivery note.
+  // The sequence advances even though PostgreSQL rolls back that statement.
+  async function refuseOneNote(t: Seeded) {
+    const name = "refuse_note_" + t.agentId.replaceAll("-", "");
+    await t.db.execute(sql.raw(`create sequence ${name}`));
+    await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$
+      begin
+        if nextval('${name}') = 1 then raise exception 'delivery note refused'; end if;
+        return new;
+      end $$`));
+    await t.db.execute(sql.raw(`create trigger ${name} before update of runner_profile_json on heartbeat_runs for each row
+      when (new.agent_id = '${t.agentId}' and old.runner_profile_json #> '{nativeWake,sent}' is null
+        and new.runner_profile_json #> '{nativeWake,sent}' is not null) execute function ${name}()`));
+    return async (count: number) => {
+      const [attempt] = await t.db.execute(sql.raw(`select is_called, last_value from ${name}`));
+      expect(attempt!.is_called).toBe(true);
+      expect(Number(attempt!.last_value)).toBe(count);
+    };
+  }
+
+  // The heartbeat automatically tries once more on a refusal. Let that
+  // second attempt resume the same provider conversation and complete.
+  function declineOnce(t: Seeded) {
+    t.gate.refuses = () => {
+      delete t.gate.refuses;
+      t.gate.losesSession = false;
+      return "The provider declined this turn.";
+    };
+  }
+  async function retryAfter(t: Seeded, failed: Ran): Promise<Ran> {
+    const rows = await t.runs();
+    const retries = rows.slice(rows.findIndex(row => row.id === failed.row.id) + 1);
+    expect(retries.map(row => row.status)).toEqual(["succeeded"]);
+    const row = retries[0]!;
+    const turn = t.turns.find(item => item.runId === row.id)!;
+    expect(turn).toBeDefined();
+    return { row, turn, session: undefined };
+  }
+
+  async function toldBeforeReplacement() {
+    let text = "";
+    const { t, first } = await started({}, async t => { text = (await oldDecisions(t, 1, 32_200))[0]!.text; });
+    expect(first.turn!.message).not.toContain(text);
+    expect((await expectNextShort(t, first, "Check receipt zero.")).turn!.message).toContain(text);
+    return { t, text };
+  }
+
+  async function expectReplacementGetsText(t: Seeded, replacement: Ran, text: string) {
+    expect(replacement.turn!.how).toBe("opened");
+    expect(replacement.turn!.message).not.toContain(text);
+    expect(replacement.row.runnerProfileJson?.nativeWake).not.toHaveProperty("sent");
+    // The next opening settles the entry but cannot carry its full text.
+    const retried = replacement.row.status === "failed" ? await retryAfter(t, replacement) : await say(t, "Now check the doors.");
+    expectSameConversation(replacement, retried);
+    expect(short(retried)).toBeNull();
+    expect(retried.turn!.message).not.toContain(text);
+    expect(retried.row.runnerProfileJson?.nativeWake).toHaveProperty("sent", "long");
+    const following = [];
+    for (const message of ["And the shelves.", "And the trucks.", "And the windows."]) {
+      following.push(await expectNextShort(t, retried, message));
+    }
+    expect(following.map(turn => turn.turn!.message.includes(text))).toEqual([true, false, false]);
+  }
+
+  it.each(["failed", "succeeded"] as const)("a missing note cannot give a replacement the old conversation's proof (%s)", async status => {
+    const { t, text } = await toldBeforeReplacement();
+    const checkAttempt = await refuseOneNote(t);
+    t.gate.losesSession = true;
+    if (status === "failed") declineOnce(t);
+    const replacement = await t.message("Now the blue ones.");
+    delete t.gate.refuses;
+    t.gate.losesSession = false;
+    expect(replacement!.row.status).toBe(status);
+    await checkAttempt(status === "failed" ? 2 : 1);
+    await expectReplacementGetsText(t, replacement!, text);
+  }, 120_000);
+
+  it("a missing note on a failed kept turn loses no new evidence and costs at most one full wake", async () => {
+    const { t, first } = await started();
+    const checkAttempt = await refuseOneNote(t);
+    const [entry] = await oldDecisions(t, 1, 32_200);
+    declineOnce(t);
+    const failed = (await t.message("Check the trucks."))!;
+    expectSameConversation(first, failed);
+    expect(failed.row.status).toBe("failed");
+    expect(failed.row.runnerProfileJson?.nativeWake).not.toHaveProperty("sent");
+    expect(failed.turn!.message).toContain(entry!.text);
+    await checkAttempt(2);
+    const following = [await retryAfter(t, failed)];
+    expectSameConversation(first, following[0]!);
+    for (const message of ["Check the doors.", "And the shelves.", "And the windows."]) {
+      const next = await say(t, message);
+      expectSameConversation(first, next);
+      following.push(next);
+    }
+    expect(following.filter(turn => !short(turn)).length).toBeLessThanOrEqual(1);
+    expect(following.filter(turn => turn.turn!.message.includes(entry!.text)).length).toBe(1);
+  }, 120_000);
+
+  /** One independent writer adds its own field while holding the run row. */
+  async function holdRow(t: Seeded, runId: string) {
+    const locked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const done = t.db.transaction(async tx => {
+      await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+        '{otherWriter}', 'true'::jsonb)` }).where(eq(heartbeatRuns.id, runId));
+      locked.resolve();
+      await release.promise;
+    });
+    await Promise.race([locked.promise, done]);
+    return { release: release.resolve, done };
+  }
+
+  it.each(["row", "pool"] as const)("a busy %s cannot delay the post-send checkpoint for more than the delivery budget", async busy => {
+    const { t, text } = await toldBeforeReplacement();
+    t.gate.losesSession = true;
+    let elapsed = Infinity, timedOut = false;
+    let unlock: (() => void) | undefined;
+    let writer: Promise<void> | undefined;
+    t.gate.onSubmit = async runId => {
+      if (busy === "row") {
+        const held = await holdRow(t, runId);
+        unlock = held.release;
+        writer = held.done;
+      } else {
+        const client = t.db.$client;
+        const all = await Promise.all(Array.from({ length: client.options.max }, () => client.reserve()));
+        unlock = () => all.forEach(connection => connection.release());
+      }
+      // Do not free the resource until the Runner asks the provider for the
+      // checkpoint immediately after the note. Break the deadlock on old code.
+      const start = performance.now();
+      const guard = setTimeout(() => { timedOut = true; unlock?.(); unlock = undefined; }, 3_000);
+      return () => {
+        elapsed = performance.now() - start;
+        clearTimeout(guard);
+        unlock?.();
+        unlock = undefined;
+      };
+    };
+    let replacement: Ran;
+    try {
+      replacement = await say(t, "Now the blue ones.");
+    } finally {
+      delete t.gate.onSubmit;
+      t.gate.losesSession = false;
+      unlock?.();
+      await writer;
+    }
+    console.log("Delivery note to checkpoint (%s): %d ms", busy, Math.round(elapsed));
+    expect(timedOut).toBe(false);
+    expect(elapsed).toBeLessThan(1_000);
+    if (busy === "row") expect(replacement.row.runnerProfileJson?.otherWriter).toBe(true);
+    await expectReplacementGetsText(t, replacement, text);
+  }, 120_000);
+
+  it("a concurrent profile edit and the delivery note both survive", async () => {
+    const { t, first } = await started();
+    const id = await decision(t, first);
+    let writer: Promise<void> | undefined;
+    t.gate.onSubmit = async runId => {
+      const held = await holdRow(t, runId);
+      // Release on observed contention, not after an assumed scheduling delay.
+      writer = (async () => {
+        try {
+          const deadline = performance.now() + 3_000;
+          do {
+            const [row] = await t.db.execute<{ waiting: boolean }>(sql`select exists (
+              select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+                and query like '%{nativeWake,sent}%') as waiting`);
+            if (row!.waiting) return;
+          } while (performance.now() < deadline);
+          throw new Error("delivery note did not wait for the other writer");
+        } finally {
+          held.release();
+          await held.done;
+        }
+      })();
+      void writer.catch(() => {});
+      return () => {};
+    };
+    const second = await say(t, "Check the trucks.");
+    delete t.gate.onSubmit;
+    await writer;
+    await expectEvidence(t, second, id);
+    expect(second.row.runnerProfileJson).toMatchObject({ otherWriter: true, nativeWake: { sent: "short" } });
+    await expectEvidence(t, await expectNextShort(t, first, "And the doors."));
+  }, 120_000);
+
   it.each(["given back after a recovery", "message, nothing else changed"] as const)("DECISION: %s", async form => {
     const { t, first } = await started();
     const id = await decision(t, first);

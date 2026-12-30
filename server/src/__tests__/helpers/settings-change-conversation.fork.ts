@@ -50,6 +50,8 @@ export function settingsChangeFixture() {
       namesResume?: boolean;
       /** While the program is being prepared: the run is the native executor's, and no turn is reserved yet. */
       whileOpening?: () => Promise<void>;
+      /** The provider has taken the text. Return a callback for the Runner's next startup checkpoint. */
+      onSubmit?: (runId: string) => Promise<() => void>;
       /** The next turn is stopped at the tool-call limit: the Runner's notice, and the report the limit asks for. */
       stopsAtToolLimit?: boolean;
       /** The saved session was selected, and the program cannot open it. */
@@ -83,6 +85,7 @@ export function settingsChangeFixture() {
         let how: Turn["how"] = opened;
         let turn = Promise.withResolvers<string>();
         let turnId = "";
+        let onCheckpoint: (() => void) | undefined;
         let fresh = opened === "opened", resumed = opened === "recovered";
         let refusal: string | null = null, asked = "";
         return {
@@ -97,6 +100,7 @@ export function settingsChangeFixture() {
             how = "held";
             turnId = randomUUID();
             asked = input.message.text;
+            if (gate.onSubmit) onCheckpoint = await gate.onSubmit(identity.runId);
             turn.resolve(turnId);
             return { turnId };
           },
@@ -163,8 +167,15 @@ export function settingsChangeFixture() {
               completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
                 criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
           },
-          snapshot: async () => ({ backendKind: "mock", sessionId: "provider-thread", identity, providerSessionId: "provider-thread",
-            cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }),
+          snapshot: async options => {
+            // Event-stream snapshots carry a signal; the post-submit one does not.
+            if (!options && onCheckpoint) {
+              onCheckpoint();
+              onCheckpoint = undefined;
+            }
+            return { backendKind: "mock", sessionId: "provider-thread", identity, providerSessionId: "provider-thread",
+              cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] };
+          },
           close: async () => {
             if (program.closed) return;
             gate.closes++;
