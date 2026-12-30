@@ -387,6 +387,7 @@ import {
 import {
   agentTaskSessions,
   agentWakeupRequests,
+  companies,
   documentRevisions,
   environmentLeases,
   heartbeatRunEvents,
@@ -401,6 +402,7 @@ import {
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NATIVE_RETAINED_OWNER_WAIT, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, readWarmOwnerHandoverHint, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { emergencyStopped } from "../own-sandbox-stop.fork.js";
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
@@ -1487,6 +1489,8 @@ type WarmNativeSession = {
   /** Set by a terminal destroy's failed close: runs once after a later close of this owner succeeds (its save is confirmed). */
   afterIdleClose?: () => void;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  /** Fork: its company is on Emergency STOP, so the session does not wait for a next turn. */
+  companyStopped?: boolean;
   /** The idle timer armed by a hand-over request; a repeated request does not postpone it. */
   handoverTimer?: ReturnType<typeof setTimeout>;
   lastActivityAt: string;
@@ -2382,6 +2386,17 @@ function answerIfWarmOwnerAbsent(db: Db, owner: { companyId: string; runId: stri
     .catch(error => logger.warn(boundedErrorFields(error), "could not answer a borrowed sandbox hand-over"));
 }
 
+/** Fork: a company's Emergency STOP or its Resume. An idle session closes and saves now, a busy one right after its turn. */
+async function closeSessionsOfStoppedCompanies(db: Db, scope: object, hints?: ReadonlySet<string>) {
+  const held = [...warmNativeSessions.values()].filter(entry => entry.sandboxLeaseDb && databaseWorkScopeKey(entry.sandboxLeaseDb) === scope
+    && (!hints || hints.has(entry.companyId)));
+  if (!held.length) return;
+  const stopped = await db.select({ id: companies.id }).from(companies)
+    .where(and(inArray(companies.id, [...new Set(held.map(entry => entry.companyId))]), emergencyStopped()));
+  for (const entry of held) entry.companyStopped = stopped.some(company => company.id === entry.companyId);
+  handOverIdleWarmNativeSessions(scope, held.filter(entry => entry.companyStopped));
+}
+
 const warmOwnerHandoverScopes = new WeakSet<object>();
 
 /** Hear hand-over requests on this database for as long as the process may hold warm sessions on it. */
@@ -2410,6 +2425,11 @@ function listenForWarmOwnerHandover(db: Db): void {
           logger.warn(boundedErrorFields(error), "could not read the runs waiting on this controller's warm sessions");
         });
       }
+    });
+    subscribeDatabaseWork(db, DELIVERY_QUEUES.emergencyStop, (event, hints) => {
+      if (event === "settled") void closeSessionsOfStoppedCompanies(db, scope, hints).catch(error => {
+        logger.warn(boundedErrorFields(error), "could not read which warm native sessions an Emergency STOP closes");
+      });
     });
     warmOwnerHandoverScopes.add(scope);
   } catch {
@@ -12597,7 +12617,7 @@ async function releaseWarmNativeSession(
     }
     return;
   }
-  armWarmNativeSessionIdleTimer(sessionId, entry, warmIdleCloseDelay(idleTimeoutMs), "turn_release");
+  armWarmNativeSessionIdleTimer(sessionId, entry, entry.companyStopped ? WARM_HANDOFF_CLOSE_DELAY_MS : warmIdleCloseDelay(idleTimeoutMs), "turn_release");
   startWarmNativeCheckpoint(sessionId, entry);
 }
 

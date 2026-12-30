@@ -75,7 +75,9 @@ const endless = existsSync(shared + "/hold-reply"); if (endless) renameSync(shar
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   ...(endless ? ["--hold-turn"] : ["--terminal-result-file", shared + "/result.json"]), "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id, cut = false;
+let thread = lines()[0]?.id, cut = false, atWork = false, stopping = false;
+// Who is at work leaves a trace, as a program does that writes into the folder.
+setInterval(() => { if (atWork) appendFileSync(shared + "/at-work", Date.now() + "\\n"); }, 250).unref();
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (cut && frame.method === "item/tool/call") {
@@ -88,6 +90,14 @@ createInterface({ input: child.stdout }).on("line", line => {
     process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
     return;
   }
+  // An endless turn says nothing more after its start, until it is told to stop.
+  if (stopping && frame.method === "turn/completed") {
+    atWork = stopping = false;
+    frame.params.turn.status = "interrupted";
+    process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+    return;
+  }
+  if (atWork && frame.method && frame.method !== "turn/started") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -123,6 +133,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before });
+    atWork = existsSync(shared + "/endless");
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
@@ -137,6 +148,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "turn/interrupt" && atWork) stopping = true;
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
 process.stdin.on("end", () => child.stdin.end());
@@ -175,12 +187,23 @@ function killAll(pid: number) {
   }
 }
 
-/** The Runners alive on the network of this box. */
+/** As a provider that keeps the memory: nothing runs, and everything goes on when the box wakes. */
+function freezeAll(pid: number, freeze: boolean) {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  if (!own || own === network(process.pid)) return;
+  for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && network(id) === own) {
+    try { process.kill(Number(id), freeze ? "SIGSTOP" : "SIGCONT"); } catch { /* already gone */ }
+  }
+}
+
+/** The Runners alive on the network of this box. A frozen one does nothing. */
 function runnersOf(pid: number): number {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
   return !own || own === network(process.pid) ? 0 : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
-    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd")
+      && !/^State:\tT/m.test(readFileSync(`/proc/${id}/status`, "utf8")); } catch { return false; } })()).length;
 }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean, cutOff: () => boolean, bootsAnew: () => boolean) {
@@ -223,7 +246,7 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, runners: () => runnersOf(pid), async stop() {
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, freeze: (on: boolean) => freezeAll(pid, on), runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -301,8 +324,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
-    /** Any call, before it is answered. */
-    before?: (method: string, providerLeaseId: string | undefined) => Promise<void>;
+    /** A stop keeps the programs in the box, asleep, and a wake lets them go on. */
+    freezes?: boolean;
+    /** Hears of each call, from every server, and can hold it. */
+    before?: (method: string, providerLeaseId: string | undefined) => void | Promise<void>;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -397,6 +422,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
+      if (provider.freezes) boxOf(id).freeze(false);
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
       return { providerLeaseId: id, metadata: { remoteCwd } };
     }
@@ -405,7 +431,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "destroy refused" });
     }
     if (method === "environmentStopLease" || method === "environmentDestroyLease" && provider.destroyOnlyStops) {
-      boxOf(id).halt();
+      if (provider.freezes) boxOf(id).freeze(true);
+      else boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
     }
     if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
@@ -530,6 +557,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     cutNextTurn: () => writeFile(join(shared, "cut-next-turn"), ""),
     /** The next program's reply has no end but a Stop. */ holdReply: () => writeFile(join(shared, "hold-reply"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** Every turn from now on works until it is told to stop, or answers as before. */
+    endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
+    /** When an endless turn was at work, every quarter of a second. */
+    atWork: async () => existsSync(join(shared, "at-work")) ? (await readFile(join(shared, "at-work"), "utf8")).trim().split("\n").map(Number) : [],
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
