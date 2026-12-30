@@ -7,6 +7,7 @@
   "server/src/services/native-runtime/native-retirement-failure-writer.fork.integration.test.ts",
   "server/src/services/native-runtime/pre-turn-retired-attachment.fork.integration.test.ts",
   "server/src/services/native-runtime/native-lost-claim-warm-start.fork.integration.test.ts",
+  "server/src/services/native-runtime/cut-off-start-goes-on.fork.integration.test.ts",
   "server/src/services/native-runtime/native-blocked-task-comment-wait.fork.integration.test.ts",
   "server/src/services/native-runtime/pre-turn-busy-upload.fork.integration.test.ts",
   "server/src/services/native-runtime/pre-turn-killed-runner.fork.integration.test.ts",
@@ -37,6 +38,7 @@
   "server/src/services/native-runtime/native-warm-idle-close-lost-owner.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/native-refused-save.fork.integration.test.ts",
+  "server/src/services/native-runtime/message-after-lost-files.fork.integration.test.ts",
   "server/src/services/native-runtime/stop-before-start-keeps-folder.fork.integration.test.ts",
   "server/src/services/native-runtime/native-exited-idle-save.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-continuation.fork.integration.test.ts",
@@ -78,6 +80,7 @@
   "server/src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts",
   "server/src/__tests__/replaced-sandbox-selection.fork.integration.test.ts",
   "server/src/services/native-runtime/stored-copy-after-break.fork.integration.test.ts",
+  "server/src/__tests__/person-stop-then-next-message.fork.integration.test.ts",
   "server/src/services/native-runtime/native-turn-start-refusal.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-plan-mode.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-plan-conversation.fork.integration.test.ts",
@@ -85,5 +88,7 @@
   "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
-  "server/src/services/native-runtime/new-pack-in-kept-sandbox.fork.integration.test.ts"
+  "server/src/services/native-runtime/new-pack-in-kept-sandbox.fork.integration.test.ts",
+  "server/src/__tests__/comment-wake-after-deadlock.fork.integration.test.ts",
+  "server/src/services/native-runtime/archived-folder-goes-on.fork.integration.test.ts"
 ]

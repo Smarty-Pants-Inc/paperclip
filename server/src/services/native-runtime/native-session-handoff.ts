@@ -8,6 +8,7 @@ import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
+import { takenBackByStop } from "../person-stop-result.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -180,6 +181,7 @@ export async function buildNativeSessionHandoff(input: {
       cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRuns.finishedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),
   ]);
+  const takenBack = await takenBackByStop(db, input); // Fork: each stays in the account, with a note.
   const entries: HandoffEntry[] = [];
   const addedCommentIds = new Set<string>();
   // Historical output inherits its dispatch policy. Later agent/project/task
@@ -203,7 +205,7 @@ export async function buildNativeSessionHandoff(input: {
     const { linkDirection, ...stored } = comment;
     const row = { ...stored, ...maskedExcerpt(comment.body) };
     const safe = sanitizeQuarantinedCommentForHigherTrust(row);
-    into.push({ ...safe, body: fastResponseHistoryBody(safe), kind,
+    into.push({ ...safe, body: (takenBack.get(comment.id) ?? "") + fastResponseHistoryBody(safe), kind,
       author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId === agentId ? "agent" : row.authorAgentId ? "other_agent"
         // Fork: the word of the person's agent in another company, never the person's own.
         : linkDirection === "inbound" ? "primary_agent_link" : "user" });
