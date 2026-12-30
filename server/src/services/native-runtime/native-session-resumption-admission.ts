@@ -63,7 +63,8 @@ export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSes
       coordinator.companyId !== run.companyId || coordinator.issueId !== issue.id || coordinator.runId !== run.id) return { refused: "task_binding" };
   const stall = recheckStall ? await readStallWaiter(db, issue, run, coordinator) : null;
   // Fork: neither the status nor the open dependency refuses a comment's run that was let in with both (no checkout).
-  const comment = recheckStall && !stall && await readBlockedTaskComment(db, issue, run, coordinator);
+  // The claim asks for that re-check only when the task says "blocked"; an open task can wait for another one too.
+  const comment = !stall && (recheckStall || issue.status !== "blocked") && await readBlockedTaskComment(db, issue, run, coordinator);
   if (!stall && !comment && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return { refused: "task_status" };
   if ((issue.executionRunId && issue.executionRunId !== run.id) ||
       (issue.checkoutRunId && issue.checkoutRunId !== run.id)) return { refused: "task_held_by_another_run" };
