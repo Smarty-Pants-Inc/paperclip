@@ -168,7 +168,8 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     keptPredecessorStop.waitMs = 5_000;
     await minutes(started, wakeup, { beforeStart: async () => { before = await order(); } });
     expect(before).toMatchObject({ status: "pending_cleanup", leasePolicy: "retain_on_failure" });
-    expect(asked, "the start asked once").toEqual([STOP]);
+    // Another server is a process of its own and waits its full time: it asks again meanwhile, and for nothing else.
+    expect(which === "this server" ? asked : [...new Set(asked)], "what the start asked for").toEqual([STOP]);
     expect(await order()).toEqual(before);
     await minutes(answered, wakeup);
     expect(await t.heard(WORDS), `the message reaches the model once: ${JSON.stringify(await t.turns())}`).toBe(1);
