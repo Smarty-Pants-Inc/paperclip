@@ -20,7 +20,7 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRe
  */
 
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
@@ -242,8 +242,14 @@ function formatProvisionFailureDetail(result: {
  * most one targeted stop-only attempt in a short fresh fence and makes it
  * outside, clipped to the one deadline. An older pending stop is left to the
  * sweep: the sandbox of the scope's last run is the one to resume.
+ * Fork: also when that run failed and its sandbox is kept for its files
+ * (`retain_on_failure`). Its sandbox isn't resumed, but the task's saved
+ * conversation opens in a new one only once that stop is confirmed. A kept
+ * sandbox counts for its own task only.
  */
 const PREDECESSOR_STOP_ARBITRATION_MS = 65_000;
+/** Fork: such a kept sandbox stops only once its files are fetched, and a crash in the opening can take six or seven minutes for that. */
+const KEPT_PREDECESSOR_STOP_ARBITRATION_MS = 450_000;
 
 export type PredecessorStopPlan = {
   companyId: string; environmentId: string; heartbeatRunId: string; agentId: string;
@@ -256,14 +262,15 @@ type PredecessorStopScope = Pick<PredecessorStopPlan, "companyId" | "environment
   | "issueId" | "executionWorkspaceId">;
 
 async function newestScopedReusableLease(db: Db, scope: PredecessorStopScope) {
-  const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata,
+  const [newest] = await db.select({ id: environmentLeases.id, status: environmentLeases.status, policy: environmentLeases.leasePolicy, metadata: environmentLeases.metadata,
     runId: environmentLeases.heartbeatRunId, runStatus: heartbeatRuns.status }).from(environmentLeases)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
       eq(heartbeatRuns.companyId, environmentLeases.companyId)))
     .where(and(
       eq(environmentLeases.companyId, scope.companyId),
       eq(environmentLeases.environmentId, scope.environmentId),
-      eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+      or(eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+        scope.issueId ? and(eq(environmentLeases.leasePolicy, "retain_on_failure"), eq(environmentLeases.issueId, scope.issueId)) : undefined),
       ne(environmentLeases.heartbeatRunId, scope.heartbeatRunId),
       scope.executionWorkspaceId
         ? eq(environmentLeases.executionWorkspaceId, scope.executionWorkspaceId)
@@ -525,7 +532,7 @@ export function environmentRunOrchestrator(
       const newest = await newestScopedReusableLease(db, scope);
       if (!newest?.pendingStop || !newest.runId) return null;
       return { ...scope, leaseId: newest.id, predecessorRunId: newest.runId,
-        enteredAt, deadlineAt: enteredAt + PREDECESSOR_STOP_ARBITRATION_MS };
+        enteredAt, deadlineAt: enteredAt + (newest.policy === "retain_on_failure" ? KEPT_PREDECESSOR_STOP_ARBITRATION_MS : PREDECESSOR_STOP_ARBITRATION_MS) };
     } catch (error) {
       logger.warn({ err: error, runId: input.heartbeatRunId }, "predecessor sandbox stop check failed; acquiring as before");
       return null;
