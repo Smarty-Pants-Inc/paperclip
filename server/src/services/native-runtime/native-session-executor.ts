@@ -49,7 +49,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -22463,7 +22463,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       archivedStatePath,
     ],
     bypassSession: true,
-    timeoutMs: input.limitMs ?? 10_000,
+    timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS,
   });
   if (result.exitCode === 1 && !result.timedOut && input.priorIdentity) {
     const resolved = await resolveRunnerAuthorityCollision({ ...input, sourcePath, archivedStatePath,
@@ -27575,7 +27575,7 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
             current: { db: input.db, execution: input.execution },
-            limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
+            ...(newPackInKeptSandbox ? { limitMs: besideNewPackLimitMs(true) } : {}),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds

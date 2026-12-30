@@ -25,7 +25,7 @@ import {
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved, unansweredPiStart } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
@@ -7404,7 +7404,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const samePerson = await waitedRunActedForWriter(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId,
               personId: opts.requestedByActorId, byPerson: opts.requestedByActorType === "user", commentId: explicitContinuation.commentId ?? null });
             differentCommenter = !!explicitContinuation.commentId && !samePerson;
-            if (!taskRetryKeepsSession && !startRefused
+            // Fork: waiting for the computer to save files can make the person's message an explicit continuation.
+            // Don't add a reset for an unanswered opening of their saved conversation. Never undo a requested reset.
+            const keepsOpening = samePerson && startupStopper && reason === "issue_commented" && !opts.queuedCommentInterruptId
+              && !durableRequest && !deliveryId && !recovery.conversationResetCommentId && agent.adapterType === "paperclip_runner"
+              && await unansweredPiStart(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId });
+            if (!taskRetryKeepsSession && !startRefused && !keepsOpening
               && !(samePerson && await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId }))
               && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
@@ -7524,7 +7529,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const interrupted = await interruptedCommentsForFollowup(tx, {
               companyId: issue.companyId, issueId: issue.id, agentId, userId: opts.requestedByActorId,
             });
-            if (interrupted) {
+            if (interrupted === "fresh") enrichedContextSnapshot.forceFreshSession = true;
+            else if (interrupted) {
               liveRestartIds = interrupted.ids;
               heldRunId = interrupted.heldRunId;
               interruptedFollowupCommentId = wakeCommentId;
