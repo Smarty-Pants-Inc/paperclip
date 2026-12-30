@@ -21,6 +21,7 @@ import type {
 import type { PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { alias } from "drizzle-orm/pg-core";
 import { isUniqueViolation } from "../db-errors.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { isConversation } from "../lib/conversation-wake-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
@@ -123,7 +124,7 @@ export async function takeHeldAnswers(tx: Db, next: { companyId: string; wakeId:
   const nothing = { context, bind: async (_runId: string) => {} };
   if (context.contextCompactionRequestId || context.antigravitySwarmCommentId || context.chatConversationId ||
       String(context.source ?? "").startsWith("chat:")) return nothing;
-  const held = await tx.select({ id: w.id, payload: w.payload, adapterType: agents.adapterType }).from(w)
+  const held = await tx.select({ id: w.id, runId: w.runId, payload: w.payload, adapterType: agents.adapterType }).from(w)
     .innerJoin(agents, eq(agents.id, w.agentId))
     .innerJoin(step, and(eq(step.companyId, w.companyId), eq(step.id, next.wakeId), eq(step.agentId, w.agentId), eq(step.requestedByActorType, "user"),
       eq(step.requestedByActorId, w.requestedByActorId), sql`${step.payload}->>'issueId' = ${w.payload}->>'issueId'`))
@@ -131,23 +132,33 @@ export async function takeHeldAnswers(tx: Db, next: { companyId: string; wakeId:
       sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${w.companyId} and other.idempotency_key = ${w.idempotencyKey}
         and other.id <> ${w.id} and other.idempotency_key like 'question-response:%' and other.status not in ('skipped', 'failed', 'cancelled'))`,
       sql`not exists (select 1 from issue_comments said where said.company_id = ${w.companyId}
-        and said.id::text = ${compactLine(context.wakeCommentId)} and btrim(said.body) = '/new')`,
+        and said.id = ${canonicalExecutionUuid(sql`${compactLine(context.wakeCommentId)}::text`)} and btrim(said.body) = '/new')`,
       // An answer from before a '/new' belongs to the conversation that ended there.
-      sql`not exists (select 1 from issue_comments reset where reset.company_id = ${w.companyId} and reset.issue_id::text = ${w.payload}->>'issueId'
+      sql`not exists (select 1 from issue_comments reset where reset.company_id = ${w.companyId} and reset.issue_id = ${canonicalExecutionUuid(sql`${w.payload}->>'issueId'`)}
         and btrim(reset.body) = '/new' and reset.created_at > ${w.requestedAt})`))
     .orderBy(asc(w.requestedAt), asc(w.id)).for("update", { of: w });
   if (!held.length) return nothing;
   const { readQueuedInteractionResponse } = await import("./queued-interaction-response.js");
   const own = compactLine(context.interactionId), owed: typeof held = [];
   for (const answer of held) {
-    const issueId = String(answer.payload?.issueId), { contextSnapshot, resultJson, status, runtimeMode, runtimeModeResolvedAt, startedAt } = heartbeatRuns;
+    const issueId = String(answer.payload?.issueId);
     if (!await readQueuedInteractionResponse(tx, next.companyId, issueId, answer.payload)) continue;
-    const [taker] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, next.companyId),
-      sql`${contextSnapshot}->>'issueId' = ${issueId}`, sql`${contextSnapshot}->'interactionIds' ? ${String(answer.payload?.interactionId)}`,
-      sql`(${status} in ('queued', 'running', 'scheduled_retry', 'succeeded') or ${resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb
-        or (${runtimeMode} is distinct from 'native' and ${runtimeModeResolvedAt} is not null and ${startedAt} is not null)
-        or exists (select 1 from heartbeat_run_events turn where turn.company_id = ${heartbeatRuns.companyId}
-          and turn.run_id = ${heartbeatRuns.id} and turn.event_type like 'turn.%'))`)).limit(1);
+    // Try the bound run first, but a retry may have replaced the actual taker. Order only IDs,
+    // then open one context at a time until we have proof (including on older, failed runs).
+    const [taker] = await tx.execute(sql`
+      with candidates as materialized (
+        select id from heartbeat_runs where company_id = ${next.companyId} and context_snapshot->>'issueId' = ${issueId}
+        order by (id = ${answer.runId}::uuid) desc, created_at desc
+      )
+      select id from candidates c where exists (
+        select 1 from heartbeat_runs h where h.company_id = ${next.companyId} and h.id = c.id
+          and h.context_snapshot->'interactionIds' ? ${String(answer.payload?.interactionId)}
+          and (h.status in ('queued', 'running', 'scheduled_retry', 'succeeded') or h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb
+            or (h.runtime_mode is distinct from 'native' and h.runtime_mode_resolved_at is not null and h.started_at is not null)
+            or exists (select 1 from heartbeat_run_events turn where turn.company_id = h.company_id
+              and turn.run_id = h.id and turn.event_type like 'turn.%'))
+        offset 0
+      ) limit 1`);
     if (!taker) owed.push(answer);
   }
   const taken = held[0]!.adapterType === "paperclip_runner" ? owed : own ? [] : owed.slice(0, 1);
