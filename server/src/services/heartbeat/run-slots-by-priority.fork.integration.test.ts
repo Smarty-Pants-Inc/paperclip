@@ -286,6 +286,22 @@ describe("a free place goes to the most important waiting task", () => {
     expect(s.started).toEqual([critical[0]!.runId, critical[1]!.runId, goesOn.runId, own]);
   }, 120_000);
 
+  it.each(["hers", "an account's on the company's list", "one she took back", "one from before the request"])(
+    "looks for a person's comment in a run that an agent's saved comment has started: %s", async whose => {
+      const [busy] = await works(1), s = server(1), critical = await waits("critical"), run = await waits("medium"), asked = new Date(Date.now() - 60_000);
+      const [own] = await db.insert(agentWakeupRequests).values({ companyId: company, agentId: run.agentId, source: "automation", status: "queued", runId: run.runId,
+        requestedByActorType: "agent", requestedByActorId: critical.agentId, requestedAt: asked, payload: { issueId: run.issueId } }).returning();
+      const [said] = await db.insert(issueComments).values({ companyId: company, issueId: run.issueId, authorType: "user", body: "And April, please.",
+        authorUserId: whose.startsWith("an account") ? account : user, deletedAt: whose.startsWith("one she") ? new Date() : null,
+        createdAt: new Date(asked.getTime() + (whose.startsWith("one from") ? -1_000 : 1_000)) }).returning();
+      await lists([account]);
+      await db.update(heartbeatRuns).set({ wakeupRequestId: own!.id, contextSnapshot: { issueId: run.issueId, taskId: run.issueId, wakeReason: "issue_commented",
+        wakeCommentIds: [randomUUID(), said!.id] } }).where(eq(heartbeatRuns.id, run.runId));
+      await s.ends(busy!.id);
+      await s.drain();
+      expect(s.started).toEqual([whose === "hers" ? run.runId : critical.runId]);
+    }, 120_000);
+
   it.each(["an agent said it", "she took it back"])("gives no rank for a word that joined the run when %s", async why => {
     const [busy] = await works(1), s = server(1), low = await waits("low"), critical = await waits("critical");
     if (why.startsWith("an agent")) await request(low, critical.agentId, { type: "agent" });
