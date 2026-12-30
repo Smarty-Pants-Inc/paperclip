@@ -23,9 +23,11 @@ import { readTaskRetryIntent } from "./task-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { HANDED_ON_FOR } from "../lib/queued-comment-context.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
+import { NO_REQUEST_LEFT, takenBackByStop } from "./person-stop-result.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
@@ -377,6 +379,11 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.createdAt),
       asc(issueThreadInteractions.id),
     );
+  // Fork: an answer that came along with the task has a turn of its own, on the access of whoever gave it. Until then no other turn carries it.
+  const waiting = interactions.length === 0 ? [] : await db.select({ id: sql<string>`${agentWakeupRequests.payload}->>'interactionId'` }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
+  const told = interactions.filter(row => !waiting.some(({ id }) => id === row.id));
   const triggerInteraction = interactions.find(
     (row) => row.id === input.context.interactionId,
   );
@@ -451,6 +458,11 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
+  // Fork: a message that a Stop gave back to its sender stays, with a note. The newest other one is the current request.
+  const takenBack = await takenBackByStop(db, input);
+  const requests = rows.filter((row) => (row.authorType ?? (row.authorUserId ? "user" : "")) === "user" && !row.createdByRunId && !row.deletedAt && row.body.trim());
+  const currentRequest = requests.findLast((row) => !takenBack.has(row.id)) ?? requests.at(-1);
+  const noRequestLeft = currentRequest && takenBack.has(currentRequest.id) ? currentRequest.id : null;
   const messages = rows.map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
@@ -462,7 +474,7 @@ export async function buildExecutionContinuation(input: {
         (row.authorUserId ? "user" : row.authorAgentId ? "agent" : "system"),
       authorId: row.authorUserId ?? row.authorAgentId,
       createdByRunId: row.createdByRunId,
-      body: row.deletedAt ? "" : safe.body,
+      body: row.deletedAt ? "" : (takenBack.get(row.id) ?? "") + (row.id === noRequestLeft ? `[${NO_REQUEST_LEFT}] ` : "") + safe.body,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
       deleted: row.deletedAt !== null,
@@ -702,13 +714,16 @@ export async function buildExecutionContinuation(input: {
       && prior.deleted === message.deleted && prior.authorId === message.authorId
       && (prior.createdByRunId ?? null) === message.createdByRunId && JSON.stringify(prior.sourceTrust) === JSON.stringify(message.sourceTrust));
   };
+  // Fork: a conversation that goes on may have such a message without its note. The message itself didn't change, so say it once.
+  const owesNote = (message: ExecutionContinuationEnvelope["messages"][number]) => takenBack.has(message.id)
+    && !(readMessages ?? deliveredMessages)?.some(prior => prior.id === message.id && sameStoredBody(readEnvelope ?? priorEnvelope, prior, message));
   const resumeDelta =
     deliveredMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
           messages: messages.filter(
             (message) =>
-              originCommentIds.includes(message.id) ||
+              originCommentIds.includes(message.id) || owesNote(message) ||
               // A saved snapshot without provider evidence is not authority
               // to hide a body from a selected native generation, either.
               !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
@@ -725,10 +740,7 @@ export async function buildExecutionContinuation(input: {
           ),
         }
       : undefined;
-  const latestRequest = messages.findLast(
-    (row) =>
-      row.authorType === "user" && !row.createdByRunId && !row.deleted && row.body.trim().length > 0,
-  );
+  const latestRequest = messages.find((row) => row.id === currentRequest?.id);
   const hashObjectiveSource = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
   const objectiveSource = latestRequest
     ? { kind: "comment" as const, id: latestRequest.id, revision: latestRequest.updatedAt }
@@ -764,6 +776,7 @@ export async function buildExecutionContinuation(input: {
         commentIds: unmarkedIds, currentRunId: input.runId, retainedGeneration: generation });
       for (const id of earlierReads) read.add(id);
     }
+    for (const message of messages) if (owesNote(message)) read.delete(message.id);
     const lastRun = priorRuns.findLast(run => run.id !== input.runId);
     input.onNativeReadState({ ...generation, lastRunAt: (lastRun?.startedAt ?? lastRun?.createdAt)?.toISOString() ?? null, readCommentIds: [...read] });
   }
@@ -930,14 +943,14 @@ export async function buildExecutionContinuation(input: {
       ...(retriedReason ? { retriedReason } : {}),
     },
     originCommentIds,
-    objective: latestRequest?.body ?? issue.description ?? issue.title,
+    objective: noRequestLeft ? NO_REQUEST_LEFT : latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
     messages,
-    humanResponses: interactions.flatMap(row => {
+    humanResponses: told.flatMap(row => {
       const response = projectHumanInteractionResponse(row);
       return response ? [response] : [];
     }),
-    interactionOutcomes: [...interactions
+    interactionOutcomes: [...told
       .filter((row) => row.status !== "pending")
       .map((row) => ({
         id: row.id,
