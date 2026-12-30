@@ -13440,7 +13440,9 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      // Fork: a document may be saved without taking a free task. The save asks again whether the task is still this agent's.
+      const access = await assertAgentIssueMutationAllowed(req, res, issue, { leaveFree: true });
+      if (!access) return;
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -13476,6 +13478,7 @@ export function issueRoutes(
         sourceTrust,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
+        ...(access === "left_free" ? { leftFree: true } : {}),
       });
       const doc = result.document;
       const redirectedFromLockedDocument =
@@ -24351,7 +24354,10 @@ export function issueRoutes(
       if (issue.conversationAgentId && req.actor.type === "board" && req.actor.userId !== issue.conversationUserId) {
         throw forbidden("Only the conversation owner can upload attachments");
       }
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      // Fork: a file may be added without taking a free task, since it changes nothing that is there. The save asks again whether the task is still
+      // this agent's.
+      const access = await assertAgentIssueMutationAllowed(req, res, issue, { leaveFree: true });
+      if (!access) return;
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -24444,6 +24450,7 @@ export function issueRoutes(
           createdByAgentId: actor.agentId,
           createdByUserId: actor.actorType === "user" ? actor.actorId : null,
           createdByRunId: actor.runId,
+          ...(access === "left_free" ? { leftFree: true } : {}),
         });
       } catch (err) {
         // A known 4xx means the registration transaction definitely rejected

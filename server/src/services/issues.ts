@@ -11,6 +11,7 @@ import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
+import { assertTaskStillWithAgent, changedSinceRead } from "./free-task-write.fork.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -13969,16 +13970,7 @@ export function issueService(db: Db) {
         // The caller didn't hold the task since it read it: what it relied on must still be true.
         const changedField = expectedFreeTask && FREE_TASK_WRITE_BASIS.find(field =>
           !isDeepStrictEqual(receiptExisting[field], expectedFreeTask[field]));
-        if (changedField) {
-          const { status, assigneeAgentId, assigneeUserId } = receiptExisting;
-          throw conflict(changedField === "status"
-            ? `This task is ${status.replaceAll("_", " ")} now. Nothing was saved. You can still comment on it.`
-            : changedField.startsWith("assignee")
-              ? `This task was handed on to ${assigneeUserId ? "a person" : assigneeAgentId ? "another agent" : "nobody"}. Nothing was saved. You can still comment on it.`
-              : `Somebody changed this task in the meantime (${changedField}). Nothing was saved; read it again first.`, {
-            code: "issue_changed_since_read", issueId: id, changed: changedField,
-          });
-        }
+        if (changedField) throw changedSinceRead(id, changedField, receiptExisting);
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
@@ -17132,6 +17124,8 @@ export function issueService(db: Db) {
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
       createdByRunId?: string | null;
+      /** Fork: the agent's run doesn't hold the task. */
+      leftFree?: boolean;
     }) => {
       const maxChatAttachments = readLimitFromEnv("PAPERCLIP_MAX_CHAT_ATTACHMENTS", 20);
       const issue = await db
@@ -17142,6 +17136,7 @@ export function issueService(db: Db) {
       if (!issue) throw notFound("Issue not found");
 
       return db.transaction(async (tx) => {
+        if (input.leftFree && input.createdByAgentId) await assertTaskStillWithAgent(tx, issue, input.createdByAgentId);
         if (input.createdByAgentId && input.issueCommentId) {
           const [lockedIssue] = await tx
             .select({ id: issues.id })

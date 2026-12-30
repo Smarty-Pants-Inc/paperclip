@@ -1,5 +1,5 @@
-// Fork: an agent that works on one task changes the priority of another task of its own, while that task's finished session is
-// idle. The change must not take the task's lock: the idle session then can't be saved when it closes, its Runner runs out of
+// Fork: an agent that works on one task changes the priority of another task of its own and saves a document there, while that task's
+// finished session is idle. Neither must take the task's lock: the idle session then can't be saved when it closes, its Runner runs out of
 // its permit, and every later start in that sandbox is refused. The task route, queue, PostgreSQL, executor, idle timer
 // and Runner are the product's own; only the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
@@ -15,7 +15,7 @@ import { issueRoutes } from "../../routes/issues.js";
 
 const IDLE_MS = 5_000;
 
-describeEmbeddedPostgres("a priority changed by a run of another task", () => {
+describeEmbeddedPostgres("a priority and a document changed by a run of another task", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
@@ -46,7 +46,7 @@ describeEmbeddedPostgres("a priority changed by a run of another task", () => {
       assigneeAgentId: t.agentId, responsibleUserId: t.owner, createdByUserId: t.owner });
     return id;
   }
-  function save(runId: string, priority: string) {
+  function save(runId: string, priority: string, document = false) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -55,7 +55,8 @@ describeEmbeddedPostgres("a priority changed by a run of another task", () => {
     });
     app.use("/api", issueRoutes(t.db, {} as never));
     app.use(errorHandler);
-    return request(app).patch(`/api/issues/${t.issueId}`).send({ priority });
+    return document ? request(app).put(`/api/issues/${t.issueId}/documents/rounds`).send({ title: "Rounds", format: "markdown", body: priority })
+      : request(app).patch(`/api/issues/${t.issueId}`).send({ priority });
   }
   const lock = async () => {
     const [row] = await t.db.select({ checkout: issues.checkoutRunId, execution: issues.executionRunId }).from(issues).where(eq(issues.id, t.issueId));
@@ -66,6 +67,7 @@ describeEmbeddedPostgres("a priority changed by a run of another task", () => {
     const first = await idleTask();
     const writer = await runOn(await anotherTask());
     expect((await save(writer, "high")).status).toBe(200);
+    expect((await save(writer, "One row.", true)).status).toBe(201);
 
     // The session's own idle timer closes it: either its conversation is saved again, or the close is on record as failed.
     const closed = async () => {
@@ -89,6 +91,7 @@ describeEmbeddedPostgres("a priority changed by a run of another task", () => {
     await idleTask();
     const writer = await runOn(await anotherTask());
     expect((await save(writer, "high")).status).toBe(200);
+    expect((await save(writer, "One row.", true)).status).toBe(201);
     expect(await lock()).toEqual({ checkout: null, execution: null });
 
     const own = await runOn(t.issueId);

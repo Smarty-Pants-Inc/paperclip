@@ -48,7 +48,6 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a run writ
       const app = harness.app(company, MARA, { agentId: agent, runId }, through as typeof db);
       return {
         patch: (body: object) => request(app).patch(`/api/issues/${second}`).send(body),
-        saveDocument: () => request(app).put(`/api/issues/${second}/documents/notes`).send({ title: "Notes", format: "markdown", body: "One line." }),
       };
     };
     /** Mara writes on the second task. Says how to find the run that her message starts. */
@@ -96,13 +95,13 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a run writ
     expect(first!.status).toBe("running");
   });
 
-  it.each<[string, object | null]>([
+  it.each<[string, object]>([
     ["a title", { title: "April and May" }], ["a description", { description: "Rounds" }], ["the same status", { status: "in_progress" }],
     ["a project", { projectId: null }], ["a goal", { goalId: null }], ["a label", { kvLabels: { month: "may" } }],
     ["blockers", { blockedByIssueIds: [] }], ["a priority with a title", { priority: "high", title: "April and May" }],
-    ["a priority with a comment", { priority: "high", comment: "Moved up." }], ["a document", null],
+    ["a priority with a comment", { priority: "high", comment: "Moved up." }],
   ])("takes the second task with %s, and refuses the next run", async (_what, body) => {
-    const s = await scene(), saved = body ? await s.by(s.writer).patch(body) : await s.by(s.writer).saveDocument();
+    const s = await scene(), saved = await s.by(s.writer).patch(body);
     expect(saved.status, JSON.stringify(saved.body)).toBeLessThan(300);
     expect(await s.holder()).toEqual([s.writer, s.writer]);
     expect((await s.by(await s.begin(null)).patch({ priority: "low" })).status).toBe(409);
