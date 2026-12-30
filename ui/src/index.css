@@ -2618,6 +2618,11 @@ html[data-fixed-task-viewport] #root {
   transform-origin: 50% 50%;
 }
 
+/* Fork: a chat's last screen already stands there (last-screen-early.fork.ts). A screen reader still says that it loads. */
+[data-last-screen] main :is(.paperclip-thinking-icon, [data-chat-loading]) {
+  opacity: 0;
+}
+
 @keyframes paperclip-thinking-draw {
   0% {
     stroke-dasharray: 0 85.717;

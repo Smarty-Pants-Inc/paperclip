@@ -16,6 +16,7 @@ export type ConversationReadStateFields = {
   latestMessagePreview: string | null;
 };
 
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type IssueRow = typeof issues.$inferSelect;
 
 function toDateOrNull(value: unknown): Date | null {
@@ -257,25 +258,16 @@ export type ResolvedConversationByAgentRef =
       readable: boolean;
     };
 
-export async function getConversationByAgentRefWithReadState(
-  db: Db,
-  input: {
-    companyId: string;
-    userId: string;
-    agentRef: string;
-    readCondition: SQL<boolean>;
-    includeIssueProjections?: boolean;
-  },
-): Promise<ResolvedConversationByAgentRef> {
-  const { companyId, userId, readCondition, includeIssueProjections = false } = input;
-  const raw = input.agentRef.trim();
-  if (raw.length === 0) return { status: "not_found" };
+/** The company's agents an address can mean. Two: the address is ambiguous. Null: it names none. */
+function matchAgentRef(db: Db | DbTransaction, companyId: string, agentRef: string) {
+  const raw = agentRef.trim();
+  if (raw.length === 0) return null;
 
   const uuidLookup = isUuidLike(raw);
   const urlKey = uuidLookup ? null : normalizeAgentUrlKey(raw);
-  if (!uuidLookup && !urlKey) return { status: "not_found" };
+  if (!uuidLookup && !urlKey) return null;
 
-  const matchedAgents = db.$with("matched_agents").as(
+  return db.$with("matched_agents").as(
     uuidLookup
       ? db
           .select({
@@ -310,6 +302,21 @@ export async function getConversationByAgentRefWithReadState(
           )
           .limit(2),
   );
+}
+
+export async function getConversationByAgentRefWithReadState(
+  db: Db,
+  input: {
+    companyId: string;
+    userId: string;
+    agentRef: string;
+    readCondition: SQL<boolean>;
+    includeIssueProjections?: boolean;
+  },
+): Promise<ResolvedConversationByAgentRef> {
+  const { companyId, userId, readCondition, includeIssueProjections = false } = input;
+  const matchedAgents = matchAgentRef(db, companyId, input.agentRef);
+  if (!matchedAgents) return { status: "not_found" };
 
   const { latestExternalComment, unreadMessages, newestMessage, previewRegistry } = buildConversationCommentLaterals(
     db,
@@ -403,4 +410,19 @@ export async function getConversationByAgentRefWithReadState(
       previews.get(row.issue.id) ?? null),
     ...(includeIssueProjections ? { projectedIssue } : {}),
   };
+}
+
+/** The person's own chat at an address, without its messages. Null: none, or none they may read. */
+export async function findReadableOwnConversation(
+  db: Db | DbTransaction,
+  input: { companyId: string; userId: string; agentRef: string; readCondition: SQL<boolean> },
+): Promise<{ agentId: string; conversationId: string } | null> {
+  const matchedAgents = matchAgentRef(db, input.companyId, input.agentRef);
+  if (!matchedAgents) return null;
+  const rows = await db.with(matchedAgents)
+    .select({ agentId: matchedAgents.id, conversationId: issues.id, readable: sql<boolean>`coalesce(${input.readCondition}, false)` })
+    .from(matchedAgents)
+    .leftJoin(issues, and(eq(issues.companyId, input.companyId), eq(issues.conversationAgentId, matchedAgents.id), eq(issues.conversationUserId, input.userId)));
+  const [row] = rows;
+  return rows.length === 1 && row.conversationId && row.readable ? { agentId: row.agentId, conversationId: row.conversationId } : null;
 }

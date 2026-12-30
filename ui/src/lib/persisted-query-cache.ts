@@ -4,13 +4,15 @@ import { ApiError } from "@/api/api-error";
 import { classifyError, isTransientError } from "@/api/errors";
 import { detachInflightGets } from "@/api/client";
 import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./cached-session";
+import { QUERY_CACHE_CLEARED } from "./browser-data-keys.fork";
+import { endLastScreens, keepLastScreensOf, refuseLastScreens } from "./last-screen-record.fork";
 import { isLiveReconciledQuery, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
 import { queryKeys } from "./queryKeys";
 import { createUuid } from "./uuid";
 
 export const QUERY_CACHE_PREFIX = "paperclip:query-cache:v1:";
 export const QUERY_CACHE_ACTIVE = `${QUERY_CACHE_PREFIX}active`;
-export const QUERY_CACHE_CLEARED = "paperclip:query-cache-cleared";
+export { QUERY_CACHE_CLEARED };
 export const QUERY_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
 export const QUERY_CACHE_MAX_ISSUES = 20;
 const MAX_LINK_PREVIEWS = 100;
@@ -363,6 +365,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   };
   const cancelTimer = () => { if (timer !== undefined) clearTimeout(timer); timer = undefined; };
   const clear = () => {
+    endLastScreens();
     detachInflightGets();
     visits.clear();
     sessionEpoch += 1;
@@ -703,6 +706,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (refs.some(id => ids.has(id))) for (const id of refs) ids.add(id);
     }
     for (const id of ids) { deniedIssues.add(id); visits.delete(id); }
+    refuseLastScreens([...ids]);
     const matches = (query: Query) => {
       if (query === refusedChat) return true;
       const ref = taskChatFirstFrameRef(query.queryKey);
@@ -793,8 +797,13 @@ export function startPersistedQueryCache(client: QueryClient, options: {
         const refs = issueDetail ? issueRefs(event.query) : agentChatDetail ? agentChatIssueRefs(event.query) : [chatRef!.toLowerCase()];
         revokeTask(new Set(refs), saved, event.action.error, agentChatDetail ? event.query : undefined);
       }
+      if (refusal === "auth") endLastScreens();
       if (userId) scrubSaved(userId, saved);
       flush(); return;
+    }
+    if (event.type === "updated" && event.action.type === "success" && owner && hashKey(event.query.queryKey) === hashKey(queryKeys.companies.list(owner))) {
+      const companies = object(event.query.state.data)?.companies;
+      if (Array.isArray(companies)) keepLastScreensOf(companies.flatMap(company => typeof object(company)?.id === "string" ? [String(company.id)] : []));
     }
     if (event.type === "updated" && event.action.type === "success" && dropsSavedCompany(event.query)) { flush(); return; }
     schedule();

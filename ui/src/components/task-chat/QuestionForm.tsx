@@ -769,6 +769,7 @@ function QuestionFormForRequest({
   return (
     <div
       key={question.id}
+      data-question-touched={Boolean(optionFilter) || Object.values(answers).some(answerHasValue) || Object.values(customActive).some(Boolean)}
       className="tc-question-page min-w-0 wrap-anywhere"
       onKeyDown={(event) => {
         if (

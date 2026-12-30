@@ -24,6 +24,7 @@ import { useOptionalCompany } from "@/context/CompanyContext";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { beaconRunStatus, beaconVisibilityState, claimPinnedMessageBeacon, isBeaconId, PINNED_MESSAGE_BEACON_AFTER_MS, pinnedMessageBeaconClaimed, sendPinnedMessageBeacon } from "@/lib/pinned-message-beacon";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
+import { LastScreenPlace, useLastScreen } from "@/components/task-chat/LastScreen.fork";
 import {
   recordIssueDetailReadiness,
   useScheduleIssueDetailContentPaint,
@@ -7250,6 +7251,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
   useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
+  useLastScreen({ thread: historyShellRef, conversationId: conversationMode && issueId ? issueId : null, revealed: historyRevealed,
+    whole: !historyPending, changed: autoFollowContentKey,
+    copyCard: selectedPendingInput?.kind === "durable" && selectedPendingInput.interaction.kind === "ask_user_questions" });
   useEffect(() => {
     if (conversationMode && historyRevealed) {
       markAgentChatPainted();
@@ -7462,6 +7466,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
               </div>
             ) : null}
+            {conversationMode ? <LastScreenPlace conversationId={issueId ?? null} /> : null}
             <div
               className={cn(
                 "relative flex min-h-0 flex-1 flex-col",

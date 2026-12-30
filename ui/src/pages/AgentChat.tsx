@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { useQuery, useQueryClient, type QueryState } from "@tanstack/react-query";
 import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
@@ -20,6 +20,8 @@ import {
   type EarlyAgentChatBootstrapPayload,
 } from "@/lib/issue-chat-bootstrap";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
+import { dropLastScreen } from "@/lib/last-screen.fork";
+import { LastScreenAgent } from "@/components/task-chat/LastScreen.fork";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { queryKeys } from "@/lib/queryKeys";
@@ -42,10 +44,12 @@ function isChatRefusal(state: Pick<QueryState, "status" | "error"> | undefined) 
 function ChatMessagePage({ children }: { children: ReactNode }) {
   const { setBreadcrumbs } = useBreadcrumbs();
   useEffect(() => { setBreadcrumbs([{ label: "Chat" }]); }, [setBreadcrumbs]);
+  useLayoutEffect(dropLastScreen, []);
   return <>{children}</>;
 }
 
 export function AgentChat() {
+  useLayoutEffect(() => dropLastScreen, []);
   const { agentRef = "", companyPrefix } = useParams<{ agentRef: string; companyPrefix?: string }>();
   const { selectedCompanyId, companies } = useCompany();
   const routeCompanyId = companyPrefix
@@ -454,12 +458,12 @@ export function AgentChat() {
   if (holdSavedPaint)
     return (
       <div data-testid="task-chat-history-loading" role="status" className="flex h-full min-h-0 w-full flex-1 flex-col items-center justify-center">
-        <p className="text-sm text-muted-foreground">Loading conversation…</p>
+        <p data-chat-loading="" className="text-sm text-muted-foreground">Loading conversation…</p>
       </div>
     );
   if (!canRenderEarly && (!loaded || agents.isPending || session.isPending || (historyAgent.isFetching && !agent) || reconnecting))
     return (
-      <p className="text-sm text-muted-foreground">Loading conversation…</p>
+      <p data-chat-loading="" className="text-sm text-muted-foreground">Loading conversation…</p>
     );
   if (!enabled && !effectiveChat)
     return (
@@ -484,7 +488,7 @@ export function AgentChat() {
     return <ChatMessagePage><p className="text-sm text-destructive">Agent not found.</p></ChatMessagePage>;
   if (!canRenderEarly && chat.isPending)
     return (
-      <p className="text-sm text-muted-foreground">Loading conversation…</p>
+      <p data-chat-loading="" className="text-sm text-muted-foreground">Loading conversation…</p>
     );
   return (
     <>
@@ -505,7 +509,7 @@ export function AgentChat() {
           onFocusCapture={handleComposerEngage}
           onKeyDownCapture={handleComposerEngage}
         >
-          <TaskDetailSurface
+          <LastScreenAgent.Provider value={`${effectiveAgent.id} ${agentRouteRef(effectiveAgent)}`}><TaskDetailSurface
             key={`${effectiveAgent.id}:${effectiveUserId}`}
             conversation={{
               agent: effectiveAgent,
@@ -514,7 +518,7 @@ export function AgentChat() {
               ensureIssue,
               onReady,
             }}
-          />
+          /></LastScreenAgent.Provider>
         </div>
       </OnboardingWelcomeContext.Provider>
     </>

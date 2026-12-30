@@ -6,6 +6,7 @@ import { invalidateAccountScope } from "@/lib/account-scope";
 import { clearPersistedQueryCache } from "@/lib/persisted-query-cache";
 import { clearAgentSetupHandoffs } from "@/lib/agent-setup-handoff-storage";
 import { clearBrowserDataForSignOut } from "@/lib/account-browser-data";
+import { endLastScreens } from "@/lib/last-screen-record.fork";
 import { resetProductAnalyticsIdentity } from "@/lib/analytics/product-analytics";
 import { useCloudInstance } from "./useCloudInstance";
 
@@ -54,6 +55,8 @@ export function useSignOut({ onSignedOut }: UseSignOutOptions = {}) {
       // Before anything leaves the page: Cloud sign-out navigates away with the
       // session query still populated, so the analytics identity must go now.
       resetProductAnalyticsIdentity();
+      // The click counts, not the server's answer: from here on no tab shows or saves a chat's last screen.
+      endLastScreens();
       if (cloud) {
         clearPersistedQueryCache(queryClient);
         clearAgentSetupHandoffs();

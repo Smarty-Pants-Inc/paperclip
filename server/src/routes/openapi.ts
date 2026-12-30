@@ -5217,6 +5217,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/facts",
+  tags: ["issues"],
+  summary: "Confirm whose agent chat an address is",
+  description: "Browser sign-in only. Returns userId, companyId, agentId, conversationId, mayRead and signIn (an opaque name for this sign-in) when the caller may read their own chat at /:companyPrefix/chats/:agentRef, and nothing of the chat itself. A browser that saved the chat's last screen shows it only on a full match. Rights are read from the database, not from a cache. Every refusal is the same 404. With PAPERCLIP_CHAT_LAST_SCREEN=off everybody gets the 401. Private, no-store.",
+  request: { params: z.object({ companyPrefix: z.string(), agentRef: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/by-prefix/{companyPrefix}/inbox/mine",
   tags: ["issues"],
   summary: "Get the user's initial Mine inbox by company issue prefix",

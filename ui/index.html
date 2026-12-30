@@ -93,11 +93,13 @@
           reload.removeEventListener("click", retry);
           notice.remove();
         };
+        // The notice stands alone: a chat's last screen goes.
+        const show = () => { window.__PAPERCLIP_LAST_SCREEN__?.drop(); notice.hidden = false; };
         const onFailure = () => {
           if (finished()) return cleanup();
           title.textContent = "Paperclip couldn’t start";
           message.textContent = "Part of the app failed to load. Check your connection and reload this page to try again.";
-          notice.hidden = false;
+          show();
         };
         const onError = (event) => {
           // Ignore images and other incidental resources. Preserve the original
@@ -112,7 +114,7 @@
           if (!notice.hidden) return;
           title.textContent = "Paperclip is taking longer to load";
           message.textContent = "You can keep waiting, or reload this page to try again.";
-          notice.hidden = false;
+          show();
         }, 30_000);
         window.addEventListener("error", onError, true);
         window.addEventListener("unhandledrejection", onFailure);

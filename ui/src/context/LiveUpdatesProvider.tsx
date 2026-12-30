@@ -103,6 +103,7 @@ import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
+import { askAgainAfterLineWasDown } from "../lib/last-screen-record.fork";
 import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
@@ -3788,7 +3789,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         const openAt = Date.now();
         if (initialHealthyOpen) {
           invalidationBatcher.markBaseline(openAt);
-        }
+        } else askAgainAfterLineWasDown();
         const reconcile = initialHealthyOpen
           ? (query: Query) => shouldReconcileOnInitialHealthyOpen(liveCompanyId, query, {
             now: openAt,
