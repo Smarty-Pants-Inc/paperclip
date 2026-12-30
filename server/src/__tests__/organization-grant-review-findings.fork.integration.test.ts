@@ -3963,6 +3963,36 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     }, 120_000);
   });
 
+  // On a per_user connection a reconnect writes the person's own grant.
+  describe("64: one person's two reconnects at once, each with the key of another header", () => {
+    const before = ["no key", "a key for each header", "a key for the first header"] as const;
+    it.each(before.flatMap((had) => (["the first header's key first", "the second header's key first"] as const).map((order) => [had, order] as const)))("(%s before, %s) both keys are stored, and the person's next call carries them", async (had, order) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        // The connection names the headers; the keys are on the person's grant.
+        const shape = await createSecretThroughRoute(db, company.id, synthetic());
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url }, credentialPolicy: "per_user", credentialRefs: [headerRef(shape.id), headerRef(shape.id, EXTRA_HEADER_PATH, "X-Extra-Key", null)], credentialSecretRefs: [],
+        });
+        const entered = { authorization: synthetic(), extra: synthetic() };
+        // With one key only, the check that follows a reconnect misses the other: the key is saved all the same.
+        if (had !== "no key") await reconnectRequest(db, connection.id, { [HEADER_PATH]: synthetic(), ...(had === "a key for each header" ? { [EXTRA_HEADER_PATH]: synthetic() } : {}) });
+        const writes = [() => reconnectRequest(db, connection.id, { [HEADER_PATH]: entered.authorization }), () => reconnectRequest(db, connection.id, { [EXTRA_HEADER_PATH]: entered.extra })];
+        const answers = await inLockOrder<request.Response>(connection.id, order === "the first header's key first" ? writes : writes.reverse());
+        expect(answers.at(-1)!.status, JSON.stringify(answers.at(-1)!.body?.error ?? null)).toBe(200);
+        expect(answers.every(({ status, body }) => status === 200 || (status === 422 && (body.details?.code ?? body.code) === "grant_credential_invalid"))).toBe(true);
+        const grants = (await allGrants(connection.id)).filter((grant) => grant.kind === "user");
+        expect(grants.map((grant) => ({ status: grant.status, paths: grant.credentialSecretRefs.map((ref) => ref.configPath).sort() }))).toEqual([{ status: "active", paths: [HEADER_PATH, EXTRA_HEADER_PATH].sort() }]);
+        const call = await prepareAgentCall(db, company.id, connection.id, db, { responsibleUserId: BOARD_USER });
+        expect((await call()).status).toBe(200);
+        expect(carries(remote.toolCalls().at(-1)!, entered)).toBe(true);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
   // Cognee's address is a saved value beside its key. A key goes on to the
   // tenant it was entered for: whoever names another address enters a key with it.
   describe("54: a saved address and the key that belongs to it", () => {

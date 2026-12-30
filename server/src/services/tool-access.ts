@@ -4463,6 +4463,11 @@ export function toolAccessService(
         eq(connectionGrants.id, selectedAgentGrant.id), eq(connectionGrants.companyId, companyId), eq(connectionGrants.status, "active"),
       )) : [];
       if (selectedAgentGrant && !agentGrant) throw noAgentToUpdate();
+      // And for a person's own grant, which another reconnect may have added.
+      const [personalGrant] = personalIdentity ? await tx.select().from(connectionGrants).where(and(
+        eq(connectionGrants.connectionId, connection.id), eq(connectionGrants.companyId, companyId),
+        eq(connectionGrants.kind, "user"), eq(connectionGrants.subjectUserId, personalIdentity.subjectUserId),
+      )) : [];
       const lockedFields = providedFieldsFor(current);
       if (lockedFields.map((field) => field.configPath).join("\n") !== providedFields.map((field) => field.configPath).join("\n")) {
         throw conflict("This connection's credentials changed while it was being reconnected. Reload it and reconnect again.", {
@@ -4474,11 +4479,11 @@ export function toolAccessService(
       // company secret of this company.
       if (!grantIdentity) await assertDefaultOrganizationGrantKeeps(tx, current, lockedFields.map((field) => field.configPath));
       await assertNewAddressComesWithKey(tx,
-        personalIdentity?.grant?.credentialSecretRefs ?? agentGrant?.credentialSecretRefs ?? current.credentialSecretRefs,
+        personalGrant?.credentialSecretRefs ?? agentGrant?.credentialSecretRefs ?? current.credentialSecretRefs,
         new Map(lockedFields.map((field) => [field.configPath, input.credentialValues[field.configPath]!.trim()])));
       const replaced = new Map<string, ToolCredentialSecretRef>();
       const credentialSecretRefs = [
-        ...(personalIdentity?.grant?.credentialSecretRefs ??
+        ...(personalGrant?.credentialSecretRefs ??
           agentGrant?.credentialSecretRefs ??
           current.credentialSecretRefs),
       ];
@@ -4558,11 +4563,11 @@ export function toolAccessService(
           revokedByUserId: null,
           updatedAt,
         };
-        if (personalIdentity.grant) {
+        if (personalGrant) {
           await tx
             .update(connectionGrants)
             .set(grantValues)
-            .where(eq(connectionGrants.id, personalIdentity.grant.id));
+            .where(eq(connectionGrants.id, personalGrant.id));
         } else {
           await tx.insert(connectionGrants).values({
             companyId: connection.companyId,
