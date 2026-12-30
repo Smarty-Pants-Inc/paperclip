@@ -14490,6 +14490,19 @@ export function issueService(db: Db) {
         // An operator explicitly choosing a disposition owns that decision,
         // including choosing In Review while the conversation is Idle.
         if (actorUserId && issueData.status !== undefined) {
+          // Supersede earlier agent requests under the task lock, before release
+          // can race the route's activity log. Do not discard other batched input.
+          if (!actorAgentId && issueData.status === "done") {
+            await tx.update(agentWakeupRequests).set({
+              payload: sql`${agentWakeupRequests.payload} || '{"agentResumeSuperseded":true}'::jsonb`, updatedAt: new Date(),
+            }).where(and(eq(agentWakeupRequests.companyId, updated.companyId),
+              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${updated.id}`,
+              sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' is not null`,
+              sql`coalesce(${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,source}', '') not like 'chat%'`,
+              inArray(agentWakeupRequests.requestedByActorType, ["agent", "system"]),
+              sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,resumeIntent}' = 'true'::jsonb`));
+          }
           await tx.update(chatConversations).set({ state: "active", updatedAt: new Date() })
             .where(and(eq(chatConversations.companyId, updated.companyId), eq(chatConversations.issueId, updated.id),
               eq(chatConversations.state, "waiting"), sql`exists (select 1 from chat_endpoints e

@@ -354,6 +354,24 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
     && !await personStoppedRun(tx, run);
 }
 
+// A system wake can already hold a person's message. A channel can have
+// a system requester too; neither its route nor its dispatch slot is ours.
+function nonPersonTaskWake(companyId: string, issueId: string) {
+  const wake = agentWakeupRequests;
+  const context = sql`${wake.payload}->${DEFERRED_WAKE_CONTEXT_KEY}::text`;
+  return and(
+    inArray(wake.requestedByActorType, ["agent", "system"]),
+    sql`coalesce(${wake.idempotencyKey}, '') not like 'chat-inbound:%'`,
+    sql`coalesce(${wake.idempotencyKey}, '') not like 'conversation-comment:%'`,
+    sql`${wake.payload}->>'mutation' is distinct from ${EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION}`,
+    sql`${context}->>${CHAT_CONVERSATION_ID_KEY}::text is null and coalesce(${context}->>'source', '') not like 'chat%'`,
+    sql`not exists (select 1 from ${issueComments} saved where saved.company_id = ${companyId}
+      and saved.issue_id = ${issueId}::uuid and saved.author_user_id is not null
+      and (saved.id::text = ${wake.payload}->>'commentId'
+        or ${context}->'wakeCommentIds' ? saved.id::text))`,
+  );
+}
+
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
   onlyWakeIds?: readonly string[], task?: IssueRow): WakeQueueTransaction {
   const decisions = new Map<string, SavedDecision>();
@@ -397,7 +415,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(...wakeDispatchOrder)
+          // An open task already owed the system its slot. A separate request
+          // (or a system turn that would drop out on Done) must not make a
+          // waiting person pay for an extra turn. Preserve order within each group.
+          .orderBy(sql`case when ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,resumeIntent}' = 'true'::jsonb
+            and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_commented'
+            and (${agentWakeupRequests.requestedByActorType} = 'agent' or ${task?.status === "done"})
+            and ${nonPersonTaskWake(companyId, issueId)} then 1 else 0 end`, ...wakeDispatchOrder)
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -735,9 +759,18 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";
     },
 
-    async getCommentSelfAuthorship({ companyId, issueId, finishingRunId, commentIds }) {
+    async getCommentSelfAuthorship({ companyId, issueId, finishingRunId, commentIds, systemWakeId }) {
       const rows = await tx
         .select({
+          id: issueComments.id,
+          agentResume: systemWakeId ? sql<boolean>`exists (select 1 from ${agentWakeupRequests} receipt
+            where receipt.company_id = ${companyId} and receipt.agent_id = ${run.agentId}
+              and receipt.status = 'coalesced' and receipt.requested_by_actor_type = 'agent'
+              and receipt.requested_by_actor_id = ${issueComments}.author_agent_id::text
+              and receipt.payload->>'issueId' = ${issueId}
+              and receipt.payload->>'coalescedIntoWakeupRequestId' = ${systemWakeId}
+              and receipt.payload->>'commentId' = ${issueComments}.id::text
+              and receipt.payload->'resumeIntent' = 'true'::jsonb)` : sql<boolean>`false`,
           createdByRunId: issueComments.createdByRunId, authorType: issueComments.authorType,
           authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId,
           derivedAuthorAgentId: issueComments.derivedAuthorAgentId, deletedAt: issueComments.deletedAt,
@@ -745,6 +778,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .from(issueComments)
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, commentIds)));
       return {
+        ...(systemWakeId ? { agentResumeIds: rows.filter(row => row.agentResume && !row.deletedAt &&
+          row.authorAgentId !== run.agentId && row.createdByRunId !== finishingRunId).map(row => row.id) } : {}),
         allSelfAuthored: rows.length > 0 && rows.every((row) => row.createdByRunId === finishingRunId),
         includesPersonComment: rows.some((row) => !row.deletedAt && row.authorUserId !== null && row.createdByRunId === null &&
           row.authorAgentId === null && row.derivedAuthorAgentId === null && (row.authorType === "user" || row.authorType === null)),
@@ -1581,7 +1616,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
     },
 
     async findExistingDeferredWake(
-      { companyId, agentId, issueId, chatConversationId, durableActor, onePersonAuthorId },
+      { companyId, agentId, issueId, chatConversationId, durableActor, onePersonAuthorId, agentResume },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
       const row = await tx
@@ -1640,6 +1675,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
                       ),
                 ]
               : []),
+            agentResume ? nonPersonTaskWake(companyId, issueId) : undefined,
             // One person's input per turn: join only this person's own wake, and only one that holds no other author's comment.
             ...(onePersonAuthorId
               ? [
