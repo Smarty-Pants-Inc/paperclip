@@ -4846,6 +4846,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #pendingCloseCheckpointRetry: CloseCheckpointRetry | null = null;
   #closeSettledReported = false;
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
+  #closeDrainCommandId: string | null = null;
   #shutdownSettled = false;
   #closeFinished = false;
   // Held from this transport's first skills staging until its close settles.
@@ -6433,6 +6434,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           || (this.options.recoveryPurpose === "stop_cleanup" && providerStopConfirmed),
         commands: () => core.store.state.commands,
         queueDrain: (commandId) => {
+          this.#closeDrainCommandId = commandId;
           core.queueCommand("runner.drain", {}, commandId, true);
         },
         pump: () => this.#pumpEventsSafely(),
@@ -6458,6 +6460,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }),
     );
     return false;
+  }
+
+  /** Fork: whether this close's own last request for the remaining events was answered with "all of them are confirmed". An answer
+   * to an earlier close, which a carried journal can still hold, says nothing about the events since. */
+  #drainConfirmedLate(): boolean {
+    const drain = this.#core?.store.state.commands.find(command => command.commandId === this.#closeDrainCommandId);
+    return drain?.status === "completed" && record(record(drain.result).result).retainedEventsDrained === true;
   }
 
   close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean }): Promise<void> {
@@ -6774,6 +6783,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let providerDrained = false;
     let cleanupProviderStopConfirmed = false;
     let suspensionRequired = false;
+    this.#closeDrainCommandId = null;
     // runnerd exited on its own, unsuspended, while the session was open: it
     // was lost (killed or crashed), not stopped or broken by this close.
     let runnerLost = false;
@@ -6922,6 +6932,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : suspensionProofRefutation === "identity" ? "wrong_identity"
             : suspensionProofRefutation === "lifecycle" ? "not_suspended_after_settle" : "unreadable_after_window";
       }
+      // Fork: a slow Runner confirms its last events after the time this close had for them. It answers its commands in order, so
+      // once it has suspended that answer is here: it counts as if it had come in time, and the conversation is saved.
+      if (runnerSuspended && !providerDrained) providerDrained = this.#drainConfirmedLate();
       runnerLost = !runnerSuspended && runnerAlreadyGone;
       if (!runnerSuspended) {
         const command = [...this.#core.store.state.commands].reverse().find(
