@@ -126,6 +126,46 @@ describe("automatic continuation refusal relay", () => {
     }, { timeout: 5_000 });
   });
 
+  it.each(["agent", "board"] as const)("follows two assignee changes before dispatch to the current %s, once", async target => {
+    const f = await seed({ parent: true });
+    await f.priorAttempts(CONTINUATION_CAP - 1, 20 * 60_000);
+    expect(await f.check()).toMatchObject({ outcome: "enqueue_refused" });
+    const [comment] = await f.comments();
+    expect(comment).toBeDefined();
+    const reassign = async (name: string | null) => {
+      const assigneeAgentId = name ? randomUUID() : null;
+      if (assigneeAgentId) await ctx.db.insert(agents).values({ id: assigneeAgentId, companyId: f.companyId,
+        name: name!, adapterType: "process", status: "idle", adapterConfig: { command: "true" } });
+      await ctx.db.update(issues).set({ assigneeAgentId }).where(eq(issues.id, f.parentId!));
+      return assigneeAgentId;
+    };
+    const race = async () => {
+      const other = heartbeatService(ctx.db);
+      await Promise.all([f.dispatch(), other.dispatchPendingNativeStatusWakeups({ companyId: f.companyId })]);
+      await other.drainActiveRunExecutions();
+    };
+    const second = await reassign("Second");
+    await f.dispatch();
+    const pending = await ctx.db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "queued"),
+      eq(agentWakeupRequests.reason, "issue_commented")));
+    expect(pending.map(wake => wake.agentId)).toEqual([second]);
+    const last = await reassign(target === "agent" ? "Third" : null);
+    await race();
+    await race();
+    await f.check(new Date(Date.now() + 6 * 60_000));
+    await f.dispatch();
+    expect((await f.comments()).map(row => row.id)).toEqual([comment!.id]);
+    const runs = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId!));
+    expect(runs.map(run => run.agentId)).toEqual(last ? [last] : []);
+    if (last) {
+      expect(runs[0]!.contextSnapshot?.wakeCommentId).toBe(comment!.id);
+      expect(await f.holds()).toEqual([]);
+    } else {
+      expect(await f.holds()).toMatchObject([{ ownerType: "board", kind: "stranded_assigned_issue" }]);
+    }
+  });
+
   it("relays at the cap once and waits for the next band's second refusal", async () => {
     const f = await seed({ parent: true });
     await f.priorAttempts(CONTINUATION_CAP - 1, 20 * 60_000);

@@ -9805,7 +9805,7 @@ export function issueService(db: Db) {
       )
       .limit(1)
       .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-    if (existingRelay) return null;
+    if (existingRelay && !refusal) return null;
 
     const parent = await dbOrTx
       .select({
@@ -9832,6 +9832,7 @@ export function issueService(db: Db) {
         ) => rows[0] ?? null,
       );
     if (!parent || (refusal && (!parent.assigneeAgentId || ["done", "cancelled"].includes(parent.status)))) return null;
+    if (existingRelay) return { comment: existingRelay, parent, relayKey, created: false };
 
     const [comment] = await insertIssueComment(dbOrTx, {
       companyId: child.companyId,
@@ -9845,7 +9846,7 @@ export function issueService(db: Db) {
       .set({ updatedAt: new Date() })
       .where(eq(issues.id, parent.id));
 
-    return { comment, parent, relayKey };
+    return { comment, parent, relayKey, created: true };
   }
 
   async function archiveInbox(

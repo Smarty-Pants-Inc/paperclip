@@ -13,6 +13,7 @@ import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, W
   waitedOnSettledHoldSql, wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
+import { redirectRefusal, refusalIntent } from "../recovery/continuation-refusal-relay.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
@@ -8494,6 +8495,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     > & { payload?: unknown; throttledNextAllowedAt?: string | null };
 
     for (const { candidate, nativeReviewRepair } of candidates) {
+      const refusal = refusalIntent(candidate);
       const payload = parseObject(candidate.payload);
       const wakeContext = parseObject(payload._paperclipWakeContext);
       const issueId =
@@ -8565,6 +8567,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 ),
               );
           }
+          if (refusal && recoveredStatus === "skipped") {
+            await redirectRefusal(tx as unknown as Db, candidate, existingDispatch.reason !== "issue_state_guard_mismatch");
+          }
         });
         recovered += 1;
         continue;
@@ -8605,7 +8610,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .returning({ id: agentWakeupRequests.id });
       if (claimed.length === 0) continue;
 
-      const scopeKey = issueId
+      const scopeKey = issueId && !refusal
         ? `${candidate.companyId}:${candidate.agentId}:${issueId}:${readNativeReviewAssignmentContext(wakeContext)?.nativeReviewInteractionId ?? ""}`
         : null;
       const priorDelivery = scopeKey
@@ -8678,6 +8683,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return await settleRemovalReadiness(tx as unknown as Db, candidate, issueId, "pending") !== true;
         });
         if (removal) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["todo"] };
+        if (refusal && targetIssue) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: [targetIssue.status] };
         if (
           !targetIssue || staleRemoval ||
           (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport) ||
@@ -8710,6 +8716,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 })
                 .where(eq(agentWakeupRequests.id, candidate.id));
             }
+            if (refusal) await redirectRefusal(tx as unknown as Db, candidate);
           });
           recovered += 1;
           continue;
@@ -8831,6 +8838,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 updatedAt: deliverNow,
               })
               .where(eq(agentWakeupRequests.id, candidate.id));
+          }
+          if (refusal && finalStatus === "skipped") {
+            await redirectRefusal(tx as unknown as Db, candidate, delivered?.reason !== "issue_state_guard_mismatch");
           }
         });
 
