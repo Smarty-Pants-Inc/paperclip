@@ -5,7 +5,12 @@ import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
+import {
+  isWorkspaceGitOperationInProgress,
+  workspaceGitSettingRefusal,
+  readWorkspaceFailureCause,
+  workspaceSaveRestCause,
+} from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
@@ -342,18 +347,7 @@ async function claimCoordinator(input: {
   return claimed;
 }
 
-/**
- * A workspace copy-back cause is server-built text in a fixed grammar (see
- * remoteWorkspaceFailureCause and the native post-result diagnostic). Re-check the shape before it reaches the run:
- * no paths, no line breaks, bounded length. The one exception is a refused Git
- * setting, which names the repository's path inside the workspace in its own
- * closed grammar.
- */
-export function readWorkspaceFailureCause(value: unknown): string | null {
-  return typeof value === "string" && value.length <= 1024
-    && (/^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value)
-      || workspaceGitSettingRefusal(value) === value) ? value : null;
-}
+export { readWorkspaceFailureCause };
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
   failureCause?: string | null, sandboxDiskFull = false) {

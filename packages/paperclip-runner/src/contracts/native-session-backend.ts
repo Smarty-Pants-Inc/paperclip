@@ -457,8 +457,8 @@ export type NativeNotificationTransportFailureCode = typeof NATIVE_ADOPTED_RUNNE
 
 /** A notification-transport failure carrying a typed code alongside its human message. */
 export class NativeNotificationTransportFailure extends Error {
-  constructor(readonly code: NativeNotificationTransportFailureCode, message: string) {
-    super(message);
+  constructor(readonly code: NativeNotificationTransportFailureCode, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "NativeNotificationTransportFailure";
   }
 }

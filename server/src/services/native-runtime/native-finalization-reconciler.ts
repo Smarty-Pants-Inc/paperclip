@@ -48,7 +48,13 @@ import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { QUEUED_RUN_NOT_DISPATCHED } from "../queued-run-dispatch-liveness.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, not, notInArray, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../../database-id-filter.js";
+import {
+  listUnscopedNativeFinalizationCandidateRunIds,
+  NATIVE_SETTLED_COMMITTED_GRACE_MS,
+  settledCommittedFinalization,
+} from "./native-finalization-candidates.js";
 import type { Db } from "@paperclipai/db";
 import {
   heartbeatRunEvents,
@@ -647,29 +653,12 @@ type NativeReconciliationOptions = {
 
 type NativeReconciliationPassTiming = ReturnType<typeof createNativeReconciliationPassTiming>;
 
-export const NATIVE_SETTLED_COMMITTED_GRACE_MS = 60 * 60 * 1000;
+export { NATIVE_SETTLED_COMMITTED_GRACE_MS };
 export const NATIVE_SETTLED_COMMITTED_UPKEEP_PER_PASS = 10;
-const NATIVE_SETTLED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out"];
 let settledCommittedUpkeepCursor: string | null = null;
 
 export function resetSettledCommittedUpkeepForTests() {
   settledCommittedUpkeepCursor = null;
-}
-
-function settledCommittedFinalization(now: Date): SQL {
-  return and(
-    eq(nativeRunFinalizations.phase, "committed"),
-    inArray(heartbeatRuns.status, NATIVE_SETTLED_RUN_STATUSES),
-    isNotNull(heartbeatRuns.finishedAt),
-    lt(heartbeatRuns.finishedAt, new Date(now.getTime() - NATIVE_SETTLED_COMMITTED_GRACE_MS)),
-    sql<boolean>`not exists (
-      select 1 from ${statusDecisionEffects} effect
-      where effect.company_id = ${nativeRunFinalizations.companyId}
-        and effect.issue_id = ${nativeRunFinalizations.issueId}
-        and effect.decision_id = ${nativeRunFinalizations.decisionId}
-        and effect.delivery_state in ('pending', 'failed')
-    )`,
-  )!;
 }
 
 async function nextSettledCommittedUpkeep(db: Db, now: Date): Promise<string[]> {
@@ -743,6 +732,14 @@ async function reconcileNativeFinalizationsPass(
   const now = new Date();
   const unscoped = !(runIds && runIds.length > 0);
   const upkeepRunIds = unscoped ? await nextSettledCommittedUpkeep(db, now) : [];
+  let scopedRunIds = runIds;
+  if (unscoped) {
+    scopedRunIds = await listUnscopedNativeFinalizationCandidateRunIds(db, now, upkeepRunIds);
+    if (scopedRunIds.length === 0) {
+      timing.candidates(0);
+      return [];
+    }
+  }
   const rows = await db
     .select({
       runId: heartbeatRuns.id,
@@ -783,7 +780,7 @@ async function reconcileNativeFinalizationsPass(
         isNull(nativeRunFinalizations.leaseExpiresAt),
         lte(nativeRunFinalizations.leaseExpiresAt, new Date()),
       ),
-      ...(runIds && runIds.length > 0 ? [inArray(heartbeatRuns.id, runIds)] : []),
+      ...(scopedRunIds && scopedRunIds.length > 0 ? [inUuidArray(heartbeatRuns.id, scopedRunIds)] : []),
       ...(unscoped
         ? [upkeepRunIds.length > 0
           ? or(not(settledCommittedFinalization(now)), inArray(heartbeatRuns.id, upkeepRunIds))!

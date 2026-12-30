@@ -16,6 +16,12 @@ import type {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
+import {
+  FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
+  hydrateAzureFoundryEnvironmentConfigForPersistence,
+  hydrateAzureFoundryLinkedConnectionConfig,
+  stampPersistedFoundryBindingAuthority,
+} from "./microsoft-foundry/environment-hydration.js";
 import { secretService } from "./secrets.js";
 import {
   resolvePluginSandboxProviderConfigSchema,
@@ -472,6 +478,7 @@ export function stripSandboxProviderEnvelope(config: SandboxEnvironmentConfig): 
   const {
     provider: _provider,
     streamRunLogs: _streamRunLogs,
+    [FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY]: _foundryBoundBy,
     ...driverConfig
   } = config as Record<string, unknown>;
   return driverConfig;
@@ -590,29 +597,27 @@ export function normalizeEnvironmentConfigForProbe(input: {
     if (!input.pluginWorkerManager) {
       throw unprocessable("Sandbox provider config validation requires a running plugin worker manager.");
     }
-    return validatePluginSandboxProviderConfig({
-      db: input.db,
-      workerManager: input.pluginWorkerManager,
-      provider: parsed.data.provider,
-      config: stripSandboxProviderEnvelope(parsed.data),
-    }).then(async (validated) => ({
-      provider: parsed.data.provider,
-      ...(await resolveConfigSecretRefsForProbe({
-        db: input.db,
-        companyId: input.companyId,
-        config: applyHostOwnedSandboxFlags(
-          validated.normalizedConfig,
-          parsed.data,
-        ),
+    return hydrateAzureFoundryLinkedConnectionConfig({
+      db: input.db, companyId: input.companyId, provider: parsed.data.provider,
+      config: stripSandboxProviderEnvelope(parsed.data), mode: "probe", accessContext: input.accessContext,
+    }).then((preHydrated) =>
+      validatePluginSandboxProviderConfig({
+        db: input.db, workerManager: input.pluginWorkerManager!, provider: parsed.data.provider, config: preHydrated,
+      }),
+    ).then(async (validated) => {
+      const withSecrets = await resolveConfigSecretRefsForProbe({
+        db: input.db, companyId: input.companyId,
+        config: applyHostOwnedSandboxFlags(validated.normalizedConfig, parsed.data),
         accessContext: input.accessContext,
-        schema:
-          validated.driver.configSchema &&
-          typeof validated.driver.configSchema === "object" &&
-          !Array.isArray(validated.driver.configSchema)
-            ? validated.driver.configSchema as Record<string, unknown>
-            : null,
-      })),
-    }));
+        schema: validated.driver.configSchema && typeof validated.driver.configSchema === "object" && !Array.isArray(validated.driver.configSchema)
+          ? validated.driver.configSchema as Record<string, unknown> : null,
+      });
+      const hydrated = await hydrateAzureFoundryLinkedConnectionConfig({
+        db: input.db, companyId: input.companyId, provider: parsed.data.provider,
+        config: withSecrets, mode: "probe", accessContext: input.accessContext,
+      });
+      return { provider: parsed.data.provider, ...hydrated };
+    });
   }
 
   return normalizeEnvironmentConfig({
@@ -629,6 +634,7 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
   driver: EnvironmentDriver;
   secretProvider: SecretProvider;
   config: Record<string, unknown> | null | undefined;
+  previousPersistedConfig?: Record<string, unknown> | null;
   actor?: { userId?: string | null; agentId?: string | null };
   pluginWorkerManager?: PluginWorkerManager;
 }): Promise<Record<string, unknown>> {
@@ -694,13 +700,14 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
     if (!input.pluginWorkerManager) {
       throw unprocessable("Sandbox provider config validation requires a running plugin worker manager.");
     }
-    const validated = await validatePluginSandboxProviderConfig({
-      db: input.db,
-      workerManager: input.pluginWorkerManager,
-      provider: parsed.data.provider,
-      config: stripSandboxProviderEnvelope(parsed.data),
+    const hydratedForPersistence = await hydrateAzureFoundryEnvironmentConfigForPersistence({
+      db: input.db, companyId: input.companyId, provider: parsed.data.provider,
+      config: stripSandboxProviderEnvelope(parsed.data), actor: input.actor,
     });
-    return await persistConfigSecretRefs({
+    const validated = await validatePluginSandboxProviderConfig({
+      db: input.db, workerManager: input.pluginWorkerManager, provider: parsed.data.provider, config: hydratedForPersistence,
+    });
+    const persisted = await persistConfigSecretRefs({
       db: input.db,
       companyId: input.companyId,
       environmentName: input.environmentName,
@@ -715,6 +722,11 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
           ? validated.driver.configSchema as Record<string, unknown>
           : null,
       actor: input.actor,
+    });
+    return stampPersistedFoundryBindingAuthority(persisted, {
+      provider: parsed.data.provider,
+      actorUserId: input.actor?.userId ?? null,
+      previousPersistedConfig: input.previousPersistedConfig,
     });
   }
 
@@ -748,10 +760,9 @@ export async function resolveEnvironmentDriverConfigForRuntime(
   context?: {
     issueId?: string | null;
     heartbeatRunId?: string | null;
+    leaseId?: string | null;
     // Force applying the active custom-image template even without a run/issue
-    // context. Operator-initiated `Test` probes have no issueId/heartbeatRunId
-    // but must still resolve the active custom image as prepared runtime
-    // configuration and tooling so the test reflects what real agent runs use.
+    // context so operator Test probes reflect prepared runtime configuration.
     applyCustomImageTemplate?: boolean;
     readOnlyCustomImageTemplate?: boolean;
     readOnlyInspection?: boolean;
@@ -819,7 +830,7 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     }
     let runtimeConfig = parsed.config;
     if (companyId) {
-      runtimeConfig = await resolveConfigSecretRefsForRuntime({
+      const resolvedSecrets = await resolveConfigSecretRefsForRuntime({
         db,
         companyId,
         config: parsed.config as Record<string, unknown>,
@@ -830,7 +841,21 @@ export async function resolveEnvironmentDriverConfigForRuntime(
           issueId: context?.issueId ?? null,
           heartbeatRunId: context?.heartbeatRunId ?? null,
         },
-      }) as SandboxEnvironmentConfig;
+      });
+      runtimeConfig = (await hydrateAzureFoundryLinkedConnectionConfig({
+        db,
+        companyId,
+        provider: parsed.config.provider,
+        config: resolvedSecrets,
+        mode: "runtime",
+        runtimeContext: {
+          consumerId: environmentId!,
+          issueId: context?.issueId ?? null,
+          heartbeatRunId: context?.heartbeatRunId ?? null,
+          leaseId: context?.leaseId ?? null,
+          readOnlyInspection: context?.readOnlyInspection,
+        },
+      })) as SandboxEnvironmentConfig;
     } else {
       for (const path of collectSecretRefPaths(schema)) {
         const current = readConfigValueAtPath(parsed.config as Record<string, unknown>, path);
@@ -877,7 +902,12 @@ export async function resolveSandboxCleanupConfigSecrets(
   db: Db,
   companyId: string,
   config: SandboxEnvironmentConfig,
-  context?: { issueId?: string | null; heartbeatRunId?: string | null },
+  context?: {
+    issueId?: string | null;
+    heartbeatRunId?: string | null;
+    leaseId?: string | null;
+    creationOperationId?: string | null;
+  },
 ): Promise<SandboxEnvironmentConfig> {
   if (config.provider === "fake") return config;
   const schema = await getSandboxProviderConfigSchema(db, config.provider);
@@ -898,6 +928,20 @@ export async function resolveSandboxCleanupConfigSecrets(
       }),
     );
   }
+  nextConfig = await hydrateAzureFoundryLinkedConnectionConfig({
+    db,
+    companyId,
+    provider: config.provider,
+    config: nextConfig,
+    mode: "cleanup",
+    runtimeContext: {
+      consumerId: "sandbox-cleanup",
+      issueId: context?.issueId ?? null,
+      heartbeatRunId: context?.heartbeatRunId ?? null,
+      leaseId: context?.leaseId ?? null,
+      creationOperationId: context?.creationOperationId ?? null,
+    },
+  });
   return nextConfig as SandboxEnvironmentConfig;
 }
 

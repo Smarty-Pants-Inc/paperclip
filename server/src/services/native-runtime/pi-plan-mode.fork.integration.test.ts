@@ -157,6 +157,9 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId } });
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
+      // The in-process fixture owns the deferred status pass normally run by the controller.
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+      await heartbeat.drainActiveRunExecutions();
     } finally {
       for (const bundle of transports) await bundle.transport.close();
       if (input.cardRefused) await db.execute(sql`drop function refuse_review_card() cascade`);
