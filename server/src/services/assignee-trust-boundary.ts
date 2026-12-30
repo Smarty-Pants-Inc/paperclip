@@ -7,11 +7,12 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 
 type Placement = { id?: string | null; projectId: string | null; parentId: string | null; executionPolicy?: unknown };
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 /** Only a person's own assignment can direct an agent outside its boundary.
  * Check the effective task placement and disclose only projects the caller can read. */
 export async function assertAgentTaskInAssigneeTrustBoundary(
-  db: Db, actor: AuthorizationActor, companyId: string, assigneeAgentId: string | null | undefined,
+  db: Db | DbTransaction, actor: AuthorizationActor, companyId: string, assigneeAgentId: string | null | undefined,
   task: Placement,
   point: "created" | "assigned" = "created",
 ) {
@@ -27,7 +28,7 @@ export async function assertAgentTaskInAssigneeTrustBoundary(
 }
 
 /** A recovery notice stays on the task. Never copy a private project name into it. */
-export async function describeAssignmentRefusal(db: Db, actor: AuthorizationActor | null, companyId: string,
+export async function describeAssignmentRefusal(db: Db | DbTransaction, actor: AuthorizationActor | null, companyId: string,
   assigneeAgentId: string, task: Placement,
   point: "before_assignment" | "shared_notice") {
   const [assignee] = await db.select({ companyId: agents.companyId, name: agents.name, permissions: agents.permissions })
