@@ -4374,7 +4374,7 @@ export function issueRoutes(
     issue: { id: string; companyId: string },
     runId?: string | null,
   ) {
-    await taskWatchdogsSvc
+    return taskWatchdogsSvc
       .reconcileForIssueAndAncestors(issue.companyId, issue.id, {
         runId: runId ?? null,
       })
@@ -4383,6 +4383,7 @@ export function issueRoutes(
           { err, issueId: issue.id },
           "task watchdog evaluation hook failed",
         );
+        return null;
       });
   }
 
@@ -19451,6 +19452,7 @@ export function issueRoutes(
           existing.status !== "done" && issue.status === "done";
         if (becameDone) {
           const dependents = await svc.listWakeableBlockedDependents(issue.id);
+          if (dependents.length) settleNobodyWoken(false);
           for (const dependent of dependents) {
             await addDependencyResolvedWakeup({
               agentId: dependent.assigneeAgentId,
@@ -19550,7 +19552,8 @@ export function issueRoutes(
         const becameTerminal =
           !["done", "cancelled"].includes(existing.status) &&
           ["done", "cancelled"].includes(issue.status);
-        settleNobodyWoken(!wakeups.size && !becameTerminal);
+        // Whether the parent hears of the end is known only after the clean-up, so it counts as unknown.
+        settleNobodyWoken(!wakeups.size && !(becameTerminal && issue.parentId));
         if (becameTerminal) {
           const expiredInteractions = await issueThreadInteractionService(
             db,
@@ -19646,10 +19649,12 @@ export function issueRoutes(
         }
       })().finally(() => settleNobodyWoken(false));
 
-      await queueTaskWatchdogEvaluation(issue, actor.runId);
+      const watchdogs = await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
-      // The same receipt as on the comment route, for a peer's comment sent with a change of a task that had already ended.
-      const peerNote = comment && actor.actorType === "agent" && isClosed && isClosedIssueStatus(issue.status) &&
+      // The same receipt as on the comment route, for a peer's comment sent with a change of a task that has ended,
+      // or that this change ends. Whoever ends a task of their own needs no receipt for the closing words.
+      const peerNote = comment && actor.actorType === "agent" && isClosedIssueStatus(issue.status) &&
+        (isClosed || actor.actorId !== existing.assigneeAgentId) && watchdogs?.triggered === 0 && !watchdogs.failed &&
         !isConversation(issue) && !goalCommentSteered && !commentIsFromAssigneeRun && actor.actorId !== issue.assigneeAgentId;
       const noteStatus = peerNote && await nobodyWoken ? issue.status : null;
       const canResume = issueMutationAuthorizationReason !== "allow_direct_parent_report" && Boolean(issue.assigneeAgentId);

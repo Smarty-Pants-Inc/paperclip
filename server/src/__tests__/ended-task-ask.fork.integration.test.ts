@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, issueComments, issueRelations, issues } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -73,6 +73,10 @@ describe("a peer asking for a second read", () => {
     ["done", "handed over", "told", {}], ["done", "nobody", "told", {}],
     ["done", "other", "woken", { resume: true }], ["in_review", "other", "woken", {}], ["done", "own", "silent", {}],
     ["done", "person", "woken", {}], ["cancelled", "person", "silent", {}],
+    // The change itself ends the task. A parent or a waiting task that hears of the end is somebody who was woken.
+    ["in_review", "other", "told", { status: "done" }], ["in_review", "other", "told", { status: "cancelled" }],
+    ["in_review", "parent waits", "silent", { status: "done" }], ["in_review", "another task waits", "silent", { status: "done" }],
+    ["in_review", "own", "silent", { status: "done" }],
   ] as const)("a comment sent with a change of a task: %s, %s, %s %j", async (status, whose, expected, change) => {
     const { db } = server;
     const f = await server.fixture({ connectionScenario: "fresh" });
@@ -82,6 +86,14 @@ describe("a peer asking for a second read", () => {
     await db.insert(issues).values({ id: taskId, companyId: f.companyId, title: "Check plan", status, priority: "low",
       assigneeAgentId: whose === "nobody" ? null : whose === "own" || whose === "handed over" ? f.agentId : peer,
       completedAt: status === "done" ? new Date() : null, cancelledAt: status === "cancelled" ? new Date() : null });
+    if (whose.endsWith("waits")) {
+      const waiting = randomUUID();
+      await db.insert(issues).values({ id: waiting, companyId: f.companyId, title: "Use the plan", assigneeAgentId: peer,
+        status: whose === "parent waits" ? "in_progress" : "blocked" });
+      if (whose === "parent waits") await db.update(issues).set({ parentId: waiting }).where(eq(issues.id, taskId));
+      else await db.insert(issueRelations).values({ companyId: f.companyId, issueId: taskId, relatedIssueId: waiting, type: "blocks" });
+    }
+    const ended = "status" in change ? change.status : status;
     const body = { comment: "Can you check the revised plan and reply?", ...change, ...(whose === "handed over" ? { assigneeAgentId: peer } : {}) };
     const send = async () => {
       if (whose !== "person") return f.authority.execute({ tool: "call_api", callId: randomUUID(),
@@ -96,15 +108,18 @@ describe("a peer asking for a second read", () => {
     const wakes = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
       .filter(w => w.payload?.issueId === taskId && (expected !== "woken" || w.payload?.commentId === saved!.id)).length;
     if (expected === "woken") await expect.poll(wakes, { timeout: 5_000 }).toBe(1);
+    if (whose.endsWith("waits")) await expect.poll(async () => (await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, peer))).map(w => w.reason), { timeout: 10_000 })
+      .toContain(whose === "parent waits" ? "issue_children_completed" : "issue_blockers_resolved");
     await heartbeatService(db).drainActiveRunExecutions();
     expect(await wakes()).toBe(expected === "woken" ? 1 : 0);
     if (expected !== "told") return expect(result).not.toHaveProperty("data.delivery");
     const [after] = await db.select().from(issues).where(eq(issues.id, taskId));
-    expect(after?.status).toBe(status);
-    expect(result).toMatchObject({ data: { delivery: { woken: false, reason: `issue_${status}`, message: expect.stringMatching(/nobody was woken/) } } });
+    expect(after?.status).toBe(ended);
+    expect(result).toMatchObject({ data: { delivery: { woken: false, reason: `issue_${ended}`, message: expect.stringMatching(/nobody was woken/) } } });
     // Resume is advised only where it would be accepted.
     const advice = expect.stringMatching(/resume/i), advised = expect(result);
-    if (status === "done" && whose !== "nobody") advised.toHaveProperty("data.delivery.message", advice);
+    if (ended === "done" && whose !== "nobody") advised.toHaveProperty("data.delivery.message", advice);
     else advised.not.toHaveProperty("data.delivery.message", advice);
   }, 30_000);
 });
