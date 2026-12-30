@@ -24,7 +24,7 @@ import { messagesKeptForTheirOwnRun } from "./heartbeat/waiting-try-person.fork.
 import { isContextCompactionRun } from "./context-compaction.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
-import { HANDED_ON_FOR } from "../lib/queued-comment-context.js";
+import { HANDED_ON_FOR, NOT_ON_THEIR_ACCESS } from "../lib/queued-comment-context.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
@@ -380,11 +380,14 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.createdAt),
       asc(issueThreadInteractions.id),
     );
-  // Fork: an answer that came along with the task has a turn of its own, on the access of whoever gave it. Until then no other turn carries it.
-  const waiting = interactions.length === 0 ? [] : await db.select({ id: sql<string>`${agentWakeupRequests.payload}->>'interactionId'` }).from(agentWakeupRequests)
-    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+  // Handed-on messages and answers have their own turn. Promotion takes them out of deferred; a refusal
+  // on the writer's access must not make them instructions on somebody else's access instead.
+  const waiting = !rows.length && !interactions.length ? [] : await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      or(eq(agentWakeupRequests.status, "deferred_issue_execution"), and(eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, NOT_ON_THEIR_ACCESS))),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
-  const told = interactions.filter(row => !waiting.some(({ id }) => id === row.id));
+  const handedOn = new Set(waiting.flatMap(({ payload }) => queuedCommentIdsFromWakePayload(payload)));
+  const told = interactions.filter(row => !waiting.some(({ payload }) => payload?.interactionId === row.id));
   const triggerInteraction = interactions.find(
     (row) => row.id === input.context.interactionId,
   );
@@ -462,7 +465,7 @@ export async function buildExecutionContinuation(input: {
   // Fork: a retry opens without the messages that wait for a run of their own.
   const keptForTheirOwnRun = input.runId
     ? await messagesKeptForTheirOwnRun(db, { companyId, issueId, agentId: input.agentId, runId: input.runId }) : null;
-  const isKept = (id: string) => Boolean(keptForTheirOwnRun?.has(id)) && !originCommentIds.includes(id);
+  const isKept = (id: string) => handedOn.has(id) || (keptForTheirOwnRun?.has(id) && !originCommentIds.includes(id));
   // Fork: a message that a Stop gave back to its sender stays, with a note. The newest other one is the current request.
   const takenBack = await takenBackByStop(db, input);
   const requests = rows.filter((row) => (row.authorType ?? (row.authorUserId ? "user" : "")) === "user" && !row.createdByRunId && !row.deletedAt && row.body.trim() && !isKept(row.id));

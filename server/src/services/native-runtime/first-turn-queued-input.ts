@@ -5,6 +5,7 @@ import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, assets, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
+import { HANDED_ON_FOR } from "../../lib/queued-comment-context.js";
 import { isConversationReset } from "../agent-conversations.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
@@ -171,6 +172,8 @@ export function deferredWakeJoinsFirstTurn(
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester && !run.otherQuotaAuthor &&
+    // Even the same writer's handed-on request waits behind the assignment.
+    payload[HANDED_ON_FOR] == null && context[HANDED_ON_FOR] == null &&
     (!issue?.conversationAgentId || chatReportRunTakesPersonMessage(wake, run, issue)) && payload.preDispatchInputOnly !== true &&
     reason !== null && COMMENT_WAKE_REASONS.has(reason) &&
     !payload.interactionId && !context.interactionId && !context.interactionStatus &&
@@ -533,7 +536,8 @@ export const firstTurnWakeColumns = {
 
 /** The lean payload fields `deferredWakeJoinsFirstTurn` reads, for a `jsonb_build_object` projection. */
 export function firstTurnWakePayloadFields(payload: typeof agentWakeupRequests.payload) {
-  return sql`'interactionId', ${payload}->'interactionId',
+  return sql`${HANDED_ON_FOR}::text, ${payload}->${HANDED_ON_FOR}::text,
+    'interactionId', ${payload}->'interactionId',
     'preDispatchInputOnly', ${payload}->'preDispatchInputOnly',
     'queuedCommentInterrupt', ${payload}->'queuedCommentInterrupt'->'requestedAt',
     'externalChatProvider', ${payload}->'externalChatProvider'`;
@@ -541,7 +545,8 @@ export function firstTurnWakePayloadFields(payload: typeof agentWakeupRequests.p
 
 /** The lean `_paperclipWakeContext` fields `deferredWakeJoinsFirstTurn` reads. */
 export function firstTurnWakeContextFields(payload: typeof agentWakeupRequests.payload) {
-  return sql`'wakeReason', ${payload}->'_paperclipWakeContext'->'wakeReason',
+  return sql`${HANDED_ON_FOR}::text, ${payload}->'_paperclipWakeContext'->${HANDED_ON_FOR}::text,
+    'wakeReason', ${payload}->'_paperclipWakeContext'->'wakeReason',
     'conversationSessionGeneration', ${payload}->'_paperclipWakeContext'->'conversationSessionGeneration',
     'interactionId', ${payload}->'_paperclipWakeContext'->'interactionId',
     'interactionStatus', ${payload}->'_paperclipWakeContext'->'interactionStatus',
