@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { agentWakeupRequests as wakes, agents, companyMemberships, heartbeatRuns, issueComments, issues, projects, type Db } from "@paperclipai/db";
 import { and, asc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { DEFERRED_WAKE_CONTEXT_KEY, HANDED_ON_FOR, KEPT_FOR_NEXT_HOLDER, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, HANDED_ON_FOR, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
@@ -63,7 +63,8 @@ export async function handOverWaitingStarts(tx: Db, input: { companyId: string; 
     .from(wakes).leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, wakes.runId)))
     .where(and(eq(wakes.companyId, companyId), input.onlyWakeIds ? inArray(wakes.id, input.onlyWakeIds) : undefined,
       sql`${wakes.payload}->>'issueId' = ${issueId}`, sql`coalesce(${wakes.idempotencyKey}, '') !~ '^(chat-inbound|interaction-pending):'`,
-      or(eq(wakes.error, KEPT_FOR_NEXT_HOLDER), and(sql`${wakes.error} is distinct from ${HANDED_OVER}`, toAgentId ? ne(wakes.agentId, toAgentId) : undefined, or(
+      // The next holder may need no key of hers, or she is a member again.
+      or(inArray(wakes.error, [KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS]), and(sql`${wakes.error} is distinct from ${HANDED_OVER}`, toAgentId ? ne(wakes.agentId, toAgentId) : undefined, or(
         and(eq(wakes.status, "deferred_issue_execution"), isNull(wakes.runId)),
         and(isNotNull(heartbeatRuns.id), isNull(heartbeatRuns.startedAt), fromAgentId ? or(byPerson, eq(wakes.agentId, fromAgentId)) : byPerson, or(
           inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),

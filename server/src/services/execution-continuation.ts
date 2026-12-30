@@ -380,13 +380,14 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.createdAt),
       asc(issueThreadInteractions.id),
     );
-  // Handed-on messages and answers have their own turn. Promotion takes them out of deferred; a refusal
-  // on the writer's access must not make them instructions on somebody else's access instead.
+  // Fork: what a person had said and what came along with the task has a turn of its own, on that person's access. Until then, and if that access
+  // didn't carry it, no other turn is given it: the latest message counts as a turn's order, and one in a retry's history counts as delivered.
   const waiting = !rows.length && !interactions.length ? [] : await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
-    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
+    .where(and(eq(agentWakeupRequests.companyId, companyId),
       or(eq(agentWakeupRequests.status, "deferred_issue_execution"), and(eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, NOT_ON_THEIR_ACCESS))),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
-  const handedOn = new Set(waiting.flatMap(({ payload }) => queuedCommentIdsFromWakePayload(payload)));
+  const ownIds = new Set(continuationOriginCommentIds(input.context));
+  const handedOn = new Set(waiting.flatMap(({ payload }) => queuedCommentIdsFromWakePayload(payload)).filter(id => !ownIds.has(id)));
   const told = interactions.filter(row => !waiting.some(({ payload }) => payload?.interactionId === row.id));
   const triggerInteraction = interactions.find(
     (row) => row.id === input.context.interactionId,
@@ -950,7 +951,7 @@ export async function buildExecutionContinuation(input: {
       sourceRunId,
       ...(retriedReason ? { retriedReason } : {}),
     },
-    originCommentIds,
+    originCommentIds: originCommentIds.filter(id => !handedOn.has(id)),
     objective: noRequestLeft ? NO_REQUEST_LEFT : latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
     messages,

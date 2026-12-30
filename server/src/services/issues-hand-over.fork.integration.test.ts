@@ -8,7 +8,8 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
+import { completingBackend } from "../__tests__/helpers/completing-native-backend.js";
 import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
@@ -87,6 +88,9 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     const turns = async () => (await begun()).map(run => [names.get(run.agentId), ...words(run)]);
     /** The same for the new holder alone, with the person on whose access each turn works. */
     const access = async () => (await begun()).filter(run => run.agentId === colleague).map(run => [run.responsibleUserId, ...words(run)]);
+    /** What people had said that stands in the history a turn of the new holder was given. The latest of it counts as the turn's order. */
+    const history = (run: typeof heartbeatRuns.$inferSelect) => ((run.contextSnapshot?.executionContinuation as { messages?: Array<{ id: string }> } | undefined)?.messages ?? []).map(message => message.id).filter(id => said.has(id));
+    const told = async () => (await begun()).filter(run => run.agentId === colleague).map(run => [run.responsibleUserId, ...history(run)]);
     /** On whose access the hand-over's own start worked, each time it began. */
     const started = async () => (await begun()).filter(run => run.agentId === colleague && ["issue_assigned", "issue_handed_off"].includes(String(run.contextSnapshot?.wakeReason))).map(run => run.responsibleUserId);
     /** What the server's own workers do all the time. */
@@ -116,7 +120,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await db.update(agents).set({ status: "terminated" }).where(eq(agents.companyId, company));
       await beat.drainActiveRunExecutions();
     });
-    return { db, beat, company, task, clerk, colleague, second, lead, busy, runs, wakes, said, begun, turns, access, started, work, settles, waiting, say, write, page, occupy, free };
+    return { db, beat, company, task, clerk, colleague, second, lead, busy, runs, wakes, said, begun, turns, access, told, history, started, work, settles, waiting, say, write, page, occupy, free };
   }
   type Scene = Awaited<ReturnType<typeof scene>>;
 
@@ -195,6 +199,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await ways[way]!(s);
       await settled(s);
       expect([await s.access(), await s.started()]).toEqual([[[MARA], [CLEO, hers]], [MARA]]);
+      expect(await s.told()).toEqual([[MARA], [CLEO, hers]]);
     }, 90_000);
 
     it("the colleague starts for Mara although the clerk was at work on earlier words of Cleo's", async () => {
@@ -217,6 +222,8 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await settled(s);
       expect([await s.access(), await s.started()]).toEqual([[[MARA]], [MARA]]);
       expect(await status(s)).not.toBe("blocked");
+      // Also not in a turn that the server asks for afterwards, which works for Mara too.
+      expect((await s.runs()).filter(run => run.agentId === s.colleague).flatMap(s.history)).toEqual([]);
       expect(await s.db.select({ deletedAt: issueComments.deletedAt }).from(issueComments).where(eq(issueComments.id, hers))).toEqual([{ deletedAt: null }]);
     }, 90_000);
 
@@ -228,6 +235,14 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await settled(s);
       expect([await s.access(), await s.started()]).toEqual([[[MARA]], [MARA]]);
       expect(await status(s)).not.toBe("blocked");
+      // Handed on again while she is still away, her words aren't the next one's order either.
+      await s.free(s.second);
+      await s.page({ assigneeAgentId: s.second, status: "in_progress" });
+      await settled(s);
+      const next = (await s.begun()).filter(run => run.agentId === s.second);
+      expect(next.map(run => [run.responsibleUserId, ...s.history(run)])).toEqual([[MARA]]);
+      expect(next[0]!.contextSnapshot?.executionContinuation, "his order").toBeTruthy();
+      expect(JSON.stringify(next[0]!.contextSnapshot!.executionContinuation)).not.toContain("Please add May.");
     }, 90_000);
 
     it("the colleague's first turn falls: it had begun for Mara, and Cleo is heard once, on her own access", async () => {
@@ -283,6 +298,54 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     await s.free(s.clerk);
     await settled(s);
     expect((await s.turns()).filter(([agent]) => agent === "clerk")).toEqual([]);
+  }, 90_000);
+
+  it("the next holder hears Cleo if her access had ended with the one before and she is a member again", async () => {
+    const s = await scene(), hers = await s.write("Please add May.", CLEO), member = (status: string) => s.db.update(companyMemberships).set({ status }).where(eq(companyMemberships.principalId, CLEO));
+    await member("removed");
+    await s.page({ assigneeAgentId: s.colleague });
+    await settled(s);
+    expect(await s.access()).toEqual([[MARA]]);
+    await member("active");
+    await s.free(s.second);
+    await s.page({ assigneeAgentId: s.second });
+    await settled(s);
+    expect((await s.begun()).filter(run => run.agentId === s.second).map(run => [run.responsibleUserId, run.contextSnapshot?.wakeCommentIds ?? []])).toEqual([[MARA, []], [CLEO, [hers]]]);
+  }, 120_000);
+
+  /** The colleague's turns are native: a made-up session behind the real admission, preparation and contract. */
+  const native = async (s: Scene) => {
+    await s.db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).where(eq(agents.id, s.colleague));
+    const beat = heartbeatService(s.db, { nativeSessionBackendFactory: completingBackend(s.db) });
+    open.push(() => beat.drainActiveRunExecutions());
+    /** On whose access his first turn works, and what its contract asks of him. */
+    const first = async () => {
+      const firstOfHis = async () => (await s.begun()).find(({ agentId }) => agentId === s.colleague);
+      await expect.poll(async () => {
+        await beat.resumeDeferredExecutionReceipts({ companyId: s.company });
+        await beat.resumeQueuedRuns();
+        const run = await firstOfHis();
+        return run?.completionContractId ?? run?.error ?? null;
+      }, { timeout: 60_000, interval: 100 }).toMatch(/^[0-9a-f-]{36}$/);
+      const run = (await firstOfHis())!;
+      const [contract] = await s.db.select().from(completionContracts).where(eq(completionContracts.id, run.completionContractId!));
+      return [run.responsibleUserId, (contract!.contractJson as { criteria: Array<{ requirement: string }> }).criteria.map(({ requirement }) => requirement)];
+    };
+    return { beat, first };
+  };
+  it("the contract of the native turn that the hand-over asks for works for Mara and doesn't ask for what Cleo wrote", async () => {
+    const s = await scene(), { beat, first } = await native(s);
+    await s.write("Please add May.", CLEO);
+    await issueService(s.db).update(s.task, { assigneeAgentId: s.colleague, actorUserId: BEN });
+    await beat.wakeup(s.colleague, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId: s.task, mutation: "update" },
+      requestedByActorType: "user", requestedByActorId: BEN, contextSnapshot: { issueId: s.task, source: "issue.update" } });
+    expect(await first()).toEqual([MARA, ["Complete: April"]]);
+  }, 90_000);
+  it("the contract of the native turn that hears Cleo asks for her words, on her own access", async () => {
+    const s = await scene(), { first } = await native(s);
+    await s.write("Please add May.", CLEO);
+    await issueService(s.db).update(s.task, { assigneeAgentId: s.colleague, actorUserId: BEN });
+    expect(await first()).toEqual([CLEO, ["Please add May."]]);
   }, 90_000);
 
   it("Ben's word with the hand-over goes with its start, on his access. Cleo's stay on hers", async () => {
