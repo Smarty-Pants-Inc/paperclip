@@ -75,6 +75,7 @@ import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CO
   matchesSavedAnswer, readSetupHoldInput,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 import { lockHeldReview, separateReviewComments, withHeldReviewHead, type HeldReviewObservation } from "./held-github-review.js";
+import { personOriginRunSql } from "./heartbeat/queued-run-line.js";
 
 export { BACKLOG_CONTINUATION_MAX_AGE_MS, BACKLOG_CONTINUATION_SOURCE_CODES, FRESH_CONTINUATION_CHECK_KEY,
   FRESH_CONTINUATION_LIMIT_REACHED_REASON, freshContinuationCheckDue, heldExecutionWhere,
@@ -126,6 +127,9 @@ export const FRESH_CONTINUATION_CAUSE = "fresh_continuation" as const;
 export const FRESH_CONTINUATIONS_PER_HOUR = 6;
 /** Hard cap on consecutive non-progressing fresh continuations across hours/cadences. */
 export const FRESH_CONTINUATION_MAX_CONSECUTIVE = 8;
+/** Fork: tries after the first failed one for a save that never reached the sandbox, while a person waits. */
+const SAVE_NEVER_ARRIVED_PERSON_TRIES = 3;
+const SAVE_NEVER_ARRIVED_PERSON_WAIT_MS = 15 * 60_000;
 export const FRESH_CONTINUATION_WINDOW_MS = 60 * 60_000;
 const PERSON_RECHECK_MS = 60 * 60_000;
 /** Consecutive pending checks (about 12 minutes) before the fallback stops waiting. */
@@ -210,6 +214,26 @@ export const FRESH_CONTINUATION_SESSION_KEPT = "kept" as const;
 export function runRefusedBackup(run: { errorCode: string | null; error: string | null; resultJson?: unknown }) {
   return (run.errorCode === "runner_harness_state_mismatch" || run.errorCode === "native_session_interrupted") &&
     /^(?:native_session_recovery_failed: (?:Error: )?)?runner_harness_state_mismatch: backup_without_reusable_lease$/.test(currentRunFailureText(run) ?? "");
+}
+
+/** Fork: the save could not be brought to a sandbox that never held the conversation (native-session-executor.ts). A later
+ * try of the same run can end with other words, so its first failure counts too. */
+function saveNeverReachedSandbox(run: { error: string | null; resultJson?: unknown }, firstFailure: unknown) {
+  return [currentRunFailureText(run), firstFailure].some(text => typeof text === "string" && text.includes("resumed_unavailable: this_sandbox_never_held_it"));
+}
+
+/** Fork: a person asked for this run, or has answered a card since the conversation was last open, and its save has been
+ * missing for a while: a sandbox can come back after some minutes. */
+async function personWaitedForSave(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, now: Date) {
+  const same = sql`company_id = ${run.companyId}::uuid and native_session_id = ${run.nativeSessionId}::uuid`;
+  const [answer] = await tx.execute<{ due: boolean }>(sql`with opened as (
+      select max(finished_at) as at from heartbeat_runs where ${same} and session_id_after is not null)
+    select (${personOriginRunSql(sql`${run.companyId}::uuid`, sql`${run.id}::uuid`)}
+        or exists (select 1 from issue_thread_interactions, opened where company_id = ${run.companyId}::uuid and issue_id = ${issueId}::uuid
+          and status in ('answered', 'accepted', 'rejected') and resolved_by_user_id is not null and resolved_at > opened.at))
+      and (select min(finished_at) from heartbeat_runs, opened where ${same} and finished_at > opened.at)
+        <= ${new Date(now.getTime() - SAVE_NEVER_ARRIVED_PERSON_WAIT_MS).toISOString()}::timestamptz as due`);
+  return answer?.due === true;
 }
 
 /** True when a recorded continuation resumes the task's session rather than starting a fresh one. */
@@ -774,7 +798,7 @@ async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): P
 
 /** The opening context of the continuation. It names no person who must act. */
 export function freshContinuationNote(input: { runId: string; unverified: string[]; workspace: "restored_last_save" | "kept" | "initial_recipe";
-  created?: FreshContinuationCreatedObjects }) {
+  created?: FreshContinuationCreatedObjects; refusedBackup?: boolean }) {
   const actions = input.unverified.length
     ? `These actions of that run have unverified outcomes: ${input.unverified.join(", ")}. For each one, first check whether it took effect.`
     : "No action of that run is recorded with an unknown outcome; check the task's recent history before repeating any side effect.";
@@ -803,7 +827,7 @@ export function freshContinuationNote(input: { runId: string; unverified: string
       created.documents.length ? `saved documents ${created.documents.join(", ")}` : null,
     ].filter(Boolean).join("; ")}. Do not create or post them again; read them and continue from where they leave off.`
     : "";
-  return `The previous attempt (run ${input.runId}) was cut off before it finished. ${files}${read}${edited}${existing} ${actions} ${guidance}`;
+  return `The previous attempt (run ${input.runId}) was cut off before it finished. ${input.refusedBackup ? "The server could not open the task's earlier conversation, so this one starts without it: read the task's comments first. " : ""}${files}${read}${edited}${existing} ${actions} ${guidance}`;
 }
 
 const USER_TEXT = "The previous run was cut off. Paperclip continues the task in a fresh run from its last saved work.";
@@ -1436,12 +1460,24 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (c) Hard consecutive non-progressing cap across hours and cadences.
   const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE, now);
-  if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE) {
+  // Fork: the tries for a save that never reached this sandbox end in a new conversation, which says so; else nobody would
+  // ever answer. That conversation has no save of its own to miss, so this happens once. A waiting person gets it sooner.
+  const saveMissing = saveNeverReachedSandbox(run, coordinator?.failureDetail?.message);
+  const saveGivenUp = saveMissing && consecutive >= SAVE_NEVER_ARRIVED_PERSON_TRIES
+    && (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE
+      || await personWaitedForSave(tx, run, issue.id, now));
+  if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE && !saveGivenUp) {
     logger.warn(
       { runId: run.id, issueId: issue.id, consecutive, limit: FRESH_CONTINUATION_MAX_CONSECUTIVE },
       "Fresh continuation stopped: consecutive non-progressing continuation cap reached",
     );
     return { kind: "person_owned", reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
+  }
+
+  // Fork: the next try goes on in the same conversation only once this run's own stop is on record, moments after its end.
+  if (saveMissing && !saveGivenUp && !await preTurnRetrySession(tx, { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, true)) {
+    const stopWait = pending("saved_session_stop_pending", recheck);
+    if (stopWait) return stopWait;
   }
 
   // Only a person's saved wake can bypass the hourly cap, and only for this turn.
@@ -1546,14 +1582,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
   // A copy the new box is not authorized to restore cannot satisfy an exact
   // resume. Neither a transient read error nor another mismatch says this.
-  const refusedBackup = runRefusedBackup(run);
+  const cannotOpen = saveGivenUp || runRefusedBackup(run);
   const opening = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
-  const preTurnWriter = refusedBackup ? null : opening;
-  const restart = !refusedBackup && !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
-  const keepAtSettlement = !refusedBackup && (providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin);
+  const preTurnWriter = cannotOpen ? null : opening;
+  const restart = !cannotOpen && !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
+  const keepAtSettlement = !cannotOpen && (providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin);
+  const refusedBackup = cannotOpen || (saveMissing && !keepAtSettlement);
   const created = await createdObjects(tx, run);
-  const note = freshContinuationNote({ runId: run.id, unverified, created,
+  const note = freshContinuationNote({ runId: run.id, unverified, created, refusedBackup,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
   const decision: ExecutionReconciliation & { providerStopProof: "writer_ended" | "isolated" } = { runId: run.id, providerStopped: true,
     // Only a proven end is a stop. `isolated` means exactly: the old run's agent
@@ -1598,7 +1635,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage && untouched, savedWake) : undefined);
   // Fork: this task settled before the new worker. No older keep decision
   // exists for an intervening loss, so require the same proof as a Retry.
-  const held = !refusedBackup && !spent && !originalPin && !preTurnWriter && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
+  const held = !cannotOpen && !spent && !originalPin && !preTurnWriter && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
     !savedWakes.length && holds.some(hold => hold.status === "resolved" && hold.outcome === "blocked" &&
       hold.evidence.runId === run.id && readSystemRecovery(hold.evidence)?.state === "complete")
     ? await (await import("./native-runtime/person-retry-checkpoint.fork.js")).untouchedWriter(tx, {
@@ -1615,7 +1652,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         .returning({ status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId }))[0]!
     : issue;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
-    ...(refusedBackup ? { refusedBackup: true } : {}),
+    ...(refusedBackup && !sessionKept ? { refusedBackup: true } : {}),
     ...(delivery === "recorded" && !providerCrash ? { releasedDecision: {
       status: released.status, statusVersion: released.statusVersion, lastStatusDecisionId: released.lastStatusDecisionId,
     } } : {}),

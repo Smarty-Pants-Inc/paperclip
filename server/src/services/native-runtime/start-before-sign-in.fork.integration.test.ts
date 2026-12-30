@@ -6,7 +6,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
-import { agents, heartbeatRunEvents, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentWakeupRequests, agents, environmentLeases, heartbeatRunEvents, issueComments, issueThreadInteractions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -53,8 +53,8 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
     return first!;
   }
   /** The server's own periodic work, with every wait it recorded already over. */
-  async function pass(n: number) {
-    const later = new Date(Date.now() + n * 60 * 60_000);
+  async function pass(n: number, minutes = 60) {
+    const later = new Date(Date.now() + n * minutes * 60_000);
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 }); await t.heartbeat.drainActiveRunExecutions();
     await settleUnrecoverableExecutions(t.db, later);
@@ -98,6 +98,59 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
       if (change === "model") expect(last.runnerProfileJson?.nativeExecutionInput).toMatchObject({ provider: { model: "example/second" } });
     }, 300_000);
 
+  // The first start on another sandbox fails before the save is there. The next one needs proof that the old sandbox stopped.
+  boxIt.each([["comes later", "she waits"], ["never comes", "she waits"], ["never comes", "she waits, quick tries"], ["never comes", "she answered a card"],
+    ["never comes", "nobody waits"]] as const)(
+    "on a sandbox that never held the conversation: the proof that the old one stopped %s, %s", async (proof, who) => {
+    const first = await finishedTurn("nothing"), [old] = t.boxes.keys();
+    let asked = 0, refused = 0;
+    t.provider.resume = () => asked++ === 0 ? "expired" : undefined as never;
+    refuses = to => to.includes("/paperclip-runner/sessions/") && refused++ === 0;
+    await t.say(WORDS); await t.drain();
+    const lease = eq(environmentLeases.heartbeatRunId, first.id), [ended] = await t.db.select().from(environmentLeases).where(lease);
+    const { remoteExecutionTermination, sandboxStopAndRetainReceipt, ...unproven } = ended!.metadata as Record<string, unknown>;
+    expect(ended!.providerLeaseId).toBe(old);
+    expect(remoteExecutionTermination, "the old sandbox was proven stopped").toBeDefined();
+    await t.db.update(environmentLeases).set({ metadata: unproven }).where(lease);
+    if (who === "nobody waits" || who === "she answered a card") await t.db.update(agentWakeupRequests).set({ requestedByActorType: "system" }).where(eq(agentWakeupRequests.requestedByActorType, "user"));
+    if (who === "she answered a card") await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.issueId, kind: "request_confirmation",
+      status: "accepted", createdByAgentId: t.agentId, resolvedByUserId: t.owner, resolvedAt: new Date(),
+      payload: { version: 1, prompt: "Proceed?" }, result: { version: 1, outcome: "accepted" } });
+    for (let n = 1; n <= 80 && await t.heard(WORDS) === 0; n++) {
+      if (proof === "comes later" && (await t.runs())[2]?.status === "failed") await t.db.update(environmentLeases).set({ metadata: ended!.metadata }).where(lease);
+      // Quick tries: all of them within the quarter of an hour in which a sandbox can still come back.
+      await pass(n, who === "she waits, quick tries" && n <= 12 && (await t.runs()).length < 6 ? 1 : 60);
+    }
+    const runs = await t.runs(), last = runs.at(-1)!;
+    const page = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(c => c.authorType === "system").map(c => c.body);
+    const log = ((await t.heartbeat.readLog(runs[2]!.id)) as { content?: string }).content;
+    process.stdout.write(`ANOTHER SANDBOX, proof ${proof}, ${who}: ${JSON.stringify({ page, known: (await t.turns()).map(turn => turn.before),
+      runs: runs.map(r => [r.status, r.contextSnapshot?.forceFreshSession ?? false, r.error?.slice(-90)]) })}\n`);
+    // The next run sometimes gets one more new sandbox instead: that ends in a new conversation at once, and is older than this test.
+    const another = runs[2]!.error!.includes("backup_without_reusable_lease");
+    if (!another) expect(log).toContain("lacks=proof_that_the_old_sandbox_stopped");
+    expect(last.status).toBe("succeeded");
+    expect(await t.heard(WORDS)).toBe(1);
+    if (proof === "comes later" && !another) {
+      expect(last.nativeSessionId).toBe(first.nativeSessionId);
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+      expect(page).toEqual([]);
+    } else {
+      // Every try is for the same conversation; only then a new one, and she reads why. A person waits for three of them, and
+      // for a quarter of an hour; without one there are as many as for any run without progress.
+      expect(runs.slice(1, -1).every(r => r.nativeSessionId === first.nativeSessionId)).toBe(true);
+      const tries = runs.length - 3;
+      if (another) expect(tries).toBe(1);
+      else if (who === "she waits, quick tries") expect([4, 5], "tries without the proof").toContain(tries);
+      else expect(tries, "tries without the proof").toBe(who === "nobody waits" ? 8 : 3);
+      // The new run knows which one failed, and through it the conversation that was left.
+      expect(runs.find(r => r.id === last.contextSnapshot?.refusedBackupSourceRunId)?.nativeSessionId).toBe(first.nativeSessionId);
+      expect((await t.turns()).at(-1)!.text).toContain("could not open the task's earlier conversation");
+      expect(page).toEqual([expect.stringContaining("Your saved conversation couldn't be opened")]);
+    }
+  }, 600_000);
+
+  // These two leave an unfinished task behind, which any later case would go on with: only cases that look at their own runs may follow.
   boxIt.each(["nothing", "instruction"] as const)("when every start fails, her run ends after three with the reason: %s changed", async change => {
     const first = await finishedTurn(change);
     failing = Infinity;

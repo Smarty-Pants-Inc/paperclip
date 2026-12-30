@@ -13897,6 +13897,8 @@ export const NATIVE_PROVIDER_SESSION_CLOSED_ACTION =
 const RUNNER_PROVIDER_SESSION_CLOSED = "provider_session_closed";
 
 export const NATIVE_HARNESS_STATE_MISMATCH = "runner_harness_state_mismatch";
+/** Fork: the end of a missing saved state's text when this sandbox never ran the conversation (fresh-continuation-fallback.ts reads it). */
+const SANDBOX_NEVER_HELD_CONVERSATION = "this_sandbox_never_held_it";
 
 function formatRemoteRunnerRecoverySummary(diagnostic: RemoteRunnerRecoveryDiagnostic): string {
   const parts = [formatRemoteRunnerRecoveryLabel(diagnostic)];
@@ -28586,7 +28588,18 @@ async function createRunnerdBackendWithinSessionClaim(
     return await moveInterruptedBootstrapSessionAside() ? backup : null;
   };
 
-  const logMissingHarnessState = async (): Promise<void> => {
+  const sandboxNeverHeldConversation = async (): Promise<boolean> => {
+    const providerLeaseId = sandboxLeaseAcquisition?.providerLeaseId;
+    if (!providerLeaseId) return false;
+    const { companyId, runId } = input.execution.binding;
+    const opened = await input.db.select({ providerLeaseId: environmentLeases.providerLeaseId }).from(heartbeatRuns)
+      .innerJoin(environmentLeases, and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, heartbeatRuns.id)))
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
+        ne(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.sessionIdAfter)));
+    return opened.length > 0 && opened.every(lease => lease.providerLeaseId !== null && lease.providerLeaseId !== providerLeaseId);
+  };
+
+  const logMissingHarnessState = async (lacks: string): Promise<void> => {
     if (!remoteCommandRunner || !remoteSessionRoot || !remoteStateDirectory) return;
     const probe = await remoteCommandRunner.execute({
       command: "sh",
@@ -28599,7 +28612,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const names = new Set((probe?.stdout ?? "").split(/\s+/));
     const missing = ["session_directory", "runner_state", "provider_state"].filter(name => names.has(name));
     const detail = !probe || probe.timedOut ? "check_timed_out" : probe.exitCode !== 0 ? "check_failed"
-      : `missing=${missing.join(",") || "none"},runner_launched=${names.has("runner_was_launched")}`;
+      : `missing=${missing.join(",") || "none"},runner_launched=${names.has("runner_was_launched")},lacks=${lacks}`;
     await input.onLog?.("stderr", `[paperclip-runner] The reused sandbox has no usable saved state (${detail},restart=${input.restartRecovery?.kind ?? "none"}).\n`);
   };
 
@@ -29131,8 +29144,12 @@ async function createRunnerdBackendWithinSessionClaim(
                         await restoreBackupIntoResumedSandbox(null);
                       } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
                           !(await claimUntouchedRemoteSession())) {
-                        await logMissingHarnessState();
-                        throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
+                        // Fork: name the part that kept the save from being brought in, and whether this sandbox ever held the
+                        // conversation. One that did can still be loading its disk; only one that never did ends in a new one.
+                        const neverHeld = state.incompleteReason === "unavailable" && await sandboxNeverHeldConversation().catch(() => false);
+                        await logMissingHarnessState(!neverHeld ? "nothing_known" : !backupAvailable ? "save" : !retiredSourceBackup ? "usable_save"
+                          : "proof_that_the_old_sandbox_stopped");
+                        throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}${neverHeld ? `: ${SANDBOX_NEVER_HELD_CONVERSATION}` : ""}`);
                       }
                     } else {
                       await recordInPlaceHarnessReuse(
