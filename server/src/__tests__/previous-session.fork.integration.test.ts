@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { waitForCondition } from "./helpers/native-restart.js";
@@ -184,8 +184,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
     send({ id, result: { thread: { id: threadId, sessionId: threadId,
       turns: [...(last && last.id !== turnId ? [last] : []), ...(turnId ? [{ id: turnId, status: 'inProgress' }] : [])] } } });
   } else if (method === 'turn/steer') {
-    record({ kind: 'steer', threadId });
-    send({ id, result: { turnId } });
+    record({ kind: 'steer', threadId, raw: JSON.stringify(params) });
+    // The message is in the turn, and nobody hears of that.
+    if (!existsSync(root + '/unheard')) send({ id, result: { turnId } });
   } else if (method === 'turn/start') {
     turnId = randomUUID();
     writeFileSync(saved('turn'), JSON.stringify({ id: turnId, status: 'inProgress', items: [] }));
@@ -414,7 +415,7 @@ describe("previous session on a fresh native turn", () => {
     targetObject = undefined;
     versioned = false;
     for (const name of ["silent", "full"]) await rm(join(root, "boxes", name), { force: true });
-    for (const name of ["refuses", "raises"]) await rm(join(root, name), { force: true });
+    for (const name of ["refuses", "raises", "unheard"]) await rm(join(root, name), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
       const path = join(root, name);
@@ -469,7 +470,7 @@ describe("previous session on a fresh native turn", () => {
     const own = (await seen()).filter(record => record.run === id);
     const kind = (name: string) => own.filter(record => record.kind === name);
     return { opens: kind("open"), inputs: kind("input"), requests: kind("request"), finishes: kind("finish"), unexpected: kind("unexpected"),
-      processes: kind("process"), raised: kind("raised").map(record => record.result), markers: kind("markers")[0], lost: kind("lost")[0]?.first, reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
+      processes: kind("process"), steers: kind("steer"), raised: kind("raised").map(record => record.result), markers: kind("markers")[0], lost: kind("lost")[0]?.first, reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
   };
 
   /** The provider waits where this gate is, until the case opens it or the provider dies. */
@@ -1082,6 +1083,35 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "not_yours", message: refusal }]);
     expect(await c.audits(finished.id)).toHaveLength(0);
     expectHandoff(after.inputs[0]!.raw!, [first.id]);
+  }, CASE_MS);
+
+  it("another person's message that the turn may have got, although nobody confirmed it, takes part in that turn", async () => {
+    const c = await company(), turn = await gate("turn");
+    await writeFile(join(root, "unheard"), "");
+    await c.comment("HOLD-TURN at the first span.");
+    await turn.reached;
+    const held = (await c.runs(c.issueId))[0]!;
+    await c.comment("Here is the inspection sheet.", secondUser);
+    await waitForCondition("the message in the turn", async () => (await records(held.id)).steers.length === 1, STEP_MS);
+    const acquire = await gate("acquire");
+    await turn.remove();
+    const first = await c.ended(c.issueId, 1);
+    expect(first.responsibleUserId).toBe(firstUser.id);
+    expect(await db.select({ person: runIdentityContexts.responsibleUserId, status: runIdentityContexts.status }).from(runIdentityContexts)
+      .where(and(eq(runIdentityContexts.runId, first.id), eq(runIdentityContexts.cause, "steering")))).toEqual([{ person: secondUser.id, status: "pending" }]);
+    // The message comes again in a turn of its own. That one is stopped before it opens anything, so only the first turn can have the message.
+    await acquire.reached;
+    const again = (await c.runs(c.issueId))[1]!;
+    await api("POST", "/heartbeat-runs/" + again.id + "/cancel", {});
+    await acquire.remove();
+    await waitForCondition("the stop to settle", async () => (await c.runs(c.issueId))[1]?.status === "cancelled", STEP_MS);
+    expect((await records(again.id)).processes).toHaveLength(0);
+    await c.reset();
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 3);
+    expect(next.responsibleUserId).toBe(firstUser.id);
+    await verifyRefused(c, next, [first]);
+    expect(await callReader(c, next)).toEqual(notYours);
   }, CASE_MS);
 
   it("a run from before the Runner names no model and no account, so it is not offered", async () => {

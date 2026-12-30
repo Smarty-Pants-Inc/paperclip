@@ -95,7 +95,8 @@ function onlyParticipant(person: SQL) {
       union all
       select context.responsible_user_id from ${runIdentityContexts} context
         where context.company_id = r.company_id and context.run_id = r.id
-          and ${conversationIdentityPredicate(sql`r.active_identity_context_id`)}
+          -- A message that was sent into the turn and never confirmed can be in it.
+          and (${conversationIdentityPredicate(sql`r.active_identity_context_id`)} or (context.cause = 'steering' and context.status = 'pending'))
       union all
       select message.author_user_id
       from jsonb_array_elements_text(${starts}) wake(id)
