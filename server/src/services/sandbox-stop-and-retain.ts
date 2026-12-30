@@ -65,6 +65,10 @@ export async function sendHoldersStopForHim(tx: Db, lease: { id: string; company
   return marked.length > 0;
 }
 
+/** Fork: on the old lease of a sandbox that is being woken (`until`: no answer can come after it), or whose wake got no
+ * answer (`until` 0). There is no new lease yet, and the old one still says that the sandbox is stopped. */
+export const SANDBOX_WAKE_KEY = "sandboxWakeAttempt";
+
 type Lease = Pick<typeof environmentLeases.$inferSelect,
   "id" | "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId" | "metadata">;
 export const SANDBOX_STOP_AND_RETAIN_KEY = "sandboxStopAndRetain";
@@ -266,7 +270,8 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     ...(retention ? { leasePolicy: retention.leasePolicy } : {}),
     // A destroy claim turned into this stop drops its recorded destroy method.
     metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'
-      - ${fromStatus === "pending_cleanup" ? "pluginLeaseCleanupMethod" : ""}::text) || ${JSON.stringify({
+      - ${fromStatus === "pending_cleanup" ? "pluginLeaseCleanupMethod" : ""}::text
+      - (case when (${environmentLeases.metadata}#>>'{sandboxWakeAttempt,until}')::numeric > ${Date.now()} then '' else ${SANDBOX_WAKE_KEY} end)::text) || ${JSON.stringify({
       [SANDBOX_STOP_AND_RETAIN_KEY]: intent, pendingCleanupAttemptId: requestId,
       ...(fromStatus === "active" && Object.keys(recovery).length
         ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { ...recovery, runId: lease.heartbeatRunId, recoveredAt: now.toISOString() } } : {}),

@@ -328,7 +328,8 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { peerWarmCloseHoldEnds, WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
-import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, stopWaitsOnEmergencyStop } from "./own-sandbox-stop.fork.js";
+import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, refuseStartOnEmergencyStop, StartRefusedByEmergencyStop,
+  stopWaitsOnEmergencyStop, wakeSandboxUnlessStopped } from "./own-sandbox-stop.fork.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
@@ -2582,7 +2583,8 @@ function createSandboxEnvironmentDriver(
             resumed = await measureRunPhase("environment.acquire.resume_rpc", async () => {
               while (true) {
                 try {
-                  return await pluginWorkerManager.call(
+                  const timeoutMs = Math.min(configuredResumeTimeoutMs, Math.max(1, resumeDeadline - Date.now()));
+                  return await wakeSandboxUnlessStopped(db, reusableLease, timeoutMs, () => pluginWorkerManager.call(
                     pluginProvider.resolved.plugin.id,
                     "environmentResumeLease",
                     {
@@ -2597,11 +2599,8 @@ function createSandboxEnvironmentDriver(
                       leaseStatus: reusableLease.status,
                       lastRun,
                     },
-                    Math.min(
-                      configuredResumeTimeoutMs,
-                      Math.max(1, resumeDeadline - Date.now()),
-                    ),
-                  );
+                    timeoutMs,
+                  ));
                 } catch (error) {
                   // The provider named when it starts sandboxes again. Repeating
                   // the resume before then cannot pass, so stop at once and let
@@ -2650,7 +2649,8 @@ function createSandboxEnvironmentDriver(
           } catch (error) {
             // The provider starts no sandbox before a named time: a new one
             // would be refused too. Keep the lease untouched for the wait.
-            if (error instanceof EnvironmentProviderUnavailableError) throw error;
+            if (error instanceof EnvironmentProviderUnavailableError || error instanceof StartRefusedByEmergencyStop) throw error;
+            await refuseStartOnEmergencyStop(db, input.companyId);
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await reusableSandboxReplacementPlan({

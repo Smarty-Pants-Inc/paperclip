@@ -3,14 +3,14 @@ import { companies, environmentLeases, heartbeatRuns, nativeRunFinalizations, ty
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
-import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
 import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
 import { environmentService } from "./environments.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { getSandboxProvider } from "./sandbox-provider-runtime.js";
 import { keptSandboxRunning, notedAndNotStopped, prepareUnconfirmedSourceSandboxStop, sandboxOfItsHolder, sendHoldersStopForHim,
-  STOPPED_FOR_HOLDER_KEY } from "./sandbox-stop-and-retain.js";
+  SANDBOX_WAKE_KEY, STOPPED_FOR_HOLDER_KEY } from "./sandbox-stop-and-retain.js";
 
 /**
  * Fork: the sandboxes of a company on Emergency STOP. The server that holds an agent ends its turn and stops its sandbox
@@ -30,15 +30,58 @@ const ofStoppedCompany = eq(companies.id, environmentLeases.companyId);
 const stillRunning = () => or(keptSandboxRunning(), notedAndNotStopped());
 
 async function nextEmergencySandboxStopAt(db: Db): Promise<number | null> {
-  const [row] = await db.select({ next: sql<string | null>`min(${due})` }).from(environmentLeases)
-    .innerJoin(companies, ofStoppedCompany).where(and(emergencyStopped(), stillRunning()));
-  return row?.next == null ? null : Number(row.next);
+  const rows = await db.select({ next: sql<string>`min(${due})` }).from(environmentLeases).innerJoin(companies, ofStoppedCompany)
+    .where(and(emergencyStopped(), stillRunning()))
+    .unionAll(db.select({ next: sql<string>`min(${wakeEndsAt})` }).from(environmentLeases).innerJoin(companies, ofStoppedCompany).where(sandboxWakeUnsettled()));
+  const deadlines = rows.flatMap(row => row.next === null ? [] : [Number(row.next)]);
+  return deadlines.length ? Math.min(...deadlines) : null;
+}
+
+const wakeEndsAt = sql`(${environmentLeases.metadata}#>>'{sandboxWakeAttempt,until}')::numeric`;
+
+/** A sandbox of a stopped company that says it is stopped, while a wake is on its way to it or got no answer. A start tries for
+ * six minutes at most, so an older mark isn't of this STOP. The date comes first: it spares reading the long column. */
+export function sandboxWakeUnsettled() {
+  return and(emergencyStopped(), eq(environmentLeases.status, "released"),
+    sql`${environmentLeases.updatedAt} > ${companies.stoppedAt} - interval '10 minutes'`,
+    sql`${environmentLeases.metadata}->${SANDBOX_WAKE_KEY}->>'leaseId' = ${environmentLeases.id}::text`,
+    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' is distinct from 'destroyed'`);
+}
+
+/** The company is on Emergency STOP: a start may not wake a sandbox again, nor take a new one instead. */
+export class StartRefusedByEmergencyStop extends Error {}
+
+export async function refuseStartOnEmergencyStop(db: Db, companyId: string): Promise<void> {
+  // A press holds this row until it commits. Read by its id alone, so that this waits for the press and sees it.
+  const [company] = await db.select({ status: companies.status, reason: companies.pauseReason }).from(companies)
+    .where(eq(companies.id, companyId)).for("key share");
+  if (company?.status === "paused" && company.reason === "emergency_stop") throw new StartRefusedByEmergencyStop("Emergency STOP: no sandbox is woken.");
+}
+
+/** One try to wake a sandbox. Its mark is committed first, so a press sees either the mark, or the start sees the press. */
+export async function wakeSandboxUnlessStopped<T>(db: Db, lease: { id: string; companyId: string }, timeoutMs: number, wake: () => Promise<T>): Promise<T> {
+  const mark = (tx: Db, until: number) => tx.update(environmentLeases).set({ updatedAt: new Date(),
+    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [SANDBOX_WAKE_KEY]: { leaseId: lease.id, until } })}::jsonb` })
+    .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
+  await db.transaction(async tx => {
+    await mark(tx as unknown as Db, Date.now() + timeoutMs + 5_000);
+    await refuseStartOnEmergencyStop(tx as unknown as Db, lease.companyId);
+  });
+  try { return await wake(); }
+  catch (error) {
+    // It can have started all the same. During a STOP the worker below stops it, and until then nobody reads that it is.
+    await db.transaction(async tx => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.emergencyStop, lease.companyId);
+      await mark(tx as unknown as Db, 0);
+    }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** As the lease is now, under its lock: the note is only written on the row that was read. */
-async function runningSandboxOfStoppedCompany(tx: Db, leaseId: string) {
+async function runningSandboxOfStoppedCompany(tx: Db, leaseId: string, wokenToo = false) {
   const [row] = await tx.select({ lease: environmentLeases }).from(environmentLeases).innerJoin(companies, ofStoppedCompany)
-    .where(and(eq(environmentLeases.id, leaseId), emergencyStopped(), stillRunning())).for("update", { of: environmentLeases });
+    .where(and(eq(environmentLeases.id, leaseId), emergencyStopped(), or(stillRunning(), wokenToo ? sandboxWakeUnsettled() : undefined))).for("update", { of: environmentLeases });
   return row?.lease;
 }
 
@@ -55,11 +98,14 @@ const heldHere = (metadata: unknown) => readEnvironmentLeaseController(metadata)
 /** Writes the notes. The sweep of pending cleanups sends the stops. Returns whether there is a new one. */
 async function stopSandboxesOfStoppedCompanies(db: Db): Promise<boolean> {
   const rows = await db.select({ id: environmentLeases.id }).from(environmentLeases).innerJoin(companies, ofStoppedCompany)
-    .where(and(emergencyStopped(), stillRunning(), sql`${due} <= ${Date.now()}`)).orderBy(asc(environmentLeases.acquiredAt));
+    .where(or(and(emergencyStopped(), stillRunning(), sql`${due} <= ${Date.now()}`), and(sandboxWakeUnsettled(), sql`${wakeEndsAt} <= ${Date.now()}`)))
+    .orderBy(asc(environmentLeases.acquiredAt));
   let handed = false;
   for (const { id } of rows) await db.transaction(async transaction => {
-    const tx = transaction as unknown as Db, lease = await runningSandboxOfStoppedCompany(tx, id);
+    const tx = transaction as unknown as Db, lease = await runningSandboxOfStoppedCompany(tx, id, true);
     if (!lease) return;
+    // A sandbox that was only being woken is never removed for want of a stop. The page goes on saying that it isn't confirmed.
+    if (lease.status === "released" && stopUnsupported(db, lease)) return;
     const moved = lease.status === "pending_cleanup" ? await sendHoldersStopForHim(tx, lease) : stopUnsupported(db, lease)
       ? await environmentService(tx).releaseLease(id, "pending_cleanup", { failureReason: "company_emergency_stop", cleanupStatus: "pending" })
       : await prepareUnconfirmedSourceSandboxStop(tx, lease, { [STOPPED_FOR_HOLDER_KEY]: { leaseId: id } });
