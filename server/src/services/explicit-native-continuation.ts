@@ -371,7 +371,9 @@ export async function admitExplicitNativeContinuation(input: {
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId), personMessageWakeRequestSql,
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-    sql`${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb`,
+    // The company's Stop also keeps a message from a chat channel (pause-turn-before-cancel.ts), whose receipt has no such mark.
+    sql`(${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
+      or ${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%')`,
   ))).some(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId)) : false;
   if (!input.dryRun) await preserveTaskRemoteWorkspaceWriter(db, companyId, issueId);
   blocker = await getExecutionBlocker(db, companyId, issueId);
