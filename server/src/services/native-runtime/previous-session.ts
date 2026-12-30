@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, nativeHarnessBackups, heartbeatRuns, issues, issueComments, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, decisions, nativeHarnessBackups, heartbeatRuns, issues, issueComments, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { conversationIdentityPredicate } from "../heartbeat/conversation-keep-rule.fork.js";
 import { answeredByAskedProvider, sameModelProvider } from "../heartbeat/model-route.fork.js";
@@ -109,7 +109,14 @@ function onlyParticipant(person: SQL) {
       -- An approval, a mark on a remark in a document, or a button: whatever it was, somebody asked for this turn.
       select asked.requested_by_actor_id from ${agentWakeupRequests} asked
       where asked.company_id = r.company_id and asked.run_id = r.id
-        and asked.requested_by_actor_type = 'user' and asked.requested_by_actor_id is not null
+        and asked.requested_by_actor_type = 'user'
+        -- These two words stand where no person did it: a review that expired, for example.
+        and asked.requested_by_actor_id not in ('board', 'local-board')
+      union all
+      -- A decision that stands alone wakes without an asker, and only the wake names it.
+      select decision.decided_by_user_id from ${agentWakeupRequests} asked
+      join ${decisions} decision on decision.company_id = r.company_id and decision.id = ${textAsUuid(sql`lower(asked.payload->>'decisionId')`)}
+      where asked.company_id = r.company_id and asked.run_id = r.id and decision.decided_by_user_id is not null
       union all
       select answer.person from ${issueThreadInteractions} card
       -- A list of verdicts names a person for each item, also while other items are open.

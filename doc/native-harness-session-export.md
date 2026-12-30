@@ -28,8 +28,9 @@ checks every run of that conversation, and the calling run as well:
   message that started it or was sent into it, and through an answer to a card
   that started it, came with its first input or reached it while it was at
   work. A message that was sent into a turn counts whatever became of it. So
-  does whoever asked for the turn in another way: by deciding an approval, by a
-  question mark on a remark in a document, or with a button.
+  does whoever asked for the turn in another way: by deciding an approval or a
+  decision that stands alone, by a question mark on a remark in a document, or
+  with a button.
 - **The same AI account.** Each run's record has to name the same login. A run
   without an AI connection names none, so its agent is told of no session.
 - **The same provider,** by the name of the model that was asked for. For a

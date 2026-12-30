@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts, toolActionRequests, toolInvocations } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, approvals, createDb, decisions, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts, toolActionDeliveries, toolActionRequests, toolInvocations } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { waitForCondition } from "./helpers/native-restart.js";
@@ -1556,6 +1556,29 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await verifySeen(c, next, [first], who());
   }, CASE_MS);
 
+  it.each(each)("a decision that stands alone, made by %s", async (_, who) => {
+    const c = await company();
+    await writeFile(join(root, "raises"), JSON.stringify({ name: "call_api", args: { operationId: "POST /api/companies/{companyId}/decisions", pathParams: { companyId: c.companyId },
+      body: { title: "The next span", body: "Which span comes next?", continuationPolicy: "wake_origin_agent", options: span.options.map(option => ({ ...option, effects: [] })) } } } satisfies Card));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1), [decision] = await db.select().from(decisions).where(eq(decisions.companyId, c.companyId));
+    expect(decision, JSON.stringify((await records(first.id)).raised)).toMatchObject({ status: "open", originRunId: first.id });
+    await c.reset();
+    await api("PATCH", "/issues/" + c.issueId, { status: "in_review" });
+    await api("POST", "/decisions/" + decision!.id + "/decide", { optionId: "north" }, who());
+    const next = await c.ended(c.issueId, 2);
+    expect(await askedBy(next), "the wake names nobody").toEqual([]);
+    if (who() === firstUser) return verifySeen(c, next, [first], firstUser);
+    // Not verifyRefused: the task's history brings back the call that made the decision, and its answer names the run that made it.
+    const { inputs, opens } = await records(next.id);
+    expect(next.responsibleUserId).toBe(firstUser.id);
+    expect(opens.map(open => [open.method, open.offered])).toEqual([["thread/start", false]]);
+    expect(inputs[0]!.raw!.split(refusal)).toHaveLength(2);
+    expect(inputs[0]!.raw!.includes(tool)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    expect(await callReader(c, next)).toEqual(notYours);
+  }, CASE_MS);
+
   it.each(each)("a question mark on a remark in a document, set by %s", async (_, who) => {
     const c = await company(), text = "The bridge has three spans.", quote = "three spans", start = text.indexOf(quote), end = start + quote.length;
     await api("PUT", "/issues/" + c.issueId + "/documents/spans", { title: "Spans", format: "markdown", body: text });
@@ -1581,25 +1604,28 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await verifySeen(c, next, [first], who());
   }, CASE_MS);
 
+  /** A tool call that waits for a person's review. No app is connected here, so the case itself writes it. The server's own routes and jobs settle it. */
+  async function toolReview(c: Company, run: Run, span: string, expiresAt: Date | null = null) {
+    const [invocationId, actionRequestId, id] = [randomUUID(), randomUUID(), randomUUID()], canonicalArgumentsHash = createHash("sha256").update(span).digest("hex");
+    await db.insert(toolInvocations).values({ id: invocationId, companyId: c.companyId, actorType: "agent", actorId: c.agentId, agentId: c.agentId, issueId: c.issueId, runId: run.id,
+      toolName: "close_span", argumentsHash: canonicalArgumentsHash, approvalState: "pending", status: "pending" });
+    await db.insert(issueThreadInteractions).values({ id, companyId: c.companyId, issueId: c.issueId, kind: "request_confirmation", createdByAgentId: c.agentId, sourceRunId: run.id, title: "Close the " + span + " span",
+      requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", payload: { version: 1, prompt: "Close the " + span + " span?", toolAction: { version: 1, actionRequestId, invocationId,
+        toolName: "close_span", toolDisplayName: "Close span", connectionId: null, applicationId: null, appDisplayName: null, risk: "write", previewMarkdown: "Close the " + span + " span.",
+        argumentsSummaryJson: "{}", argumentsHash: canonicalArgumentsHash, expiresAt: expiresAt?.toISOString() ?? null } } });
+    await db.insert(toolActionRequests).values({ id: actionRequestId, companyId: c.companyId, invocationId, issueId: c.issueId, interactionId: id, canonicalArgumentsHash,
+      canonicalArgumentsSummary: { summary: "{}" }, requestedByAgentId: c.agentId, expiresAt, updatedAt: new Date() });
+    await db.insert(toolActionDeliveries).values({ actionRequestId, companyId: c.companyId, issueId: c.issueId, interactionId: id });
+    return id;
+  }
+
   it.each(each)("two tool calls whose reviews come back together, one of them decided by %s", async (_, who) => {
     const c = await company(), turn = await gate("review"), ending = await gate("ending");
     await writeFile(join(root, "raises"), JSON.stringify({ waits: true }));
     await c.comment("CHOOSE-MARKERS for the first span.");
     await turn.reached;
     const [live] = await c.runs(c.issueId), cards: string[] = [];
-    // No app is connected here, so the case itself writes the two calls that wait for a review. The server's own route takes each decision.
-    for (const span of ["north", "south"]) {
-      const [invocationId, actionRequestId, id] = [randomUUID(), randomUUID(), randomUUID()], canonicalArgumentsHash = createHash("sha256").update(span).digest("hex");
-      await db.insert(toolInvocations).values({ id: invocationId, companyId: c.companyId, actorType: "agent", actorId: c.agentId, agentId: c.agentId, issueId: c.issueId, runId: live!.id,
-        toolName: "close_span", argumentsHash: canonicalArgumentsHash, approvalState: "pending", status: "pending" });
-      await db.insert(issueThreadInteractions).values({ id, companyId: c.companyId, issueId: c.issueId, kind: "request_confirmation", createdByAgentId: c.agentId, sourceRunId: live!.id, title: "Close the " + span + " span",
-        requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", payload: { version: 1, prompt: "Close the " + span + " span?", toolAction: { version: 1, actionRequestId, invocationId,
-          toolName: "close_span", toolDisplayName: "Close span", connectionId: null, applicationId: null, appDisplayName: null, risk: "write", previewMarkdown: "Close the " + span + " span.",
-          argumentsSummaryJson: "{}", argumentsHash: canonicalArgumentsHash, expiresAt: null } } });
-      await db.insert(toolActionRequests).values({ id: actionRequestId, companyId: c.companyId, invocationId, issueId: c.issueId, interactionId: id, canonicalArgumentsHash,
-        canonicalArgumentsSummary: { summary: "{}" }, requestedByAgentId: c.agentId });
-      cards.push(id);
-    }
+    for (const span of ["north", "south"]) cards.push(await toolReview(c, live!, span));
     // The turn ends in the wait for both. Until the run has ended, nothing brings back a single decision.
     await turn.remove();
     await ending.reached;
@@ -1613,6 +1639,25 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await c.reset();
     await c.comment("Check the third span.");
     await verifySeen(c, await c.ended(c.issueId, 3), [first, next], who());
+  }, CASE_MS);
+
+  it("a review that expired without anybody's decision is nobody's part in the turn", async () => {
+    const c = await company(), turn = await gate("review"), ending = await gate("ending");
+    await writeFile(join(root, "raises"), JSON.stringify({ waits: true }));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    await turn.reached;
+    const [live] = await c.runs(c.issueId), expired = await toolReview(c, live!, "north", new Date()), decided = await toolReview(c, live!, "south");
+    await turn.remove();
+    await ending.reached;
+    await act("reject")(c, decided, firstUser); // The server looks at the deadlines whenever a review changes.
+    await waitForCondition("the review to expire", async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, expired)))[0]!.status === "expired", STEP_MS);
+    await ending.remove();
+    const first = await c.ended(c.issueId, 1), next = await c.ended(c.issueId, 2);
+    expect(next.contextSnapshot).toMatchObject({ interactionIds: [expired, decided] });
+    expect(await askedBy(next), "a word that is no person").toEqual(["board"]);
+    await c.reset();
+    await c.comment("Check the third span.");
+    await verifySeen(c, await c.ended(c.issueId, 3), [first, next], firstUser);
   }, CASE_MS);
 
   it.each(each)("a message that the provider did not take into the turn, written by %s", async (_, who) => {
