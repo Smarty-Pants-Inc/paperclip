@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
-import { logActivity } from "../activity-log.js";
+import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
+import { logActivity, type ActivityPublication } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 
 /**
@@ -123,6 +123,25 @@ export async function recordNativeResponsePublicationAttempt(db: Db, input: {
     });
     return { state: "failed" as const };
   });
+}
+
+/**
+ * Announces a run's saved reply, once: only on this event does the page read the run, and so the reply's end time,
+ * again. Call it in or after the write that saved the reply; where two writers reach one reply, the second is silent.
+ */
+export async function announceRunReply(db: Db, run: { id: string; companyId: string; agentId: string },
+  issue: { id: string; identifier?: string | null; title?: string | null }, comment: { id: string; body: string; snippetOverride?: string },
+  authorizationReason: string | null | undefined, presentationSource: string, postCommit?: ActivityPublication[]) {
+  const [announced] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, run.companyId), eq(activityLog.runId, run.id), eq(activityLog.action, "issue.comment_added"),
+    sql`${activityLog.details} ->> 'commentId' = ${comment.id} and ${activityLog.details} ->> 'source' = 'run_presentation_resolver'`)).limit(1);
+  if (announced) return;
+  await logActivity(db, {
+    companyId: run.companyId, actorType: "agent", actorId: run.agentId, agentId: run.agentId, runId: run.id,
+    issueId: issue.id, action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+    details: { commentId: comment.id, bodySnippet: comment.snippetOverride ?? comment.body.slice(0, 120), identifier: issue.identifier ?? null,
+      issueTitle: issue.title ?? null, authorizationReason, source: "run_presentation_resolver", presentationSource },
+  }, postCommit);
 }
 
 /** JSON object to merge into `result_json` in the same write that records a
