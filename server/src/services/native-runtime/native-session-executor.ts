@@ -23887,7 +23887,8 @@ export function createRemoteRunnerProcessLauncher(input: {
           bypassSession: true,
           onLog: input.onLog,
         }).catch((error: unknown) => {
-          if (isPluginRpcTimeout(error)) return null;
+          // Fork: the provider can't say whether the command ran. The Runner's own mark says it: wait for that, as after a time-out.
+          if (isPluginRpcTimeout(error) || boatCommandUnconfirmedEvidence(error)) return null;
           throw error;
         }).finally(() => { clearTimeout(dialTimer); allowDial(); });
         if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
