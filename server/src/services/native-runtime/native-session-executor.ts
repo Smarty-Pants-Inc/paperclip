@@ -127,7 +127,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { savedByFallenOpening, savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, personsPiCrash, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, unansweredPiStart, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -29067,7 +29067,9 @@ async function createRunnerdBackendWithinSessionClaim(
           const [saved] = await input.db.select({ runId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
             eq(agentTaskSessions.companyId, input.execution.binding.companyId), eq(agentTaskSessions.agentId, input.execution.binding.agentId),
             eq(agentTaskSessions.taskKey, input.execution.binding.issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"))).limit(1);
-          const secondForPerson = await personsPiCrash(input.db, input.execution.binding, saved?.runId) !== null;
+          // Whoever wrote: a colleague's message in the run is no reason to leave the task standing after the second fall. The new
+          // conversation shows nobody the old one.
+          const secondForPerson = !!saved?.runId && await unansweredPiStart(input.db, { ...input.execution.binding, runId: saved.runId }) !== null;
           // Fork: the same for a run's second try that went back to the saved conversation.
           const repeated = (secondForPerson || crashesBefore >= allowed || input.returnsToSavedConversation === true) && snapshot.providerRecoveryPolicy !== "same_session_only";
           logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
