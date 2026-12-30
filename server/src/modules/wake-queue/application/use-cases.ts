@@ -162,20 +162,36 @@ async function runReleaseDrain(
   const preservedWakeIds: string[] = [];
 
   while (true) {
-    const candidate = await ports.transaction.findNextDeferredWake({
+    const next = await ports.transaction.findNextDeferredWake({
       companyId: run.companyId, issueId: issue.id,
       ...(preservedWakeIds.length ? { excludedWakeIds: preservedWakeIds } : {}),
     });
-    if (!candidate) break;
-    if (processedWakeIds.has(candidate.id)) {
+    if (!next) break;
+    if (processedWakeIds.has(next.id)) {
       throw new WakeQueueApplicationError(
         "deferred_wake_not_advanced",
         "Deferred wake queue read the same wake id twice; the row did not leave the deferred status",
-        { companyId: run.companyId, issueId: issue.id, wakeId: candidate.id },
+        { companyId: run.companyId, issueId: issue.id, wakeId: next.id },
       );
     }
-    processedWakeIds.add(candidate.id);
+    processedWakeIds.add(next.id);
 
+    // A stopped person's saved input is rechecked as its turn comes: a question they withdrew is not replayed.
+    const rechecked = await ports.transaction.recheckSavedStoppedInput?.({ companyId: run.companyId, issueId: issue.id,
+      candidate: next, now: input.now }) ?? next;
+    if (rechecked === "withdrawn") {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: next.id, agentId: next.agentId,
+        reason: "The person withdrew the saved question before its turn", now: input.now });
+      continue;
+    }
+    if (!rechecked) continue;
+    const candidate = rechecked;
+
+    if (candidate.authorizedRunRetryId === null) {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        reason: "The selected failed run can no longer be retried on this task.", now: input.now });
+      continue;
+    }
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
       continue;
@@ -374,6 +390,18 @@ async function runReleaseDrain(
       workingCandidate = normalized;
     }
 
+    // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps
+    // it saved for the next pass: neither promoted nor cancelled.
+    const refusal = await ports.transaction.handedBackInputRefusal?.({ companyId: run.companyId, issueId: issue.id,
+      agentId: workingCandidate.agentId, wakeId: workingCandidate.id, payload: workingCandidate.payload,
+      activePauseHold: pauseHold.activePauseHold });
+    // Later messages must not jump a conversation waiting for its owner.
+    if (refusal === "saved_session_unverified") return { outcome: { kind: "released" }, postCommitEffects };
+    if (refusal) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
+    }
+
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
@@ -482,7 +510,8 @@ async function promoteDeferredWake(
     workingCandidate.requestedByActorType === "user" &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {
-    const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id, payload: workingCandidate.payload });
+    const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id,
+      wakeId: workingCandidate.id, actorId: workingCandidate.requestedByActorId, payload: workingCandidate.payload });
     if (owed === "blocked") {
       await ports.transaction.cancelDeferredWake({
         companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
@@ -491,6 +520,7 @@ async function promoteDeferredWake(
       return null;
     }
     if (owed === "deliver") shouldReopen = reopenForAnswer = true;
+    if (owed === "question") shouldReopen = true;
   }
 
   // Agent continuations can outlive the work they addressed. Live,
@@ -623,6 +653,7 @@ async function promoteDeferredWake(
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
+    authorizedRunRetryId: workingCandidate.authorizedRunRetryId,
     now: input.now,
   });
 
@@ -644,7 +675,7 @@ async function runReleaseRecoveryTail(
   // and for a paused agent escalated the issue to `blocked`. The periodic sweep
   // already stands down for operator cancels; this keeps release consistent.
   const operatorStopped = run.status === "cancelled" && run.operatorStopped === true;
-  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || operatorStopped || Boolean(
+  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || run.automaticRecoveryRefused || operatorStopped || Boolean(
     issue.conversationAgentId && issue.conversationUserId &&
     issue.conversationState === "waiting" && issue.status === "in_review"
   );
@@ -923,6 +954,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   /** True with cross-process work: a running run may execute in another process, outside liveRunExecutions. */
   runsInOtherProcesses?: boolean;
   wakeCommentId: string | null;
+  /** The agent keeps each turn's input to one person: a deferred comment joins only this person's own saved wake. */
+  onePersonAuthorId?: string | null;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
   source: string;
@@ -1060,6 +1093,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
+            ...(input.onePersonAuthorId ? { onePersonAuthorId: input.onePersonAuthorId } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {

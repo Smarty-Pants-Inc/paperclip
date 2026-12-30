@@ -1,6 +1,6 @@
-import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
-import { companies, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
+import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { alias, unionAll } from "drizzle-orm/pg-core";
+import { activityLog, companies, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { RemoteWorkspaceSnapshotRetentionConfig } from "../storage/config.js";
@@ -9,6 +9,7 @@ import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js"
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { STORAGE_FAILURE_CLEANUP_MS } from "../storage/failure-cleanup.js";
+import { retainedRecoveryAncestor } from "./recovery-run-ancestry.js";
 import { logger } from "../middleware/logger.js";
 
 export const REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS = 7 * 86400_000;
@@ -17,7 +18,7 @@ export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
 const SNAPSHOT_ABORT_CONCURRENCY = 8;
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
-type ReadDb = Pick<Db, "select"> | Pick<Tx, "select">;
+type ReadDb = Pick<Db, "select" | "execute"> | Pick<Tx, "select" | "execute">;
 const date = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value) : null;
 
 export function notifyRemoteWorkspaceSnapshots(transaction: object, hint?: string) {
@@ -65,8 +66,18 @@ function abandonedUploadOperationId(row: Snapshot) {
 type Pin = { kind: "workspace" } | { kind: "import" | "child"; snapshotId: string } | { kind: "operation"; operationId: string }
   | { kind: "run"; runId: string } | { kind: "recovery"; actionId: string };
 type PinRow = { companyId: SQL; id: SQL; workspaceId: SQL; sourceOperationId: SQL; abandonedOperationId: SQL; sourceIssueId: SQL; importedChild: SQL };
+type PinSourceColumns = {
+  id: SQLWrapper;
+  companyId: SQLWrapper;
+  executionWorkspaceId: SQLWrapper;
+  sourceOperationId: SQLWrapper;
+  status: SQLWrapper;
+  metadata: SQLWrapper;
+};
 const RETENTION_PIN = "retentionPin";
 const UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+const NON_COMMITTED_ACTIVE_STATUSES = ["pending", "uploaded", "superseded", "delete_requested"] as const;
+const ACTIVE_SNAPSHOT_STATUSES = ["pending", "uploaded", "committed", "superseded", "delete_requested"] as const;
 const pinSource = alias(executionWorkspaceSnapshots, "retention_pin_source");
 const snapshot = executionWorkspaceSnapshots;
 
@@ -77,16 +88,18 @@ function literalPinRow(row: Snapshot, sourceIssueId: string | null | undefined):
     importedChild: sql`${JSON.stringify([{ workspaceId: row.executionWorkspaceId, snapshotId: row.id }])}::jsonb` };
 }
 
-const correlatedPinRow: PinRow = {
-  companyId: sql`${snapshot.companyId}`, id: sql`${snapshot.id}`, workspaceId: sql`${snapshot.executionWorkspaceId}`,
-  sourceOperationId: sql`${snapshot.sourceOperationId}`,
-  abandonedOperationId: sql`(case when ${snapshot.status} = 'delete_requested'
-    and ${snapshot.metadata}->'abandonedUpload'->>'operationId' = ${snapshot.sourceOperationId}::text
-    then ${snapshot.sourceOperationId}::text end)`,
-  sourceIssueId: sql`(select w.source_issue_id from ${executionWorkspaces} w
-    where w.company_id = ${snapshot.companyId} and w.id = ${snapshot.executionWorkspaceId})`,
-  importedChild: sql`jsonb_build_array(jsonb_build_object('workspaceId', ${snapshot.executionWorkspaceId}::text, 'snapshotId', ${snapshot.id}::text))`,
-};
+function correlatedPinRow(source: PinSourceColumns): PinRow {
+  return {
+    companyId: sql`${source.companyId}`, id: sql`${source.id}`, workspaceId: sql`${source.executionWorkspaceId}`,
+    sourceOperationId: sql`${source.sourceOperationId}`,
+    abandonedOperationId: sql`(case when ${source.status} = 'delete_requested'
+      and ${source.metadata}->'abandonedUpload'->>'operationId' = ${source.sourceOperationId}::text
+      then ${source.sourceOperationId}::text end)`,
+    sourceIssueId: sql`(select w.source_issue_id from ${executionWorkspaces} w
+      where w.company_id = ${source.companyId} and w.id = ${source.executionWorkspaceId})`,
+    importedChild: sql`jsonb_build_array(jsonb_build_object('workspaceId', ${source.executionWorkspaceId}::text, 'snapshotId', ${source.id}::text))`,
+  };
+}
 
 const importPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`, ne(pinSource.status, "deleted"),
   sql`${pinSource.metadata} ? 'importedWorkspaceChildren'`,
@@ -110,9 +123,11 @@ const childPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.company
   sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`, sql`${pinSource.parentSnapshotId} = ${row.id}`,
   inArray(pinSource.status, ["pending", "uploaded"]));
 
-const runPin = (row: PinRow) => and(sql`${heartbeatRuns.companyId} = ${row.companyId}`, inArray(heartbeatRuns.status, ["queued", "running"]),
+const runReference = (row: PinRow) => and(sql`${heartbeatRuns.companyId} = ${row.companyId}`,
   sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId' = ${row.workspaceId}::text`,
   sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'snapshotId' = ${row.id}::text`);
+
+const runPin = (row: PinRow) => and(runReference(row), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]));
 
 const recoveryPin = (row: PinRow) => and(sql`${issueRecoveryActions.companyId} = ${row.companyId}`,
   inArray(issueRecoveryActions.status, ["active", "escalated"]),
@@ -134,27 +149,36 @@ async function pinned(db: ReadDb, row: Snapshot): Promise<Pin | null> {
   if (child) return { kind: "child", snapshotId: child.id };
   const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runPin(ref)).limit(1);
   if (run) return { kind: "run", runId: run.id };
+  const saved = await db.select({ id: heartbeatRuns.id,
+    issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+      ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
+    .where(and(runReference(ref), sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'saved'`));
+  for (const source of saved) {
+    if (source.issueId && await retainedRecoveryAncestor(db, row.companyId, source.issueId, source.id)) {
+      return { kind: "run", runId: source.id };
+    }
+  }
   const [recovery] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(recoveryPin(ref)).limit(1);
   return recovery ? { kind: "recovery", actionId: recovery.id } : null;
 }
 
-function recordedPinId(key: "snapshotId" | "operationId" | "runId" | "actionId") {
-  const value = sql`${snapshot.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>${sql.raw(`'${key}'`)}`;
+function recordedPinId(source: PinSourceColumns, key: "snapshotId" | "operationId" | "runId" | "actionId") {
+  const value = sql`${source.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>${sql.raw(`'${key}'`)}`;
   return sql`(case when ${value} ~* ${UUID_PATTERN} then (${value})::uuid end)`;
 }
 
-function recordedPinHolds(db: Db) {
-  const row = correlatedPinRow;
-  return sql`(case ${snapshot.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>'kind'
+function recordedPinHolds(db: Db, source: PinSourceColumns = snapshot) {
+  const row = correlatedPinRow(source);
+  return sql`(case ${source.metadata}->${sql.raw(`'${RETENTION_PIN}'`)}->>'kind'
     when 'workspace' then exists (select 1 from ${executionWorkspaces} w where w.company_id = ${row.companyId}
       and w.id = ${row.workspaceId} and w.metadata->'remoteWorkspace'->>'snapshotId' = ${row.id}::text)
-    when 'import' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId("snapshotId")), importPin(row))))}
+    when 'import' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId(source, "snapshotId")), importPin(row))))}
     when 'operation' then ${exists(db.select({ id: workspaceOperations.id }).from(workspaceOperations)
-      .where(and(eq(workspaceOperations.id, recordedPinId("operationId")), operationPin(row))))}
-    when 'child' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId("snapshotId")), childPin(row))))}
-    when 'run' then ${exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, recordedPinId("runId")), runPin(row))))}
+      .where(and(eq(workspaceOperations.id, recordedPinId(source, "operationId")), operationPin(row))))}
+    when 'child' then ${exists(db.select({ id: pinSource.id }).from(pinSource).where(and(eq(pinSource.id, recordedPinId(source, "snapshotId")), childPin(row))))}
+    when 'run' then ${exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, recordedPinId(source, "runId")), runPin(row))))}
     when 'recovery' then ${exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
-      .where(and(eq(issueRecoveryActions.id, recordedPinId("actionId")), recoveryPin(row))))}
+      .where(and(eq(issueRecoveryActions.id, recordedPinId(source, "actionId")), recoveryPin(row))))}
     else false end)`;
 }
 
@@ -179,12 +203,86 @@ function cleanupErrorCode(error: unknown) {
   return typeof code === "string" && /^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(code) ? code : "unknown";
 }
 
+// A delete claim is a fence, not proof of origin. Old workers used the same
+// status for published archives and abandoned attempts. Treat ambiguity as
+// published; only carry forward positive evidence of an unpublished capture.
+function unpublished(row: Snapshot) {
+  if (row.status === "pending" || row.status === "uploaded") return true;
+  if (row.status !== "delete_requested") return false;
+  const abandonment = row.metadata?.abandonedUpload as Record<string, unknown> | undefined;
+  return row.metadata?.unpublishedClaim === row.id
+    || (row.objectKey === null && abandonment?.schema === "paperclip.remote-snapshot-ledger-abandonment.v1"
+      && abandonment.previousStatus === "pending" && abandonment.operationId === row.sourceOperationId
+      && abandonment.runId === row.sourceRunId && abandonment.epoch === row.epoch);
+}
+
+async function explicitlyRetired(tx: Tx, row: Snapshot) {
+  const id = row.metadata?.retirementActivityId;
+  if (typeof id !== "string" || !new RegExp(UUID_PATTERN, "i").test(id)) return false;
+  const [receipt] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.id, id), eq(activityLog.companyId, row.companyId),
+    eq(activityLog.action, "workspace.snapshot_retired"), eq(activityLog.actorType, "user"),
+    ne(activityLog.actorId, ""), isNotNull(activityLog.createdAt),
+    eq(activityLog.entityType, "execution_workspace_snapshot"), eq(activityLog.entityId, row.id),
+    sql`${activityLog.details}->>'workspaceId' = ${row.executionWorkspaceId}`,
+    sql`${activityLog.details}->>'snapshotId' = ${row.id}`,
+  )).for("share");
+  return !!receipt;
+}
+
+async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal?: AbortSignal) {
+  if (unpublished(row)) return true;
+  const retired = await explicitlyRetired(tx, row);
+  // Older generations can already be tombstones. Walk the ledger, not just
+  // live objects. Strictly increasing generations also rule out cycles.
+  const successors = retired ? [] : await tx.select().from(snapshot).where(and(
+    eq(snapshot.companyId, row.companyId), eq(snapshot.executionWorkspaceId, row.executionWorkspaceId),
+    eq(snapshot.status, "committed"), gt(snapshot.generation, row.generation),
+    sql`${snapshot.id} in (
+      with recursive lineage(id, generation) as (
+        select ${row.id}::uuid, ${row.generation}::integer
+        union all
+        select s.id, s.generation from ${snapshot} s join lineage l on s.parent_snapshot_id = l.id
+        where s.company_id = ${row.companyId} and s.execution_workspace_id = ${row.executionWorkspaceId}
+          and s.generation > l.generation and s.status in ('committed', 'superseded', 'delete_requested', 'deleted')
+      ) select id from lineage
+    )`,
+  )).for("share");
+  if (!retired && !successors.length) return false;
+  const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
+  async function verified(save: Snapshot, role: "candidate" | "successor") {
+    try {
+      await verifyRetentionSnapshot(storage, save, role, signal);
+      return true;
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
+      return false;
+    }
+  }
+  // A missing HEAD can hide historical versions. Never interpret it as
+  // evidence that an all-versions delete is harmless.
+  if (!await verified(row, "candidate")) return false;
+  if (retired) return true;
+  for (const successor of successors) {
+    if (!await explicitlyRetired(tx, successor) && await verified(successor, "successor")) return true;
+  }
+  return false;
+}
+
+async function restoreCommitted(tx: Tx, row: Snapshot) {
+  const { retentionPin, retentionDueAt, unpublishedClaim, ...metadata } = row.metadata ?? {};
+  if (row.status === "committed" && !row.deleteAfter && !row.lastError && !retentionPin && !retentionDueAt && !unpublishedClaim) return;
+  await tx.update(snapshot).set({ status: "committed", deleteAfter: null, lastError: null, metadata })
+    .where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
+}
+
 /** Producers wake this owner; pinned history carries no speculative retry. */
 export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial<RemoteWorkspaceSnapshotRetentionConfig> & {
   storage: StorageService; now?: () => Date; batchSize?: number;
 }) {
   const now = options.now ?? (() => new Date()), batch = options.batchSize ?? 50;
-  const { mode = "on", excludedCompanyIds = [] } = options;
+  const { mode = "off", excludedCompanyIds = [] } = options;
   const allowed = excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined;
   const dryRun = mode === "dry-run";
   let previewStartedAt: Date | null = null;
@@ -199,42 +297,94 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
     if (mode === "off") return result;
     if (dryRun && after === null) previewStartedAt = at;
     const wouldClaim: { companyId: string; snapshotId: string }[] = [];
-    const rows = await db.select().from(executionWorkspaceSnapshots).where(and(
-      allowed, sql`${executionWorkspaceSnapshots.status} <> 'deleted'`,
-      // Ordinary execution notifications must not turn each healthy current
-      // version into a per-workspace maintenance read. A version with a stale
-      // deadline still needs one pass to clear it; orphaned versions need grace.
-      or(ne(executionWorkspaceSnapshots.status, "committed"), isNotNull(executionWorkspaceSnapshots.deleteAfter),
+    const afterFilter = after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
+    const pinColumns = {
+      id: executionWorkspaceSnapshots.id,
+      companyId: executionWorkspaceSnapshots.companyId,
+      executionWorkspaceId: executionWorkspaceSnapshots.executionWorkspaceId,
+      sourceOperationId: executionWorkspaceSnapshots.sourceOperationId,
+      status: executionWorkspaceSnapshots.status,
+      metadata: executionWorkspaceSnapshots.metadata,
+    };
+    const orphanedCommitted = db.$with("orphaned_committed").as(
+      db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
+        allowed,
+        eq(executionWorkspaceSnapshots.status, "committed"),
+        isNull(executionWorkspaceSnapshots.deleteAfter),
+        afterFilter,
         sql`not exists (select 1 from ${executionWorkspaces} w
           where w.company_id = ${executionWorkspaceSnapshots.companyId}
             and w.id = ${executionWorkspaceSnapshots.executionWorkspaceId}
-            and w.metadata->'remoteWorkspace'->>'snapshotId' = ${executionWorkspaceSnapshots.id}::text)`),
-      or(isNull(executionWorkspaceSnapshots.deleteAfter),
-        lte(executionWorkspaceSnapshots.deleteAfter, at),
-        eq(executionWorkspaceSnapshots.status, "committed")),
-      sql`not (${executionWorkspaceSnapshots.deleteAfter} is null and ${recordedPinHolds(db)})`,
-      after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined,
-    )).orderBy(asc(executionWorkspaceSnapshots.id)).limit(batch + 1);
+            and w.metadata->'remoteWorkspace'->>'snapshotId' = ${executionWorkspaceSnapshots.id}::text)`,
+      )).offset(0),
+    );
+    const unscheduledCandidates = db.$with("unscheduled_candidates").as(
+      unionAll(
+        db.select(pinColumns).from(executionWorkspaceSnapshots).where(and(
+          allowed,
+          inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+          isNull(executionWorkspaceSnapshots.deleteAfter),
+          afterFilter,
+        )),
+        db.select({
+          id: orphanedCommitted.id,
+          companyId: orphanedCommitted.companyId,
+          executionWorkspaceId: orphanedCommitted.executionWorkspaceId,
+          sourceOperationId: orphanedCommitted.sourceOperationId,
+          status: orphanedCommitted.status,
+          metadata: orphanedCommitted.metadata,
+        }).from(orphanedCommitted),
+      ),
+    );
+    const candidates = db.$with("candidates").as(
+      unionAll(
+        db.select({ id: executionWorkspaceSnapshots.id, companyId: executionWorkspaceSnapshots.companyId }).from(executionWorkspaceSnapshots).where(and(
+          allowed,
+          inArray(executionWorkspaceSnapshots.status, [...NON_COMMITTED_ACTIVE_STATUSES]),
+          lte(executionWorkspaceSnapshots.deleteAfter, at),
+          afterFilter,
+        )),
+        db.select({ id: executionWorkspaceSnapshots.id, companyId: executionWorkspaceSnapshots.companyId }).from(executionWorkspaceSnapshots).where(and(
+          allowed,
+          eq(executionWorkspaceSnapshots.status, "committed"),
+          isNotNull(executionWorkspaceSnapshots.deleteAfter),
+          afterFilter,
+        )),
+        db.select({ id: unscheduledCandidates.id, companyId: unscheduledCandidates.companyId }).from(unscheduledCandidates)
+          .where(sql`not ${recordedPinHolds(db, unscheduledCandidates)}`),
+      ),
+    );
+    const rows = await db.with(orphanedCommitted, unscheduledCandidates, candidates)
+      .select({ id: candidates.id, companyId: candidates.companyId })
+      .from(candidates)
+      .orderBy(asc(candidates.id))
+      .limit(batch + 1);
     result.truncated = rows.length > batch;
     for (const candidate of rows.slice(0, batch)) {
       signal?.throwIfAborted(); result.checked++; after = candidate.id;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
-      const scope = allowed ? and(byId, eq(snapshot.companyId, candidate.companyId), allowed) : byId;
+      const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed);
       try {
         const claimed = await db.transaction(async tx => {
           const read = tx.select().from(snapshot).where(scope);
           const [row] = await (dryRun ? read : read.for("update"));
           if (!row || row.status === "deleted") return null;
           const pin = await pinned(tx, row);
+          if (!dryRun && !(pin && row.status === "committed")
+            && !await canRelease(tx, options.storage, row, signal)) {
+            await restoreCommitted(tx, row);
+            return null;
+          }
           if (pin) {
             result.pinned++;
             if (dryRun) return null;
             const metadata: Record<string, unknown> = { ...row.metadata, [RETENTION_PIN]: pin };
-            if (row.status === "superseded" && row.deleteAfter) metadata.retentionDueAt = row.deleteAfter.toISOString();
+            if ((row.status === "superseded" || row.status === "delete_requested") && row.deleteAfter) metadata.retentionDueAt = row.deleteAfter.toISOString();
             if (row.status === "committed") delete metadata.retentionDueAt;
             if (row.deleteAfter || !samePin(row.metadata?.[RETENTION_PIN], pin)) {
-              await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: null, metadata }).where(scope);
+              await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: null, metadata,
+                ...(row.status === "delete_requested" && !unpublished(row) ? { status: "superseded" as const } : {}) }).where(scope);
             }
             return null;
           }
@@ -252,39 +402,53 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             wouldClaim.push({ companyId: row.companyId, snapshotId: row.id });
             return null;
           }
-          const [saved] = await tx.update(executionWorkspaceSnapshots).set({ status: "delete_requested", deleteAfter: at, lastError: null, ...withoutPin(row.metadata) })
+          const { retentionPin: _pin, unpublishedClaim: _claim, ...metadata } = row.metadata ?? {};
+          const [saved] = await tx.update(snapshot).set({ status: "delete_requested", deleteAfter: at, lastError: null,
+            metadata: unpublished(row) ? { ...metadata, unpublishedClaim: row.id } : metadata })
             .where(scope).returning();
           return saved!;
         });
         if (!claimed) continue;
         // New readers cannot adopt a delete_requested record. Recheck all
         // durable references immediately before any irreversible object I/O.
-        const pin = await pinned(db, claimed);
-        if (pin) {
-          await db.update(executionWorkspaceSnapshots).set({ deleteAfter: null,
-            metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ [RETENTION_PIN]: pin })}::jsonb` })
-            .where(scope);
-          result.pinned++; continue;
-        }
-        const uploads = Array.isArray(claimed.metadata?.uploads) ? claimed.metadata.uploads : [];
-        const keys = new Set<string>();
-        for (const value of uploads) {
-          if (!value || typeof value !== "object" || typeof (value as { objectKey?: unknown }).objectKey !== "string") throw new Error("snapshot_upload_reference_invalid");
-          keys.add((value as { objectKey: string }).objectKey);
-        }
-        if (claimed.objectKey) keys.add(claimed.objectKey);
-        const prefix = `${claimed.companyId}/workspace-snapshots/${claimed.executionWorkspaceId}/${claimed.id}/`;
-        for (const key of keys) {
-          if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
-        }
-        await abortSnapshotAttemptUploads(options.storage, claimed.companyId, keys, signal);
-        for (const key of keys) {
-          signal?.throwIfAborted();
-          await options.storage.deleteObject(claimed.companyId, key, { signal, allVersions: true });
-          if ((await options.storage.headObject(claimed.companyId, key, { signal })).exists) throw new Error("snapshot_object_still_present");
-        }
-        await db.update(executionWorkspaceSnapshots).set({ status: "deleted", deleteAfter: null, lastError: null, updatedAt: at })
-          .where(and(scope, eq(executionWorkspaceSnapshots.status, "delete_requested")));
+        const deleted = await db.transaction(async tx => {
+          const [current] = await tx.select().from(snapshot).where(scope).for("update");
+          if (!current || current.status !== "delete_requested" || (current.deleteAfter && current.deleteAfter > at)) return false;
+          const uploads = Array.isArray(current.metadata?.uploads) ? current.metadata.uploads : [];
+          const keys = new Set<string>();
+          for (const value of uploads) {
+            if (!value || typeof value !== "object" || typeof (value as { objectKey?: unknown }).objectKey !== "string") throw new Error("snapshot_upload_reference_invalid");
+            keys.add((value as { objectKey: string }).objectKey);
+          }
+          if (current.objectKey) keys.add(current.objectKey);
+          const prefix = `${current.companyId}/workspace-snapshots/${current.executionWorkspaceId}/${current.id}/`;
+          for (const key of keys) {
+            if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
+          }
+          // Keep the claim and the verified successor locked through object I/O.
+          if (!await canRelease(tx, options.storage, current, signal)) {
+            await restoreCommitted(tx, current);
+            return false;
+          }
+          const pin = await pinned(tx, current);
+          if (pin) {
+            const published = !unpublished(current);
+            await tx.update(snapshot).set({ deleteAfter: null, ...(published ? { status: "superseded" as const } : {}),
+              metadata: { ...current.metadata, [RETENTION_PIN]: pin,
+                ...(published ? { retentionDueAt: at.toISOString() } : {}) } }).where(scope);
+            result.pinned++;
+            return false;
+          }
+          await abortSnapshotAttemptUploads(options.storage, current.companyId, keys, signal);
+          for (const key of keys) {
+            signal?.throwIfAborted();
+            await options.storage.deleteObject(current.companyId, key, { signal, allVersions: true });
+            if ((await options.storage.headObject(current.companyId, key, { signal })).exists) throw new Error("snapshot_object_still_present");
+          }
+          await tx.update(snapshot).set({ status: "deleted", deleteAfter: null, lastError: null, updatedAt: at }).where(scope);
+          return true;
+        });
+        if (!deleted) continue;
         // A parent inspected earlier in this page can now lose its last pin.
         // Revisit it once instead of waiting for an unrelated execution event.
         if (claimed.parentSnapshotId || Array.isArray(claimed.metadata?.importedWorkspaceChildren)
@@ -318,9 +482,20 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
     if (mode === "off") return null;
     // A preview leaves due deadlines untouched. Don't wake immediately for the
     // same rows, but keep deadlines that fell due while paging through the scan.
-    const [row] = await db.select({ at: sql<Date | null>`min(${executionWorkspaceSnapshots.deleteAfter})` }).from(executionWorkspaceSnapshots)
-      .where(and(allowed, sql`${executionWorkspaceSnapshots.status} <> 'deleted'`,
-        previewStartedAt ? gt(snapshot.deleteAfter, previewStartedAt) : undefined));
+    const [firstStatus, secondStatus, ...restStatuses] = ACTIVE_SNAPSHOT_STATUSES;
+    const perStatusQuery = (status: (typeof ACTIVE_SNAPSHOT_STATUSES)[number]) =>
+      db.select({ at: executionWorkspaceSnapshots.deleteAfter })
+        .from(executionWorkspaceSnapshots)
+        .where(and(allowed, eq(executionWorkspaceSnapshots.status, status), isNotNull(executionWorkspaceSnapshots.deleteAfter),
+          previewStartedAt ? gt(snapshot.deleteAfter, previewStartedAt) : undefined))
+        .orderBy(asc(executionWorkspaceSnapshots.deleteAfter))
+        .limit(1);
+    const earliestDeadlines = db.$with("earliest_deadlines").as(
+      unionAll(perStatusQuery(firstStatus), perStatusQuery(secondStatus), ...restStatuses.map(perStatusQuery)),
+    );
+    const [row] = await db.with(earliestDeadlines)
+      .select({ at: sql<Date | null>`min(${earliestDeadlines.at})` })
+      .from(earliestDeadlines);
     return row?.at ? new Date(row.at).getTime() : null;
   }
   return { tick, nextDeadlineAt, resetCursor: () => { if (scanning || after !== null) rescanRequested = true; } };

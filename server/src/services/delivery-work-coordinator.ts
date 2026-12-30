@@ -1,5 +1,5 @@
 import { subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork, registerDatabaseWorkNotificationDefaults } from "@paperclipai/db/work-signals";
-import { withDatabaseOperation } from "@paperclipai/db";
+import { outsideDatabaseRequestFence, withDatabaseOperation } from "@paperclipai/db";
 import { createWorkScheduler } from "./work-scheduler.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
@@ -15,7 +15,7 @@ export function createDeliveryWorkCoordinator(input: {
   onError: (error: unknown, queue: DeliveryQueue) => void;
 }) {
   const scheduler = createWorkScheduler();
-  const workers = new Map<DeliveryQueue, { wake: () => void; stop: () => Promise<void> }>();
+  const workers = new Map<DeliveryQueue, { wake: () => void; reschedule: () => void; stop: () => Promise<void> }>();
   let stopped = false;
   let unregisterDefaults: (() => void) | undefined;
   if (input.crossProcessQueues) {
@@ -41,6 +41,8 @@ export function createDeliveryWorkCoordinator(input: {
       // Scoped hints belong to the outer transaction, including uncertainty recovery.
       onSettled?: (hints?: ReadonlySet<string>) => void;
       onStop?: () => void;
+      /** SQL-free cancellation of joins that require dispatch admission. */
+      onDispatchBlocked?: () => void;
       // Optional maintenance/retry deadline restored from durable state.
       nextRunAt?: () => number | null;
       // Opt in only when run has recorded per-item failure backoffs. Other
@@ -57,11 +59,12 @@ export function createDeliveryWorkCoordinator(input: {
       if (stopped) throw new Error("Delivery coordinator is stopped");
       if (workers.has(queue)) throw new Error(`Delivery worker already registered: ${queue}`);
       if (input.enabled === false) {
-        const worker = { wake() {}, async stop() { task.onStop?.(); } };
+        const worker = { wake() {}, reschedule() {}, async stop() { task.onStop?.(); } };
         workers.set(queue, worker);
         return { ready: Promise.resolve(), ...worker };
       }
       let dirty = false;
+      let reschedulePending = false;
       let scheduledAt: number | null = null;
       let running: Promise<void> | null = null;
       let workerStopped = false;
@@ -72,37 +75,46 @@ export function createDeliveryWorkCoordinator(input: {
         if (workerStopped) return;
         const at = deadline ?? Date.now() + delay;
         if (scheduledAt !== null && scheduledAt <= at) return;
-        scheduler.schedule(queue, at, start);
+        // Fork: a sweep serves no single request, so its timer must not be made inside one. A settled commit wakes the
+        // queue inside the committing request's context, and a timer keeps the context it was made in: the shared timer,
+        // every retry it arms and every queue due on it would run under that call's fence, and stall once its lease is gone.
+        outsideDatabaseRequestFence(() => scheduler.schedule(queue, at, start));
         scheduledAt = at;
+      }
+      function dispatchBlocked() {
+        try { task.onDispatchBlocked?.(); }
+        catch (error) { try { input.onError(error, queue); } catch { /* diagnostics cannot break scheduling */ } }
       }
       function start() {
         if (workerStopped || running) return;
         scheduler.cancel(queue);
         scheduledAt = null;
-        if (!input.canRun() && !(input.canReconcile?.() ?? false)) { schedule(task.retryMs); return; }
+        if (!input.canRun() && !(input.canReconcile?.() ?? false)) { dispatchBlocked(); schedule(task.retryMs); return; }
         if (!input.canRun() && task.pausePassiveMaintenance && !pendingWork && !dirty &&
             !finishIntent && !databaseWorkPending(input.owner, queue)) {
           // A timer alone must not change the idle generation during a slow
           // backup. Retry without querying or admitting work; a notification
           // still preempts this deadline and retains its normal intent hold.
+          dispatchBlocked();
           schedule(task.retryMs);
           return;
         }
         dirty = false;
-        const finish = beginIdleTrackedWork();
+        reschedulePending = false;
+        const finish = beginIdleTrackedWork(worker);
         const attempt = new AbortController();
         let runFailed = false;
         controller = attempt;
         running = withDatabaseOperation(`delivery.${queue}`, () => Promise.resolve().then(() => reconcileDatabaseWork(input.owner, queue))
-          .then(() => workerStopped || !(input.canRun() || (task.runDuringDrain && input.canReconcile?.())) ? undefined : task.run(attempt.signal).catch(error => { runFailed = true; throw error; })).then(() => workerStopped ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
+          .then(() => {
+            if (workerStopped) return;
+            if (!(input.canRun() || (task.runDuringDrain && input.canReconcile?.()))) { dispatchBlocked(); return; }
+            return task.run(attempt.signal).catch(error => { runFailed = true; throw error; });
+          }).then(() => workerStopped ? false : task.hasPending(input.canRun() || Boolean(task.runDuringDrain && input.canReconcile?.()))).then(pending => {
           pendingWork = pending || databaseWorkPending(input.owner, queue);
           if (pendingWork) schedule(task.retryMs);
           else { finishIntent?.(); finishIntent = undefined; }
-          const next = task.nextRunAt?.();
-          if (next != null) {
-            const delay = Math.max(0, next - Date.now());
-            schedule(delay === 0 && !input.canRun() ? task.retryMs : delay, delay > 0 ? next : undefined);
-          }
+          scheduleNextRun();
         }).catch(error => {
           let failure = error;
           let scheduled = false;
@@ -131,12 +143,31 @@ export function createDeliveryWorkCoordinator(input: {
           controller = null;
           finish();
           if (dirty) schedule(task.coalesceMs ?? 0);
+          else if (reschedulePending) {
+            reschedulePending = false;
+            scheduleNextRun();
+          }
         }));
+      }
+      function scheduleNextRun() {
+        reschedulePending = false;
+        const next = task.nextRunAt?.();
+        if (next == null) return;
+        const delay = Math.max(0, next - Date.now());
+        schedule(delay === 0 && !input.canRun() ? task.retryMs : delay, delay > 0 ? next : undefined);
       }
       function wake() {
         if (workerStopped) return;
         dirty = true;
         if (!running) schedule(task.coalesceMs ?? 0);
+      }
+      function reschedule() {
+        if (workerStopped) return;
+        if (running) {
+          reschedulePending = true;
+          return;
+        }
+        scheduleNextRun();
       }
       function applySettled(hints?: ReadonlySet<string>) {
         for (const attempt of hints === undefined ? [undefined] : [hints, undefined]) {
@@ -154,18 +185,23 @@ export function createDeliveryWorkCoordinator(input: {
         }
         if (event === "settled") { applySettled(hints); wake(); }
       });
-      const worker = { wake, async stop() {
-        workerStopped = true;
-        task.onStop?.();
-        controller?.abort(new Error("Delivery worker stopped"));
-        unsubscribe();
-        scheduler.cancel(queue);
-        await running;
-        finishIntent?.(); finishIntent = undefined;
-      } };
+      const worker = {
+        ready: Promise.resolve<void | null>(null),
+        wake,
+        reschedule,
+        async stop() {
+          workerStopped = true;
+          task.onStop?.();
+          controller?.abort(new Error("Delivery worker stopped"));
+          unsubscribe();
+          scheduler.cancel(queue);
+          await running;
+          finishIntent?.(); finishIntent = undefined;
+        },
+      };
       workers.set(queue, worker);
-      const ready = Promise.resolve().then(() => { start(); return running; });
-      return { ready, ...worker };
+      worker.ready = Promise.resolve().then(() => { start(); return running; });
+      return worker;
     },
     // Stop dispatch queues first, keeping only already-admitted controller
     // commands alive until their execution owners finish the handoff. A later

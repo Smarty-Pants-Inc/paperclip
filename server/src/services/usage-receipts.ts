@@ -105,7 +105,7 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
   const [run] = await tx.select({
     id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
     usageJson: heartbeatRuns.usageJson, costAccountedAt: heartbeatRuns.costAccountedAt,
-  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, envelope.runId), eq(heartbeatRuns.companyId, envelope.companyId))).for("update");
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, envelope.runId), eq(heartbeatRuns.companyId, envelope.companyId))).for("no key update");
   if (!run) throw notFound("Accounting run not found");
   const [existing] = await tx.select().from(runUsageReceipts).where(and(eq(runUsageReceipts.companyId, envelope.companyId), eq(runUsageReceipts.runId, envelope.runId), eq(runUsageReceipts.sourceId, envelope.sourceId), eq(runUsageReceipts.sequence, envelope.sequence)));
   if (existing && existing.receiptHash !== hash) throw conflict("Conflicting usage checkpoint replay");
@@ -293,7 +293,8 @@ function lateUsageGrowth(previous: Record<string, unknown>, late: UsageReceiptEn
 
 /** Caller owns the run row. A money-only authoritative revision can correct one
  * existing final charge. Ambiguous usage/source/model evidence remains debt. */
-export async function reconcileLateRunUsageReceiptInTransaction(tx: Db, run: typeof heartbeatRuns.$inferSelect, publications: ActivityPublication[]) {
+export async function reconcileLateRunUsageReceiptInTransaction(tx: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "usageJson">, publications: ActivityPublication[]) {
   const previous = run.usageJson ?? {};
   if (previous.accountingLateReceiptPending !== true || typeof previous.accountingLateReceiptId !== "string") return false;
   // Unchanged attempted debt is excluded from background scans. An explicit
@@ -574,7 +575,7 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
   const bound = await withOperationAccountingTransaction(db, input.companyId, async tx => {
     const [run] = await tx.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId,
       usageJson: heartbeatRuns.usageJson, costAccountedAt: heartbeatRuns.costAccountedAt }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
     if (!run) throw notFound("Accounting run not found");
     if (run.costAccountedAt) throw conflict("Run cannot accept a new usage recorder");
     if (receiptIdentity(run.usageJson) !== receiptIdentity(beforeHandoff?.usageJson))
@@ -621,7 +622,7 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
     const persisted = await withOperationAccountingTransaction(db, input.companyId, async tx => {
       const [run] = await tx.select({ agentId: heartbeatRuns.agentId, costAccountedAt: heartbeatRuns.costAccountedAt,
         usageJson: heartbeatRuns.usageJson }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update");
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
       if (!run || run.costAccountedAt || run.usageJson?.accountingReceiptSourceId !== sourceId) return false;
       if (run.usageJson?.accountingCaptureFailed === true) return true;
       await queueBudgetEvaluation(tx, { companyId: input.companyId, agentId: run.agentId,

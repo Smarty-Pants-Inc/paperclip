@@ -483,6 +483,16 @@ export interface AcpxSessionIdentity {
 
 export type PersistedHarnessProviderIdentity = AcpxSessionIdentity;
 
+/** Process identities observed for a native provider lifetime and retained
+ * in its durable checkpoint so recovery can prove whether the provider still
+ * runs after its Runner is gone. */
+export interface PersistedHarnessProcessIdentity {
+  runnerPid: number;
+  runnerProcessGroupId: number | null;
+  providerPid: number;
+  providerProcessStartedAt: string | null;
+}
+
 export interface PersistedHarnessSession {
   driverKind: string;
   /** Execution-host startup root, revalidated before a cold provider launch. */
@@ -502,6 +512,8 @@ export interface PersistedHarnessSession {
   pendingRuntimeRequests?: HarnessRuntimeRequest[];
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
+  /** Owning root turn id per known descendant thread, preserved across recovery. */
+  descendantOwnerTurns?: Record<string, string>;
   lastSourceSequence?: number;
   /**
    * Set by recovery, never saved by a driver: the transcript's highest source
@@ -520,6 +532,8 @@ export interface PersistedHarnessSession {
     | "same_session_only"
     | "allow_replacement_after_governed_wait"
     | "allow_replacement_after_resume_failure";
+  /** Provider and Runner process identities observed for this session lifetime. */
+  process?: PersistedHarnessProcessIdentity;
   awaitingProviderTurn?: boolean;
 }
 
@@ -732,21 +746,30 @@ function ownDescriptorValue(value: unknown, key: string): unknown {
   }
 }
 
-export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+export function causeChainMatches(
+  error: unknown,
+  predicate: (entry: unknown) => boolean,
+): boolean {
   for (
     let current = error, depth = 0;
     current && depth < 5;
     current = ownDescriptorValue(current, "cause"), depth += 1
   ) {
-    const data = ownDescriptorValue(current, "data");
-    if (
-      ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
-      ownDescriptorValue(data, "errorCode") === "runner_revision_mismatch"
-    ) {
+    if (predicate(current)) {
       return true;
     }
   }
   return false;
+}
+
+export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+  return causeChainMatches(error, (current) => {
+    const data = ownDescriptorValue(current, "data");
+    return (
+      ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
+      ownDescriptorValue(data, "errorCode") === "runner_revision_mismatch"
+    );
+  });
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a

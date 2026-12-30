@@ -3,7 +3,8 @@
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import {
   buildAgentMentionHref,
   buildSkillMentionHref,
@@ -34,6 +35,8 @@ import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
 import { getLastComposerEffort } from "../../lib/recent-composer-effort";
 import type { ComposerRunSettings } from "./composer-run-settings";
+
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
 
 // The session lookup never answers on its own; tests set the account directly.
 vi.mock("../../api/auth", async (importOriginal) => {
@@ -160,6 +163,7 @@ vi.mock("@mdxeditor/editor", async () => {
     realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
+    toolbarPlugin: () => ({}),
   };
 });
 
@@ -195,6 +199,10 @@ vi.mock("../../context/EditorAutocompleteContext", () => ({
 let container: HTMLDivElement;
 let root: Root | null = null;
 let originalRangeRect: typeof Range.prototype.getBoundingClientRect;
+
+beforeAll(async () => {
+  await loadMarkdownEditor();
+});
 
 beforeEach(() => {
   localStorage.clear();
@@ -440,7 +448,11 @@ describe("phone composer row", () => {
 
 describe("TaskChatComposer", () => {
   describe("plain HTTP without randomUUID", () => {
-    beforeEach(() => {
+    beforeAll(async () => {
+  await loadMarkdownEditor();
+});
+
+beforeEach(() => {
       vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
     });
     afterEach(() => vi.unstubAllGlobals());
@@ -1998,7 +2010,8 @@ describe("TaskChatComposer", () => {
 
   it("blocks send while a failed attachment chip remains, then sends after it is removed", async () => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
-    const onAttachImage = vi.fn().mockRejectedValue(new Error("Too large"));
+    const error = "Attachment is larger than the 10 MB limit";
+    const onAttachImage = vi.fn().mockRejectedValue(new ApiError(error, 422, { error }));
     renderComposer({
       onAdd: onAdd,
       workMode: "standard",
@@ -2008,6 +2021,13 @@ describe("TaskChatComposer", () => {
     typeText("Here is the file.");
     pasteFiles([new File(["plain"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
+
+    const alert = container.querySelector('[data-slot="attachment-description"][role="alert"]');
+    expect(alert?.textContent).toBe(error);
+    for (const action of ["Retry", "Remove"]) {
+      const button = container.querySelector(`button[aria-label="${action} notes.txt"]`);
+      expect(button?.getAttribute("aria-describedby")).toBe(alert?.id);
+    }
 
     // Text alone would enable send, but the failed chip must hold it —
     // otherwise the comment posts without the file and the error chip clears.
@@ -3564,6 +3584,33 @@ describe("TaskChatComposer", () => {
       expect(onSubmit).not.toHaveBeenCalled();
     });
 
+    it("preserves an explicit mobile collapse and draft on refresh, and opens the next request", () => {
+      const takeover = {
+        id: "first", label: "Review pilot", pendingCount: 1,
+        content: <input aria-label="Draft answer" />, onDismiss: vi.fn(), onSkip: vi.fn(),
+      };
+      const props: ComponentProps<typeof TaskChatComposer> = { onAdd: vi.fn(), workMode: "standard", mobile: true, takeover };
+      renderComposer(props);
+      const toggle = () => container.querySelector<HTMLButtonElement>("button[aria-controls][aria-expanded]")!;
+      const body = () => document.getElementById(toggle().getAttribute("aria-controls")!)!;
+      const draft = body().querySelector("input")!;
+      draft.value = "Check invitations";
+      expect(toggle().textContent).toBe("See less");
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      flushSync(() => toggle().click());
+      renderComposer({ ...props, takeover: { ...takeover, label: "Updated pilot" } });
+      expect(toggle().textContent).toBe("See more");
+      expect(toggle().getAttribute("aria-expanded")).toBe("false");
+      expect(body().classList.contains("hidden")).toBe(true);
+      flushSync(() => toggle().click());
+      expect(body().querySelector("input")?.value).toBe("Check invitations");
+      flushSync(() => toggle().click());
+      renderComposer({ ...props, takeover: { ...takeover, id: "second" } });
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      expect(takeover.onDismiss).not.toHaveBeenCalled();
+      expect(takeover.onSkip).not.toHaveBeenCalled();
+    });
+
     it("keeps title, pending count, pagination, and dismiss on one header row", () => {
       renderComposer({
         onAdd: vi.fn(),
@@ -3662,9 +3709,9 @@ describe("TaskChatComposer", () => {
 
       const buttons = () =>
         Array.from(container.querySelectorAll<HTMLButtonElement>("button"));
-      const interview = buttons().find((button) =>
-        button.textContent?.includes("Interview me"),
-      );
+      const interview = Array.from(
+        container.querySelectorAll<HTMLElement>('[role="radio"], [role="checkbox"]'),
+      ).find((option) => option.textContent?.includes("Interview me"));
       expect(interview).not.toBeUndefined();
 
       // Picking the option only selects it: nothing is sent yet.
@@ -3740,9 +3787,15 @@ describe("TaskChatComposer", () => {
       });
 
       const buttons = () =>
-        Array.from(container.querySelectorAll<HTMLButtonElement>("button"));
+        Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button, [role="radio"], [role="checkbox"]',
+          ),
+        );
       const byLabel = (label: string) =>
-        buttons().find((button) => button.textContent?.trim() === label);
+        buttons().find((button) => button.textContent?.trim() === label) as
+          | HTMLButtonElement
+          | undefined;
 
       // Page 1: required, so no Skip. Next explains a missing answer only
       // after an attempt; selecting an answer still does not navigate.
@@ -3805,8 +3858,8 @@ describe("TaskChatComposer", () => {
         initialResponse={{ schema: "paperclip.question_response.v1", answers: { storage: { selectedOptionIds: ["sqlite"] } } }}
         onSubmit={onSubmit}
       />);
-      const byLabel = (label: string) => Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
-        .find((button) => button.textContent?.trim() === label)!;
+      const byLabel = (label: string) => Array.from(container.querySelectorAll<HTMLElement>('button, [role="radio"], [role="checkbox"]'))
+        .find((button) => button.textContent?.trim() === label) as HTMLButtonElement;
       // Restoring a selection does not advance. Other needs text first.
       expect(container.textContent).toContain("1 of 3");
       flushSync(() => byLabel("Other").click());
@@ -4016,7 +4069,9 @@ describe("TaskChatComposer", () => {
 
       const byLabel = (label: string) =>
         Array.from(
-          container.querySelectorAll<HTMLButtonElement>("button"),
+          container.querySelectorAll<HTMLElement>(
+            'button, [role="radio"], [role="checkbox"]',
+          ),
         ).find((button) => button.textContent?.trim() === label);
       flushSync(() => byLabel("Staging")?.click());
       await flushAsync();
@@ -4072,7 +4127,9 @@ describe("TaskChatComposer", () => {
 
       const byLabel = (label: string) =>
         Array.from(
-          container.querySelectorAll<HTMLButtonElement>("button"),
+          container.querySelectorAll<HTMLElement>(
+            'button, [role="radio"], [role="checkbox"]',
+          ),
         ).find((button) => button.textContent?.trim() === label);
       // The pagination arrow browses past the unanswered required question.
       const arrow = container.querySelector<HTMLButtonElement>(
@@ -4195,11 +4252,14 @@ describe("TaskChatComposer", () => {
       expect(takeoverBody?.className).not.toContain("overflow-y-auto");
       expect(takeoverBody?.className).not.toContain("pr-8");
 
-      const staging = buttons.find((button) =>
-        button.textContent?.includes("Staging"),
+      const options = Array.from(
+        container.querySelectorAll<HTMLElement>('[role="radio"], [role="checkbox"]'),
       );
-      const production = buttons.find(
-        (button) => button.textContent?.trim() === "Production",
+      const staging = options.find((option) =>
+        option.textContent?.includes("Staging"),
+      );
+      const production = options.find(
+        (option) => option.textContent?.trim() === "Production",
       );
       expect(staging?.getAttribute("data-recommended")).toBe("true");
       expect(staging?.className.split(" ")).toContain("bg-muted/50");
@@ -4213,7 +4273,7 @@ describe("TaskChatComposer", () => {
 
       flushSync(() => staging?.click());
       expect(staging?.getAttribute("data-selected")).toBe("true");
-      expect(staging?.className.split(" ")).toContain("bg-foreground/5");
+      expect(staging?.className.split(" ")).toContain("bg-selected");
     });
 
     it("hides Skip when the takeover already provides a request-changes path", () => {

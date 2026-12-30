@@ -304,7 +304,9 @@ does not establish usage access. This probe cannot add scopes to a stored token.
 | Codex subscription | `GET https://chatgpt.com/backend-api/wham/usage` with stored access token and account ID | Primary/secondary windows, additional feature/model limits, provider admission, workspace spend control, credit balance |
 | Claude subscription | `GET https://api.anthropic.com/api/oauth/usage`, with stored OAuth token and `anthropic-beta: oauth-2025-04-20` | Legacy and structured session/weekly/scoped windows, monthly extra usage, structured spend when legacy extra usage is absent |
 | Grok subscription | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, with stored token and `x-xai-token-auth: xai-grok-cli` | Included-plan utilization/period when reported, separately reported on-demand allowance and prepaid balance in USD cents |
+| Google subscription with agy-owned sign-in | `agy usage --json` as the account's OS user | Five-hour and weekly limits by model group, remaining fraction or count, reset time and explicit disablement |
 | OpenRouter API key | `GET https://openrouter.ai/api/v1/key` | Key credit cap, reset cadence, free-model daily request cap when returned |
+| Boundless API key | `GET https://api.inference.boundless.network/v1/credits` (or EU origin) | Team credit balance/spend and per-key budget cap when returned |
 | Other API-key methods | No supported single-key allowance endpoint | Explicit `unsupported`; no provider or secret read |
 
 These subscription sources are provider-client endpoints, not a promise of a
@@ -321,6 +323,19 @@ as the legacy included-allowance fallback. The official
 [Grok commands](https://docs.x.ai/build/modes-and-commands) describe its usage screen.
 OpenRouter documents its
 [key limits endpoint](https://openrouter.ai/docs/api/reference/limits).
+
+Google checks require the operator-assigned user and execution environment.
+Both local and SSH checks use that user's Google-installed CLI (1.5.31 or
+later), at the approved absolute `agyPath` or `~/.local/bin/agy` by default.
+SSH checks run the helper from the selected environment's provider pack. Its matching, verified copy must already be
+cached or preinstalled on the host; the probe does not install a pack or
+start a task. The pack's Node executable runs `dist/cli/agy-usage.js`.
+A missing or mismatched target does not fall back to the controller's login.
+Neither path opens a Google credential. Legacy Google sign-ins and API keys
+remain unsupported. The [CLI quota command](https://antigravity.google/docs/cli/commands/usage/)
+reports separate model groups. An unstarted window's epoch reset is not a
+scheduled reset, and [omitted counts and fractions](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.28)
+are not exhaustion (both references read 2026-12-18).
 
 Unknown values are `null`, never assumed zero. A present Grok `Cent` message `{}`
 means zero under its documented proto3 encoding; an absent message or omitted
@@ -870,7 +885,7 @@ fallback. Cloud cutover must settle any observed legacy credential files first.
 
 ## Advanced provider routing (2026-10-02)
 
-Use the regular rows on **Connectors** to add OpenRouter, Amazon Bedrock,
+Use the regular rows on **Connectors** to add OpenRouter, Boundless, Amazon Bedrock,
 Google Gemini, a Responses API, Messages API, Chat Completions API, or local
 endpoint connection. Each row has its own Connect action and saved accounts.
 The catalog tags these entries `model-provider`; no category UI is shown.
@@ -891,11 +906,11 @@ credentials belong to the connection; the model belongs to the agent.
 
 | Harness | Implemented managed routes |
 | --- | --- |
-| Codex legacy and Codex New Runner (app-server) | OpenRouter; custom/local OpenAI Responses endpoints |
-| Claude legacy and Claude New Runner (ACPX) | OpenRouter; custom/local Anthropic Messages; Bedrock API key |
-| OpenCode legacy and New Runner | OpenRouter; custom/local Chat Completions |
+| Codex legacy and Codex New Runner (app-server) | OpenRouter; Boundless; custom/local OpenAI Responses endpoints |
+| Claude legacy and Claude New Runner (ACPX) | OpenRouter; Boundless; custom/local Anthropic Messages; Bedrock API key |
+| OpenCode legacy and New Runner | OpenRouter; Boundless; custom/local Chat Completions |
 | Pi legacy and New Runner | OpenRouter; native OpenAI, Anthropic, and Google API keys with a matching `provider/model` |
-| Hermes local | OpenRouter; custom/local Chat Completions |
+| Hermes local | OpenRouter; Boundless; custom/local Chat Completions |
 | Gemini CLI, Grok | Their native API connections; custom routes are not advertised |
 
 Migration `0306` adds Google to both account-default provider constraints. Local
@@ -939,9 +954,12 @@ Only fixed official provider endpoints receive control-plane key checks. Custom
 endpoints and Bedrock are exercised by the selected harness in the selected
 execution environment, through **Run test**. Saving a custom connection records
 configuration; it is not proof that the model can respond. HTTPS is required for
-remote URLs; loopback endpoints may use HTTP. Localhost refers to the agent’s
-execution environment, including when it is a sandbox. URLs cannot contain user
-credentials, query parameters, or fragments.
+remote gateway URLs; local endpoints may use HTTP for loopback and literal
+private-network IP addresses (RFC 1918 LAN and IPv6 ULA, excluding CGNAT,
+link-local, and cloud metadata addresses such as `169.254.0.0/16`,
+`100.100.100.200`, `fe80::/10`, and `fd00:ec2::254`). Local addresses refer to
+the agent’s execution environment, including when it is a sandbox. URLs cannot
+contain user credentials, query parameters, or fragments.
 
 Managed Grok uses a disposable runtime home. Paperclip does not retain or restore
 Grok transcript files into host temporary directories: private file modes do not

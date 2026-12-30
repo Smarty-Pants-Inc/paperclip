@@ -67,7 +67,19 @@ export const aiConnectionBindingSchema = z.discriminatedUnion("mode", [
     .strict(),
 ]);
 export type AiConnectionBinding = z.infer<typeof aiConnectionBindingSchema>;
-export const aiConnectionMetadataSchema = z.object({ ...requirement, routing: aiProviderRoutingSchema.optional() }).strict();
+const agyOsUser = z.string().regex(/^[a-z_][a-z0-9_-]{0,63}$/);
+const agyTarget = {
+  agyOsUser: agyOsUser.optional(),
+  agyEnvironmentId: z.string().uuid().nullable().optional(),
+  agyPath: z.string().max(4096).regex(/^\/[^\x00\r\n]+$/).optional(),
+};
+export const aiConnectionMetadataSchema = z.object({
+  ...requirement, routing: aiProviderRoutingSchema.optional(), usePaidCredits: z.boolean().optional(), ...agyTarget,
+  // Server-stamped, not a client-selectable credential field. Old grants are readable but cannot run.
+  agyAgentId: z.string().uuid().optional(),
+}).strict().refine(v => v.agyOsUser === undefined ? v.agyEnvironmentId === undefined && v.agyPath === undefined && v.agyAgentId === undefined
+  : v.agyEnvironmentId !== undefined && v.provider === "google" && v.method === "subscription" && !v.routing && v.usePaidCredits === false,
+"An agy-managed sign-in requires a Google subscription, a target and paid credits off.");
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
 
 /**
@@ -219,6 +231,7 @@ export interface AiManagedConnectionSummary {
   status: "connected" | "needs_attention" | "expired" | "revoked";
   unavailableReason?: string;
   usageProbeSupported?: boolean;
+  usePaidCredits?: boolean;
 }
 /** Safe provider account details for one authorized saved credential. */
 export interface AiConnectionAccountIdentity {
@@ -234,9 +247,17 @@ export interface AiConnectionAccountIdentity {
 export interface AiConnectionList {
   currentUserId: string;
   pools?: import("./ai-connection-router.js").AiConnectionPool[];
+  pluginProviders?: import("./ai-provider-plugin.js").AiProviderPluginSummary[];
   canManageConnections: boolean;
   connections: AiManagedConnectionSummary[];
 }
+export const updateAiConnectionSettingsSchema = z
+  .object({
+    usePaidCredits: z.boolean(),
+  })
+  .strict();
+export type UpdateAiConnectionSettings = z.infer<typeof updateAiConnectionSettingsSchema>;
+
 export const createAiConnectionSchema = z
   .object({
     ...requirement,
@@ -246,6 +267,8 @@ export const createAiConnectionSchema = z
     apiKey: z.string().trim().min(1).max(32768).optional(),
     environmentId: z.string().uuid().nullable().optional(),
     loginSessionId: z.string().max(128).optional(),
+    ...agyTarget,
+    agyAccountEmail: z.string().email().max(254).optional(),
     connectionId: z.string().uuid().optional(),
     agentIds: z.array(z.string().uuid()).max(1000).default([]),
     allAgents: z.boolean().default(false),
@@ -254,11 +277,28 @@ export const createAiConnectionSchema = z
   .superRefine((v, ctx) => {
     if (!AI_CONNECTION_CAPABILITIES[v.provider].methods[v.method])
       ctx.addIssue({ code: "custom", message: "Unsupported sign-in method" });
-    if (v.routing && (v.method !== "api_key" || (v.routing.kind === "openrouter" && v.provider !== "openrouter") || (v.routing.kind === "bedrock" && v.provider !== "anthropic")))
+    if (
+      v.routing &&
+      (v.method !== "api_key" ||
+        (v.routing.kind === "openrouter" && v.provider !== "openrouter") ||
+        (v.routing.kind === "bedrock" && v.provider !== "anthropic") ||
+        (v.routing.kind === "boundless" && v.provider !== "openai"))
+    )
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
-    if (v.routing && ["gateway", "local"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
+    if (v.routing && ["gateway", "local", "plugin"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
-    if (v.routing?.auth === "none") {
+    if (v.agyOsUser !== undefined || v.agyAccountEmail !== undefined || v.agyEnvironmentId !== undefined || v.agyPath !== undefined) {
+      if (v.allAgents || v.agentIds.length !== 1) {
+        ctx.addIssue({ code: "custom", path: ["agentIds"], message: "Assign this agy sign-in to exactly one existing agent." });
+      }
+      if (!v.agyOsUser || !v.agyAccountEmail || v.agyEnvironmentId === undefined || v.provider !== "google"
+        || v.method !== "subscription" || v.ownership !== "shared" || v.routing || v.apiKey || v.loginSessionId
+        || v.environmentId !== undefined || v.connectionId) {
+        ctx.addIssue({ code: "custom", message: "Create a separate shared Google subscription with the agy user, target and account email only." });
+      }
+      return;
+    }
+    if (v.routing?.auth === "none" || v.routing?.kind === "plugin") {
       if (v.apiKey || v.loginSessionId) ctx.addIssue({ code: "custom", message: "Provide only the selected authentication method." });
       return;
     }

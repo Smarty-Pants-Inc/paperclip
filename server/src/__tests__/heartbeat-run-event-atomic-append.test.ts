@@ -8,6 +8,10 @@ import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues,
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
+import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../services/heartbeat/run-lifecycle.js";
+import { createHeartbeatRunOutput } from "../services/heartbeat/run-output.js";
+import { createAgentIdentityRedactor } from "../services/agent-identity-redaction.js";
+import { createNativeRunTrace, isNativeRunRootHistoricalSpan } from "../services/native-runtime/native-run-trace.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -87,6 +91,70 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const events = await readEvents(runId);
     expect(events.map(event => event.seq)).toEqual(Array.from({ length: 147 }, (_, index) => index + 1));
     expect((await readRun(runId)).nextEventSeq).toBe(148);
+  });
+
+  it("persists deferred native run trace spans in one batched SQL statement via heartbeat lifecycle and falls back for waking batches", async () => {
+    const runId = await makeRun();
+    const run = await readRun(runId);
+    const statements: string[] = [];
+    const recorded = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: query => statements.push(query) } }) as typeof db;
+    const lifecycle = createHeartbeatLifecycle(recorded, {
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    } as unknown as HeartbeatLifecycleDependencies);
+    const runOutput = createHeartbeatRunOutput(recorded, {
+      run,
+      runId,
+      issueId: null,
+      runLogStore: {
+        begin: async () => ({ store: "local_file" as const, logRef: "test.log" }),
+        append: async () => 0,
+        enqueue: undefined,
+        flush: async () => undefined,
+      },
+      identityRedactor: createAgentIdentityRedactor(),
+      secretKeys: new Set(),
+      appendRunEvent: lifecycle.appendRunEvent,
+      appendRunEventBatch: lifecycle.appendRunEventBatch,
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    });
+    const handlers = await runOutput.begin(run);
+    statements.length = 0;
+
+    const baseMs = 10_000;
+    const trace = createNativeRunTrace({
+      runId,
+      startedAtMs: baseMs,
+      onEvent: handlers.onAdapterEvent,
+      onEventBatch: handlers.onAdapterEventBatch,
+    });
+    const spanNames = Array.from({ length: 25 }, (_, i) => (i === 0 ? "heartbeat.queue" : `preparation.step_${i}`));
+    for (const [index, name] of spanNames.entries()) {
+      await trace.record({
+        name,
+        parentName: isNativeRunRootHistoricalSpan(name) ? "task.provider_session" : "task.prepare",
+        startedAtMs: baseMs + index * 10,
+        endedAtMs: baseMs + index * 10 + 5,
+      }, { deferRunLog: true });
+    }
+    await trace.finish("ok");
+
+    expect(statements).toHaveLength(2);
+    const events = await readEvents(runId);
+    expect(events).toHaveLength(26);
+    expect(events.map(event => event.seq)).toEqual(Array.from({ length: 26 }, (_, i) => i + 1));
+    expect(events.slice(0, 25).map(event => (event.payload as Record<string, unknown>)?.span)).toEqual(spanNames);
+    expect((events[25]?.payload as Record<string, unknown>)?.span).toBe("task.provider_session.measured");
+
+    await lifecycle.appendRunEventBatch(run, [
+      { eventType: "run.performance.span", stream: "system", level: "info", message: "after" },
+      { eventType: "native.process_start_requested", stream: "system", level: "info", message: "wake" },
+    ]);
+    const afterFallback = await readEvents(runId);
+    expect(afterFallback).toHaveLength(28);
+    expect(afterFallback.slice(26).map(event => event.eventType)).toEqual([
+      "run.performance.span",
+      "native.process_start_requested",
+    ]);
   });
 
   it("refuses ordinary batches with mixed bindings or special event effects before writing", async () => {
@@ -234,9 +302,9 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 6))).toMatchObject({ disposition: "duplicate" });
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 8))).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 8 });
     expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 8 });
-    // A gap removes the cursor, so the event that fills it recounts.
+    // A gap keeps the cursor below it, so the event that fills it walks the events after it.
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 10))).toMatchObject({ highestContiguousSourceSeq: 8 });
-    expect((await readRun(runId)).nativeSourceCursors).toEqual({});
+    expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 8 });
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 9))).toMatchObject({ highestContiguousSourceSeq: 10 });
     expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 10 });
     expect((await readEvents(runId)).map(row => row.sourceSeq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 10, 9]);
@@ -390,8 +458,9 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const { result, statements } = await batch;
     expect(statements[0]).toMatch(/^with snapshot_run as /);
     expect(statements[1]).toMatch(/^begin/i);
+    // The other writer stored 2 and 3 before the batch took the lock, so 1..3 are stored when 2 is replayed.
     expect(result.map(receipt => [receipt.disposition, receipt.row.seq, receipt.highestContiguousSourceSeq]))
-      .toEqual([["duplicate", 2, 2], ["duplicate", 3, 3], ["committed", 4, 4]]);
+      .toEqual([["duplicate", 2, 3], ["duplicate", 3, 3], ["committed", 4, 4]]);
     expect((await readEvents(runId)).map(row => [row.seq, row.sourceSeq])).toEqual([[1, 1], [2, 2], [3, 3], [4, 4]]);
     expect(await readRun(runId)).toMatchObject({ nextEventSeq: 5, nativeSourceCursors: { "native-writer": 4 } });
   });
@@ -762,7 +831,8 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       await holder;
       const { result, statements } = await appended;
       expect(result).toMatchObject({ disposition: "duplicate", row: { seq: 1, sourceSeq: 1 } });
-      expect(statements.some(text => /^select \* from heartbeat_run_events/.test(text))).toBe(true);
+      // The lock read's snapshot missed the replay, so the locked path looked it up again after the lock.
+      expect(statements.some(text => /^select existing\.\*, .* from \(select \* from heartbeat_run_events where /.test(text))).toBe(true);
       expect(wakes).toEqual([]);
     } finally { unsubscribe(); }
     expect((await readEvents(runId)).map(row => row.seq)).toEqual([1]);

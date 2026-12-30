@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import {
   chatActions, chatConversations, chatDeliveries, chatEndpoints,
   chatEndpointResources, chatGitHubConfigurations, chatMessageLinks, heartbeatRuns, issues,
@@ -6,8 +6,9 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { registerGitHubTerminalResponseWork } from "./chat-channels/github/terminal-response-work.js";
-import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
-import { FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runRevisitsRequest, runWokeForComment } from "./chat-channels/github/response-run-state.js";
+import { awaitsAutomaticContinuation, GITHUB_HANDLED_CHECK_STATUS_TEXT, GITHUB_PAUSED_STATUS_TEXT, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
+import { closedBeforeRun, FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runRevisitsRequest, runWokeForComment } from "./chat-channels/github/response-run-state.js";
+import { reconcileClosedGitHubResponse } from "./chat-channels/github/closed-delivery.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { registerGitHubAcknowledgementWork } from "./chat-channels/github/acknowledgement-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -62,6 +63,10 @@ const responseCommentDeleted = (error: unknown) => {
   return details?.code === "github_response_deleted";
 };
 const responseMarker = (source: Source) => isMainPullResponse(source) ? pullResponseMarker(source) : requestResponseMarker(source);
+const providerResponseVersion = (comment: Comment | null) => comment?.body?.match(/<!-- paperclip-response-version:([^ ]+) -->/)?.[1];
+const isRequestPause = (source: Source, comment: Comment) =>
+  comment.body?.startsWith(`${GITHUB_PAUSED_STATUS_TEXT}\n\n`) && comment.body.includes(requestResponseMarker(source)) &&
+  comment.body.includes(statusMarker) && !comment.body.includes("<!-- paperclip-response-state:final -->");
 
 async function findResponseComment(source: Source, api: Api, legacyMarkers: string[] = []): Promise<Comment | null> {
   const list = source.replyId ? `/pulls/${source.number}/comments` : `/issues/${source.number}/comments`;
@@ -105,11 +110,20 @@ async function stageResponse(db: Db, source: Source) {
   return response;
 }
 
+/** Check after writing the acknowledgement row, not before the provider call:
+ * the recovery sweep may have settled the wake while the write was in flight. */
+async function reconcileLateAcknowledgement(tx: Transaction, source: Source) {
+  const scope = { companyId: source.endpoint.companyId, endpointId: source.endpoint.id, deliveryId: source.delivery.id };
+  if (source.conversation.issueId && source.endpoint.assignedAgentId && await closedBeforeRun(tx, {
+    ...scope, issueId: source.conversation.issueId, agentId: source.endpoint.assignedAgentId,
+  })) await reconcileClosedGitHubResponse(tx, scope);
+}
+
 export async function writeGitHubResponseComment(
   db: Db, source: Source, api: Api, lease: Lease,
   input: { body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
     /** A Paperclip status notice (paused, stopped, no reply), not the agent's own words. */
-    status?: boolean },
+    status?: boolean; closingPause?: boolean },
   assertCurrent: ResponseGuard,
 ) {
   await assertCurrent();
@@ -122,11 +136,17 @@ export async function writeGitHubResponseComment(
   // that request against the comment as it stands, so nothing retries it later.
   const settleStatus = async (current: { id: string; url: string }, code: string) => {
     if (shared) await retireLegacyResponsePlaceholder(source, response.result, current, api, assertCurrent);
-    await lease.commit(async tx => { await tx.update(chatActions).set({ status: "processed", result: {
-      ...current, final: true, statusNotice: false, code, versionAt: versionAt.toISOString(),
-    }, updatedAt: new Date() }).where(and(eq(chatActions.id, response.id),
-      sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true'
-        or (${chatActions.result}->>'versionAt')::timestamptz < ${versionAt.toISOString()}::timestamptz)`)); });
+      await lease.commit(async tx => {
+        await tx.update(chatActions).set({ status: "processed", result: {
+          ...current, final: true, statusNotice: false, code, versionAt: versionAt.toISOString(),
+        }, updatedAt: new Date() }).where(and(eq(chatActions.id, response.id),
+          sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true'
+            or (${chatActions.result}->>'versionAt')::timestamptz < ${versionAt.toISOString()}::timestamptz)`));
+      await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+        companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+        conversationId: source.conversation.id, deliveryId: source.delivery.id,
+      });
+    });
     return current;
   };
   // A later run's write of the same request may replace a status notice. The
@@ -181,7 +201,14 @@ export async function writeGitHubResponseComment(
     previous = await findResponseComment(source, api, shared ? await legacyPullResponseMarkers(db, source) : []);
   }
   await assertCurrent();
-  const providerVersion = previous?.body?.match(/<!-- paperclip-response-version:([^ ]+) -->/)?.[1];
+  // Re-read the actual publication before editing. A newer request may have
+  // taken the shared comment, or the recovered pause may have disappeared.
+  if (input.closingPause) {
+    if (!previous) throw conflict("GitHub response comment was deleted", { code: "github_response_deleted" });
+    if (!isRequestPause(source, previous))
+      return settleStatus({ id: String(previous.id), url: previous.html_url }, "status_superseded");
+  }
+  const providerVersion = providerResponseVersion(previous);
   const keepsResponse = holdsPublishedResponse(previous?.body);
   if (shared && input.status && previous && (keepsResponse || (providerVersion && Date.parse(providerVersion) > versionAt.getTime())))
     return settleStatus({ id: String(previous.id), url: previous.html_url }, keepsResponse ? "published_response_kept" : "status_superseded");
@@ -215,6 +242,12 @@ export async function writeGitHubResponseComment(
       statusNotice: holdsStatusNotice(preserved ? preserved.body : body),
       ...(input.pausedVersion ? { pausedVersion: input.pausedVersion } : {}),
     }, updatedAt: new Date() }).where(eq(chatActions.id, response.id));
+    if (input.final || alreadyFinal) {
+      await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+        companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+        conversationId: source.conversation.id, deliveryId: source.delivery.id,
+      });
+    } else if (input.pausedVersion) await reconcileLateAcknowledgement(tx, source);
     await logActivity(tx as unknown as Db, { companyId: source.endpoint.companyId,
       actorType: "system", actorId: "github-response", action: "chat_github.response_updated",
       entityType: "chat_endpoint", entityId: source.endpoint.id,
@@ -307,8 +340,8 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       };
       await assertCurrent();
       let onlyExisting = false;
+      let closingPause = false;
       let finalVersionAt: Date | undefined;
-      let requestRunning = false;
       let requestPaused = false;
       let preserveFinal = false;
       let pausedVersion: string | undefined;
@@ -318,12 +351,16 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
           companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
           agentId: source.endpoint.assignedAgentId!, issueId: source.conversation.issueId!, deliveryId,
           sourceMessageId: source.sourceMessageId, issueStatus: source.issueStatus,
+          checkClosedPause: existing.result?.checkClosedPause === true,
+          pausedNoticeVersionAt: existing.result?.id && existing.result.pausedVersion && !existing.result.final
+            ? String(existing.result.versionAt ?? source.delivery.createdAt.toISOString()) : undefined,
           deliveryCreatedAt: source.delivery.createdAt, threadId: source.conversation.externalThreadId,
         });
         if (execution.reply === "unsettled") {
           // An acknowledged request waits for its reply to settle without
           // spending delivery retries; the terminal sweep reads it again.
-          if (existing.status === "processed" && existing.result?.id) return { id: String(existing.result.id), url: String(existing.result.url) };
+          if (existing.status === "processed" && (existing.result?.id || existing.result?.code === "deferred_until_result"))
+            return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
           throw conflict("GitHub reply is still being resolved");
         }
         if (execution.presentationPending) return;
@@ -348,6 +385,10 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
               result: { ...existing.result, final: true, code: "passive_response_wait" }, updatedAt: new Date(),
             }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId),
               sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+              companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+              conversationId: source.conversation.id, deliveryId: source.delivery.id,
+            });
           });
           return;
         }
@@ -355,10 +396,10 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         if (execution.paused && existing.status === "processed" && existing.result?.id && existing.result?.pausedVersion === execution.version)
           return existing.result.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         pausedVersion = execution.paused ? execution.version : undefined;
-        requestRunning = execution.running;
         requestPaused = execution.paused;
         preserveFinal = execution.reply === "confirmed" || execution.reviewCheck;
-        onlyExisting = preserveFinal && !existing.result?.id;
+        closingPause = execution.closingPause;
+        onlyExisting = (closingPause || preserveFinal) && !existing.result?.id;
         finalBody = execution.body;
         finalVersionAt = execution.versionAt;
         if (finalBody === undefined && existing.result?.id && (!isMainPullResponse(source) ||
@@ -391,22 +432,100 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
               (fast.request.expiresAt.getTime() > Date.now() &&
                 (["pending", "running"].includes(fast.request.status) ||
                   ["pending", "retry"].includes(fast.publicationState ?? ""))))) return;
+          // Do not post a placeholder "Working on this…" / "Review queued…"
+          // comment on GitHub. Automatic PR reviews report live status through
+          // the GitHub Check Run, and explicit @mentions use the eyes receipt
+          // reaction; the first comment is posted only when results (or a
+          // terminal status notice) are ready so subscribers get notified once.
+          await lease.commit(async tx => {
+            await tx.update(chatActions).set({
+              status: "processed",
+              result: {
+                ...existing.result,
+                final: false,
+                code: "deferred_until_result",
+                versionAt: source.delivery.createdAt.toISOString(),
+              },
+              updatedAt: new Date(),
+            }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            await reconcileLateAcknowledgement(tx, source);
+          });
+          return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
         }
       }
-      const github = await githubBotRepositoryClient(db, source.endpoint.companyId, source.endpoint.id, source.repositoryId, lease.fetch);
-      const prefix = `/repos/${source.repository.split("/").map(encodeURIComponent).join("/")}`;
-      const api: Api = { request: (path, options) => github(`${prefix}${path}`, options) };
-      if (onlyExisting && !(await findResponseComment(source, api))) {
+      const repositoryApi = async (): Promise<Api> => {
+        const github = await githubBotRepositoryClient(db, source.endpoint.companyId, source.endpoint.id, source.repositoryId, lease.fetch);
+        const prefix = `/repos/${source.repository.split("/").map(encodeURIComponent).join("/")}`;
+        return { request: (path, options) => github(`${prefix}${path}`, options) };
+      };
+      // For a skipped request, a newer staged acknowledgement alone does not
+      // own the shared comment. The writer checks its marker and version instead.
+      if (isMainPullResponse(source) && !closingPause) {
+        const versionAt = finalVersionAt ?? new Date();
+        const [newer] = await db.select({ id: chatActions.id }).from(chatActions)
+          .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatActions.deliveryId), eq(chatDeliveries.companyId, chatActions.companyId)))
+          .where(and(
+            eq(chatActions.companyId, source.endpoint.companyId),
+            eq(chatActions.endpointId, source.endpoint.id),
+            eq(chatActions.conversationId, source.conversation.id),
+            eq(chatActions.kind, "github_response_comment"),
+            ne(chatActions.deliveryId, deliveryId),
+            gt(chatDeliveries.createdAt, source.delivery.createdAt),
+          )).limit(1);
+        if (newer) {
+          const existing = await stageResponse(db, source);
+          // Before the sweep, a retry can still own the visible pause even if
+          // its POST receipt was lost. Recover it without publishing again.
+          const visible = requestPaused ? await findResponseComment(source, await repositoryApi()) : null;
+          if (visible && isRequestPause(source, visible)) {
+            const receipt = { id: String(visible.id), url: visible.html_url };
+            await assertCurrent();
+            await lease.commit(async tx => {
+              await tx.update(chatActions).set({ status: "processed", updatedAt: new Date(), result: {
+                ...receipt, final: false, pausedVersion, versionAt: providerResponseVersion(visible) ?? versionAt.toISOString(),
+              } }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`${chatActions.result}->>'final' is distinct from 'true'`));
+              await reconcileLateAcknowledgement(tx, source);
+            });
+            return receipt;
+          }
+          await lease.commit(async tx => {
+            await tx.update(chatActions).set({
+              status: "processed",
+              result: { ...existing.result, final: true, code: "status_superseded", versionAt: versionAt.toISOString() },
+              updatedAt: new Date(),
+            }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`));
+            await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+              companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+              conversationId: source.conversation.id, deliveryId: source.delivery.id,
+            });
+          });
+          return existing.result?.id ? { id: String(existing.result.id), url: String(existing.result.url) } : undefined;
+        }
+      }
+      const api = await repositoryApi();
+      const recovered = onlyExisting ? await findResponseComment(source, api) : null;
+      if (onlyExisting && (!recovered || (closingPause && !isRequestPause(source, recovered)))) {
         const existing = await stageResponse(db, source);
-        await lease.commit(async tx => { await tx.update(chatActions).set({ status: "cancelled", result: { final: true, code: "run_already_answered" }, updatedAt: new Date() }).where(eq(chatActions.id, existing.id)); });
+        await lease.commit(async tx => {
+          await tx.update(chatActions).set({ status: closingPause ? "processed" : "cancelled", updatedAt: new Date(),
+            result: closingPause ? { final: true, statusNotice: false, code: "task_closed" } : { final: true, code: "run_already_answered" },
+          }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, source.endpoint.companyId), sql`${chatActions.result}->>'final' is distinct from 'true'`));
+          await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+            companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+            conversationId: source.conversation.id, deliveryId: source.delivery.id,
+          });
+        });
         return;
+      }
+      if (closingPause && recovered) {
+        const version = Date.parse(providerResponseVersion(recovered) ?? "");
+        if (Number.isFinite(version)) finalVersionAt = new Date(version);
       }
       try {
         return await writeGitHubResponseComment(db, source, api, lease,
-          { body: finalBody ?? (isMainPullResponse(source) && !requestRunning ? "Review queued…" : "Working on this…"),
-            final: finalBody !== undefined && !requestPaused, acknowledgement: finalBody === undefined,
-            status: finalBody !== undefined, preserveFinal, pausedVersion,
-            ...(finalBody !== undefined ? { versionAt: finalVersionAt ?? new Date() } : {}) }, async phase => {
+          { body: finalBody, final: !requestPaused, closingPause,
+            acknowledgement: false, status: true, preserveFinal, pausedVersion,
+            versionAt: finalVersionAt ?? new Date() }, async phase => {
             await assertCurrent();
             if (phase === "write") await assertResponseHead(source, api);
           });

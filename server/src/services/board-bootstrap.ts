@@ -8,13 +8,22 @@ import { workspacePreferenceService } from "./workspace-preferences.js";
 export async function loadBoardBootstrap(db: Db, principal: {
   userId: string;
   companyIds: readonly string[];
+  isInstanceAdmin?: boolean;
+  /** The companies whose agents' personal choices it may read; by default its companies. */
+  preferenceScope?: readonly string[] | "local_implicit";
 }): Promise<BoardBootstrap> {
+  const accessibleIds = [...new Set(principal.companyIds)];
   const [companies, access, workspacePreference] = await Promise.all([
-    companyService(db).list(),
-    boardAuthService(db).resolveBoardAccess(principal.userId),
-    workspacePreferenceService(db).get(principal.userId),
+    accessibleIds.length > 0 ? companyService(db).listByIds(accessibleIds) : Promise.resolve([]),
+    typeof principal.isInstanceAdmin === "boolean"
+      ? Promise.resolve({
+          isInstanceAdmin: principal.isInstanceAdmin,
+          companyIds: accessibleIds,
+        })
+      : boardAuthService(db).resolveBoardAccess(principal.userId),
+    workspacePreferenceService(db, principal.preferenceScope ?? accessibleIds).get(principal.userId),
   ]);
-  const accessible = new Set(principal.companyIds);
+  const accessible = new Set(accessibleIds);
   return {
     userId: principal.userId,
     // Match /companies?scope=accessible: directory visibility through instance

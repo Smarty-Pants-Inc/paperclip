@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe, Lock, Users } from "lucide-react";
 import type { Issue, IssueVisibility } from "@paperclipai/shared";
@@ -17,9 +17,14 @@ import { issuesApi } from "@/api/issues";
 import { describeError } from "@/api/errors";
 import { useToastActions } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { cn } from "@/lib/utils";
 import { useQueryView } from "./QueryView";
-import { IssueShareSheet, type ShareSheetImplicitPrincipal } from "./IssueShareSheet";
+import type { ShareSheetImplicitPrincipal } from "./IssueShareSheet";
+
+const LazyIssueShareSheet = lazy(() =>
+  import("./IssueShareSheet").then((m) => ({ default: m.IssueShareSheet })),
+);
 
 const MENU_ITEM_CLASS =
   "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent";
@@ -59,6 +64,7 @@ export function IssuePrivacyActions({
   const [shareOpen, setShareOpen] = useState(false);
   const [makePublicOpen, setMakePublicOpen] = useState(false);
   const isPrivate = issue.visibility === "private";
+  const privateControls = !useHiddenSettings().hidden.has("tasks.privacy");
   const constraintsQuery = useQuery({
     queryKey: [...queryKeys.issues.privacyConstraints(issue.id), issue.privacyParentIssueId ?? null, issue.projectId ?? null],
     queryFn: () => issuesApi.privacyConstraints(issue.id),
@@ -145,7 +151,7 @@ export function IssuePrivacyActions({
             }}>Retry access check</button>
           ) : null}
         </>
-      ) : (
+      ) : privateControls && (
         withTooltip(
           <button
             type="button"
@@ -161,14 +167,18 @@ export function IssuePrivacyActions({
         )
       ))}
 
-      <IssueShareSheet
-        issueId={issue.id}
-        companyId={companyId}
-        canManage={canManage}
-        open={shareOpen}
-        onOpenChange={setShareOpen}
-        implicitPrincipals={implicitPrincipals}
-      />
+      {shareOpen ? (
+        <Suspense fallback={null}>
+          <LazyIssueShareSheet
+            issueId={issue.id}
+            companyId={companyId}
+            canManage={canManage}
+            open={shareOpen}
+            onOpenChange={setShareOpen}
+            implicitPrincipals={implicitPrincipals}
+          />
+        </Suspense>
+      ) : null}
 
       <AlertDialog open={makePublicOpen} onOpenChange={setMakePublicOpen}>
         <AlertDialogContent>

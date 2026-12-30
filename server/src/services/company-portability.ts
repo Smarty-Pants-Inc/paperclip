@@ -1,4 +1,4 @@
-import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -84,13 +84,14 @@ import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/serv
 import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { INBOX_READ_DROPPED_WARNING, INBOX_READ_PERMISSION } from "./inbox-read-grant-scope.js";
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
 import { agentService } from "./agents.js";
 import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-instructions.js";
 import { assetService } from "./assets.js";
-import { isRunnerApiResponseAsset } from "./asset-content-access.js";
+import { isLinkThreadAsset, isRunnerApiResponseAsset } from "./asset-content-access.js";
 import { generateReadme } from "./company-export-readme.js";
 import { renderOrgChartPng, type OrgNode } from "../routes/org-chart-svg.js";
 import { companySkillService } from "./company-skills.js";
@@ -98,6 +99,7 @@ import { companyService } from "./companies.js";
 import { validateCron } from "./cron.js";
 import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
+import { ownerRuleCoversTask } from "./responsibility-privacy.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { projectService } from "./projects.js";
 import { workProductService } from "./work-products.js";
@@ -929,7 +931,11 @@ function readPortableIssueComments(
       warnings.push(`${sourceLabel} comment ${index + 1} has invalid presentation metadata and was ignored.`);
       continue;
     }
-    const metadata = entry.metadata == null ? null : issueCommentMetadataSchema.safeParse(entry.metadata);
+    // Export drops empty values, and with them the `sections: []` that comment metadata requires
+    // (a plain chat message's metadata has no other content), so put it back before validating.
+    const metadata = entry.metadata == null ? null : issueCommentMetadataSchema.safeParse(
+      isPlainRecord(entry.metadata) && entry.metadata.sections === undefined ? { ...entry.metadata, sections: [] } : entry.metadata,
+    );
     if (metadata && !metadata.success) {
       warnings.push(`${sourceLabel} comment ${index + 1} has invalid hidden metadata and was ignored.`);
       continue;
@@ -1401,51 +1407,7 @@ function derivePortableProjectWorkspaceKey(
   return uniqueSlug(baseKey, usedKeys);
 }
 
-function exportPortableProjectExecutionWorkspacePolicy(
-  projectSlug: string,
-  policy: unknown,
-  workspaceKeyById: Map<string, string>,
-  warnings: string[],
-) {
-  const next = clonePortableRecord(policy);
-  if (!next) return null;
-  const defaultWorkspaceId = asString(next.defaultProjectWorkspaceId);
-  if (defaultWorkspaceId) {
-    const defaultWorkspaceKey = workspaceKeyById.get(defaultWorkspaceId);
-    if (defaultWorkspaceKey) {
-      next.defaultProjectWorkspaceKey = defaultWorkspaceKey;
-    } else {
-      warnings.push(`Project ${projectSlug} default workspace ${defaultWorkspaceId} was omitted from export because that workspace is not portable.`);
-    }
-    delete next.defaultProjectWorkspaceId;
-  }
-  const cleaned = stripEmptyValues(next);
-  return isPlainRecord(cleaned) ? cleaned : null;
-}
-
-function importPortableProjectExecutionWorkspacePolicy(
-  projectSlug: string,
-  policy: Record<string, unknown> | null | undefined,
-  workspaceIdByKey: Map<string, string>,
-  warnings: string[],
-) {
-  const next = clonePortableRecord(policy);
-  if (!next) return null;
-  const defaultWorkspaceKey = asString(next.defaultProjectWorkspaceKey);
-  if (defaultWorkspaceKey) {
-    const defaultWorkspaceId = workspaceIdByKey.get(defaultWorkspaceKey);
-    if (defaultWorkspaceId) {
-      next.defaultProjectWorkspaceId = defaultWorkspaceId;
-    } else {
-      warnings.push(`Project ${projectSlug} references missing workspace key ${defaultWorkspaceKey}; imported execution workspace policy without a default workspace.`);
-    }
-  }
-  delete next.defaultProjectWorkspaceKey;
-  const cleaned = stripEmptyValues(next);
-  return isPlainRecord(cleaned) ? cleaned : null;
-}
-
-function stripPortableProjectExecutionWorkspaceRefs(policy: Record<string, unknown> | null | undefined) {
+function stripPortableProjectExecutionWorkspaceRefs(policy: unknown) {
   const next = clonePortableRecord(policy);
   if (!next) return null;
   delete next.defaultProjectWorkspaceId;
@@ -2404,6 +2366,12 @@ function stripEmptyValues(value: unknown, opts?: { preserveEmptyStrings?: boolea
   if (isPlainRecord(value)) {
     const next: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
+      // An inbox:read grant's null scope is the explicit "every member" and is refused when absent on
+      // import, so it must survive the export's empty-value stripping.
+      if (key === "scope" && entry === null && value.permissionKey === INBOX_READ_PERMISSION) {
+        next[key] = null;
+        continue;
+      }
       const cleaned = stripEmptyValues(entry, opts);
       if (cleaned === undefined) continue;
       next[key] = cleaned;
@@ -3607,9 +3575,23 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     agentId: string,
     permissionGrants: PortableAgentPermissionGrant[],
     grantedByUserId: string | null,
+    warn: (message: string) => void = () => {},
   ) {
     if (permissionGrants.length === 0) return;
+    // The same guard the export uses: some callers hand the service a bare db stand-in.
+    const canRead = typeof (db as { select?: unknown }).select === "function";
+    const hasInboxRead = async () => canRead && await db.select({ id: principalPermissionGrants.id }).from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+      eq(principalPermissionGrants.principalId, agentId),
+      eq(principalPermissionGrants.permissionKey, INBOX_READ_PERMISSION),
+    )).limit(1).then((rows) => rows.length > 0);
+    const hadInboxRead = await hasInboxRead();
     await access.ensureMembership(companyId, "agent", agentId, "member", "active");
+    if (hadInboxRead) {
+      const stillThere = await hasInboxRead();
+      if (!stillThere) warn(`The inbox:read grant of re-activated agent ${agentId} was removed: ${INBOX_READ_DROPPED_WARNING}`);
+    }
     for (const grant of permissionGrants) {
       await access.setPrincipalPermission(
         companyId,
@@ -4014,7 +3996,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const grants = permissionGrantsByAgentId.get(row.principalId) ?? [];
       grants.push({
         permissionKey: row.permissionKey as PermissionKey,
-        scope: isPlainRecord(row.scope) ? row.scope : null,
+        // inbox:read keeps its stored scope exactly: coercing an unreadable one to null would export a widened grant.
+        scope: row.permissionKey === INBOX_READ_PERMISSION
+          ? row.scope as Record<string, unknown> | null
+          : isPlainRecord(row.scope) ? row.scope : null,
       });
       permissionGrantsByAgentId.set(row.principalId, grants);
     }
@@ -4034,6 +4019,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const allRoutines = allRoutinesRaw.filter((routine) =>
       !managedRoutineIds.has(routine.id) && routine.originKind !== "built_in_agent_bundle"
     );
+    // Fork: the same line whether there is such a thread or not, so that it tells nobody that there is one.
+    if (include.issues) warnings.push("Private threads are left out of every export.");
     if (include.issues && builtInRoutineRows.length > 0) {
       warnings.push(`Skipped ${builtInRoutineRows.length} built-in managed routine${builtInRoutineRows.length === 1 ? "" : "s"} from export.`);
     }
@@ -4068,7 +4055,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     };
     for (const selector of input.issues ?? []) {
       const issue = await resolveIssueBySelector(selector);
-      if (!issue || issue.companyId !== companyId) {
+      // Fork: the private thread of a person's agent link is in no export. Named here, it is answered as a task that is not there.
+      if (!issue || issue.companyId !== companyId || !ownerRuleCoversTask(issue)) {
         if (builtInRoutineById.has(selector.trim())) {
           warnings.push(`Routine selector "${selector}" is a built-in managed routine and was skipped.`);
           continue;
@@ -4101,6 +4089,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       selectedProjects.set(match.id, match);
       const projectIssues = await issuesSvc.list(companyId, { projectId: match.id });
       for (const issue of projectIssues) {
+        if (!ownerRuleCoversTask(issue)) continue;
         selectedIssues.set(issue.id, issue);
       }
       for (const routine of allRoutines.filter((entry) => entry.projectId === match.id)) {
@@ -4117,6 +4106,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     if (include.issues && selectedIssues.size === 0) {
       const allIssues = await issuesSvc.list(companyId);
       for (const issue of allIssues) {
+        if (!ownerRuleCoversTask(issue)) continue;
         selectedIssues.set(issue.id, issue);
         if (issue.projectId) {
           const parentProject = projectById.get(issue.projectId);
@@ -4191,6 +4181,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const logoAsset = await assetRecords.getById(company.logoAssetId);
         if (!logoAsset) {
           warnings.push(`Skipped company logo ${company.logoAssetId} because the asset record was not found.`);
+        } else if (await isLinkThreadAsset(db, logoAsset)) {
+          warnings.push("Skipped a private file used as a company logo.");
         } else if (await isRunnerApiResponseAsset(db, logoAsset)) {
           warnings.push("Skipped private API response snapshot used as a company logo.");
         } else {
@@ -4258,7 +4250,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             const fileDetail = await companySkills
               .readFile(companyId, skill.id, inventoryEntry.path)
               .catch(() => null);
-            if (!fileDetail) return null;
+            if (!fileDetail) return inventoryEntry.path === "SKILL.md" ? withSkillSourceMetadata(skill, skill.markdown) : null;
             return inventoryEntry.path === "SKILL.md"
               ? withSkillSourceMetadata(skill, fileDetail.content)
               : fileDetail.content;
@@ -4409,12 +4401,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         color: project.color ?? null,
         icon: project.icon ?? null,
         status: project.status,
-        executionWorkspacePolicy: exportPortableProjectExecutionWorkspacePolicy(
-          slug,
-          project.executionWorkspacePolicy,
-          portableWorkspaces.workspaceKeyById,
-          warnings,
-        ) ?? undefined,
+        executionWorkspacePolicy: stripPortableProjectExecutionWorkspaceRefs(project.executionWorkspacePolicy) ?? undefined,
         workspaces: portableWorkspaces.extension,
       });
       if (isPlainRecord(extension) && projectEnvInputs.length > 0) {
@@ -4746,7 +4733,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         // Embedded references only pull bytes for assets owned by the
         // exporting company: a crafted URL naming another company's asset id
         // must not leak that asset's bytes into the bundle.
-        if (!asset || asset.companyId !== companyId || await isRunnerApiResponseAsset(db, asset)) {
+        if (!asset || asset.companyId !== companyId || await isRunnerApiResponseAsset(db, asset) || await isLinkThreadAsset(db, asset)) {
           unownedEmbeddedAssetRefCount += 1;
           continue;
         }
@@ -5353,9 +5340,39 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       await access.setPrincipalPermission(companyId, "agent", agent.id, "agents:create", false, null);
       return updated;
     };
-    const importedGrants = (agent: { role: string }, manifestAgent: { permissions?: unknown; permissionGrants?: PortableAgentPermissionGrant[] }) =>
-      (manifestAgent.permissionGrants ?? []).filter(grant =>
-        !(agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)));
+    // Fork: a package never carries inbox:read. It is granted only by a person with permission management,
+    // one agent at a time, through the permission-grants route. The entry is dropped with a warning in the
+    // result and a logged reason.
+    // Some callers hand the service a bare db stand-in; without a query builder nothing is held.
+    const agentHoldsInboxRead = async (companyId: string, agentId: string) =>
+      typeof (db as { select?: unknown }).select === "function" && await db.select({ id: principalPermissionGrants.id }).from(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.companyId, companyId),
+        eq(principalPermissionGrants.principalType, "agent"),
+        eq(principalPermissionGrants.principalId, agentId),
+        eq(principalPermissionGrants.permissionKey, INBOX_READ_PERMISSION),
+      )).limit(1).then((rows) => rows.length > 0);
+    const importedGrants = async (companyId: string, agent: { id: string; role: string }, manifestAgent: { slug?: string; permissions?: unknown; permissionGrants?: PortableAgentPermissionGrant[] }) => {
+      const kept: PortableAgentPermissionGrant[] = [];
+      for (const grant of manifestAgent.permissionGrants ?? []) {
+        if (agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)) continue;
+        if (grant.permissionKey === INBOX_READ_PERMISSION) {
+          warnings.push(`Dropped the inbox:read grant for agent ${manifestAgent.slug ?? "(unnamed)"}: ${INBOX_READ_DROPPED_WARNING}`);
+          await logActivity(db, {
+            companyId,
+            actorType: actorAgentId ? "agent" : "user",
+            actorId: actorAgentId ?? actorUserId ?? "system",
+            agentId: actorAgentId ?? null,
+            action: "company.import_inbox_read_dropped",
+            entityType: "agent",
+            entityId: agent.id,
+            details: { reason: "packages_never_carry_inbox_read", slug: manifestAgent.slug ?? null },
+          });
+          continue;
+        }
+        kept.push(grant);
+      }
+      return kept;
+    };
     const mode = resolveImportMode(options);
     const plan = await buildPreview(input, options);
     if (plan.preview.errors.length > 0) {
@@ -5889,6 +5906,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             : {};
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
+            // Fork: a Replace that lifts the agent's low-trust restriction retires its retained inbox:read grant
+            // (in the same transaction as the update); say so, as the other drops do.
+            const inboxReadBefore = await agentHoldsInboxRead(targetCompany.id, planAgent.existingAgentId);
             // The write and the pause are one transaction: a write the name rule refuses (a primary chosen after the
             // check above) leaves no pause behind. Inside an interaction's own transaction the pause stays separate.
             // The name was applied with the other renames before any write: leave it out of this patch.
@@ -5899,6 +5919,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             } else {
               if (pauseAutomations) await agentsLifecycle().pauseAgent(planAgent.existingAgentId, "import");
               updated = await updateImportedAgent(planAgent.existingAgentId, { ...updatePatch });
+            }
+            if (inboxReadBefore && updated && !await agentHoldsInboxRead(targetCompany.id, planAgent.existingAgentId)) {
+              warnings.push(`The inbox:read grant of replaced agent ${planAgent.existingAgentId} was removed because the import lifted its restriction: ${INBOX_READ_DROPPED_WARNING}`);
             }
             if (updated) updated = await applyImportedCeoHiringDenial(targetCompany.id, updated, manifestAgent.permissions) ?? updated;
             if (!updated) {
@@ -5924,8 +5947,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             await applyImportedAgentPermissionGrants(
               targetCompany.id,
               updated.id,
-              importedGrants(updated, manifestAgent),
+              await importedGrants(targetCompany.id, updated, manifestAgent),
               actorUserId ?? null,
+              (message) => warnings.push(message),
             );
             agentStatusById.set(updated.id, updated.status ?? agentStatusById.get(updated.id) ?? null);
             await secrets.syncEnvBindingsForTarget?.(
@@ -5973,7 +5997,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           await applyImportedAgentPermissionGrants(
             targetCompany.id,
             created.id,
-            importedGrants(created, manifestAgent),
+            await importedGrants(targetCompany.id, created, manifestAgent),
             actorUserId ?? null,
           );
           agentStatusById.set(created.id, created.status ?? (pauseAutomations ? "paused" : "idle"));
@@ -6139,16 +6163,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           }
           importedProjectWorkspaceIdByProjectSlug.set(planProject.slug, projectWorkspaceIdByKey);
 
-          const hydratedProjectExecutionWorkspacePolicy = importPortableProjectExecutionWorkspacePolicy(
-            planProject.slug,
-            manifestProject.executionWorkspacePolicy,
-            projectWorkspaceIdByKey,
-            warnings,
-          );
-          if (hydratedProjectExecutionWorkspacePolicy) {
-            await projects.update(projectId, {
-              executionWorkspacePolicy: hydratedProjectExecutionWorkspacePolicy,
-            });
+          // Packages exported before the policy default was folded into isPrimary still carry this key.
+          const legacyDefaultWorkspaceKey = asString(manifestProject.executionWorkspacePolicy?.defaultProjectWorkspaceKey);
+          if (legacyDefaultWorkspaceKey) {
+            const legacyDefaultWorkspaceId = projectWorkspaceIdByKey.get(legacyDefaultWorkspaceKey);
+            if (legacyDefaultWorkspaceId) {
+              await projects.updateWorkspace(projectId, legacyDefaultWorkspaceId, { isPrimary: true });
+            } else {
+              warnings.push(`Project ${planProject.slug} references missing workspace key ${legacyDefaultWorkspaceKey}; imported without changing the primary workspace.`);
+            }
           }
         }
       }
@@ -6277,6 +6300,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               variables: null,
               triggers: [],
             };
+            // `requester: null` below is safe: the import routes refuse support sessions, and
+            // "agent_safe" mode, which a catalog team uses, allows nobody a webhook trigger.
             const createdRoutine = await routines.create(targetCompany.id, {
               projectId,
               goalId: null,
@@ -6328,6 +6353,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   agentId: actorAgentId ?? null,
                   agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6345,6 +6371,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   agentId: actorAgentId ?? null,
                   agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6356,6 +6383,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 agentId: actorAgentId ?? null,
                 agentCompanyId: actorAgentCompanyId ?? undefined,
                 userId: actorUserId ?? null,
+                requester: null,
               });
             }
             continue;

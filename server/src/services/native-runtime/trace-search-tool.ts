@@ -10,6 +10,8 @@ import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
+import { encodedValueForms, hasUnsafeView, holdsEncodedValue, type EncodedForms } from "./trace-search-encoded-forms.js";
+import { traceSearchDenyLocation, traceSearchDenyRuns } from "./trace-search-deny-list.js";
 
 type TraceSearch = typeof TraceSearchPackage;
 
@@ -61,15 +63,40 @@ export function traceSearchReady(): Promise<TraceSearch | null> {
 /**
  * The search_traces definition when this server offers it to a run of this
  * company, else null. It is offered only when PAPERCLIP_TRACE_SEARCH_ENABLED
- * is true AND PAPERCLIP_TRACE_SEARCH_COMPANY_IDS (comma-separated company
- * ids) lists the company. An absent or empty list admits no company.
+ * is true, PAPERCLIP_TRACE_SEARCH_COMPANY_IDS (comma-separated company
+ * ids) lists the company, the company has a deny-list object location
+ * configured in PAPERCLIP_TRACE_SEARCH_DENY_URIS, AND a query role is set in
+ * PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN to read it with. An absent or empty
+ * list admits no company; a company with no deny-list location, or a server
+ * with no query role, has search disabled (never unfiltered search).
  */
 export function traceSearchDefinition(companyId: string): Record<string, unknown> | null {
   if (!traceSearch?.traceSearchEnabled()) return null;
   const allowed = (process.env.PAPERCLIP_TRACE_SEARCH_COMPANY_IDS ?? "").split(",").map(id => id.trim().toLowerCase()).filter(Boolean);
   if (!allowed.includes(companyId.toLowerCase())) return null;
+  // The deny list is read only with the query role, never with the host's own credentials.
+  if (!traceSearch.traceSearchQueryIdentity().credentials) return null;
+  try {
+    if (!traceSearchDenyLocation(companyId)) return null;
+  } catch {
+    return null;
+  }
   return traceSearch.SEARCH_TRACES_DEFINITION;
 }
+
+/** What the failure log may say of an error: a name from this fixed set (else "other"), and a code from this fixed set. */
+const LOGGED_ERROR_NAMES = new Set(["Error", "TypeError", "RangeError", "AbortError", "TimeoutError", "AccessDeniedException",
+  "ValidationException", "ThrottlingException", "ServiceUnavailableException", "InternalServerException",
+  "ResourceNotFoundException", "NotFoundException", "ConflictException", "ServiceQuotaExceededException",
+  "TooManyRequestsException", "KmsDisabledException", "CredentialsProviderError"]);
+const LOGGED_ERROR_CODES = new Set(["trace_search_assume_role_empty", "trace_search_client_required",
+  "trace_search_company_id_invalid", "trace_search_embedder_required", "trace_search_exclude_run_ids_too_many",
+  "trace_search_mode_invalid", "trace_search_queries_invalid", "trace_search_top_k_invalid",
+  "trace_search_secret_tool_catalog_invalid", "trace_search_secret_tool_catalog_unavailable",
+  "trace_search_deny_uris_invalid", "trace_search_deny_location_unset", "trace_search_deny_query_role_unset", "trace_search_deny_list_unreadable",
+  "trace_search_deny_list_timeout",
+  "trace_search_deny_list_invalid", "trace_search_deny_list_company_mismatch",
+  "search_traces_unavailable", "run_secret_registry_unreadable"]);
 
 const UNAVAILABLE = { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." } as const;
 
@@ -166,15 +193,26 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * Only values with an output form of at least MIN_SECRET_OUTPUT_VALUE_LENGTH
  * (8) characters are used, that is, secretOutputForms([value]) is not empty.
  * This is the product's own floor for masking a value in output. A shorter
- * value is not screened company-wide; it is still masked in its own run's hits
- * by redactHitTexts.
+ * value is not screened company-wide, including in encoded or projected fields.
+ * Only its own run's plain text gets the shorter-value mask in redactHitTexts.
  *
  * The values are read once per search call into ONE array, so the product
  * memoizes its forms, and they are not kept. A failed or unreadable read
  * throws, and the call fails closed with no hits.
  */
-async function companyScreenValues(db: Db, companyId: string): Promise<string[]> {
-  return (await companyRegisteredSecretValues(db, companyId)).filter(value => secretOutputForms([value]).length > 0);
+async function companyScreenValues(db: Db, companyId: string): Promise<ScreenValues> {
+  const values = (await companyRegisteredSecretValues(db, companyId)).filter(value => secretOutputForms([value]).length > 0);
+  return { values, encoded: encodedValueForms(values) };
+}
+
+/** The company's registered values, and their base64 and percent-encoded forms (withheld for, never masked in place). */
+type ScreenValues = { values: string[]; encoded: EncodedForms };
+
+function unsafeField(field: string | null, screen: ScreenValues | null) {
+  if (typeof field !== "string" || !screen) return false;
+  // Apply the decoding bound even when the registry has no eligible values.
+  return hasUnsafeView(field, view =>
+    redactRegisteredSecretValues(view, screen.values) !== view || holdsEncodedValue(view, screen.encoded));
 }
 
 /**
@@ -186,10 +224,9 @@ async function companyScreenValues(db: Db, companyId: string): Promise<string[]>
  * string, so without this a body that begins inside a value (a value split
  * across two pieces) would not be found.
  */
-function holdsRegisteredValue(hit: { text: string; role: string | null; ts: string | null }, values: string[]) {
-  if (!values.length) return false;
+function holdsRegisteredValue(hit: { text: string; role: string | null; ts: string | null }, screen: ScreenValues | null) {
   const body = hit.text.startsWith("[seq ") && hit.text.includes("\n") ? hit.text.slice(hit.text.indexOf("\n") + 1) : null;
-  return [hit.text, body, hit.role, hit.ts].some(field => typeof field === "string" && redactRegisteredSecretValues(field, values) !== field);
+  return [hit.text, body, hit.role, hit.ts].some(field => unsafeField(field, screen));
 }
 
 /**
@@ -204,9 +241,13 @@ function holdsRegisteredValue(hit: { text: string; role: string | null; ts: stri
  * final fields (redacted text, run link, agent name) carry a credential is
  * withheld whole. So is a hit whose stored fields hold a secret value
  * registered for ANY run of the company (both registries, read once per call;
- * a failed read fails the call). Every failure is a failed tool outcome with a fixed
+ * a failed read fails the call). The company's deny list is read and validated
+ * once per call; every listed run is in `denied` before any readability query or
+ * page filter, and an unreadable, malformed, or foreign list fails the whole
+ * call with the unavailable refusal (fail closed, never unfiltered results).
+ * Every failure is a failed tool outcome with a fixed
  * message: an argument the agent can fix gets its own fixed message; anything
- * else, including the search service's error (its name and message, logged on
+ * else, including the search service's error (its name, logged on
  * the server only), is "Trace search failed. Try again later."
  */
 export async function callSearchTraces(db: Db, binding: { companyId: string; runId: string }, actor: AuthorizationActor, input: unknown) {
@@ -214,13 +255,15 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   if (!search) return UNAVAILABLE;
   try {
     const args = search.parseSearchTracesArgs(input);
+    const listedRuns = await traceSearchDenyRuns(binding.companyId, search.traceSearchQueryIdentity());
     const deps = search.defaultSearchTracesDeps();
     const budget = search.LIMITS.maxCandidates;
     const runs = new Map<string, { link: string | null; agent: string }>();
-    const denied = new Set<string>();
+    const denied = new Set<string>(listedRuns);
+    const isDenied = (id: string) => denied.has(id) || denied.has(id.toLowerCase());
     const seen = new Set<string>();
     let withheld = 0, packageWithheld = 0, returned = 0, pages = 0;
-    let registered: string[] | null = null;
+    let registered: ScreenValues | null = null;
     let next: Awaited<ReturnType<TraceSearch["searchTracesPage"]>>["next"] = null;
     const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
     do {
@@ -243,14 +286,14 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
       const fresh = page.hits.filter(hit => !seen.has(hit.key));
       for (const hit of fresh) seen.add(hit.key);
       const unclassified = [...new Set(fresh.map(hit => hit.run_id).filter((id): id is string =>
-        id !== null && !runs.has(id) && !denied.has(id)))];
+        id !== null && !runs.has(id) && !isDenied(id)))];
       const readable = await readableRuns(db, actor, binding.companyId, unclassified);
       for (const id of unclassified) {
         const run = readable.get(id);
         if (run) runs.set(id, run);
         else if (UUID.test(id)) denied.add(id);
       }
-      const kept = fresh.filter(hit => hit.run_id !== null && runs.has(hit.run_id));
+      const kept = fresh.filter(hit => hit.run_id !== null && !isDenied(hit.run_id) && runs.has(hit.run_id));
       if (kept.length && registered === null) registered = await companyScreenValues(db, binding.companyId);
       const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
       kept.forEach((hit, index) => {
@@ -261,9 +304,13 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         if (results.length >= args.limit) return;
         // A hit whose stored text the product's own redaction would change is withheld whole too.
         // So is a hit whose stored fields hold a secret value registered for any run of the company.
-        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; return; }
-        results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
-          role: hit.role, ts: hit.ts, entry_id: hit.key });
+        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered) || !search.hitIsShowable(final)) { withheld++; return; }
+        // Screen the exact returned shape too. The resolved agent name and link
+        // come from the database, not from the stored passage.
+        const result = { text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
+          role: hit.role, ts: hit.ts, entry_id: hit.key };
+        if (Object.values(result).some(field => unsafeField(field, registered))) { withheld++; return; }
+        results.push(result);
       });
     } while (next && results.length < args.limit && pages < MAX_PAGES);
     // Short of the limit, the search covered every candidate only if the index ran out before the budget (or the
@@ -275,7 +322,10 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;
     if (Object.hasOwn(AGENT_REFUSALS, code)) return { outcome: "failed", code, message: AGENT_REFUSALS[code] };
-    logger.warn({ err: error, runId: binding.runId }, "search_traces failed");
+    // Bounded: the error's name and, only for this package's own codes, its code. Never its message, stack or fields:
+    // the service's error text can quote the request, and a query may hold a registered secret value.
+    const errorName = error instanceof Error && LOGGED_ERROR_NAMES.has(error.name) ? error.name : "other";
+    logger.warn({ runId: binding.runId, errorName, ...(LOGGED_ERROR_CODES.has(code) ? { code } : {}) }, "search_traces failed");
     return UNAVAILABLE;
   }
 }

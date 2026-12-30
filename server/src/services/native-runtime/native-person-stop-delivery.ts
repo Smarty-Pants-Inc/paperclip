@@ -3,8 +3,7 @@ import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, pers
 import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { lockQueuedStopWakes, recordRetirementRetryStop, returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
-import { cancelCaseHandoffsForIssue } from "../heartbeat/case-handoff-lifecycle.js";
+import { logActivity } from "../activity-log.js";
 import type { heartbeatService } from "../heartbeat.js";
 import { logger } from "../../middleware/logger.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
@@ -73,27 +72,33 @@ function readRecords(result: unknown, runId: string): Records {
   return { mark, attempts, presses };
 }
 
-/** A handoff takes the task and source-run locks before asking. In the routed
- * path only a live owner can still settle a turn attempt. Once the source is
- * proven released, an orphaned attempt must not pin the handoff forever. */
-export async function caseHandoffWaitsForPersonStop(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "resultJson">) {
-  const { mark, attempts } = readRecords(run.resultJson, run.id);
-  if (Array.isArray(mark?.pending) && mark.pending.length) return true;
-  if (!attempts.some(attempt => attempt.state === "pending" || attempt.fallback === "cancel_run")) return false;
-  const [owner] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
-    gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
-  ));
-  return Boolean(owner);
+function holdsStop(press: Press, attempts: Attempt[]) {
+  if (press.target === "finalization") return true;
+  if (press.target !== "turn" && press.target !== "hold") return false;
+  return attempts.find(attempt => attempt.attemptId === press.attemptId)?.state !== "no_turn";
+}
+
+/** The run mark names only the first person. Read all effective presses on the locked run,
+ * including those that joined the same interrupt. A missed press takes no input. */
+export function effectivePersonStopPresses(run: Pick<Run, "id" | "resultJson">) {
+  const { mark, presses, attempts } = readRecords(run.resultJson, run.id);
+  const effective = presses.filter(press => press.target === "startup" || holdsStop(press, attempts));
+  // Empty or unreadable arrays must not hide the original user's cutoff. A recorded
+  // miss still stands. Never apply the first user's clock to another user's press.
+  if (mark?.userId && mark.requestedAt && mark.interrupt?.state !== "no_turn" &&
+      !presses.some(press => press.userId === mark.userId && (press.target === "turn" || press.target === "hold" ||
+        press.target === "startup" || press.target === "finalization"))) {
+    return [...effective, { userId: mark.userId, pressedAt: mark.requestedAt }];
+  }
+  return effective.map(press => press.userId === mark?.userId && mark?.requestedAt && !Number.isFinite(Date.parse(press.pressedAt))
+    ? { userId: press.userId, pressedAt: mark.requestedAt } : press);
 }
 
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press
  * missed, it goes, as the route's unmark makes a missed Stop a no-op, unless it carries a receipt. */
 function keptMark(result: unknown, { mark, attempts, presses }: Records): Stop | null {
   if (!mark) return null;
-  const live = (attemptId: string | null) => attempts.find(attempt => attempt.attemptId === attemptId)?.state !== "no_turn";
-  const holds = presses.length ? presses.some(press => press.target === "hold" ? !press.attemptId || live(press.attemptId)
-    : press.target === "finalization" || (press.target === "turn" && live(press.attemptId))) : attempts.some(attempt => attempt.state !== "no_turn");
+  const holds = presses.length ? presses.some(press => holdsStop(press, attempts)) : attempts.some(attempt => attempt.state !== "no_turn");
   if (!holds && !object(result).startupCancellation && !mark.returned) return null;
   // Records #468 kept inside the mark now live in the two arrays, under the same ids.
   const kept: Stop = { ...mark, ...(attempts.length ? { interrupt: attempts[attempts.length - 1] } : {}) };
@@ -265,8 +270,7 @@ async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expe
 
 async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, state: Attempt["state"]) {
   const { owner } = target;
-  const publications: ActivityPublication[] = [];
-  const changed = await changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending", (saved, presses) => {
+  return changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending", (saved, presses) => {
     // An unconfirmed interrupt owes the run cancellation a single server's Stop falls back to, under one
     // request identity: the first of its presses that sent one, otherwise a new one for its first press.
     const canonical = presses.find(press => press.requestId) ?? presses[0];
@@ -277,13 +281,7 @@ async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, 
     // Each press hands back its own person's queued messages, up to its own press time.
     for (const press of presses) if (press.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
       agentId: run.agentId, issueId: target.issueId }, { userId: press.userId, pressedAt: press.pressedAt }, { cutoff: "press", lockedWakeIds });
-    // The acknowledged turn can finish the run normally. Cancel its pending
-    // handoff under the same task/run locks as the acknowledgement.
-    await cancelCaseHandoffsForIssue(tx as unknown as Db, { companyId: run.companyId, issueId: target.issueId,
-      sourceRunId: run.id, reason: "Cancelled by a user", publications });
   }, undefined, state === "acknowledged" ? true : undefined);
-  if (changed) publications.forEach(publishActivity);
-  return changed;
 }
 
 /** The owner carries out the owed cancellation as the route's Stop does. The cancel is admitted by

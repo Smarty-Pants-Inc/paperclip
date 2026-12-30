@@ -133,6 +133,12 @@ export interface Agent {
 export interface AgentDetail extends Agent {
   chainOfCommand: AgentChainOfCommandEntry[];
   access: AgentAccessState;
+  /**
+   * True when the agent is live and an active member of the company holds it as their primary agent, so the server
+   * refuses to rename it, also for a signed-in instance admin. For the implicit local board its own choice does not
+   * count. Absent from a restricted view (a peer agent without configuration read access).
+   */
+  nameFixed?: boolean;
 }
 
 export type ClearAgentErrorResponse = Agent;

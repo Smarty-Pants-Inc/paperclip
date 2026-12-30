@@ -58,7 +58,10 @@ export function createLocalEmbedder(options: LocalEmbedderOptions = {}): Embedde
     if (modelDigest !== MODEL_SHA256) throw new Error(`trace_search_model_mismatch: ${modelDigest}`);
     return { tokenizer: tokenizer as unknown as Tokenizer, model: model as unknown as Model };
   })().catch(error => { loading = null; throw error; });
-  const batchSize = options.batchSize ?? 16;
+  // One text per call, as a search query is embedded. A longer call pads every text to its longest, and the int8 model
+  // quantizes the whole call, so a passage's vector would depend on its neighbours; it also costs about three times the
+  // CPU on the fill's passages (0.178 against 0.061 CPU-seconds each on a c7i).
+  const batchSize = options.batchSize ?? 1;
   return {
     dimension: EMBEDDING_DIMENSION,
     maxTokens: EMBEDDING_MAX_TOKENS,

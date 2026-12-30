@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AI_BILLING_POLICIES,
   COMPANY_STATUSES,
   ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES,
 } from "../constants.js";
@@ -19,6 +20,7 @@ export const interactionResolverGovernanceSchema = z.object({
   request_confirmation: interactionResolverKindGovernanceSchema.optional(),
   request_checkbox_confirmation: interactionResolverKindGovernanceSchema.optional(),
   request_item_verdicts: interactionResolverKindGovernanceSchema.optional(),
+  request_decision_view: interactionResolverKindGovernanceSchema.optional(),
 }).strict().default({});
 
 export const createCompanySchema = z.object({
@@ -26,6 +28,7 @@ export const createCompanySchema = z.object({
   description: z.string().optional().nullable(),
   budgetMonthlyCents: z.number().int().nonnegative().optional().default(0),
   defaultResponsibleUserId: z.string().min(1).nullable().optional(),
+  aiBillingPolicy: z.enum(AI_BILLING_POLICIES).optional().default("allow_paid"),
 });
 
 export type CreateCompany = z.infer<typeof createCompanySchema>;
@@ -42,6 +45,7 @@ export const updateCompanySchema = objectWithoutDefaults(
       // PAP-749 task 1d: the budget owner (a user). `null` leaves budget hard
       // stops in the Company view only.
       budgetOwnerUserId: z.string().min(1).nullable().optional(),
+      serviceAccountUserIds: z.array(z.string().min(1)).max(100).optional(),
       requireBoardApprovalForNewAgents: z.boolean().optional(),
       // Board-only (agents may PATCH branding only). `null` or "" turns it off.
       instructionsPrefix: z.string().max(65536).nullable().optional(),
@@ -72,3 +76,20 @@ export const updateCompanyBrandingSchema = z
   );
 
 export type UpdateCompanyBranding = z.infer<typeof updateCompanyBrandingSchema>;
+
+/** Its own route: only a signed-in owner of the company or a signed-in instance admin may send it. */
+export const updateCompanyPrimaryAgentsCrossCompanySchema = z.object({ enabled: z.boolean() }).strict();
+
+export type UpdateCompanyPrimaryAgentsCrossCompany = z.infer<typeof updateCompanyPrimaryAgentsCrossCompanySchema>;
+
+export const emergencyStopCompanySchema = z.object({
+  reason: z.string().trim().max(500).optional().nullable(),
+});
+
+export type EmergencyStopCompany = z.infer<typeof emergencyStopCompanySchema>;
+
+export const emergencyResumeCompanySchema = z.object({
+  reason: z.string().trim().max(500).optional().nullable(),
+});
+
+export type EmergencyResumeCompany = z.infer<typeof emergencyResumeCompanySchema>;

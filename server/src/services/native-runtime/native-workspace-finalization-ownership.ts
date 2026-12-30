@@ -45,6 +45,8 @@ const activeRunOwners = new Map<string, { token: string; db: Db }>();
 const joinedOwnerTokens = new Set<string>();
 type Owner = {
   token: string;
+  /** Only a resultless SSH Stop may hand its abandoned claim to file repair. */
+  stoppedSsh?: { issueId: string; reference: RemoteWorkspaceRunReference };
   controllerBootId?: string;
   hostname: string;
   pid: number;
@@ -127,6 +129,7 @@ export function nativeWorkspaceFinalizationOwnerCanUpgrade(profile: Record<strin
 export async function withNativeWorkspaceFinalizationOwnership<T>(
   input: { db: Db; companyId: string; runId: string; retainedRepairActionId?: string; remoteWorkspaceId?: string;
     recoverAcceptedRemoteSnapshot?: boolean;
+    stoppedSsh?: Owner["stoppedSsh"];
     /** The run's own live heartbeat; every other caller yields to it. */
     liveHeartbeat?: boolean },
   action: (ownership: NativeWorkspaceFinalizationOwnership) => Promise<T>,
@@ -141,6 +144,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
     processStartedAt: identity.processStartedAt.toISOString(),
     ...(processGroupId ? { processGroupId } : {}), ...(identity.hostHash ? { hostHash: identity.hostHash } : {}),
     worker: currentWorkspaceWorker(),
+    ...(input.stoppedSsh ? { stoppedSsh: input.stoppedSsh } : {}),
     // Record a volume only when this deployment is volume-exclusive by the same rule the proof uses.
     ...(deployment ? { exclusiveVolume: deployment.exclusiveVolume } : {}),
     ...(deployment?.exclusiveVolume && deployment.volumeId ? { volumeId: deployment.volumeId } : {}),

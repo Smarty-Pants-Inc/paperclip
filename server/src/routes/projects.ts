@@ -1,5 +1,6 @@
 import { privateRequestActor } from "./private-request-actor.js";
 import { assertAgentActorHoldsAddedEnvSecretRefs } from "../services/agent-held-secrets.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
@@ -39,9 +40,10 @@ import type { WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } fr
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, workspaceOperationService } from "../services/index.js";
-import { conflict, forbidden, unprocessable } from "../errors.js";
+import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
@@ -106,14 +108,7 @@ export function projectRoutes(db: Db) {
    * when the payload actually carries a path.
    */
   async function assertNoManagedSandboxWorkspacePath(workspacePatch: unknown) {
-    if (typeof workspacePatch !== "object" || workspacePatch === null || Array.isArray(workspacePatch)) return;
-    const patch = workspacePatch as Record<string, unknown>;
-    if (!Object.prototype.hasOwnProperty.call(patch, "cwd")) return;
-    if (patch.cwd === null || patch.cwd === undefined) return;
-    if ((await instanceSettings.getExperimental()).enableManagedSandboxOnly !== true) return;
-    throw unprocessable(
-      "This instance runs agents only in the platform-managed environment; local folders are not configurable.",
-    );
+    await assertManagedSandboxAllowsHostWorkspaceFolder(instanceSettings, workspacePatch);
   }
 
   /**
@@ -152,26 +147,38 @@ export function projectRoutes(db: Db) {
     return null;
   }
 
+  const verifiedReadableProjectByRequest = new WeakMap<Request, { id: string; companyId: string }>();
+
   async function normalizeProjectReference(req: Request, rawId: string) {
     if (isUuidLike(rawId)) return rawId;
     const companyId = await resolveCompanyIdForProjectReference(req);
     if (!companyId) return rawId;
     const urlKey = normalizeProjectUrlKey(rawId);
     if (!urlKey) return rawId;
-    const visibleProjects = await filterProjectsForActor(
-      req,
-      await svc.list(companyId, { includeArchived: true }),
-    );
-    const matches = visibleProjects.filter((project) => deriveProjectUrlKey(project.name, project.id) === urlKey);
+    const candidateProjects = typeof svc.listUrlKeyCandidates === "function"
+      ? await svc.listUrlKeyCandidates(companyId, urlKey)
+      : (await svc.list(companyId, { includeArchived: true })).filter(
+          (project) => deriveProjectUrlKey(project.name, project.id) === urlKey,
+        );
+    const matches = await filterProjectsForActor(req, candidateProjects);
     if (matches.length > 1) {
       throw conflict("Project shortname is ambiguous in this company. Use the project ID.");
     }
-    return matches[0]?.id ?? rawId;
+    if (matches.length === 1) {
+      verifiedReadableProjectByRequest.set(req, { id: matches[0]!.id, companyId });
+      return matches[0]!.id;
+    }
+    return rawId;
   }
 
   async function assertProjectReadAllowed(req: Request, res: Response, project: { id: string; companyId: string }) {
+    // A short name may have resolved through owner visibility. Deletion needs ordinary access.
+    const verified = req.method === "DELETE" ? undefined : verifiedReadableProjectByRequest.get(req);
+    if (verified && verified.id === project.id && verified.companyId === project.companyId) {
+      return true;
+    }
     const decision = await access.decide({
-      actor: req.actor,
+      actor: req.method === "DELETE" ? { ...req.actor, ignoreOwnerPrimary: true } : req.actor,
       action: "project:read",
       resource: { type: "project", companyId: project.companyId, projectId: project.id },
     });
@@ -338,15 +345,17 @@ export function projectRoutes(db: Db) {
     res.json(await projectGitAuthorizationService(db).set(project.companyId, project.id, req.actor.userId, req.body.grantId));
   });
 
-  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional() }).strict()), async (req, res) => {
+  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional(), defaultRepositoryId: z.string().regex(/^\d+$/).optional() }).strict()), async (req, res) => {
     assertBoard(req);
+    const defaultRepositoryId: string | undefined = req.body.defaultRepositoryId;
+    if (defaultRepositoryId && !req.body.repositoryIds.includes(defaultRepositoryId)) throw badRequest("defaultRepositoryId must be one of repositoryIds");
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
     if (!project) return;
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
     const repositories = await selectedRepositories(req, project.companyId, req.body.repositoryIds, project.workspaces);
     const result = await db.transaction(async tx => {
-      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories);
+      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories, defaultRepositoryId);
       const publication = req.body.gitAuthorizationGrantId
         ? await projectGitAuthorizationService(tx as unknown as Db).setInTransaction(project.companyId, project.id,
           req.actor.userId!, req.body.gitAuthorizationGrantId) : null;
@@ -358,7 +367,7 @@ export function projectRoutes(db: Db) {
     await logActivity(db, {
       companyId: project.companyId, actorType: actor.actorType, actorId: actor.actorId,
       action: "project.repositories_updated", entityType: "project", entityId: project.id,
-      details: { repositoryIds: repositories.map((repo) => repo.id) },
+      details: { repositoryIds: repositories.map((repo) => repo.id), ...(defaultRepositoryId ? { defaultRepositoryId } : {}) },
     });
     res.json(updated);
   });
@@ -394,6 +403,43 @@ export function projectRoutes(db: Db) {
       } satisfies ProjectDiscoveryPage);
       return;
     }
+    if (req.actor.type === "board") {
+      const [listedProjects, boardReadDecision] = await Promise.all([
+        issueReadSqlCondition(db, req.actor).then((readCondition) => svc.list(companyId, { includeArchived, readCondition })),
+        access.decide({
+          actor: req.actor,
+          action: "project:read",
+          resource: { type: "company", companyId },
+        }),
+      ]);
+      const bypassesProjectPrivacy =
+        boardReadDecision.reason === "allow_instance_admin" ||
+        boardReadDecision.reason === "allow_local_board";
+      if (boardReadDecision.allowed) {
+        const projectsNeedingPerProjectCheck = listedProjects.filter(
+          (project) =>
+            typeof project.id !== "string" ||
+            typeof project.companyId !== "string" ||
+            project.companyId !== companyId ||
+            (!bypassesProjectPrivacy && project.visibility !== "open"),
+        );
+        if (projectsNeedingPerProjectCheck.length === 0) {
+          res.json(listedProjects);
+          return;
+        }
+        const allowedCheckedProjects = await filterProjectsForActor(req, projectsNeedingPerProjectCheck);
+        const allowedCheckedSet = new Set(allowedCheckedProjects);
+        const needsCheckSet = new Set(projectsNeedingPerProjectCheck);
+        res.json(
+          listedProjects.filter(
+            (project) => !needsCheckSet.has(project) || allowedCheckedSet.has(project),
+          ),
+        );
+        return;
+      }
+      res.json(await filterProjectsForActor(req, listedProjects));
+      return;
+    }
     const result = await svc.list(companyId, { includeArchived, readCondition: await issueReadSqlCondition(db, req.actor) });
     res.json(await filterProjectsForActor(req, result));
   });
@@ -427,7 +473,8 @@ export function projectRoutes(db: Db) {
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    // Check before creation, principal grants, or idempotent receipt replay.
+    // Only keyed requests can recover an earlier successful write.
+    if (req.body.visibility === "private" && !req.body.idempotencyKey) assertNewPrivateRootAllowed("project");
     const privacyActor = req.body.visibility === "private"
       ? await privateRequestActor(db, req.actor, companyId, "project") : null;
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
@@ -515,6 +562,7 @@ export function projectRoutes(db: Db) {
         }
       }
       if (receiptOnly) return null;
+      if (receiptKey && projectData.visibility === "private") assertNewPrivateRootAllowed("project");
       if (runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
       const service = projectService(tx as unknown as Db);
       const environment = {
@@ -575,6 +623,7 @@ export function projectRoutes(db: Db) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     const body = { ...req.body };
+    if (body.visibility === "private" && existing.visibility !== "private") assertNewPrivateRootAllowed("project");
     if (body.visibility !== undefined) {
       // Publishing still requires the existing privacy-owner/admin authority.
       const privacyActor = body.visibility === "private"
@@ -582,7 +631,7 @@ export function projectRoutes(db: Db) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing, privacyActor))) return;
       if (body.visibility === "private" && !existing.privacyOwnerUserId) body.privacyOwnerUserId = privacyActor.userId ?? null;
     }
-    if (body.visibility === "private") await addActorAsPrivateProjectPrincipal(req, { ...existing, privacyOwnerUserId: body.privacyOwnerUserId ?? existing.privacyOwnerUserId });
+    if (body.visibility === "private" && !newPrivateRootsDisabled()) await addActorAsPrivateProjectPrincipal(req, { ...existing, privacyOwnerUserId: body.privacyOwnerUserId ?? existing.privacyOwnerUserId });
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       collectProjectExecutionWorkspaceCommandPaths(body.executionWorkspacePolicy),
@@ -603,10 +652,10 @@ export function projectRoutes(db: Db) {
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const project = body.env === undefined
-      ? await svc.update(id, body)
+      ? await projectService(db, { companyId: existing.companyId }).update(id, body)
       : await db.transaction(async (tx) => {
         const targetDb = tx as unknown as Db;
-        const updated = await projectService(targetDb).update(id, body);
+        const updated = await projectService(targetDb, { companyId: existing.companyId }).update(id, body);
         if (!updated) return null;
         await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
@@ -842,6 +891,8 @@ export function projectRoutes(db: Db) {
       return;
     }
     if (!(await assertRuntimeManageAllowed(req, res, project.companyId))) return;
+
+    await assertManagedSandboxAllowsHostWorkspaceCommand(instanceSettings, action);
 
     const isSharedWorkspace = Boolean(workspace.sharedWorkspaceKey);
     if (

@@ -11,6 +11,7 @@ import {
 } from "./provider-pack-compatibility.js";
 import { invalidArchive, readProviderPackLayers, stageProviderPackLayers, verifyArchive } from "./provider-pack-layers.js";
 import { providerPackExtractionProbe } from "./provider-pack-extraction.js";
+import { providerPackExtractionFailed } from "./provider-pack-extraction-retry.fork.js";
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -98,7 +99,7 @@ export async function stageProviderPackArchive(input: {
       bypassSession: true,
       timeoutMs: 120_000,
     }));
-    if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_provider_archive_extract_failed");
+    if (result.exitCode !== 0 || result.timedOut) throw providerPackExtractionFailed(result); // Fork: with the command's own answer
     return true;
   } finally {
     const cleanup = supplement ? `rm -rf -- ${quote(archivePath)} ${quote(stageDir)}` : `rm -f -- ${quote(archivePath)}`;

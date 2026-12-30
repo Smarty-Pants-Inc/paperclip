@@ -4,6 +4,7 @@ import { currentControllerBootId } from "./controller-process-identity.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { allowLegacyShutdownWorkspaceCleanup } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
 import { OPERATOR_ATTESTED_PROCESS_SPACE, type OwnerProof } from "./owner-proof.js";
@@ -66,6 +67,11 @@ export async function settleEnvironmentRunLease(db: Db, record: InProgressRecord
       // run this process executes.
       return { settled: false, reason: "current_boot_owns_run" };
     }
+    // Fork: the release worker may still be saving the newest turn even
+    // without a borrower. A Stop cuts short only its own run's close.
+    const owed = readWarmCloseOwed(lease);
+    if (owed && (owed.borrowedCloseBootId || run?.status !== "cancelled") && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > context.now.getTime())
+      return { settled: false, reason: "predecessor_close_pending" };
     const kept = await keptByAnotherObligation(tx, lease);
     if (kept) return { settled: false, reason: kept };
 

@@ -11,7 +11,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/run-terminal-status
 export const WARM_CLOSE_OWED_KEY = "warmCloseOwed";
 /** How long a release keeps a sandbox running for a busy or failing warm close, from the mark, before it stops and keeps it. */
 export const WARM_CLOSE_HOLD_MS = 5 * 60_000;
-export type WarmCloseOwed = { leaseId: string; since: string; failedCloses: number };
+export type WarmCloseOwed = { leaseId: string; since: string; failedCloses: number; borrowedCloseBootId?: string };
 
 /** The close this lease owes, when its marker names this lease. */
 export function readWarmCloseOwed(lease: { id: string; metadata: Record<string, unknown> | null }): WarmCloseOwed | null {
@@ -20,6 +20,7 @@ export function readWarmCloseOwed(lease: { id: string; metadata: Record<string, 
   const record = owed as Record<string, unknown>;
   if (record.leaseId !== lease.id || typeof record.since !== "string" || !Number.isFinite(Date.parse(record.since))) return null;
   return { leaseId: lease.id, since: record.since,
+    ...(typeof record.borrowedCloseBootId === "string" && record.borrowedCloseBootId ? { borrowedCloseBootId: record.borrowedCloseBootId } : {}),
     failedCloses: typeof record.failedCloses === "number" ? record.failedCloses : 0 };
 }
 
