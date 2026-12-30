@@ -32,11 +32,13 @@ const failures = {
     message: '404 {"error":{"code":"model_not_found"}}', retryability: "requires_action" } },
 };
 
-describeEmbeddedPostgres("a provider refused the first task turn", () => {
+const flag = "This content was flagged for possible cybersecurity risk.";
+
+describeEmbeddedPostgres("a provider refused a task turn", () => {
   const fixture = nativeRestartFixture();
-  const continues = ["after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage",
-    "ordinary", "overload", "other turn"] as const;
-  it.each(["policy", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop"] as const)("commits one decision: %s", async scenario => {
+  const continues = ["flag after output", "ordinary", "overload", "other turn"] as const;
+  it.each(["policy", "zero output", "earlier turn", "after output", "second call", "after tool", "after text", "reasoning", "usage report",
+    "incomplete usage", ...continues, "model", "new owner", "board block", "Stop"] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
     const userId = randomUUID();
@@ -58,7 +60,9 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
     const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: contract!.id,
       completionContractSha256: contract!.canonicalSha256, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() });
     await port.openRun({ identity, backendKind: "runner", sourceInstanceId });
-    const error = scenario === "ordinary" || scenario === "overload" || scenario === "model" ? failures[scenario] : failures.policy;
+    const error = scenario === "ordinary" || scenario === "overload" || scenario === "model" ? failures[scenario]
+      : scenario === "flag after output" ? { ...failures.policy, message: flag, providerFailure: { ...failures.policy.providerFailure, message: flag } }
+      : failures.policy;
     let sourceSeq = 0;
     const append = async (eventType: PrpEvent["eventType"], payload: Record<string, unknown>,
       eventTurn = scenario === "other turn" ? "other" : turnId) => {
@@ -81,7 +85,7 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       await append("turn.completed", {}, "earlier");
     }
     await append("turn.started", {});
-    if (scenario === "after output" || scenario === "usage report") await usage(1, 5_246);
+    if (scenario === "after output" || scenario === "flag after output" || scenario === "usage report") await usage(1, 5_246);
     if (scenario === "zero output" || scenario === "incomplete usage") await usage(1, 0);
     if (scenario === "second call") await usage(2, 0);
     if (scenario === "reasoning") await append("item.delta", { kind: "reasoning", channel: "summary", text: "Checking" });
@@ -121,7 +125,7 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       expect(decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
       expect(retries).toHaveLength(1);
       expect(task!.status).toBe("in_progress");
-      if (scenario === "after output") {
+      if (scenario === "flag after output") {
         expect(retries[0]?.payload).toMatchObject({ retryCause: "native_run_failed" });
         const [blocked] = await db.update(issues).set({ status: "blocked", unblockDescriptor: board }).where(eq(issues.id, issueId)).returning();
         expect(await taskInterruptionPresentation(db, blocked!)).toMatchObject({ canRetry: true });

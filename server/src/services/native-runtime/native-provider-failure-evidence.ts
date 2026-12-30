@@ -94,12 +94,13 @@ export async function readPersistedNativeFailureEvidence(
   const [db, run, turnId, terminal] = args;
   const observed = await observePersistedNativeTurnFailure(...args);
   const providerExplanation = observed?.providerFailureForTerminal(turnId, terminal) ?? null;
+  const piRefusal = run.driverKind === "pi_rpc" && isPiPolicyRefusal(providerExplanation);
   return {
     providerFailure: observed?.forTerminal(turnId, terminal) ?? null,
     turnFailure: observed?.unclassifiedTurnFailure(turnId, terminal) ?? null,
     providerExplanation,
-    initialPiRefusal: !!observed && run.driverKind === "pi_rpc" && isPiPolicyRefusal(providerExplanation)
-      && await refusedBeforeWork(db, run, observed.event),
+    piRefusal,
+    initialPiRefusal: !!observed && piRefusal && await refusedBeforeWork(db, run, observed.event),
   };
 }
 

@@ -1,25 +1,32 @@
 // test-budget:allow-standalone-db: the native Pi fixture owns the Runner, controller and session database.
 import { createHash, randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { eq, ne } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agentApiKeys, agents, agentWakeupRequests, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
+import { agentApiKeys, agents, agentWakeupRequests, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, issueThreadInteractions,
+  statusDecisions } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { boardAuthService } from "../services/board-auth.js";
+import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { advanceStoredTime } from "./helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { piCrashFixture } from "./helpers/pi-crash-continuation.fork.js";
 
 describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", () => {
   const task = piCrashFixture();
 
-  async function heldTask(who: string) {
-    const t = await task("policy");
+  type Task = Awaited<ReturnType<typeof task>>;
+  async function heldTask(who: string, refused?: Task) {
+    const t = refused ?? await task("policy");
     const { db, issueId, agentId, companyId, owner } = t;
     const issue = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
     const held = await issue();
@@ -119,6 +126,81 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
         expect(await wakes()).toMatchObject([{ reason: "issue_reopened_via_comment", requestedByActorType: "user" }]);
       } else expect(await wakes()).toEqual([]);
     }, 60_000);
+
+  /** The rounds that start work by themselves: at once, again after twenty minutes, and on a server that has just started. */
+  async function rounds(t: Task) {
+    // The rounds go over every task: close what earlier cases left open, or this case's server would work on it.
+    await t.db.update(issues).set({ status: "done" }).where(ne(issues.id, t.issueId));
+    for (const minutes of [0, 21]) {
+      if (minutes) await advanceStoredTime(t.db, minutes * 60_000);
+      for (const server of [t.heartbeat, heartbeatService(t.db)]) {
+        await settleUnrecoverableExecutions(t.db);
+        await server.reapOrphanedRuns({ staleThresholdMs: 0 });
+        await server.reconcileStrandedAssignedIssues();
+        await t.drain();
+      }
+    }
+    return t.runs();
+  }
+
+  realProcessIt("holds the task when the provider refuses after some work, until a person writes", async () => {
+    const t = await task("policy after work", "opening");
+    expect((await rounds(t)).map(run => run.status)).toEqual(["succeeded", "failed"]);
+    const { held, issue, app, url, key, wakes } = await heldTask("person", t);
+    expect(held.unblockDescriptor).toMatchObject({ action: expect.stringContaining("The provider refused") });
+    // The person's list leads with the reason; a second row of the same task joins that card.
+    const cards = await t.cards();
+    expect(cards.filter(card => card.id === card.obligationLeadId)).toMatchObject([{ whyNow: held.unblockDescriptor!.action }]);
+    expect(new Set(cards.map(card => card.obligationKey)).size).toBe(1);
+    const [note] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: t.agentId, body: "A note." }).returning();
+    await t.heartbeat.wakeup(t.agentId, { reason: "issue_commented", source: "automation", triggerDetail: "system", requestedByActorType: "agent",
+      requestedByActorId: t.agentId, payload: { issueId: t.issueId, commentId: note!.id, mutation: "comment" },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_commented", wakeCommentId: note!.id } });
+    expect(await t.drain()).toHaveLength(2);
+    expect(await issue()).toMatchObject({ status: "blocked", statusVersion: held.statusVersion });
+    await writeFile(t.mode, "ok");
+    const before = (await wakes()).length;
+    closeProcessRunAdmission();
+    try {
+      await request(app).post(`${url}/comments`).set("Authorization", `Bearer ${key}`).send({ body: "Check the orange ledger" }).expect(201);
+      await waitForCondition("person's message admitted", async () => (await wakes()).length > before);
+    } finally { resetProcessRunAdmissionForTests(); }
+    const runs = await t.drain();
+    expect(runs).toHaveLength(3);
+    expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
+    // The refused turn's own conversation goes on: it has the first message, and this turn brings the new one, once.
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+    expect((await readFile(join(t.root, "edited"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
+  }, 120_000);
+
+  realProcessIt.each(["flag after work", "untyped flag after work", "overload after work"] as const)("goes on by itself once: %s", async fault => {
+    const t = await task(fault);
+    const runs = await rounds(t);
+    expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "failed"]);
+    expect(runs[2]!.contextSnapshot).toMatchObject({ nativeStatusRetry: { cause: "native_run_failed", sourceRunId: t.crashed.id } });
+    expect(await t.status()).toBe("blocked");
+  }, 120_000);
+
+  realProcessIt.each([["refused", "Provider declined this request.", 0], ["flagged", "This content was flagged for possible cybersecurity risk.", 1],
+    ["failed", null, 1]] as const)("a review that was %s", async (_end, message, asked) => {
+    const t = await task("policy");
+    const { db, companyId, agentId, issueId } = t;
+    const reviewer = randomUUID(), card = randomUUID(), past = new Date(Date.now() - 20 * 60_000);
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, t.first.id));
+    await db.insert(agents).values({ id: reviewer, companyId, name: "Reviewer", role: "engineer", status: "active", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model: "example/model" } });
+    const [review] = await db.update(issues).set({ status: "in_review", unblockDescriptor: null, lastStatusDecisionId: decision!.id }).where(eq(issues.id, issueId)).returning();
+    await db.update(statusDecisions).set({ decisionJson: { ...decision!.decisionJson, projectedStatusVersion: Number(review!.statusVersion) } }).where(eq(statusDecisions.id, decision!.id));
+    await db.insert(issueThreadInteractions).values({ id: card, companyId, issueId, kind: "request_confirmation", sourceRunId: t.first.id, createdAt: past,
+      addresseeAgentId: reviewer, createdByAgentId: agentId, effectiveResolverPolicy: "anyone", resolverPolicyProvenance: "explicit",
+      payload: { version: 1, prompt: "Review the work.", target: { type: "custom", key: "native_completion_review", revisionId: decision!.id } } });
+    await db.insert(heartbeatRuns).values({ companyId, agentId: reviewer, nativeIssueId: issueId, runtimeMode: "native", status: "failed", createdAt: past, finishedAt: past,
+      contextSnapshot: { issueId, nativeReviewInteractionId: card, nativeReviewDecisionId: decision!.id },
+      resultJson: message ? { providerFailure: { ...t.crashed.resultJson!.providerFailure as object, message } } : {} });
+    await t.heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+    // Take the wake away as it's counted: the next case's server would start it.
+    expect(await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, reviewer)).returning()).toHaveLength(asked);
+  }, 60_000);
 
   realProcessIt.each(["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned", "deferred context"])(
     "rechecks a late %s and preserves ordinary admission after the board releases the task", async reason => {

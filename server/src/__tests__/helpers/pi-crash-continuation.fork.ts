@@ -21,7 +21,9 @@ import { models } from "@paperclipai/adapter-codex-local";
 // and runner-provider-launch.ts:255-262 is the process boundary. Its frames follow the Pi driver's responses:
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
-type Fault = "exit" | "timeout" | "policy" | "ingress" | "missing";
+type Fault = "exit" | "timeout" | "policy" | "ingress" | "missing" | WorkedFault;
+/** The turn does some work, and then the provider ends it. A driver from before the flag's type passes it on untyped. */
+export type WorkedFault = `${"policy" | "flag" | "untyped flag" | "overload"} after work`;
 type DuringCrash = "workspace" | "message" | "opening" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
@@ -41,7 +43,8 @@ export function piConversationFixture(externalRunner?: ExternalRunner) {
 const { spawn } = require('node:child_process');
 const { appendFileSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
-const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
+const fault = readFileSync(${JSON.stringify(mode)}, 'utf8'), worked = fault.endsWith(' after work');
+const policy = fault === 'policy' || worked;
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
   ...(policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
@@ -53,9 +56,12 @@ createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
-    const code = 'provider_policy_refusal', message = 'Provider declined this request.';
+    const overload = fault.startsWith('overload'), typed = !overload && !fault.startsWith('untyped');
+    const code = typed ? 'provider_policy_refusal' : 'pi_provider_error';
+    const message = fault.includes('flag') ? 'This content was flagged for possible cybersecurity risk.' : 'Provider declined this request.';
     frame.params.turn.error = { code, message, providerFailure: { schema: 'paperclip.provider-failure.v1',
-      provider: 'pi_rpc', phase: 'turn', category: 'invalid_request', providerCode: code, retryability: 'requires_action', message } };
+      provider: 'pi_rpc', phase: 'turn', category: overload ? 'overloaded' : 'invalid_request', ...(typed ? { providerCode: code } : {}),
+      retryability: overload ? 'transient' : 'requires_action', message } };
   }
   const request = requests.get(frame.id);
   requests.delete(frame.id);
@@ -70,6 +76,10 @@ createInterface({input:child.stdout}).on('line', line => {
     if (method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
   }
   process.stdout.write(JSON.stringify(frame)+'\\n');
+  if (frame.method === 'turn/started' && worked) for (const method of ['item/started', 'item/completed']) {
+    process.stdout.write(JSON.stringify({ method, params: { threadId, turnId: frame.params.turn.id,
+      item: { id: 'work-' + frame.params.turn.id, type: 'agentMessage', phase: 'commentary', text: method === 'item/started' ? '' : 'Read the ledger.' } } })+'\\n');
+  }
   if (frame.method === 'turn/started' && readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap') {
     process.stdout.write(JSON.stringify({ method: 'warning', params: { threadId, turnId: frame.params.turn.id,
       code: 'pi_tool_call_limit_reached', message: 'Paperclip tool-call limit for one run reached (450).' } })+'\\n');
@@ -307,7 +317,7 @@ export function piCrashFixture(externalRunner?: ExternalRunner) {
       expect(crashed).toMatchObject({ status: "failed", resultJson: { finalizationReasonCode: "provider_policy_refusal",
         providerFailure: { providerCode: "provider_policy_refusal" } } });
       await writeFile(mode, "ok");
-    } else if (firstFault !== "ingress" && firstFault !== "missing") {
+    } else if (firstFault !== "ingress" && firstFault !== "missing" && !firstFault.endsWith(" after work")) {
       expect(crashed?.errorCode, crashed?.error ?? "resume").toBe("native_provider_process_crashed");
       expect(crashed!.error).toContain("run.attach");
       expect(crashed!.error).toContain("thread/resume");
