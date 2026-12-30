@@ -59,6 +59,25 @@ describe("the fingerprint of an unchanged workspace", () => {
     expect(mapped()).toBe("false");
   });
 
+  it("stays the same when Git only learns the files' times anew, as after a restore", () => {
+    git("read-tree", "HEAD"); const index = readFileSync(at(".git/index")), before = digest();
+    git("status"); expect(readFileSync(at(".git/index")).equals(index)).toBe(false); expect(digest()).toBe(before);
+  });
+
+  it.each<[string, () => void, () => void]>([
+    ["a staged file", () => writeFileSync(at("c.txt"), "c\n"), () => git("add", "c.txt")],
+    ["a file taken back from the index", () => { writeFileSync(at("c.txt"), "c\n"); git("add", "c.txt"); }, () => git("rm", "-q", "--cached", "c.txt")],
+    ["a tracked file that leaves the index only", () => undefined, () => git("rm", "-q", "--cached", "b.txt")],
+    ["a changed permission in the index only", () => undefined, () => git("update-index", "--chmod=+x", "b.txt")],
+    ["skip-worktree", () => undefined, () => git("update-index", "--skip-worktree", "b.txt")],
+    ["assume-unchanged", () => undefined, () => git("update-index", "--assume-unchanged", "b.txt")],
+    ["an empty file only announced, then staged", () => { writeFileSync(at("e.txt"), ""); git("add", "-N", "e.txt"); }, () => git("add", "e.txt")],
+    ["a merge conflict in the index", () => undefined, () => execFileSync("git", ["-C", root, "update-index", "--index-info"], { input:
+      ["1", "2", "3"].map(stage => `100644 ${git("rev-parse", "HEAD:b.txt").toString().trim()} ${stage}\tm.txt\n`).join("") })],
+  ])("changes with what the index alone says: %s", (_name, prepare, act) => {
+    prepare(); const before = digest(); act(); expect(digest()).not.toBe(before);
+  });
+
   it("gives the same whole digest while nothing happens", () => {
     const before = look(); expect(look()).toEqual(before);
   });
