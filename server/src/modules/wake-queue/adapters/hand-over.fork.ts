@@ -54,14 +54,17 @@ export async function worksOnTheirAccess(tx: Db, issueId: string, wake: Pick<typ
 /** Under the caller's task lock: a former holder's start that has not begun ends. What people had put into it (messages, a card's answer, an annotation
  * question) is saved once for the new holder, as an ordinary waiting request of each person: her messages with the first card she answered. The
  * hand-over's own start isn't touched and goes first, in the name of whoever answers for the task. A start that has begun and an external chat's
- * own receipt are left alone. Returns the requests saved for the new holder. */
-export async function handOverWaitingStarts(tx: Db, input: { companyId: string; issueId: string; fromAgentId: string | null; toAgentId: string | null }): Promise<string[]> {
+ * own receipt are left alone. `onlyWakeIds`: just these requests, when a turn gives them back after the task was handed on. Returns the requests saved
+ * for the new holder. */
+export async function handOverWaitingStarts(tx: Db, input: { companyId: string; issueId: string; fromAgentId: string | null; toAgentId: string | null;
+  onlyWakeIds?: string[] }): Promise<string[]> {
   const { companyId, issueId, fromAgentId, toAgentId } = input;
   if (fromAgentId && fromAgentId === toAgentId) return [];
   const byPerson = eq(wakes.requestedByActorType, "user");
   const waiting = await tx.select({ wake: wakes, run: { id: heartbeatRuns.id, status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot } })
     .from(wakes).leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, wakes.runId)))
-    .where(and(eq(wakes.companyId, companyId), sql`${wakes.payload}->>'issueId' = ${issueId}`, sql`coalesce(${wakes.idempotencyKey}, '') !~ '^(chat-inbound|interaction-pending):'`,
+    .where(and(eq(wakes.companyId, companyId), input.onlyWakeIds ? inArray(wakes.id, input.onlyWakeIds) : undefined,
+      sql`${wakes.payload}->>'issueId' = ${issueId}`, sql`coalesce(${wakes.idempotencyKey}, '') !~ '^(chat-inbound|interaction-pending):'`,
       or(eq(wakes.error, KEPT_FOR_NEXT_HOLDER), and(sql`${wakes.error} is distinct from ${HANDED_OVER}`, toAgentId ? ne(wakes.agentId, toAgentId) : undefined, or(
         and(eq(wakes.status, "deferred_issue_execution"), isNull(wakes.runId)),
         and(isNotNull(heartbeatRuns.id), isNull(heartbeatRuns.startedAt), fromAgentId ? or(byPerson, eq(wakes.agentId, fromAgentId)) : byPerson, or(

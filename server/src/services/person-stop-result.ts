@@ -26,12 +26,15 @@ export async function personStopHoldsRunEndRecovery(db: Db, run: { id: string; c
 }
 
 /** A failure may have read the run before Stop committed. Merge at UPDATE time;
- * the durable return receipt and startup fence belong to Stop, not that snapshot. */
+ * the durable return receipt and startup fence belong to Stop, not that snapshot.
+ * The receipts of what the run took in and answered stay as well: they are the only record that a message which joined
+ * its turn, and so left the queue, is still owed (steered-wake-release.ts). Without them such a message is lost. */
 export function preservePersonStopResultSql(incoming: SQL) {
   return sql`(coalesce(${incoming}, '{}'::jsonb) || (
     select coalesce(jsonb_object_agg(stop_field.key, stop_field.value), '{}'::jsonb)
     from jsonb_each(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)) as stop_field(key, value)
-    where stop_field.key in ('personStop', 'startupCancellation'${crossProcessWorkEnabled() ? sql.raw(", 'personStopPresses', 'personStopAttempts'") : sql``})
+    where stop_field.key in ('personStop', 'startupCancellation', 'queuedSteeringAcknowledgements', 'continuousReplies',
+      'presentationDecision', 'semanticToolReceipts', 'cardHolds', 'cardHoldSettlements', 'steeredWakeReleases', 'fileReadNotices'${crossProcessWorkEnabled() ? sql.raw(", 'personStopPresses', 'personStopAttempts'") : sql``})
   ))`;
 }
 
