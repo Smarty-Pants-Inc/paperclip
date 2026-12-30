@@ -664,7 +664,7 @@ export abstract class CodexSessionState {
     eventType: PrpEvent["eventType"],
     turnId: string | undefined,
     itemId: string | undefined,
-  ): { sourceEventId: string; sourceSeq: number; ordinal: number } | undefined | null {
+  ): PrpEvent["runnerDelivery"] | null {
     const delivery = runnerDeliveryScope.getStore();
     if (delivery === undefined || delivery.sourceSeq < (runnerDeliveryFloors.get(this) ?? 0)
       || eventType === "harness.diagnostic") return undefined;
@@ -679,7 +679,8 @@ export abstract class CodexSessionState {
       committed.splice(held, 1);
       if (!ENDINGS.has(eventType)) return null; // Fork: see above.
     }
-    return { sourceEventId: delivery.sourceEventId, sourceSeq: delivery.sourceSeq, ordinal };
+    return { sourceEventId: delivery.sourceEventId, sourceSeq: delivery.sourceSeq, ordinal,
+      ...(ordinal === 0 && delivery.repeated ? { repeated: delivery.repeated } : {}) };
   }
 
   emit(

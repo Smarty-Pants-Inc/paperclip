@@ -573,7 +573,10 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     const persistenceStartedAt = Date.now(), persistenceClock = performance.now();
     this.#assertActive(options);
     if (!isPrpEvent(value)) throw new Error("native_legacy_event_not_supported");
-    const validated = validatePrpEvent(value);
+    // The number of equal messages the Runner left out stands beside the event, not in it: the event's checksum is compared when
+    // the event comes again, also by a server that does not know the number, and by every reader of the row.
+    const { repeated, ...runnerDelivery } = value.runnerDelivery ?? {};
+    const validated = validatePrpEvent(repeated ? { ...value, runnerDelivery } : value);
     if (!validated.ok) throw new Error(`native_event_schema_invalid:${validated.issues[0]?.path ?? "/"} ${validated.issues[0]?.message ?? "unknown"} (${String((value as { eventType?: unknown }).eventType ?? "unknown")})`);
     let event = this.#identityRedactor.redact(validated.event, undefined, protectedEventExemptions(validated.event.eventType, ["payload"], validated.event.payload));
     if (event.runId !== this.#binding.runId || (this.#sessionId && event.normalizedSessionId !== this.#sessionId)) {
@@ -630,7 +633,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       eventType: event.eventType,
       stream: "system",
       level: event.eventType.includes("failed") ? "error" : "info",
-      payload: { prpEvent: event as unknown as Record<string, unknown> },
+      payload: { prpEvent: event as unknown as Record<string, unknown>, ...(repeated ? { repeated } : {}) },
       nativeSource: {
         sourceInstanceId: event.sourceInstanceId,
         sourceEventId: event.sourceEventId,

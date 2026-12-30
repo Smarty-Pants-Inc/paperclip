@@ -74,6 +74,19 @@ Codex `turn/diff/updated` is normalized separately as the latest same-turn
 families can drive a turn-status UI without changing the public PRP family or
 adding a control-plane endpoint.
 
+## Equal tool messages that a Runner leaves out
+
+A Runner may leave out a `tool.execution.progressed` message that equals the one
+before it of the same execution. It then says so on the next message of that
+execution, beside the payload: `debug.repeated` is `{ count, firstAt, lastAt }`,
+the number of equal messages left out before this one and the times of the first
+and the last. No Runner does this yet. The server keeps the number in the event row,
+as `repeated` beside `prpEvent`, never in the event: the event and its checksum are
+the same with and without it, so a message that comes again is a repeat, whichever
+server gets it, and the first row stays. A malformed number is ignored. A server that
+does not know the number accepts the message and loses only the number.
+The payload itself stays closed: an unknown field there is refused.
+
 ## Governance activity: hooks and automatic approval reviews
 
 `hook.started` / `hook.completed` (`paperclip.hook.v1`) and

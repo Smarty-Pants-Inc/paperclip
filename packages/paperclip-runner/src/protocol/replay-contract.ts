@@ -106,9 +106,11 @@ export interface PrpEvent {
    * Controller-side only, never sent to a Runner: the Runner event a driver
    * mapped into this event. The run's transcript holds it, so a controller
    * that reattaches resumes from the Runner event the transcript last
-   * applied instead of from the Runner's acknowledgement.
+   * applied instead of from the Runner's acknowledgement. `repeated` counts
+   * the equal messages before this one that the Runner left out.
    */
-  runnerDelivery?: { sourceEventId: string; sourceSeq: number; ordinal: number };
+  runnerDelivery?: { sourceEventId: string; sourceSeq: number; ordinal: number;
+    repeated?: { count: number; firstAt: string; lastAt: string } };
 }
 /** Runtime-validated composition of the JSON-Schema-derived contract types. */
 export interface PrpFixture {
