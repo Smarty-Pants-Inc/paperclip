@@ -432,7 +432,8 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
-import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
+import { shouldWakeAssigneeForIssueComment, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
+import { refusedTaskAwaitsPerson } from "../services/refused-task-hold.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -7872,10 +7873,22 @@ export function issueRoutes(
   async function assertAgentMayLeaveBlocked(
     req: Request,
     res: Response,
-    issue: { id: string; companyId: string; status: string },
+    issue: Parameters<typeof refusedTaskAwaitsPerson>[1] & { executionRunId: string | null },
     nextStatus: string,
+    /** The update gives the task to another agent or takes away its last blocker: that starts it too. */
+    startsOtherwise = false,
   ) {
-    if (req.actor.type !== "agent" || issue.status !== "blocked" || nextStatus === "blocked" || isClosedIssueStatus(nextStatus)) return true;
+    if (req.actor.type !== "agent" || issue.status !== "blocked" || isClosedIssueStatus(nextStatus)) return true;
+    // Fork: only a person continues a task the provider refused. The turn a person started may still move its own task.
+    if ((nextStatus !== "blocked" || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
+        await refusedTaskAwaitsPerson(db, issue)) {
+      res.status(409).json({
+        error: "The AI provider refused this task, so only a person can continue it. Leave a comment: it is in the task's next turn.",
+        details: { issueId: issue.id, code: "provider_refused_awaits_person" },
+      });
+      return false;
+    }
+    if (nextStatus === "blocked") return true;
     const hold = await getExecutionBlocker(db, issue.companyId, issue.id, { recoveryHoldOnly: true });
     if (!hold?.recoveryActionId) return true;
     res.status(409).json({
@@ -17244,7 +17257,7 @@ export function issueRoutes(
       // Fork: an agent's note cannot reopen a task awaiting a person's policy decision.
       const commentWakeBlocked = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
         (Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides)) ||
-          (actor.actorType === "agent" && await policyRefusalBlocksAgentComment(db, existing)));
+          (actor.actorType === "agent" && await refusedTaskAwaitsPerson(db, existing)));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
         !commentWakeBlocked &&
@@ -17502,7 +17515,9 @@ export function issueRoutes(
       }
 
       const nextStatus = updateFields.status ?? existing.status;
-      if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus))) return;
+      if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus,
+        Boolean(requestedAssigneeAgentId && requestedAssigneeAgentId !== existing.assigneeAgentId) ||
+          (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length === 0)))) return;
       const completesTaskOrFinalStage =
         (updateFields.status === "done" && existing.status !== "done") ||
         deferredNativeStageApproval;
@@ -23034,7 +23049,7 @@ export function issueRoutes(
         ? await Promise.all([
             readTaskClaudeCodeRetryBlock(db, issue),
             getExecutionBlocker(db, issue.companyId, issue.id),
-            actor.actorType === "agent" && policyRefusalBlocksAgentComment(db, issue),
+            actor.actorType === "agent" && refusedTaskAwaitsPerson(db, issue),
           ])
         : [null, null, false];
       const commentWakeBlocked = Boolean(claudeCodeRetryBlock) || policyRefused;

@@ -15006,7 +15006,7 @@ export function issueService(db: Db) {
       expectedStatuses: string[],
       checkoutRunId: string | null,
       options: {
-        blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        blockedState?: { lastStatusDecisionId: string | null; statusVersion: number };
         continuationState?: { lastStatusDecisionId: string | null; statusVersion: number; status?: string };
         savedRun?: typeof heartbeatRuns.$inferSelect;
         removal?: typeof agentWakeupRequests.$inferSelect;
@@ -15194,7 +15194,7 @@ export function issueService(db: Db) {
               ) : inArray(issues.status, expectedStatuses),
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
-                and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
+                and(sql`${issues.lastStatusDecisionId} is not distinct from ${options.blockedState.lastStatusDecisionId}`,
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
               ) : undefined,
               or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),

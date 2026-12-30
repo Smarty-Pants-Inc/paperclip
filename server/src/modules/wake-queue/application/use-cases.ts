@@ -391,6 +391,12 @@ async function runReleaseDrain(
       continue;
     }
 
+    // Later in the queue may be a person's own message, which goes on.
+    if (await ports.transaction.waitsForPerson?.(workingCandidate)) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
+    }
+
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
