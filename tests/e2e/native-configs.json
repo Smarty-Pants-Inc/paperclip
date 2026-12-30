@@ -60,6 +60,12 @@
       "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet"
     },
     {
+      "config": "playwright-answer-read-at-stop.config.ts",
+      "mode": "report",
+      "native": true,
+      "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet"
+    },
+    {
       "config": "playwright-reasoning-display.config.ts",
       "mode": "strict"
     },

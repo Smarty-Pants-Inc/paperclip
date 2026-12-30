@@ -110,6 +110,55 @@ async function stopped(word: string, options: { chat?: boolean; unsteered?: bool
   return { ...scope, agentId, userId, interactionId, send, start, queue, delivery, worker, reassign, removeAgent };
 }
 
+/** An answer sent into a running turn, which the provider accepted, and then a person's Stop on that turn. */
+async function stoppedAfterSteer(word: string) {
+  const f = await stopped(word, { unsteered: true });
+  const { companyId, issueId, agentId, userId, interactionId } = f;
+  const scope = { companyId, issueId }, turnId = id(), sourceInstanceId = id();
+  // The set-up's own hold is lifted again: here the answer waits in its own wake behind the turn that takes it.
+  await db.update(deliveries).set({ status: "fallback_queued", deliveryMode: "wake_fallback", heldAt: null }).where(eq(deliveries.interactionId, interactionId));
+  const [wake] = await db.select().from(wakes).where(eq(wakes.idempotencyKey, `question-response:${interactionId}`));
+  const { executionWait: _hold, ...payload } = wake.payload ?? {};
+  const [queued] = await db.update(wakes).set({ payload }).where(eq(wakes.id, wake.id)).returning();
+  const [run] = await db.insert(runs).values({ ...scope, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running",
+    responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
+  const [task] = await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issueId)).returning();
+  let seq = 0;
+  async function append(eventType: string, eventPayload: Record<string, unknown>, itemId?: string) {
+    const prpEvent = { turnId, itemId, payload: eventPayload };
+    await appendHeartbeatRunEvent(db, { companyId, agentId, runId: run.id, eventType, payload: { prpEvent },
+      nativeSource: { sourceInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+  }
+  await append("turn.accepted", {});
+  await append("item.started", { kind: "userMessage" }, `${turnId}:opening`);
+  const actor = { actorType: "user" as const, actorId: userId, agentId: null, agentApiKeyId: null, runId: null };
+  const board = await readBoardQueuedComments({ executor: db, issue: task, activeRun: run, actor, queueState: { wake: queued, state: "deferred", queueRun: null } });
+  await append("item.completed", { kind: "steering_acknowledgement" }, `${turnId}:steer:${interactionId}`);
+  expect(await createQueuedCommentSteeringAdapter(db, { noSessionRead: true }).withLockedTarget({ issue: task, actor, queueId: queued.id,
+    revision: board.revision, targetRunId: run.id, commentId: interactionId },
+  locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: [] }))).not.toBeNull();
+  expect(await f.delivery()).toMatchObject({ status: "reserved", deliveryMode: "steered", targetRunId: run.id });
+  const pressedAt = new Date().toISOString();
+  await db.update(runs).set({ resultJson: { personStop: { userId, requestedAt: pressedAt } } }).where(eq(runs.id, run.id));
+  await db.transaction(tx => returnQueuedStopInput(tx, { ...scope, agentId, id: run.id }, { userId, pressedAt }));
+  expect((await f.delivery()).status).toBe("held");
+  /** The person's next message: what its run's first turn gives the agent. */
+  async function nextOpening() {
+    const next = (await f.send()).id;
+    const opening = (await f.start(next)) ?? "";
+    await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, next));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    return opening;
+  }
+  async function end() {
+    await append("turn.completed", {});
+    const [ended] = await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, run.id)).returning();
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    return ended;
+  }
+  return { ...f, turnId, append, end, nextOpening };
+}
+
 /** The lifted Pause's Resume of the messages the Pause saved: no new message, the real resume pass. Returns the run
  * the Resume admitted for the saved wake, and the answers that run's admission took. */
 async function resumed(companyId: string, wakeKey: string) {
@@ -1152,6 +1201,28 @@ describe("Stop-held question answers", () => {
     const resume = await resumed(companyId, `pause-returned:${runId}:${message.id}`);
     expect(resume?.answers).toEqual([f.interactionId]);
     expect(resume?.wake).toMatchObject({ requestedByActorType: "user", requestedByActorId: userId });
+  });
+
+  it("an answer the agent never read before a Stop is kept, although the stopped turn ended, and the next message brings it once", async () => {
+    const f = await stoppedAfterSteer("MEDLAR");
+    await f.end();
+    expect((await f.delivery()).status).toBe("held");
+    expect((await f.nextOpening()).split("MEDLAR")).toHaveLength(2);
+    expect(await f.nextOpening()).not.toContain("MEDLAR");
+  });
+
+  it("a hand-back that comes only after the next message wins over the report that the agent read the answer", async () => {
+    const f = await stoppedAfterSteer("SPINDLE");
+    // The report of the read follows the Stop, so the next message leaves the answer out.
+    await f.append("item.started", { kind: "userMessage" }, `${f.turnId}:steered`);
+    const run = await f.end();
+    expect(await f.nextOpening()).not.toContain("SPINDLE");
+    expect((await f.delivery()).status).toBe("delivered");
+    // The provider returns the input after all: the agent does not have it, so it is owed again, once.
+    await settleProviderReturnedStopInput(db, run, [f.interactionId]);
+    expect((await f.delivery()).status).toBe("held");
+    expect((await f.nextOpening()).split("SPINDLE")).toHaveLength(2);
+    expect(await f.nextOpening()).not.toContain("SPINDLE");
   });
 
   it("a Pause gives a directly steered answer back to its own wake, which the Resume sends", async () => {
