@@ -6,7 +6,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
-import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, personsPiCrash, readKeptPiCrash } from "./native-terminal-hold.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -23,7 +23,7 @@ type Run = { db: Db; execution: NativeExecutionInput };
  * attach and settled maintenance commands, on the same Runner, lease and session as A. */
 async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>) {
   if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId) return null;
-  const kept = await readKeptPiCrash(db, execution.binding);
+  const kept = await readKeptPiCrash(db, execution.binding) ?? await personsPiCrash(db, execution.binding, live.runId);
   if (!kept || kept.nativeSessionId !== prior.normalizedSessionId || kept.sourceRunId === prior.runId ||
       kept.sourceRunId === kept.runId || live.runId !== kept.sourceRunId) return null;
   const { companyId, issueId, agentId, sourceRunId: runId } = kept;

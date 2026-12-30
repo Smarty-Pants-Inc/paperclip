@@ -9,6 +9,7 @@ import { loadLatestAttemptRunIdsForIssues } from "../task-retry-eligibility.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { unansweredPiStart } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
 
 /** Reattachment could not find the run's original runner or allocation: the
@@ -202,7 +203,8 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
   // once, and the server then has no start left to make: nobody else would bring this person's messages of the ended one.
   if (!isReattachmentLoss(source.error)) {
     const { preTurnFailure } = await import("../native-runtime/pre-turn-session.js");
-    if (source.person !== userId || !await preTurnFailure(db, { companyId, issueId, agentId, runId: latest })) return null;
+    if (source.person !== userId || !(await preTurnFailure(db, { companyId, issueId, agentId, runId: latest })
+      || await unansweredPiStart(db, { companyId, issueId, agentId, runId: latest }))) return null;
     const { ids } = await liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);
     return ids.length ? { ids, heldRunId: null } : null;
   }
