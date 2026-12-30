@@ -103,10 +103,8 @@ async function runConfig(entry) {
   const reportEnv = { ...env, PLAYWRIGHT_HTML_OUTPUT_DIR: path.join(ROOT, "tests/e2e/playwright-report", `native-${name}`) };
   const result = await run("npx", ["playwright", "test", "--config", path.join("tests/e2e", entry.config), "--output", path.join("tests/e2e/test-results", `native-${name}`)], reportEnv);
   console.log("::endgroup::");
-  // The count of own reds (scripts/ci/ci-count.mjs) reads this: a known red in one config never covers a start that failed in another.
-  console.log(`ci-count: ${entry.config} ended with ${result.code}`);
   if (server) stopGroup(server);
-  return { name, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
+  return { name, code: result.code, outcome: result.code === 0 ? "passed" : "failed", detail: result.code === 0 ? "" : `exit ${result.code}${result.signal ? ` (${result.signal})` : ""}` };
 }
 
 const configs = readList();
@@ -123,14 +121,15 @@ let strictFailed = false;
 for (const entry of ordered) {
   const result = await runConfig(entry);
   rows.push({ ...result, mode: entry.mode, reason: entry.reason ?? "" });
-  if (result.outcome === "passed") continue;
-  if (entry.mode === "strict") {
+  if (result.outcome !== "passed" && entry.mode === "strict") {
     strictFailed = true;
     console.log(`::error title=native e2e strict::${entry.config} ${result.outcome}: ${result.detail}`);
-  } else {
+  } else if (result.outcome !== "passed") {
     const why = result.detail && result.detail !== entry.reason ? ` (${result.detail})` : "";
     console.log(`::warning title=native e2e report-only::${entry.config} ${result.outcome}${why}; listed reason: ${entry.reason}`);
   }
+  // Close this config after its diagnostic, including when it could not start.
+  console.log(`ci-count: ${entry.config} ended with ${result.code ?? 1}`);
 }
 
 const summary = [

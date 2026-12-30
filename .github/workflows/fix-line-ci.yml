@@ -401,6 +401,9 @@ jobs:
           done
           if (( ${#tests[@]} > 0 )); then node "$CI_NODE_TEST" "${tests[@]}"; fi
 
+      - name: Test the count of own reds
+        run: node "$CI_NODE_TEST" ./scripts/ci/ci-count.integration.test.mjs
+
       - name: Test standalone package build concurrency
         run: node "$CI_NODE_TEST" ./scripts/__tests__/build-standalone-concurrency.test.mjs
 
@@ -2226,6 +2229,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.run_id }}
+          FULL_CI: ${{ needs.gate.outputs.full_ci }}
         run: |
           args=(--run "$RUN")
           node scripts/ci/ci-count.mjs "${args[@]}"
