@@ -55,16 +55,17 @@ export function createConnectionTokenExchange(now: () => Date, secrets: ReturnTy
     // Fork: a shared connection keeps a secret ref for each of its headers too,
     // so its first secret ref says nothing about the credential named here. The
     // name decides, by the path at which the connection keeps that credential.
+    // A path or a name counts in either spelling, `authorization` or
+    // `credentials.authorization`: every other reader takes them for one.
+    const samePath = (left: string, right: string) =>
+      connectionCredentialConfigPath({ name: left }) === connectionCredentialConfigPath({ name: right });
     const namedHeader = configuredPath || !configuredName ? undefined
-      : connection.credentialRefs.find((ref) => ref.name === configuredName);
-    const namedPath = namedHeader && connectionCredentialConfigPath(namedHeader);
+      : connection.credentialRefs.find((ref) => ref.name === configuredName)
+        ?? connection.credentialRefs.find((ref) => samePath(ref.name, configuredName));
     const secretRef = configuredPath
-      ? connection.credentialSecretRefs.find(
-          (ref) => ref.configPath === configuredPath,
-        )
-      : namedPath ? secretCandidates.find(
-          (ref) => connectionCredentialConfigPath({ name: ref.configPath }) === namedPath,
-        )
+      ? connection.credentialSecretRefs.find((ref) => ref.configPath === configuredPath)
+        ?? connection.credentialSecretRefs.find((ref) => samePath(ref.configPath, configuredPath))
+      : namedHeader ? secretCandidates.find((ref) => samePath(ref.configPath, namedHeader.name))
       : (secretCandidates.find(
           (ref) => ref.configPath === "credentials.deploy_token",
         ) ??

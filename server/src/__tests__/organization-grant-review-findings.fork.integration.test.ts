@@ -3797,6 +3797,37 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
 
+    // One credential's path has two spellings, `second` and `credentials.second`.
+    // The header, the list of secrets and the token settings may each use another.
+    const spellings = ["second", "credentials.second"] as const;
+    it.each(policies.flatMap((policy) => (["parentCredentialConfigPath", "parentCredentialName"] as const).flatMap((setting) => spellings.flatMap((header) => spellings.flatMap((list) =>
+      spellings.map((settings) => [policy, setting, settings, header, list] as const))))))("(%s, %s is %s) finds the key of the header %s that the list keeps at %s", async (policy, setting, settings, header, list) => {
+      const allowedHosts = process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS;
+      process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS = "127.0.0.1";
+      const company = await companyWithManager();
+      const named = synthetic();
+      const exchanged: string[] = [];
+      const remote = await startRecordingMcpServer();
+      const broker = await startAnsweringServer(200, JSON.stringify({ token: "synthetic-issued", access_token: "synthetic-issued", expires_in: 300 }), (headers) => {
+        exchanged.push(String(headers.authorization ?? null).replaceAll(named, "named"));
+      });
+      try {
+        const first = await createSecretThroughRoute(db, company.id, synthetic()), second = await createSecretThroughRoute(db, company.id, named);
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          credentialPolicy: policy, credentialRefs: [headerRef(first.id), headerRef(second.id, header, "x-second-key", null)],
+          credentialSecretRefs: [secretRef(first.id), secretRef(second.id, list)],
+          config: { url: remote.url, tokenBroker: { enabled: true, path: "exchange", protocol: "generic", tokenUrl: `${broker.url}exchange`, [setting]: settings, parentScopes: ["read"] } },
+        });
+        const answer = await tokenRequest(company.id, connection.id);
+        expect({ status: answer.status, exchanged }).toEqual({ status: 200, exchanged: ["Bearer named"] });
+      } finally {
+        await remote.close();
+        await broker.close();
+        if (allowedHosts === undefined) delete process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS;
+        else process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS = allowedHosts;
+      }
+    });
+
     // One agent's token request, with an install, a run and a profile that allow it.
     async function tokenRequest(companyId: string, connectionId: string) {
       const [agent] = await db.insert(agents).values({
