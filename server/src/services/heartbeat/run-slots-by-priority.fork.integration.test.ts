@@ -664,15 +664,42 @@ describe("a free place goes to the most important waiting task", () => {
 
   it("keeps an area its places before everything but a person's own, and goes on without a list it cannot read", async () => {
     const safety = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 5 } } }), busy = await works(4), s = server(4);
-    const low = [await waits("low", { agentId: safety }), await waits("low", { agentId: safety }), await waits("low", { agentId: safety })];
+    const own = [await waits("medium", { agentId: safety }), await waits("medium", { agentId: safety }), await waits("medium", { agentId: safety })];
     const critical = [await waits("critical"), await waits("critical")], asked = await waits("low", { asked: "task_retry" });
     vi.stubEnv("PAPERCLIP_RUN_SLOTS_AREAS", JSON.stringify([{ agents: [safety], keep: 2 }]));
     for (const run of busy) { await s.ends(run.id); await s.drain(); }
-    expect(s.started).toEqual([asked, low[0]!, low[1]!, critical[0]!].map(run => run.runId));
+    expect(s.started).toEqual([asked, own[0]!, own[1]!, critical[0]!].map(run => run.runId));
     vi.stubEnv("PAPERCLIP_RUN_SLOTS_AREAS", "[{");
-    await s.ends(low[0]!.runId);
+    await s.ends(own[0]!.runId);
     await s.drain();
     expect(s.started.at(-1)).toBe(critical[1]!.runId);
+  }, 120_000);
+
+  it("counts a task's own area before its project's, for a waiting run and for one at work", async () => {
+    const [project] = await db.insert(projects).values({ companyId: company, name: "Second area" }).returning(), busy = await works(2), s = server(2);
+    const issue = { projectId: project!.id };
+    await waits("medium", { issue });
+    const named = await waits("medium", { issue }), next = await waits("medium", { issue });
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_AREAS", JSON.stringify([{ tasks: [named.issueId.toUpperCase(), next.issueId], keep: 1 }, { projects: [project!.id] }]));
+    await s.ends(busy[0]!.id);
+    await s.drain();
+    expect(s.started).toEqual([named.runId]);
+    // The named one is at work and takes the place that its area keeps.
+    const critical = await waits("critical");
+    await s.ends(busy[1]!.id);
+    await s.drain();
+    expect(s.started).toEqual([named.runId, critical.runId]);
+    await s.ends(named.runId);
+    await s.drain();
+    expect(s.started).toEqual([named.runId, critical.runId, next.runId]);
+  }, 120_000);
+
+  it("lets a medium run of an area go ahead for the places it keeps, and never a low one", async () => {
+    const inArea = [await agent(), await agent()], busy = await works(3), s = server(3);
+    const low = await waits("low", { agentId: inArea[0] }), high = await waits("high"), medium = await waits("medium", { agentId: inArea[1] });
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_AREAS", JSON.stringify([{ agents: inArea, keep: 2 }]));
+    for (const run of busy) { await s.ends(run.id); await s.drain(); }
+    expect(s.started).toEqual([medium, high, low].map(run => run.runId));
   }, 120_000);
 
   it("starts by priority after a restart, and puts a turn that goes on before the new ones of its priority", async () => {

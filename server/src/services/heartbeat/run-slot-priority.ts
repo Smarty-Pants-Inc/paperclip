@@ -31,28 +31,29 @@ export function runSlotShare(): number | null {
   return limited ? share : null;
 }
 
-type Area = { projects: string[]; agents: string[]; keep: number };
+type Area = { tasks: string[]; projects: string[]; agents: string[]; keep: number };
 let areasRead: { value: string; areas: Area[] } | undefined;
-/** PAPERCLIP_RUN_SLOTS_AREAS: `[{"projects":[ids],"agents":[ids],"keep":5}, ...]`, the areas of work in the order in which
- * they go within one priority. While fewer than `keep` runs of an area are at work, its next one goes first. */
+/** PAPERCLIP_RUN_SLOTS_AREAS: `[{"tasks":[ids],"projects":[ids],"agents":[ids],"keep":5}, ...]`, the areas of work in the
+ * order in which they go within one priority. While fewer than `keep` runs of an area are at work, its next one goes first,
+ * unless its priority is low. */
 function runSlotAreas(): Area[] {
   const value = process.env.PAPERCLIP_RUN_SLOTS_AREAS?.trim() || "[]";
   if (areasRead?.value === value) return areasRead.areas;
   areasRead = { value, areas: [] };
   try {
-    areasRead.areas = (JSON.parse(value) as Partial<Area>[]).map(({ projects = [], agents: workers = [], keep = 0 }) =>
-      ({ projects: projects.map(id => id.toLowerCase()), agents: workers.map(id => id.toLowerCase()), keep }));
+    areasRead.areas = (JSON.parse(value) as Partial<Area>[]).map(({ tasks = [], projects = [], agents: workers = [], keep = 0 }) =>
+      ({ tasks: tasks.map(id => id.toLowerCase()), projects: projects.map(id => id.toLowerCase()), agents: workers.map(id => id.toLowerCase()), keep }));
   } catch {
     logger.warn("PAPERCLIP_RUN_SLOTS_AREAS cannot be read; free run slots go by priority and waiting time alone");
   }
   return areasRead.areas;
 }
 
-/** The project's area, else the agent's, else after all areas. */
-function areaOf(run: { projectId: string | null; agentId: string }) {
-  const areas = runSlotAreas(), byProject = areas.findIndex(area => run.projectId !== null && area.projects.includes(run.projectId));
-  const at = byProject >= 0 ? byProject : areas.findIndex(area => area.agents.includes(run.agentId));
-  return at >= 0 ? at : areas.length;
+/** The task's area, else its project's, else the agent's, else after all areas. */
+function areaOf(run: { issueId: string | null; projectId: string | null; agentId: string }) {
+  const areas = runSlotAreas(), named = [areas.findIndex(area => run.issueId !== null && area.tasks.includes(run.issueId)),
+    areas.findIndex(area => run.projectId !== null && area.projects.includes(run.projectId)), areas.findIndex(area => area.agents.includes(run.agentId))];
+  return named.find(at => at >= 0) ?? areas.length;
 }
 
 /** What one process remembers from one free place to the next: the runs it gave places to since the longest wait had its
@@ -132,7 +133,7 @@ export async function lineUpForSlots(db: Db, waiting: RunWaitingForSlot[], agent
   // How many runs each area that keeps places still lacks.
   const lacks = runSlotAreas().map(area => area.keep);
   if (line.some(run => lacks[run.area]! > 0)) {
-    for (const run of await db.select({ agentId: heartbeatRuns.agentId, projectId: issues.projectId }).from(heartbeatRuns)
+    for (const run of await db.select({ agentId: heartbeatRuns.agentId, issueId: issues.id, projectId: issues.projectId }).from(heartbeatRuns)
       .leftJoin(issues, itsTask()).where(sql`${heartbeatRuns.status} = 'running'`)) lacks[areaOf(run)]! -= 1;
   }
   return { line, lacks };
@@ -143,7 +144,7 @@ type SlotLine = Awaited<ReturnType<typeof lineUpForSlots>>;
 export function takeNextForSlot({ line, lacks }: SlotLine, memory: RunSlotMemory, share: number) {
   const longestWait = !memory.oldestAsked && memory.given.size >= share - 1;
   const next = longestWait ? line.reduce((oldest, run) => run.age < oldest.age ? run : oldest)
-    : line[0]!.person ? line[0]! : line.find(run => lacks[run.area]! > 0) ?? line[0]!;
+    : line[0]!.person ? line[0]! : line.find(run => lacks[run.area]! > 0 && run.rank < 4) ?? line[0]!;
   line.splice(line.indexOf(next), 1);
   return { ...next, longestWait };
 }
