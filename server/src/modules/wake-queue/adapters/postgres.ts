@@ -88,6 +88,7 @@ import {
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { answerGoesOnWhileBlocked } from "../../../services/question-answer-reopens.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -864,7 +865,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       if (!task || (task.completedAt && answeredAt.getTime() > task.completedAt.getTime())) return null;
       // in_progress is refused while blockers are unresolved, and reopening would throw inside this drain.
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
-      return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";
+      if (readiness.unresolvedBlockerIssueIds.length === 0) return "deliver";
+      return await answerGoesOnWhileBlocked(tx, { companyId, issueId, interactionId: response.source.interactionId }) ? "while_blocked" : "blocked";
     },
 
     async getCommentSelfAuthorship({ companyId, issueId, finishingRunId, commentIds }) {

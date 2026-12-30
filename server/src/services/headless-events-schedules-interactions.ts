@@ -80,7 +80,8 @@ import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, decisionGoesWithHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { withholdHeldAnswers } from "./held-answer-reads.js";
-import { payloadOfNewCard, personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
+import { markOf, payloadOfNewCard, personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
+import { answerWouldBeHeard } from "./question-answer-reopens.fork.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -868,6 +869,11 @@ async function resolveInteractionOnIssue(
       decision === "approve"
         ? input.answer ?? input.note ?? null
         : input.reason ?? input.note ?? null;
+
+    // Ours: on a finished task this answer would open the task again (reopenForAnswer). If nobody would hear it, it's refused here as on the page.
+    if (isAsk && decision === "approve" && issue.status === "done" && Object.keys(markOf(interaction.payload)).length > 0
+        && (actor.agentId || !await answerWouldBeHeard(tx as unknown as Db, interaction, issue)))
+      throw conflict("Interaction is no longer actionable because the issue is closed", { code: "interaction_issue_closed" });
 
     let result: IssueThreadInteractionResult;
     if (isAsk) {

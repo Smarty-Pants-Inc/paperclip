@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { PAGE_MARK } from "./question-answer-mark.fork.js";
 
 /** Named in full: in a select list Drizzle leaves the table's name out, and inside these subqueries the column would be another table's. */
 const CARD = { id: sql.raw("issue_thread_interactions.id"), companyId: sql.raw("issue_thread_interactions.company_id"), issueId: sql.raw("issue_thread_interactions.issue_id"),
@@ -30,7 +31,6 @@ function outsideChatReasons(live: SQL) {
 
 const cameFromOutside = (run: "asking" | "live" | "bringing") => sql.raw(`(btrim(${run}.context_snapshot->>'source') like 'chat:%' or btrim(${run}.context_snapshot->>'source') = 'external_chat.interaction.resolve')`);
 
-const PAGE_MARK = "answeredOnPage";
 type Caller = { type?: string; source?: string; userId?: string | null; sessionId?: string | null; runId?: string | null; supportSession?: boolean };
 
 /** A person who is signed in here and answers on the page. Everything else is no: a key, a sign-in from elsewhere, a support login, a request that names a run, and a server without sign-in. */

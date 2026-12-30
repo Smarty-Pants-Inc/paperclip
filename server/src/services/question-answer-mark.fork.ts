@@ -9,6 +9,8 @@ import { hasGovernedPayload, ordinaryQuestionCondition } from "./issue-question-
  * agent's list of cards shows it, and no request can bring it: the payload's schema drops it.
  */
 const MARK = "answerStartsTurn";
+/** The other mark: a person who is signed in here answered on the page (outside-chat-answers.fork.ts). It's written together with the answer. */
+export const PAGE_MARK = "answeredOnPage";
 
 type Card = { kind: string; payload: unknown; continuationPolicy: string };
 type Actor = { agentId?: string | null; userId?: string | null };
@@ -23,10 +25,10 @@ export function payloadOfNewCard<C extends Card>(card: C, actor: Actor): C["payl
 export const markOf = (payload: unknown): Record<string, true> =>
   payload && typeof payload === "object" && (payload as Record<string, unknown>)[MARK] === true ? { [MARK]: true } : {};
 
-/** A stored payload as its maker sent it, for a comparison with a repeated request. */
-export function withoutMark(payload: unknown): unknown {
-  if (!Object.keys(markOf(payload)).length) return payload;
-  const { [MARK]: _mark, ...rest } = payload as Record<string, unknown>;
+/** A stored payload as its maker sent it and as it's handed out: without the server's own marks. For every comparison of the stored one with either. */
+export function withoutMarks(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || !(MARK in payload || PAGE_MARK in payload)) return payload;
+  const { [MARK]: _mark, [PAGE_MARK]: _page, ...rest } = payload as Record<string, unknown>;
   return rest;
 }
 

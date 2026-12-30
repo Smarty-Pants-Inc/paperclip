@@ -90,10 +90,11 @@ export async function ownAnswerOnTheWay(db: Pick<Db, "select">, input: { company
   const [card] = await db.select({ id: issueThreadInteractions.id, title: issueThreadInteractions.title, summary: issueThreadInteractions.summary }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId), eq(issueThreadInteractions.sourceRunId, input.runId),
     eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"), isNotNull(issueThreadInteractions.resolvedByUserId),
-    // Its delivery is still to be made, or its wake waits for this run's end.
-    sql`exists (select 1 from issue_question_response_deliveries delivery where delivery.company_id = ${input.companyId} and delivery.interaction_id = ${issueThreadInteractions.id}
-      and (delivery.status in ('pending', 'delivering') or exists (select 1 from ${agentWakeupRequests} waiting where waiting.company_id = ${input.companyId}
-        and waiting.idempotency_key = 'question-response:' || ${issueThreadInteractions.id}::text and waiting.status in ('deferred_issue_execution', 'queued'))))`,
+    // Its delivery is still to be made, or its wake waits for this run's end. An answer by the one-line route has only the wake.
+    or(sql`exists (select 1 from issue_question_response_deliveries delivery where delivery.company_id = ${input.companyId} and delivery.interaction_id = ${issueThreadInteractions.id}
+      and delivery.status in ('pending', 'delivering'))`, sql`exists (select 1 from ${agentWakeupRequests} waiting where waiting.company_id = ${input.companyId}
+      and waiting.idempotency_key in ('question-response:' || ${issueThreadInteractions.id}::text, 'interaction:' || ${issueThreadInteractions.id}::text || ':answered')
+      and waiting.status in ('deferred_issue_execution', 'queued'))`),
   )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(1);
   return card ?? null;
 }

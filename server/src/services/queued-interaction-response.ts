@@ -11,6 +11,7 @@ import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-input.js";
 import type { IssueComment, IssueQueuedCommentEntry } from "@paperclipai/shared";
+import { withoutMarks } from "./question-answer-mark.fork.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -341,14 +342,14 @@ function deliveredInteractionRunExists(companyId: string, issueId: string) {
 /**
  * The explicit steering message for a resolved interaction. It preserves the
  * question labels, selected options, custom answers, approval target and exact
- * revision.
+ * revision. (Ours: not the server's own marks. The page is given this text with its queue.)
  */
 export function queuedInteractionSteeringBody(interaction: {
   id: string; kind: string; status: string; title?: string | null; payload?: unknown; result?: unknown;
 }): string {
   return `${queuedInteractionSummary(interaction)}\n\n${JSON.stringify({
     interactionId: interaction.id, kind: interaction.kind, status: interaction.status,
-    payload: interaction.payload, result: record(interaction.result),
+    payload: withoutMarks(interaction.payload), result: record(interaction.result),
   }, null, 2)}`;
 }
 

@@ -18,7 +18,7 @@ import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text"
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
-import { answerStartsTurnCondition, answerWouldStartTurn, markOf, payloadOfNewCard, staysOpenOnDone, withoutMark } from "./question-answer-mark.fork.js";
+import { answerStartsTurnCondition, answerWouldStartTurn, markOf, payloadOfNewCard, staysOpenOnDone, withoutMarks } from "./question-answer-mark.fork.js";
 import { pageAnswerMark } from "./outside-chat-answers.fork.js";
 import { resultRevisionSql } from "./queued-interaction-response.js";
 import { leftNativeReviewerCondition } from "./native-runtime/native-review-round.js";
@@ -188,6 +188,7 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
+import { answerWouldBeHeard } from "./question-answer-reopens.fork.js";
 import { getNativeReviewAssignment } from "./native-runtime/native-review-participant.js";
 import {
   assertIssueReviewVerdictActorAllowed,
@@ -749,7 +750,7 @@ function isEquivalentCreateRequest(
     (row.summary ?? null) === (input.summary ?? null) &&
     (row.createdByAgentId ?? null) === (actor.agentId ?? null) &&
     (row.createdByUserId ?? null) === (actor.userId ?? null) &&
-    isDeepStrictEqual(withoutMark(row.payload), input.payload)
+    isDeepStrictEqual(withoutMarks(row.payload), input.payload)
   );
 }
 
@@ -7911,9 +7912,9 @@ export function issueThreadInteractionService(
               .where(and(eq(issueThreadInteractions.id, interactionId),
                 eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
                 or(historicalQuestionCondition(), answerStartsTurnCondition()))).limit(1);
-            // Ours: the answer to the agent's own question goes on to its delivery, which opens the task again (reopenForAnswer).
-            answerReopens = answerWouldStartTurn(current, issueRow.assigneeAgentId) && open?.startsTurn === true;
-            historicalAnswer = Boolean(open) && !answerReopens;
+            // Ours: the answer to the agent's own question goes on to its delivery, which opens the task again (reopenForAnswer). It's never kept as history.
+            answerReopens = open?.startsTurn === true && await answerWouldBeHeard(tx as unknown as Db, current, { companyId: issue.companyId, assigneeAgentId: issueRow.assigneeAgentId });
+            historicalAnswer = open?.startsTurn === false;
           }
           if (!historicalAnswer && !answerReopens) throw interactionIssueClosedError();
         }

@@ -1,10 +1,30 @@
 import { and, eq } from "drizzle-orm";
 import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { assertAssignableAgent } from "./agent-assignability.js";
 import { issueService } from "./issues.js";
-import { personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
+import { answerWouldStartTurn, personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
 
 type AnsweredCard = { companyId: string; issueId: string; interactionId: string };
+
+/**
+ * Whether anybody would hear an answer that is given now to a question which its agent left open on a finished task. Not if the task has gone to another agent:
+ * the route refuses it then, and never keeps it without a word to the person. Nor if the agent is retired: that is refused here, with its reason.
+ */
+export async function answerWouldBeHeard(tx: Db, card: Parameters<typeof answerWouldStartTurn>[0], task: { companyId: string; assigneeAgentId: string | null }) {
+  if (!answerWouldStartTurn(card, task.assigneeAgentId)) return false;
+  await assertAssignableAgent(tx, task.companyId, task.assigneeAgentId!, { kind: "work" });
+  return true;
+}
+
+/** Whether this saved answer is one that opens its finished task again, though the task waits for another one. For the road on which it waited behind a turn at work. */
+export async function answerGoesOnWhileBlocked(tx: Pick<Db, "select">, card: AnsweredCard) {
+  const [row] = await tx.select({ card: issueThreadInteractions, assigneeAgentId: issues.assigneeAgentId }).from(issueThreadInteractions)
+    .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, issueThreadInteractions.companyId)))
+    .where(and(eq(issueThreadInteractions.id, card.interactionId), eq(issueThreadInteractions.companyId, card.companyId), eq(issueThreadInteractions.issueId, card.issueId),
+      eq(issueThreadInteractions.status, "answered")));
+  return Boolean(row && personsAnswerStartsTurn(row.card, row.assigneeAgentId));
+}
 
 /**
  * Ours: a person has answered a question of the task's own agent, and the agent had finished the task while its question was open (question-answer-mark.fork.ts).
@@ -17,6 +37,8 @@ export async function reopenForAnswerInTransaction(tx: Db, card: AnsweredCard, p
   const [answered] = await tx.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.id, card.interactionId), eq(issueThreadInteractions.companyId, card.companyId),
     eq(issueThreadInteractions.issueId, card.issueId), eq(issueThreadInteractions.status, "answered")));
   if (!answered || !personsAnswerStartsTurn(answered, task.assigneeAgentId)) return null;
+  // Nobody can give a retired agent work. In progress, the update itself would refuse that; blocked, it wouldn't, and the task would stay open for nothing.
+  await assertAssignableAgent(tx, card.companyId, task.assigneeAgentId!, { kind: "work" });
   const service = issueService(tx);
   // An answer goes on with the agent's work (in_progress). Work that waits for another task stays blocked; the answer reaches its agent there too.
   const status = (await service.getDependencyReadiness(card.issueId, tx)).unresolvedBlockerCount > 0 ? "blocked" as const : "in_progress" as const;

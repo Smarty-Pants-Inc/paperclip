@@ -58,6 +58,13 @@ export type Turn = {
   finish(summary: string): Promise<void>;
 };
 class Stopped extends Error {}
+/** The server marks a stored question for itself (question-answer-mark.fork.ts). Nothing that it hands out shows such a mark: not to the page, not to the agent. */
+const noMarks = (where: string, text: string) => { if (/answerStartsTurn|answeredOnPage/.test(text)) throw new Error(`${where} shows the server's own mark: ${text.slice(0, 2_000)}`); };
+const withoutMarksInAnswers: express.RequestHandler = (req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = body => { noMarks(`${req.method} ${req.originalUrl}`, JSON.stringify(body) ?? ""); return json(body); };
+  next();
+};
 const KINDS: Record<string, string> = { questions: "ask_user_questions", confirmation: "request_confirmation", checkbox: "request_checkbox_confirmation", item_verdicts: "request_item_verdicts",
   suggest_tasks: "suggest_tasks" };
 
@@ -97,6 +104,7 @@ export function chatCardTurns({ alone = false } = {}) {
       async *events() {
         const { turnId, text } = await started.promise;
         started = Promise.withResolvers();
+        noMarks("The agent's opening", text);
         const record = { runId: identity.runId, opening: text, read: [] as string[], steps: [] as string[], cancelled: false };
         const number = turns.push(record);
         const out: PrpEvent[] = []; let more = Promise.withResolvers<void>(), seq = 0, message = 0, done = false, answers: string[] = [];
@@ -124,7 +132,7 @@ export function chatCardTurns({ alone = false } = {}) {
         // The agent's own calls of the API, with its run.
         const api = () => {
           const app = express();
-          app.use(express.json(), (req, _res, next) => {
+          app.use(withoutMarksInAnswers, express.json(), (req, _res, next) => {
             (req as unknown as { actor: unknown }).actor = { type: "agent", agentId: identity.agentId, companyId: identity.companyId, runId: identity.runId, source: "agent_jwt" };
             next();
           });
@@ -274,7 +282,7 @@ export function chatCardTurns({ alone = false } = {}) {
   /** The person through the real routes: at a server without sign-in, signed in at the page, or with a key of theirs. */
   const person = (as: "local_implicit" | "session" | "board_key" = "local_implicit") => {
     const app = express();
-    app.use(express.json(), (req, _res, next) => {
+    app.use(withoutMarksInAnswers, express.json(), (req, _res, next) => {
       (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [environment.current.companyId], source: as, isInstanceAdmin: true, ...(as === "session" ? { sessionId: "signed-in" } : {}) };
       next();
     });
