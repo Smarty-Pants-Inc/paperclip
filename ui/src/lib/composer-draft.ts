@@ -646,7 +646,8 @@ const DRAFT_UPLOAD_FINISHED = "paperclip:draft-upload-finished";
 export function addFinishedDraftUpload(draftKey: string, attachment: ComposerDraftAttachment) {
   if (draftOwnerChangedSinceRead(draftKey)) return;
   const saved = loadDraftAttachments(draftKey);
-  if (!saved.some(item => item.attachmentId === attachment.attachmentId)) saveDraftAttachments(draftKey, [...saved, attachment]);
+  // A draft with more than 20 files isn't kept at all.
+  if (saved.length < 20 && !saved.some(item => item.attachmentId === attachment.attachmentId)) saveDraftAttachments(draftKey, [...saved, attachment]);
   window.dispatchEvent(new CustomEvent(DRAFT_UPLOAD_FINISHED, { detail: { draftKey, attachment } }));
 }
 
