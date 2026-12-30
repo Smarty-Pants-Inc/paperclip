@@ -5,7 +5,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { and, desc, eq, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
@@ -19,12 +19,15 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
-import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { scopedRunnerdStateRoot } from "./native-session-executor.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 type Session = { companyId: string; agentId: string; issueId: string; sessionId: string };
+
+/** By when a run began, not by when it was made: one that is put back into the queue can run after one that was made later. */
+const ranLast = [desc(sql`coalesce(heartbeat_runs.started_at, heartbeat_runs.created_at)`), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)];
 
 /** The runs whose turn this server holds a copy of, the newest copy first. A copy is checked when it is opened, not here. */
 async function copiesOfThisServer(profile: Record<string, unknown>): Promise<string[]> {
@@ -41,8 +44,8 @@ async function copiesOfThisServer(profile: Record<string, unknown>): Promise<str
  * nothing is, or the runs of this session leave it open.
  */
 export async function lastSavedTurn(db: Db, session: Session & { currentRunId: string; newestRunId: string; /** The newest turn never ended. */ cut?: boolean }):
-  Promise<{ savedRunId: string; missingRunIds: string[]; answers: number; from: "store" | "server" } | null> {
-  const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, profile: heartbeatRuns.runnerProfileJson,
+  Promise<Pick<LastSavedTurnPin, "savedRunId" | "missingRunIds" | "rememberedRunIds" | "answers"> & { from: "store" | "server" } | null> {
+  const runs = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, heardNothing, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, profile: heartbeatRuns.runnerProfileJson,
     phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner,
     recoveryState: nativeRunFinalizations.recoveryState, journal: nativeRunnerCheckpoints.part, save: nativeHarnessBackups.status })
     .from(heartbeatRuns)
@@ -53,13 +56,17 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
       eq(nativeHarnessBackups.issueId, session.issueId), eq(nativeHarnessBackups.status, "current")))
     .where(and(eq(heartbeatRuns.companyId, session.companyId), eq(heartbeatRuns.agentId, session.agentId),
       eq(heartbeatRuns.nativeIssueId, session.issueId), eq(heartbeatRuns.nativeSessionId, session.sessionId)))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+    .orderBy(...ranLast).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
   const earlier = runs.filter(run => run.id !== session.currentRunId), newest = earlier.find(run => run.id === session.newestRunId);
   if (!newest) return null;
   const copies = await copiesOfThisServer(record(newest.profile));
-  // The runs are in their own order. No clock decides here.
-  const at = earlier.findIndex(run => run.save !== null || copies.includes(run.id)), saved = earlier[at], missing = earlier.slice(0, at);
-  if (at <= earlier.indexOf(newest) || !saved || !saved.journal || saved.runtimeMode !== "native") return null;
+  const at = earlier.findIndex(run => run.save !== null || copies.includes(run.id)), saved = earlier[at];
+  // A start that went back and was refused saves the place that it went back to. What was missing there still is.
+  const place = saved?.heardNothing ? record(saved.profile)[LAST_SAVED_TURN_KEY] as LastSavedTurnPin | undefined : undefined;
+  const missing = earlier.filter((run, i) => i < at || place?.missingRunIds.includes(run.id) && !place.rememberedRunIds?.includes(run.id));
+  if (!saved || !missing.includes(newest) || !saved.journal || saved.runtimeMode !== "native") return null;
+  // The run to resume is looked for by when it was made (findNativeSessionResumeRun).
+  const remembered = earlier.slice(at + 1).filter(run => run.createdAt >= saved.createdAt && !missing.includes(run)).map(run => run.id);
   // Every turn that is given up is over and settled. One that still has an owner or a recovery is theirs.
   // Behind one that a person stopped it goes on as it did before.
   if (missing.some(run => run.runtimeMode !== "native" || !["succeeded", "failed", "interrupted", "timed_out"].includes(run.status)
@@ -69,8 +76,9 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   // A session can have replaced its conversation since that save. The one that was given up on purpose stays given up.
   const conversation = (run: typeof newest) => record(record(run.profile).sessionCheckpoint).providerSessionId;
   if (typeof conversation(saved) !== "string" || conversation(saved) !== conversation(newest)) return null;
-  // A start that failed before it had a turn is one of the runs, not one of the answers.
-  return { savedRunId: saved.id, missingRunIds: missing.map(run => run.id), answers: missing.filter(run => run.resultId).length,
+  // A start that failed before it had a turn, or before the agent heard anything, is one of the runs, not one of the answers.
+  return { savedRunId: saved.id, missingRunIds: [...missing.map(run => run.id), ...remembered], ...(remembered.length ? { rememberedRunIds: remembered } : {}),
+    answers: missing.filter(run => run.resultId && !run.heardNothing).length,
     from: saved.save !== null ? "store" : "server" };
 }
 
@@ -88,12 +96,33 @@ const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.inte
 
 /**
  * Whether nothing says yet that the turn before this start was given up, and it has to be looked at: a person stopped the start that
- * went back behind it. The message after that counts as an ordinary one, and nobody would name the turn that is missing.
+ * went back behind it, or the history store refused it. What follows counts as an ordinary start, and nobody would name the turn that is missing.
  */
 export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId, runId }: { companyId: string; agentId: string; issueId: string; runId: string }): Promise<boolean> {
-  const [before] = await db.select({ status: heartbeatRuns.status, wentBack: sql<boolean>`${heartbeatRuns.runnerProfileJson} ? ${LAST_SAVED_TURN_KEY}::text` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.agentId, agentId), ne(heartbeatRuns.id, runId))).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-  return before?.status === "cancelled" && before.wentBack === true;
+  const [before] = await db.select({ status: heartbeatRuns.status, heardNothing, wentBack: sql<boolean>`${heartbeatRuns.runnerProfileJson} ? ${LAST_SAVED_TURN_KEY}::text` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.agentId, agentId), ne(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.startedAt))).orderBy(...ranLast).limit(1);
+  return before !== undefined && (before.heardNothing || before.status === "cancelled" && before.wentBack === true);
+}
+
+/**
+ * The newest real turn of this conversation before this run, by when it ran. A start that failed without a turn is none, and neither is one that
+ * the history store refused before the agent heard anything, whether it went back or not: those stand in `refused`. A start that went back, worked
+ * and then fell is a real turn. `turn` is its last word: "turn.started" when it never ended. Null: no run of the conversation had a turn.
+ */
+export async function newestRealTurn(db: Db, { companyId, agentId, issueId, sessionId, runId }: Session & { runId: string }) {
+  const earlier = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, driver: heartbeatRuns.driverKind,
+    actedFor: heartbeatRuns.responsibleUserId, heardNothing,
+    turn: sql<string | null>`(select turn.event_type from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id and turn.run_id = heartbeat_runs.id
+      and turn.event_type in (${sql.join(TURN_EVENTS.map(type => sql`${type}`), sql`, `)})
+      and coalesce(turn.payload#>>'{error,code}', turn.payload#>>'{prpEvent,payload,error,code}', '') <> ${ONLY_THE_CONNECTION} order by turn.seq desc limit 1)`,
+    // Not the run's own start: that can wake a sandbox that slept, and it is up only since then.
+    turnBegan: sql<string | null>`(select extract(epoch from turn.created_at) * 1000 from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id
+      and turn.run_id = heartbeat_runs.id and turn.event_type = 'turn.started' order by turn.seq desc limit 1)` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId)))
+    .orderBy(...ranLast).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  const at = earlier.findIndex(run => run.turn !== null && !run.heardNothing);
+  return at < 0 ? null : { ...earlier[at]!, refused: earlier.slice(0, at).filter(run => run.heardNothing).map(run => run.id) };
 }
 
 /**
@@ -104,7 +133,7 @@ export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId
  * Only for the person the cut turn acted for, and never with a save that the server has already refused.
  * No file may be missing on its disk.
  *
- * A start that went back and failed before its turn left the cut turn as the newest one. The next start decides again here, also
+ * A start that went back and failed before its turn, or before the agent heard anything, left the cut turn as the newest one. The next start decides again here, also
  * when the server kept the session for it. "given_up": nothing opens that conversation any more. "again": the newest turn was not
  * cut but answered and lost, a start went back behind it (goBackToLastSavedTurn), and the next one may do so once more.
  */
@@ -113,44 +142,38 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   const { companyId, agentId, issueId, sessionId, runId, context, lease } = input;
   const kept = context.forceFreshSession !== true;
   if (!kept && !onlyAfterUnfinishedRun(context) || context.refusedBackupSourceRunId) return null;
-  const earlier = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, driver: heartbeatRuns.driverKind,
-    actedFor: heartbeatRuns.responsibleUserId,
-    turn: sql<string | null>`(select turn.event_type from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id and turn.run_id = heartbeat_runs.id
-      and turn.event_type in (${sql.join(TURN_EVENTS.map(type => sql`${type}`), sql`, `)})
-      and coalesce(turn.payload#>>'{error,code}', turn.payload#>>'{prpEvent,payload,error,code}', '') <> ${ONLY_THE_CONNECTION} order by turn.seq desc limit 1)`,
-    // Not the run's own start: that can wake a sandbox that slept, and it is up only since then.
-    turnBegan: sql<string | null>`(select extract(epoch from turn.created_at) * 1000 from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id
-      and turn.run_id = heartbeat_runs.id and turn.event_type = 'turn.started' order by turn.seq desc limit 1)` })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
-      eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, runId)))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
-  // A start that failed without a turn can stand between.
-  const cut = earlier.find(run => run.turn !== null);
+  // A start that failed without a turn, or that was refused before the agent heard anything, can stand between.
+  const cut = await newestRealTurn(db, input);
   if (!cut || cut.driver !== "pi_rpc") return null;
-  const tries = await triesBehind(db, { companyId, agentId, issueId, turnRunId: cut.id });
+  const tries = await triesBehind(db, { companyId, agentId, issueId, turnRunId: cut.id, refused: cut.turn === "turn.started" ? cut.refused : [] });
   // The server can keep the session for the run after a cut turn. That run is refused in a sandbox that started again.
-  const no = kept && tries.length ? "given_up" as const : null;
+  const no = async () => {
+    if (!tries.length) return null;
+    await tellPersonOfNewConversation(db, { companyId, issueId, runId, lostRunId: cut.id });
+    return "given_up" as const;
+  };
   // A save that was refused stays refused. Another failure gets one more try. Then the message is answered in a new conversation.
   // The Runner's own files refused on their way into the sandbox say nothing about the save, and a new conversation needs them as well.
   if (tries.filter(run => !failedAtRunnerStageUpload(run)).length >= MOST_TRIES || tries.some(run => run.errorCode !== null && OPENING_REFUSED.includes(run.errorCode))
-    || !await actsForTheSamePerson(db, input, cut.actedFor)) return no;
+    || !await actsForTheSamePerson(db, input, cut.actedFor)) return no();
   if (cut.turn !== "turn.started") return tries.length && !kept ? "again" : null;
   // Not a turn that a person stopped.
-  if (!cut.startedAt || !["failed", "interrupted", "timed_out"].includes(cut.status)) return no;
+  if (!cut.startedAt || !["failed", "interrupted", "timed_out"].includes(cut.status)) return no();
   const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, cut.id)));
-  if (!leases.length || leases.some(held => held.providerLeaseId !== lease.providerLeaseId)) return no;
+  if (!leases.length || leases.some(held => held.providerLeaseId !== lease.providerLeaseId)) return no();
   const found = await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, cut: true });
-  if (!found) return no;
-  return await restartedWithEveryFile(input, Number(cut.turnBegan ?? Number.NaN)) ? { ...found, cutRunId: cut.id } : no;
+  if (!found) return no();
+  return await restartedWithEveryFile(input, Number(cut.turnBegan ?? Number.NaN)) ? { ...found, cutRunId: cut.id } : no();
 }
 
 const OPENING_REFUSED = ["native_continuation_requires_reconciliation", "native_checkpoint_resume_refused", "runner_harness_state_mismatch"], MOST_TRIES = 2;
 
-/** The runs that already went back behind this turn. */
-async function triesBehind(db: Db, input: { companyId: string; agentId: string; issueId: string; turnRunId: string }) {
+/** The runs that already went back behind this turn, and those that were refused after it without going back. */
+async function triesBehind(db: Db, input: { companyId: string; agentId: string; issueId: string; turnRunId: string; refused: string[] }) {
   return db.select({ errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, actedFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId), eq(boundRunIssueIdSql(), input.issueId),
-    sql`${heartbeatRuns.runnerProfileJson}#>'{${sql.raw(LAST_SAVED_TURN_KEY)},missingRunIds}' @> ${JSON.stringify([input.turnRunId])}::jsonb`));
+    or(sql`${heartbeatRuns.runnerProfileJson}#>'{${sql.raw(LAST_SAVED_TURN_KEY)},missingRunIds}' @> ${JSON.stringify([input.turnRunId])}::jsonb`,
+      input.refused.length ? inArray(heartbeatRuns.id, input.refused) : undefined)));
 }
 
 /** Since when the sandbox is up, by this server's clock and the sandbox's own uptime: two clocks need not agree for that. NaN: nobody knows. */
@@ -235,6 +258,14 @@ export async function tellPersonOfMissingTurns(db: Db, input: { companyId: strin
   await tellPerson(db, { ...input, lostRunId: pin.lostRunId }, pin).catch(error => {
     logger.warn({ ...boundedErrorFields(error), runId: input.runId }, "could not say in the task that its conversation goes on from an earlier turn");
   });
+}
+
+/** A start that went back has said what the agent doesn't remember, and a new conversation begins after all: that one remembers nothing of the old one. */
+async function tellPersonOfNewConversation(db: Db, input: { companyId: string; issueId: string; runId: string; lostRunId: string }): Promise<void> {
+  await db.update(issueComments).set({ updatedAt: new Date(),
+    body: sql`regexp_replace(${issueComments.body}, ', but doesn’t remember what it did there[^.]*[.]', ' in a new conversation.')` })
+    .where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.clientRequestId, `last-saved-turn:${input.lostRunId}`)))
+    .catch(error => { logger.warn({ ...boundedErrorFields(error), runId: input.runId }, "could not say in the task that a new conversation begins after all"); });
 }
 
 /** Once for each turn that is given up, however often the next one is tried. A deleted notice stays deleted. */
