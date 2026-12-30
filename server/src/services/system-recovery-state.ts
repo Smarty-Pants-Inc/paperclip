@@ -127,7 +127,10 @@ export function failSystemRecovery(
   const retryNumber = state.retriesUsed + 1;
   const entropy = createHash("sha256").update(`${state.generationId}:${retryNumber}`).digest().readUInt32BE(0) / 0xffffffff;
   const delay = infrastructureRetryDelayMs(retryNumber, entropy);
-  const nextAttemptAt = options.immediate ? now : Math.max(now + delay, options.retryAfterAt ?? 0);
+  // Fork: a time the provider named is the time of the next try. If it names one again at that try, the growing delay is
+  // the least wait, so a provider that keeps naming the next seconds does not use up the few tries at once.
+  const nextAttemptAt = options.immediate ? now
+    : Math.max(options.retryAfterAt !== undefined && state.providerCooldownAt === null ? now : now + delay, options.retryAfterAt ?? 0);
   const retryable = ["retry_transient", "recheck_evidence"].includes(failure.retryClass);
   const retry = retryable && retryNumber <= SYSTEM_RECOVERY_MAX_RETRIES && nextAttemptAt < deadlineAt;
   const sourceVerification = workspaceSourceVerificationFailureSchema.safeParse(failure.sourceVerification);
