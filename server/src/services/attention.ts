@@ -179,6 +179,7 @@ import {
   type IssueAudienceContext,
 } from "./attention-item-model.js";
 import { loadTaskQuestions } from "./attention-task-questions.js";
+import { hasMark } from "./question-answer-mark.fork.js";
 import {
   ATTENTION_READ_CONCURRENCY,
   createStatementLimitedDb,
@@ -1886,6 +1887,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           content: interaction.changeContent,
           since: interaction.createdAt,
           required: interaction.required,
+          answerReopens: hasMark(interaction.payload),
         });
       }
 

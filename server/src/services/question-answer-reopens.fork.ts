@@ -3,16 +3,17 @@ import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { issueService } from "./issues.js";
-import { answerWouldStartTurn, personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
+import { type answerWouldStartTurn, personsAnswerStartsTurn, retiredAskers, stillWaitsOnFinishedTask } from "./question-answer-mark.fork.js";
 
 type AnsweredCard = { companyId: string; issueId: string; interactionId: string };
 
 /**
  * Whether anybody would hear an answer that is given now to a question which its agent left open on a finished task. Not if the task has gone to another agent:
- * the route refuses it then, and never keeps it without a word to the person. Nor if the agent is retired: that is refused here, with its reason.
+ * the route refuses it then, and never keeps it without a word to the person. Nor if the agent is retired. If only its manager is, the question stays for when that's put
+ * right, and the answer is refused here, with the reason.
  */
 export async function answerWouldBeHeard(tx: Db, card: Parameters<typeof answerWouldStartTurn>[0], task: { companyId: string; assigneeAgentId: string | null }) {
-  if (!answerWouldStartTurn(card, task.assigneeAgentId)) return false;
+  if (!stillWaitsOnFinishedTask(card, task.assigneeAgentId, await retiredAskers(tx, [card]))) return false;
   await assertAssignableAgent(tx, task.companyId, task.assigneeAgentId!, { kind: "work" });
   return true;
 }

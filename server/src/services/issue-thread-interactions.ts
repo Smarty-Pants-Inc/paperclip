@@ -19,7 +19,7 @@ import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text"
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
-import { answerStartsTurnCondition, answerWouldStartTurn, markOf, payloadOfNewCard, staysOpenOnDone, withoutMarks } from "./question-answer-mark.fork.js";
+import { answerStartsTurnCondition, markOf, payloadOfNewCard, retiredAskers, staysOpenOnDone, stillWaitsOnFinishedTask, withoutMarks } from "./question-answer-mark.fork.js";
 import { pageAnswerMark } from "./outside-chat-answers.fork.js";
 import { resultRevisionSql } from "./queued-interaction-response.js";
 import { leftNativeReviewerCondition } from "./native-runtime/native-review-round.js";
@@ -828,14 +828,15 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
 
 function hydrateInteractionForIssue(
   row: IssueThreadInteractionRow,
-  issue?: { status: string; assigneeAgentId: string | null },
+  issue: { status: string; assigneeAgentId: string | null } | undefined,
+  retired: ReadonlySet<string>,
   withheld?: ReadonlySet<string>,
 ): IssueThreadInteraction {
   const interaction = hydrateInteraction(
     issue &&
       isTerminalIssueStatus(issue.status) &&
       row.status === "pending" &&
-      !staysOpenOnTerminalIssue(row, issue)
+      !staysOpenOnTerminalIssue(row, issue, retired)
       ? {
           ...row,
           status: "expired",
@@ -1198,9 +1199,9 @@ function isDashboardChangesOpenOnIssue(row: Pick<IssueThreadInteractionRow, "kin
 }
 
 /** Cards that stay pending on a finished task instead of reading as expired. */
-function staysOpenOnTerminalIssue(row: Pick<IssueThreadInteractionRow, "kind" | "payload" | "createdByAgentId">, issue: { status: string; assigneeAgentId: string | null }) {
-  // Ours: a question its own agent left open when it finished the task. The answer opens the task again, as long as the task is still that agent's.
-  if (issue.status === "done" && answerWouldStartTurn(row, issue.assigneeAgentId)) return true;
+function staysOpenOnTerminalIssue(row: Pick<IssueThreadInteractionRow, "kind" | "payload" | "createdByAgentId">, issue: { status: string; assigneeAgentId: string | null }, retired: ReadonlySet<string>) {
+  // Ours: a question its own agent left open when it finished the task. The answer opens the task again, as long as the task is still that agent's and it isn't retired.
+  if (issue.status === "done" && stillWaitsOnFinishedTask(row, issue.assigneeAgentId, retired)) return true;
   return isRoutineSuggestionOpenOnIssue(row, issue.status) || isBarProposalOpenOnIssue(row, issue.status)
     || isAutomationProposalOpenOnIssue(row, issue.status) || isDashboardChangesOpenOnIssue(row, issue.status);
 }
@@ -5202,12 +5203,13 @@ export function issueThreadInteractionService(
 
       const withheld = options.withholdHeldAnswers && issue
         ? await heldAnswerIds(db, { companyId: issue.companyId, issueId }) : new Set<string>();
+      const retired = await retiredAskers(db, issue?.status === "done" ? rows.filter((row) => row.status === "pending") : []);
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
         .map(({ resultSha256, ...row }) => {
           // A withheld answer was not read: it gets no receipt.
           if (resultSha256 && !withheld.has(row.id)) resultRevisions?.set(row.id, resultSha256);
-          return hydrateInteractionForIssue(row, issue, withheld);
+          return hydrateInteractionForIssue(row, issue, retired, withheld);
         });
       return withAcceptanceReadiness(interactions, issue);
     },
@@ -5234,11 +5236,12 @@ export function issueThreadInteractionService(
         );
       const withheld = options.withholdHeldAnswers && rows.length
         ? await heldAnswerIds(db, { companyId, issueIds: uniqueIds }) : undefined;
+      const retired = await retiredAskers(db, rows.filter((row) => row.status === "pending" && issueById.get(row.issueId)?.status === "done"));
       const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
-        hydratedItems.push(hydrateInteractionForIssue(row, issue, withheld));
+        hydratedItems.push(hydrateInteractionForIssue(row, issue, retired, withheld));
       }
       const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
       for (const item of readyItems) {
@@ -5309,12 +5312,13 @@ export function issueThreadInteractionService(
           issueById.set(row.id, row);
         }
       }
+      const retired = await retiredAskers(db, rows.filter((row) => row.status === "pending" && issueById.get(row.issueId)?.status === "done"));
       const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
         try {
-          hydratedItems.push(hydrateInteractionForIssue(row, issue));
+          hydratedItems.push(hydrateInteractionForIssue(row, issue, retired));
         } catch (error) {
           if (!(error instanceof z.ZodError)) throw error;
           // Skip unparseable legacy rows rather than failing the whole batch;
@@ -8174,19 +8178,21 @@ export function issueThreadInteractionService(
     },
 
     cancelQuestions: async (
-      issue: { id: string; companyId: string; status?: string },
+      issue: { id: string; companyId: string; status?: string; assigneeAgentId?: string | null },
       interactionId: string,
       input: CancelIssueThreadInteraction,
       actor: InteractionActor,
       mutationOptions: InteractionResolutionMutationOptions = {},
     ) => {
-      assertIssueOpenForInteractionResolution(issue);
       const data = cancelIssueThreadInteractionSchema.parse(input);
       const current = await db
         .select()
         .from(issueThreadInteractions)
         .where(eq(issueThreadInteractions.id, interactionId))
         .then((rows) => rows[0] ?? null);
+      // Ours: a person may also cancel the question that its own agent left open when it finished the task. No answer comes then, and the task stays finished.
+      const personCancels = Boolean(actor.userId) && !actor.agentId && !actor.runId && !actor.systemId;
+      if (!(personCancels && issue.status === "done" && current && stillWaitsOnFinishedTask(current, issue.assigneeAgentId ?? null, await retiredAskers(db, [current])))) assertIssueOpenForInteractionResolution(issue);
 
       if (!current) throw interactionNotFoundError();
       if (

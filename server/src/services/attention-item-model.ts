@@ -83,6 +83,8 @@ export type AttentionChangeBasis = {
   content: unknown;
   since: Date | string;
   required?: boolean;
+  /** Fork: a listed question whose answer opens its finished task again. That task being done doesn't make it stale. */
+  answerReopens?: boolean;
 };
 
 export type CreateAttentionItemInput = Omit<AttentionItem,
@@ -595,7 +597,7 @@ export function resolveAttentionItemAudienceState(params: {
   item: AttentionItem;
   input: AttentionAudienceInput;
   ctx: IssueAudienceContext | null;
-  change: Pick<AttentionChangeBasis, "since" | "required">;
+  change: Pick<AttentionChangeBasis, "since" | "required" | "answerReopens">;
   audienceConfig: AttentionAudienceCompanyConfig;
   userId: string | null | undefined;
   summaryOnly: boolean;
@@ -607,7 +609,7 @@ export function resolveAttentionItemAudienceState(params: {
     ? null
     : resolveAttentionStale({
         sourceKind: item.sourceKind,
-        issueStatus: ctx?.issueStatus,
+        issueStatus: change.answerReopens && ctx?.issueStatus === "done" ? null : ctx?.issueStatus,
         since: change.since,
         createdAt: item.createdAt,
         expiresAt: item.expiresAt,

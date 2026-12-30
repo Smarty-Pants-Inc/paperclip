@@ -40,6 +40,7 @@ import {
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { decisionRetentionService, type DecisionRetentionState } from "./decision-retention.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
+import { hasMark } from "./question-answer-mark.fork.js";
 
 export type TaskQuestionAttentionDeps = {
   loadCompanyAttentionConfig: (db: Db, companyId: string) => Promise<{
@@ -245,7 +246,7 @@ export async function loadTaskQuestions(
       item,
       input: { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId, skipsServiceAccounts: true },
       ctx,
-      change: { since: interaction.createdAt, required: interaction.required },
+      change: { since: interaction.createdAt, required: interaction.required, answerReopens: hasMark(interaction.payload) },
       audienceConfig,
       userId: options.userId,
       summaryOnly: false,
