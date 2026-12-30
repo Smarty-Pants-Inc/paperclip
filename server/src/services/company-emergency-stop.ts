@@ -10,6 +10,7 @@ import {
   heartbeatRuns,
   nativeRunFinalizations,
   outsideDatabaseRequestFence,
+  sandboxCreationOperations,
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
@@ -71,7 +72,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   const unconfirmedLeaseWhere = or(unconfirmedCompanyLease(companyId), and(eq(environmentLeases.companyId, companyId),
     exists(db.select({ id: companies.id }).from(companies).where(and(eq(companies.id, companyId), sandboxWakeUnsettled())))));
 
-  const [company, runCounts, browserSessionRow, controllerLeaseRow, activeLeaseRows, receiptRow] = await Promise.all([
+  const [company, runCounts, browserSessionRow, controllerLeaseRow, pendingCreations, activeLeaseRows, receiptRow] = await Promise.all([
     db
       .select({
         id: companies.id,
@@ -120,6 +121,11 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
         ),
       )
       .then((rows) => rows[0] ?? { value: 0 }),
+    // The provider can still create a sandbox after the run ends, before there is a lease to count.
+    db.$count(sandboxCreationOperations, and(
+      eq(sandboxCreationOperations.companyId, companyId),
+      eq(sandboxCreationOperations.state, "pending"),
+    )),
     db
       .select({
         id: environmentLeases.id,
@@ -174,6 +180,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     activeRuns === 0 &&
     activeBrowserSessions === 0 &&
     activeControllerLeases === 0 &&
+    pendingCreations === 0 &&
     liveProviderSandboxes === 0 &&
     unconfirmedLeaseCount === 0;
 

@@ -210,6 +210,7 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
   boxIt.each(Object.keys(cases))("he %s", async where => {
     const { other: elsewhere, idle, cut, silent, quickResume, slowHolder, stuck, sluggish, waking, byStopJob, alone, held: heldByHand } = cases[where]!;
     const t = await refusingSandboxTask(fixture);
+    t.provider.reopenRecordedFolder = true;
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
     const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
