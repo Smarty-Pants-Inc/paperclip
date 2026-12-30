@@ -411,7 +411,8 @@ async function runReleaseDrain(
 
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
-      agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
+      agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true,
+        onDemandWakesOff: deferredAgent?.wakeOnDemand === false && workingCandidate.source !== "timer" },
       pauseHold: { activePauseHold: pauseHold.activePauseHold, treeHoldInteractionWake: pauseHold.treeHoldInteractionWake },
     });
 
@@ -420,7 +421,7 @@ async function runReleaseDrain(
       continue;
     }
 
-    if (wakeOutcome.kind === "defer_agent_pause") {
+    if (wakeOutcome.kind === "defer_agent_pause" || wakeOutcome.kind === "defer_wakes_off") {
       preservedWakeIds.push(workingCandidate.id);
       continue;
     }

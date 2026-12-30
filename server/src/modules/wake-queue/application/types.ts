@@ -65,6 +65,8 @@ export type InvokableAgentSnapshot = {
   name: string | null;
   invokable: boolean;
   paused?: boolean;
+  /** The agent's heartbeat policy accepts on-demand wakes (`wakeOnDemand`); false while they are turned off. */
+  wakeOnDemand?: boolean;
 };
 
 /** A new heartbeat run reached the queued state and should be published and dispatched. */
