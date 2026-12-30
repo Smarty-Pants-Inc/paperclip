@@ -5,6 +5,8 @@ import { continueFreshInTransaction, sourceRunPersonOwnedReason, type FreshConti
 import { canContinueRecoveryRunAutomatically, continuationCauseIsSystemOwned } from "../continuation-cause.js";
 import { isOrdinaryCompanyPauseStop } from "../governance-pause-stop.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
+import { sessionHasOneUser } from "../legacy-execution-recovery.js";
+import { neverStartedDispatchCancellationPredicate } from "../pre-dispatch-review-wait.js";
 import { continuationActivityMessage, type AssignedWorkFacts, type ViolationReason } from "./assigned-work-invariant.js";
 
 type SweepTask = { companyId: string; issueId: string; latestRun: AssignedWorkFacts["latestRun"] };
@@ -105,12 +107,22 @@ export async function continueSweepTaskFromSavedWork(db: Db, task: SweepTask, at
         return null;
       });
   }
-  const [run] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    responsibleUserId: heartbeatRuns.responsibleUserId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
     retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
     contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
     resultJson: heartbeatRuns.resultJson, runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, source.id)));
   if (!run || !(canContinueRecoveryRunAutomatically(run) || (claim && run.runtimeMode === "native" && isOrdinaryCompanyPauseStop(run)))) return null;
+  // Fork: a start that a blocker turned away never began. When the last run that did begin ended well, no turn was cut off:
+  // the ordinary continuation starts the task again, in its conversation.
+  if (run.status === "cancelled" && run.errorCode === "issue_dependencies_blocked") {
+    const [begun] = await db.select({ lastRunId: heartbeatRuns.id, status: heartbeatRuns.status, sessionId: heartbeatRuns.nativeSessionId })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId), or(eq(heartbeatRuns.nativeIssueId, task.issueId),
+        eq(heartbeatRuns.issueId, task.issueId)), sql`not coalesce(${neverStartedDispatchCancellationPredicate()}, false)`))
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    if (begun?.status === "succeeded" && await sessionHasOneUser(db, run, task.issueId, begun)) return null;
+  }
   return continueAndSettleClaim(db, task, source.id, at, claim)
     .catch(error => {
       logger.warn({ err: error, companyId: task.companyId, issueId: task.issueId }, "assigned-work continuation from saved work deferred");

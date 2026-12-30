@@ -1,6 +1,7 @@
 // Fork: starts fall while the sandbox provider is away, and the server plans the next try. Before that begins a new comment withdraws it.
-// It never began, so the saved conversation goes on. The cases where the records don't allow that keep the path they had before. Real
-// queue, worker, routes, PostgreSQL, executor and Runner; only the provider (at its plug-in's RPC edge) and the model are stand-ins.
+// Or a start is turned away because another task has to be done first. Neither ever began, so the saved conversation goes on. The cases
+// where the records don't allow that keep the path they had before. Real queue, worker, routes, PostgreSQL, executor and Runner; only the
+// provider (at its plug-in's RPC edge) and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import express from "express";
 import request from "supertest";
 import { afterEach, expect } from "vitest";
 import { environmentAcquireErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { agents, agentTaskSessions, authUsers, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companyMemberships, heartbeatRuns, issueRecoveryActions, issueRelations, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -285,5 +286,58 @@ describeEmbeddedPostgres("a start that never began", () => {
     const last = await answered(JUNE);
     expect(last.nativeSessionId, await seen()).not.toBe(good.nativeSessionId);
     expect(await conversations(), await seen()).toBe(2);
+  }, 300_000);
+
+  /** Another task that has to be done first. */
+  async function blocked() {
+    const id = randomUUID();
+    await t.db.insert(issues).values({ id, companyId: t.companyId, title: "Close February", status: "todo", priority: "medium", createdByUserId: t.owner });
+    await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: id, relatedIssueId: t.issueId, type: "blocks" });
+    return () => t.db.update(issues).set({ status: "done", completedAt: new Date() }).where(and(eq(issues.companyId, t.companyId), eq(issues.id, id)));
+  }
+  /** The server's own looks at the task, 30 seconds apart, until its last run has ended well. */
+  async function takenUpAgain() {
+    for (let round = 0; round < 80 && (await t.runs()).at(-1)!.status !== "succeeded"; round++) {
+      await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+      await settleUnrecoverableExecutions(t.db, new Date());
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      await t.heartbeat.promoteDueScheduledRetries(new Date());
+      await t.drain();
+      await advanceStoredTimeBesideWork(t.db, 30_000);
+    }
+    const last = (await t.runs()).at(-1)!;
+    expect(last.status, await seen()).toBe("succeeded");
+    return last;
+  }
+
+  boxIt.each([["goes on in the same conversation", "ended well"], ["begins a new conversation", "was cut off"], ["keeps the path it had before", "has a different record"]])("%s after starts that a blocker turned away, when the turn before them %s", async (_what, before) => {
+    const good = await twoTurns();
+    if (before === "was cut off") await t.db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", error: "The server lost the run" }).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, good.id)));
+    await t.db.update(issues).set({ status: "todo", completedAt: null }).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
+    const ben = before === "has a different record" ? await colleague() : t.owner;
+    await t.db.update(issues).set({ responsibleUserId: ben }).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
+    let done = async (): Promise<unknown> => undefined;
+    await whileBusy(async () => {
+      await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+        payload: { issueId: t.issueId, mutation: "assigned_work_invariant" }, requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_continuation_needed", source: "issue.assigned_work_invariant", previousRunId: good.id } });
+      done = await blocked();
+    });
+    await t.drain();
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked", startedAt: null });
+    // The server's own next tries are turned away as well.
+    const turnedAway = async () => (await t.runs()).filter(run => run.errorCode === "issue_dependencies_blocked").length;
+    for (let round = 0; round < 10 && await turnedAway() < 3; round++) {
+      await t.heartbeat.reconcileStrandedAssignedIssues();
+      await advanceStoredTimeBesideWork(t.db, 60_000);
+      await t.heartbeat.promoteDueScheduledRetries(new Date());
+      await t.drain();
+    }
+    expect(await turnedAway(), await seen()).toBe(3);
+    expect((await t.runs()).at(-1)!.responsibleUserId, await seen()).toBe(ben);
+    await done();
+    const last = await takenUpAgain();
+    if (before === "ended well") expect(last.nativeSessionId, await seen()).toBe(good.nativeSessionId);
+    else expect(last.nativeSessionId, await seen()).not.toBe(good.nativeSessionId);
   }, 300_000);
 });

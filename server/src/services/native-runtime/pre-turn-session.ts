@@ -7,7 +7,7 @@ import { agentDirectoryPreparationWaitPredicate, noRetainedExecutionPredicate } 
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
-import { failedOnlyOnControllerLease } from "../continuation-cause.js";
+import { canContinueRecoveryRunAutomatically, failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { MOST_TRIES } from "./unread-saved-conversation.fork.js";
 import { fellSilentAfterAttach } from "./fallen-start.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
@@ -438,11 +438,13 @@ export async function replacementRetryPin(db: Db, task: Task, parentId: string, 
 async function unbegunStartChangesUser(db: Db, binding: Required<Source>, context: Record<string, unknown>) {
   const { companyId, runId, issueId } = binding, saved = context.forceFreshSession === true ? null : await savedTaskSession(db, binding);
   const [run] = saved ? await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))) : [];
-  if (!run?.retryOfRunId) return false;
-  const [replaced] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.retryOfRunId)));
+  const replacedId = run?.retryOfRunId ?? (context.assignedWorkViolation ? context.previousRunId : null);
+  if (!run || typeof replacedId !== "string" || !isUuidLike(replacedId)) return false;
+  const [replaced] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, replacedId)));
   const { legacyExecutionNeedsReconciliation, sessionHasOneUser } = await import("../legacy-execution-recovery.js");
-  const neverBegan = replaced?.errorCode === "scheduled_retry_superseded" && legacyExecutionNeedsReconciliation(replaced);
-  return neverBegan && !(await sessionHasOneUser(db, { ...run, contextSnapshot: context }, issueId, saved));
+  const neverBegan = replaced && (run.retryOfRunId ? replaced.errorCode === "scheduled_retry_superseded" && legacyExecutionNeedsReconciliation(replaced)
+    : replaced.errorCode === "issue_dependencies_blocked" && canContinueRecoveryRunAutomatically(replaced));
+  return !!neverBegan && !(await sessionHasOneUser(db, { ...run, contextSnapshot: context }, issueId, saved));
 }
 
 // Recheck under the claim lock and again when the opening is prepared.
