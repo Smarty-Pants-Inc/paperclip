@@ -78,10 +78,10 @@ export function completedWorkspaceRecoveryCondition(
   );
 }
 
-export const RECOVERED_WORK_RETRY_MESSAGE = "Saved work recovered. Retry continues from it.";
-
-export function recoveredWorkMessage(runStatus: string | null | undefined, retryOffered: boolean) {
-  if (retryOffered) return RECOVERED_WORK_RETRY_MESSAGE;
+export function recoveredWorkMessage(runStatus: string | null | undefined, retryOffered: boolean, keepsSession = false) {
+  if (retryOffered) return keepsSession
+    ? "Saved work recovered. Retry continues the conversation from your saved files."
+    : "Saved work recovered. Retry starts a new conversation from your saved files; earlier messages stay visible.";
   return runStatus === "failed" || runStatus === "timed_out" ? "Saved work recovered."
     : "Saved work recovered. Send a message to continue.";
 }
