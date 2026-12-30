@@ -500,7 +500,7 @@ replaceConnectionGrantMembers: async (
         await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, credentialSecretRefs);
         // The connection's own sign-in token is named only at its own path: an installation grant names none.
         await assertSignInTokensOnlyAtTheirPaths(tx, connection.companyId, null, { credentialSecretRefs });
-        await assertKeyKeepsSavedAddress(tx, connection.companyId, locked.config, credentialSecretRefs);
+        await assertKeyKeepsSavedAddress(tx, connection.companyId, credentialSecretRefs);
         if (input.isDefault) {
           await tx
             .update(connectionGrants)

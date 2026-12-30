@@ -9,13 +9,12 @@ import { CREDENTIAL_DESTINATION_CHANGED } from "./connection-credential-destinat
 type Reader = Pick<Db, "select" | "selectDistinct">;
 type Refs = ToolCredentialSecretRef[];
 
-/** By command template: where a connection keeps its address, and the key it sends there. */
-const SAVED_ADDRESSES: Record<string, { address: string; key: string }> = {
-  "paperclip.cognee-cloud": { address: "env.COGNEE_BASE_URL", key: "env.COGNEE_API_KEY" },
-};
-
-const pathsOf = (config: Record<string, unknown>) =>
-  typeof config.templateId === "string" ? SAVED_ADDRESSES[config.templateId] : undefined;
+/**
+ * Where a connection keeps such an address, and the key it sends there. The
+ * paths alone tell: a connection can name another command template first and
+ * the one that uses them later.
+ */
+const SAVED_ADDRESSES = [{ address: "env.COGNEE_BASE_URL", key: "env.COGNEE_API_KEY" }];
 
 function keyStays() {
   return conflict("The saved key belongs to this app's current address. Enter the key again together with the new address.", {
@@ -37,9 +36,11 @@ async function currentValues(db: Reader, secretIds: string[]): Promise<Map<strin
  * and no address counts with every address its connection names. Another secret
  * with the same address in it is the same address.
  */
-export async function assertKeyKeepsSavedAddress(db: Reader, companyId: string, config: Record<string, unknown>, refs: Refs): Promise<void> {
-  const paths = pathsOf(config);
-  if (!paths) return;
+export async function assertKeyKeepsSavedAddress(db: Reader, companyId: string, refs: Refs): Promise<void> {
+  for (const paths of SAVED_ADDRESSES) await assertPairStays(db, companyId, paths, refs);
+}
+
+async function assertPairStays(db: Reader, companyId: string, paths: (typeof SAVED_ADDRESSES)[number], refs: Refs): Promise<void> {
   const at = (list: Refs, path: string) => list.filter((ref) => ref.configPath === path).map((ref) => ref.secretId);
   const [key] = at(refs, paths.key), [address] = at(refs, paths.address);
   if (!key || !address) return;
@@ -63,14 +64,13 @@ export async function assertKeyKeepsSavedAddress(db: Reader, companyId: string, 
 }
 
 /** The same for a write that replaces values: a new address needs the key with it. */
-export async function assertNewAddressComesWithKey(
-  db: Reader, config: Record<string, unknown>, current: Refs, entered: ReadonlyMap<string, string>,
-): Promise<void> {
-  const paths = pathsOf(config);
-  const next = paths && entered.get(paths.address);
-  if (!paths || next === undefined || entered.has(paths.key)) return;
-  const saved = current.find((ref) => ref.configPath === paths.address);
-  if (!saved || !current.some((ref) => ref.configPath === paths.key)) return;
-  const value = createHash("sha256").update(next).digest("hex");
-  if ((await currentValues(db, [saved.secretId])).get(saved.secretId) !== value) throw keyStays();
+export async function assertNewAddressComesWithKey(db: Reader, current: Refs, entered: ReadonlyMap<string, string>): Promise<void> {
+  for (const paths of SAVED_ADDRESSES) {
+    const next = entered.get(paths.address);
+    if (next === undefined || entered.has(paths.key)) continue;
+    const saved = current.find((ref) => ref.configPath === paths.address);
+    if (!saved || !current.some((ref) => ref.configPath === paths.key)) continue;
+    const value = createHash("sha256").update(next).digest("hex");
+    if ((await currentValues(db, [saved.secretId])).get(saved.secretId) !== value) throw keyStays();
+  }
 }

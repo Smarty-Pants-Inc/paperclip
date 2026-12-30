@@ -3874,7 +3874,8 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
   describe("54: a saved address and the key that belongs to it", () => {
     const ADDRESS_PATH = "env.COGNEE_BASE_URL", KEY_PATH = "env.COGNEE_API_KEY";
     const refused = ["a reconnect", "setting it up again", "an edit", "an edit after another key", "an edit after the address was taken off", "an edit after the key was taken off",
-      "an edit after both were taken off", "an installation grant", "another connection"] as const;
+      "an edit after both were taken off", "an edit that also names another template", "an edit that puts a template to use", "an installation grant", "another connection",
+      "another connection with another template"] as const;
     const accepted = ["a reconnect with both", "a reconnect with the same address", "an edit with both", "an edit that sends the lists back", "an edit that puts both back"] as const;
 
     it.each([...refused.map((way) => [way, "refused"] as const), ...accepted.map((way) => [way, "accepted"] as const)])("(%s) is %s, and each tenant receives only the key entered for it", async (way, outcome) => {
@@ -3928,10 +3929,26 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           "an edit after the address was taken off": async () => { await first([key]); return edit([otherAddress, key]); },
           "an edit after the key was taken off": async () => { await first([address]); return edit([otherAddress, key]); },
           "an edit after both were taken off": async () => { await first([]); return edit([otherAddress, key]); },
+          "an edit that also names another template": async () => patchConnection(db, connectionId, {
+            config: { ...(await connectionRow(db, connectionId)).config, templateId: "paperclip.synthetic-todo-kv" }, credentialSecretRefs: [otherAddress, key],
+          }),
+          // A row that names them already, as no edit leaves one now.
+          "an edit that puts a template to use": async () => {
+            const { config } = await connectionRow(db, connectionId);
+            const other = { ...config, templateId: "paperclip.synthetic-todo-kv" };
+            await db.update(toolConnections).set({ config: other, transportConfig: other, credentialSecretRefs: [otherAddress, key] }).where(eq(toolConnections.id, connectionId));
+            const answer = await patchConnection(db, connectionId, { config });
+            await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connectionId));
+            return answer;
+          },
           "an installation grant": () => request(app).post(`/api/tool-connections/${connectionId}/grants/installations`).send({ isDefault: true, credentialSecretRefs: [otherAddress, key] }),
           "another connection": async () => request(app).post(`/api/companies/${company.id}/tools/connections`).send({
             name: `Other ${randomUUID()}`, transport: "local_stdio", authKind: "api_key", status: "active", enabled: true,
             config: (await connectionRow(db, connectionId)).config, credentialSecretRefs: [otherAddress, key],
+          }),
+          "another connection with another template": async () => request(app).post(`/api/companies/${company.id}/tools/connections`).send({
+            name: `Other ${randomUUID()}`, transport: "local_stdio", authKind: "api_key", status: "active", enabled: true,
+            config: { ...(await connectionRow(db, connectionId)).config, templateId: "paperclip.synthetic-todo-kv" }, credentialSecretRefs: [otherAddress, key],
           }),
           "a reconnect with both": () => enter(other),
           "a reconnect with the same address": () => enter({ [ADDRESS_PATH]: saved[ADDRESS_PATH]! }),

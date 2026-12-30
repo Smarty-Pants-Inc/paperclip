@@ -3168,7 +3168,7 @@ export function toolAccessService(
         [connectionRow] = await writeToolConnectionHealthChange(db, previous, async tx => {
           const [locked] = await tx.select().from(toolConnections).where(eq(toolConnections.id, previous.id)).for("update");
           const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
-          await assertKeyKeepsSavedAddress(tx, companyId, config, credentialSecretRefs);
+          await assertKeyKeepsSavedAddress(tx, companyId, credentialSecretRefs);
           await endSignInsAtEarlierAddress(tx, locked ?? previous, config);
           return tx
           .update(toolConnections)
@@ -4473,7 +4473,7 @@ export function toolAccessService(
       // only. Refuse before writing anything when a ref it keeps is not a
       // company secret of this company.
       if (!grantIdentity) await assertDefaultOrganizationGrantKeeps(tx, current, lockedFields.map((field) => field.configPath));
-      await assertNewAddressComesWithKey(tx, current.config,
+      await assertNewAddressComesWithKey(tx,
         personalIdentity?.grant?.credentialSecretRefs ?? agentGrant?.credentialSecretRefs ?? current.credentialSecretRefs,
         new Map(lockedFields.map((field) => [field.configPath, input.credentialValues[field.configPath]!.trim()])));
       const replaced = new Map<string, ToolCredentialSecretRef>();
@@ -5865,7 +5865,7 @@ export function toolAccessService(
         // The checks above fail early. These hold until the references are saved.
         await assertSecretsIssuedForAddress(tx, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
         await assertSignInTokensOnlyAtTheirPaths(tx, companyId, null, input);
-        await assertKeyKeepsSavedAddress(tx, companyId, config, input.credentialSecretRefs ?? []);
+        await assertKeyKeepsSavedAddress(tx, companyId, input.credentialSecretRefs ?? []);
         const [row] = await tx
           .insert(toolConnections)
           .values({
@@ -6011,7 +6011,16 @@ export function toolAccessService(
       // then from the row read under its lock: an edit that read the row
       // before a reconnect committed must not write the earlier refs back.
       const credentialsUnderLock = async (database: Db) => {
-        if (!credentialEdit) return {};
+        if (!credentialEdit) {
+          // Other settings can put a saved address and key to use that the
+          // connection already names.
+          if (input.config !== undefined || input.transportConfig !== undefined) {
+            const [held] = await database.select({ refs: toolConnections.credentialSecretRefs }).from(toolConnections)
+              .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)));
+            await assertKeyKeepsSavedAddress(database, existing.companyId, held?.refs ?? []);
+          }
+          return {};
+        }
         const [locked] = await database.select().from(toolConnections)
           .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId))).for("update");
         const current = locked ?? existing;
@@ -6048,7 +6057,7 @@ export function toolAccessService(
         assertSignInTokenRefsKept(current.credentialSecretRefs, credentials.credentialSecretRefs);
         // Nor does the sign-in get a secret to write into that something else uses.
         await assertSignInWritesOwnSecrets(database, current, credentials);
-        await assertKeyKeepsSavedAddress(database, existing.companyId, config, credentials.credentialSecretRefs);
+        await assertKeyKeepsSavedAddress(database, existing.companyId, credentials.credentialSecretRefs);
         return credentials;
       };
       const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
