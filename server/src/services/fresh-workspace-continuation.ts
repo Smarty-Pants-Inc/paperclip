@@ -122,6 +122,13 @@ export function recoveryGenerationSettled(evidence: Record<string, unknown> | nu
   return Boolean(recovery && recovery.sourceRunId === sourceRunId && ["complete", "exhausted"].includes(recovery.state));
 }
 
+export async function savedConversationUntouched(db: Db, companyId: string, issueId: string, sourceRunId: string) {
+  const [row] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
+    eq(nativeRunFinalizations.runId, sourceRunId), sql`${nativeRunFinalizations.failureDetail}->'savedConversationUntouched' = 'true'::jsonb`));
+  return !!row;
+}
+
 /** R2: a Retry that would otherwise start a fresh attempt keeps the task's own
  * local workspace when that is provably safe, so uncommitted files and Git
  * history stay with the task. Admission has already proven that the source
@@ -147,13 +154,9 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   if (!terminalRunStatuses.includes(input.source.status) || !input.source.finishedAt ||
       adapterExecutionControls.has(input.source.id) ||
       (input.source.controllerLeaseExpiresAt && input.source.controllerLeaseExpiresAt > new Date())) return keepFresh("source_not_settled");
-  // Fork: a start that fell for want of an answer keeps its conversation, which can only go on in the task's own folder. The save of
-  // that folder is checked below.
-  const [untouched] = !sourceNeedsWorkspaceRepair(input.cause, input.source.resultJson) ? [true]
-    : await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.source.id),
-      sql`${nativeRunFinalizations.failureDetail}->>'savedConversationUntouched' = 'true'`));
-  if (!untouched) return keepFresh("workspace_repair_required");
+  // An unanswered start can keep its conversation only in the task's own folder. Check the save below.
+  if (sourceNeedsWorkspaceRepair(input.cause, input.source.resultJson) &&
+      !await savedConversationUntouched(db, input.companyId, input.issueId, input.source.id)) return keepFresh("workspace_repair_required");
   // Remote storage: Retry continues the task's own workspace at its next epoch, as a
   // person's message does. Preparation keeps the saved root when the sandbox that holds it
   // resumes; otherwise it restores the last committed save into a root on the new sandbox.

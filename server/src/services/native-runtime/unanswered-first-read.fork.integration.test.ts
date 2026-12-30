@@ -11,6 +11,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { readSystemRecovery } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { reconcileSafeNativeReplacements } from "./native-safe-replacement.js";
@@ -165,15 +166,42 @@ describeEmbeddedPostgres("the first look at the last turn gets no answer", () =>
     else expect([(await t.runs()).map(run => run.status), await t.opens()]).toEqual([["succeeded", "failed"], [(await t.opens())[0]]]);
   }, 300_000);
 
-  boxIt.each(["at once", "when his files are saved"])("goes on in the same conversation when she presses Retry after the fall %s", async when => {
+  boxIt.each(["before", "after"])("answers her Retry on the very next start %s the files are saved", async when => {
     instead = () => looks <= 2 ? UNSURE : undefined;
     const fallen = await expectFall();
-    if (when !== "at once") await saveFiles();
+    expect(await marks()).toEqual([false, true]);
+    const saves = async () => (await t.holds()).flatMap(hold => {
+      const save = readSystemRecovery(hold.evidence);
+      return save?.sourceRunId === fallen.id ? [save.state] : [];
+    });
+    if (when === "after") await expect.poll(async () => {
+      await saveFiles();
+      return saves();
+    }, { timeout: 60_000 }).toContain("complete");
     const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
       actorSource: "local_implicit", observedRunId: fallen.id, idempotencyKey: randomUUID() });
     expect(retry.accepted).toBe(true);
-    if (retry.requestId) await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId);
+    expect(retry.requestId).toBeTruthy();
+    if (when === "before") expect((await saves()).some(state => ["scheduled", "running", "awaiting_evidence"].includes(state))).toBe(true);
+    await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
+    // No recovery sweep or clock advance may rescue the immediate Retry.
+    if ((await t.drain()).length === 2 && when === "after") await nextStart();
+    await expectAnswer(when === "before" ? "new" : "same", 1);
+    const receiver = (await t.runs())[2]!.contextSnapshot;
+    expect(receiver?.taskRetryRequestId).toBe(retry.requestId);
+    if (when === "before") {
+      expect(receiver?.workspaceContinuity).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: fallen.id });
+      expect(receiver?.preTurnRetrySession).toBeUndefined();
+    }
+  }, 300_000);
+
+  boxIt("hears both messages once when she writes again right after the fall", async () => {
+    instead = () => looks <= 2 ? UNSURE : undefined;
+    await expectFall();
+    const more = "And check May, please.";
+    await t.say(more);
     if ((await t.drain()).length === 2) await nextStart();
     await expectAnswer("same", 1);
+    expect(await t.heard(more)).toBe(1);
   }, 300_000);
 });

@@ -52,7 +52,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, retiredOpeningReset, savedConversationUntouched, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -3330,6 +3330,18 @@ export function heartbeatService(
           freshWorkspace = retained;
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
+        }
+      }
+      // The queue has carried the unanswered words forward. If the save still needs the old
+      // folder, start a new conversation here rather than demand its checkpoint in an empty one.
+      if (issueId && freshWorkspace?.mode === "fresh_isolated_workspace" && context.preTurnRetrySession &&
+          !context.requireSameSession && !run.nativeSessionId) {
+        const pin = parseObject(context.preTurnRetrySession);
+        const failedStart = pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId;
+        if (!pin.refused && pin.receivingRunId === run.id && failedStart === freshWorkspace.sourceRunId &&
+            await savedConversationUntouched(db, run.companyId, issueId, freshWorkspace.sourceRunId)) {
+          delete context.preTurnRetrySession;
+          context.forceFreshSession = true;
         }
       }
       run = {
