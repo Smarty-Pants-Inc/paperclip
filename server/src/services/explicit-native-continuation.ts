@@ -51,6 +51,8 @@ import { historicalAdapterType, isConversationAdapter } from "./conversation-con
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { CHAT_CONVERSATION_ID_KEY, DEFERRED_WAKE_CONTEXT_KEY, readWakeChatConversationId } from "../lib/queued-comment-context.js";
 import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
+import { isRunCutByPause } from "./governance-pause-stop.js";
+import { personMessageWakeRequestSql } from "./person-own-wake.js";
 import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
@@ -359,8 +361,16 @@ export async function admitExplicitNativeContinuation(input: {
   const nativeQueuedSend = queuedInterrupt && agentIsNative;
   if (nativeQueuedSend && (!interruptRequestedAt || !Number.isFinite(interruptRequestedAt.getTime())))
     return blocked("send_intent_missing", "Send the saved message again to continue.");
-  const authorizedAt = nativeQueuedSend ? interruptRequestedAt!
+  const requestedAt = nativeQueuedSend ? interruptRequestedAt!
     : response?.comment.createdAt ?? comment?.createdAt ?? retryWake?.requestedAt ?? new Date();
+  // The person's own message that a Pause saved. The Resume sends it: it is newer than the run that Pause cut, however old the message is.
+  // Until then the agent's own gate refuses every wake (heartbeat/queue.ts). A run's own saved input is not one (person-own-wake.ts).
+  const pauseSaved = commentId ? (await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId), personMessageWakeRequestSql,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb`,
+  ))).some(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId)) : false;
   if (!input.dryRun) await preserveTaskRemoteWorkspaceWriter(db, companyId, issueId);
   blocker = await getExecutionBlocker(db, companyId, issueId);
   const [boundary] = await db.select({ createdAt: issueComments.createdAt }).from(issues).innerJoin(issueComments, and(
@@ -496,6 +506,7 @@ export async function admitExplicitNativeContinuation(input: {
     // A user's message written after their Stop request is new direction even
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
+    const authorizedAt = pauseSaved && isRunCutByPause(run) ? new Date() : requestedAt;
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
@@ -837,7 +848,7 @@ export async function admitExplicitNativeContinuation(input: {
     sources.push(run);
   }
   if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
-  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
+  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, requestedAt))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is

@@ -3335,7 +3335,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const pauseLiftedIssues = new Set<string>();
-    for (const { wake } of pauseLifted) {
+    for (const { wake: due } of pauseLifted) {
+      // A cut turn gives several messages back at once (steered-wake-release.ts). They keep the order of their requests: those that
+      // joined it as they were sent, then the turn's own opening.
+      const cutRunId = due.payload?.steeredWakeReleasedFromRun;
+      const wake = cutRunId ? pauseLifted.map(row => row.wake).filter(other => other.agentId === due.agentId
+        && other.payload?.steeredWakeReleasedFromRun === cutRunId).sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime())[0]! : due;
       const issueKey = `${wake.companyId}:${String(wake.payload?.issueId)}`;
       if (pauseLiftedIssues.has(issueKey)) continue;
       pauseLiftedIssues.add(issueKey);
