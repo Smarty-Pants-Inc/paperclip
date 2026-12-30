@@ -17,11 +17,23 @@ const MAX_INLINE_PENDING_EFFECT_DECISIONS = 500;
  * report rules it out (classifyNativeEvidence reads the same report and contract each time; only the state of the records
  * that the report names can change). An assessment that doesn't say is read as before.
  * It goes in as a parameter, which keeps the statement short enough to stay prepared. */
-const EVIDENCE_CANNOT_SATISFY = `$ ? (@.allCriteriaSatisfied == true || @.contractRevisionMatches == false
-  || @.criterionAssessments.size() == 0 || @.criterionAssessments[*].claimStatus != "satisfied"
-  || @.criterionAssessments[*].evidenceRefs.size() == 0 || @.criterionAssessments[*].evidenceRefs[*].reasonCode == "unsupported_evidence_reference"
-  || @.verificationAssessments.size() == 0 || @.verificationAssessments[*].claimStatus != "passed"
-  || @.verificationAssessments[*].evidenceRef == null || @.verificationAssessments[*].evidenceRef.reasonCode == "unsupported_evidence_reference")`;
+// Strict paths don't unwrap old arrays as booleans or treat a lone object as a list.
+// An old "unsupported" alone says nothing about whether today's classifier can
+// resolve the ref. Only skip a positively identified unsupported namespace.
+const unsupported = `@.kind == "unknown" && @.outcome == "unverifiable"
+  && @.reasonCode == "unsupported_evidence_reference" && @.ref like_regex "^[a-z_-]+:.+"
+  && !(@.ref like_regex "^(event|work_product|work-product|artifact|approval|interaction|attachment):")`;
+const EVIDENCE_CANNOT_SATISFY = `strict $ ? (
+  @.allCriteriaSatisfied == true || @.contractRevisionMatches == false
+  || @.criterionAssessments.size() == 0
+  || exists (@.criterionAssessments[*] ? (
+    @.claimStatus == "not_satisfied" || @.claimStatus == "unknown"
+    || @.evidenceRefs.size() == 0 || exists (@.evidenceRefs[*] ? (${unsupported}))))
+  || @.verificationAssessments.size() == 0
+  || exists (@.verificationAssessments[*] ? (
+    @.claimStatus == "failed" || @.claimStatus == "not_run"
+    || @.reasonCode == "verification_has_no_durable_reference"
+    || exists (@.evidenceRef ? (${unsupported})))))`;
 
 export function nativeStatusReassessmentWork(db: Db) {
   /** Pre-read the tiny partial index `status_decision_effects_pending_delivery_idx`
@@ -126,7 +138,7 @@ export function nativeStatusReassessmentWork(db: Db) {
           and not coalesce(${statusDecisions.decisionJson}->>'statusAction' = 'preserve'
             and ${workAssessments.priorDecisionId} = ${issues.lastStatusDecisionId}, false), false)`,
         // While the status is as the turn left it, new evidence counts only if it can still satisfy the turn.
-        or(statusChanged, and(or(statusDiffers, not(sql`jsonb_path_exists(${workAssessments.assessmentJson}, ${EVIDENCE_CANNOT_SATISFY}::jsonpath)`)), evidenceChanged), and(matchesDecision, retiredReview)),
+        or(statusChanged, and(or(statusDiffers, sql`jsonb_path_exists(${workAssessments.assessmentJson}, ${EVIDENCE_CANNOT_SATISFY}::jsonpath, '{}', true) is not true`), evidenceChanged), and(matchesDecision, retiredReview)),
         pendingEffectsFilter,
         scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(nativeRunFinalizations.issueId, scope.issueId) : undefined,
