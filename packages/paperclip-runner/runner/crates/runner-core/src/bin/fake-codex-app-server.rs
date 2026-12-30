@@ -19,6 +19,9 @@ struct FakeState {
     next_turn: u64,
     #[serde(default)]
     goal: Option<Value>,
+    /// The turn's input asked for a reply marked as its final answer, as a real provider marks one.
+    #[serde(default)]
+    marks_final_answer: bool,
 }
 
 /// Every turn this thread accepted, oldest first, one per line, like the turn
@@ -155,6 +158,7 @@ fn load_state(path: &Path) -> io::Result<FakeState> {
             active_turn_id: None,
             next_turn: 0,
             goal: None,
+            marks_final_answer: false,
         }),
         Err(error) => Err(error),
     }
@@ -361,14 +365,18 @@ fn finish_turn_with_send(
     // Persist the fixture's settled state before publishing that permission.
     state.active_turn_id = None;
     save_state(state_path, state)?;
+    let mut reply = json!({
+        "id": "message-1",
+        "type": "agentMessage",
+        "status": "completed",
+        "text": "Codex completed the fake turn."
+    });
+    if state.marks_final_answer {
+        reply["phase"] = json!("final_answer");
+    }
     send(json!({
         "method": "item/completed",
-        "params": {"threadId": state.thread_id, "turnId": turn_id, "item": {
-            "id": "message-1",
-            "type": "agentMessage",
-            "status": "completed",
-            "text": "Codex completed the fake turn."
-        }}
+        "params": {"threadId": state.thread_id, "turnId": turn_id, "item": reply}
     }))?;
     let cumulative_accounting = std::env::args().any(|arg| arg == "--cumulative-accounting-usage");
     let warm_tail_accounting = std::env::args().any(|arg| arg == "--warm-tail-accounting");
@@ -2007,6 +2015,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 };
                 state.active_turn_id = Some(provider_turn_id.clone());
+                state.marks_final_answer = message
+                    .pointer("/params/input")
+                    .is_some_and(|input| input.to_string().contains("FINAL-ANSWER"));
                 record_turn(&state_path, &provider_turn_id)?;
                 save_state(&state_path, &state)?;
                 if hang_turn_start.as_deref() == Some("after") {
@@ -2790,6 +2801,7 @@ mod state_persistence_tests {
             active_turn_id: Some("provider-turn-1".to_owned()),
             next_turn: 1,
             goal: None,
+            marks_final_answer: false,
         }
     }
 
