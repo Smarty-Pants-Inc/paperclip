@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,6 +13,8 @@ function repositories(t) {
   const root = mkdtempSync(path.join(tmpdir(), "fork-test-layout-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  // Give successive commits distinct dates, including commits in the two different repositories.
+  let clock = 1700000000;
   const at = (name) => {
     const cwd = path.join(root, name);
     const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], { cwd, env, encoding: "utf8" }).trim();
@@ -23,6 +25,7 @@ function repositories(t) {
         writeFileSync(path.join(cwd, file), text);
       }
       git("add", "-A");
+      env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = `${clock++} +0000`;
       git("commit", "-q", "-m", message);
       return git("rev-parse", "HEAD");
     };
@@ -135,6 +138,143 @@ test("after a merge of upstream: its files pass, a changed one is named, the for
   const alone = judge();
   assert.equal(alone.status, 1);
   assert.ok(alone.lines.includes("REFUSE unit-shaped\tserver/src/today.test.ts"));
+});
+
+test("a folder, a deletion and a change of file kind break the link to an upstream addition", (t) => {
+  const { upstream, fork, judge } = repositories(t);
+  upstream.commit("two tests and a directory", {
+    "deleted.test.ts": "old",
+    "folder.test.ts/child": "child",
+    "link.test.ts": "other.ts",
+  });
+  fork.git("fetch", "-q", upstream.cwd, "master");
+  fork.git("merge", "-q", "--ff-only", "FETCH_HEAD");
+  fork.commit("remove the imported test", { "deleted.test.ts": null });
+  fork.git("rm", "-qr", "folder.test.ts", "link.test.ts");
+  symlinkSync("other.ts", path.join(fork.cwd, "link.test.ts"));
+  fork.commit("replace all three", { "deleted.test.ts": "new", "folder.test.ts": "new" });
+
+  const run = judge(...upstreamHead);
+  assert.equal(run.status, 1, run.stderr);
+  assert.deepEqual(run.lines.slice(0, 4), [
+    "REFUSE unit-shaped\tdeleted.test.ts",
+    "REFUSE unit-shaped\tfolder.test.ts",
+    "REFUSE unit-shaped\tlink.test.ts",
+    "RESULT added_test_files=3 refused=3 new_cases_in_existing_unit_files=0",
+  ]);
+});
+
+function deletedBeforeBase(t) {
+  const { upstream, fork, judge } = repositories(t);
+  upstream.commit("add test", { "old.test.ts": "it('first')\n" });
+  fork.git("fetch", "-q", upstream.cwd, "master");
+  fork.git("merge", "-q", "--ff-only", "FETCH_HEAD");
+  const base = fork.commit("drop the test on the fork", { "old.test.ts": null });
+  return { upstream, fork, judge: () => judge(...upstreamHead, "--base", base) };
+}
+
+test("a merge can restore a shortened upstream test that the fork deleted before the base", (t) => {
+  const { upstream, fork, judge } = deletedBeforeBase(t);
+  upstream.commit("extend the test", { "old.test.ts": "it('first')\nit('second')\n" });
+  fork.git("fetch", "-q", upstream.cwd, "master");
+  assert.throws(() => fork.git("merge", "-q", "FETCH_HEAD"), { status: 1 });
+  assert.equal(fork.git("status", "--porcelain"), "DU old.test.ts");
+  fork.commit("keep only the second case", { "old.test.ts": "it('second')\n" });
+
+  const run = judge();
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(run.lines, [
+    "PASS upstream-changed\told.test.ts",
+    "RESULT added_test_files=1 refused=0 new_cases_in_existing_unit_files=0",
+  ]);
+});
+
+test("a fork-only addition after the same deletion is not an upstream change", (t) => {
+  const { fork, judge } = deletedBeforeBase(t);
+  fork.commit("add our own test", { "old.test.ts": "it('second')\n" });
+  const run = judge();
+  assert.equal(run.status, 1, run.stderr);
+  assert.equal(run.lines[0], "REFUSE unit-shaped\told.test.ts");
+});
+
+test("an upstream merge can itself introduce a test that the fork adapts", (t) => {
+  const { upstream, fork, judge } = repositories(t);
+  upstream.git("checkout", "-q", "-b", "side");
+  upstream.commit("side", { "side.txt": "side" });
+  upstream.git("checkout", "-q", "master");
+  upstream.git("merge", "-q", "--no-ff", "--no-commit", "side");
+  upstream.commit("add during merge", { "new.test.ts": "upstream" });
+  fork.git("fetch", "-q", upstream.cwd, "master");
+  fork.git("merge", "-q", "--ff-only", "FETCH_HEAD");
+  fork.commit("adapt", { "new.test.ts": "adapted" });
+  const run = judge(...upstreamHead);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.lines[0], "PASS upstream-changed\tnew.test.ts");
+});
+
+for (const first of ["fork", "upstream"]) {
+  test(`a resolved add/add conflict counts as upstream-changed (${first} first)`, (t) => {
+    const { upstream, fork, judge } = repositories(t);
+    const sides = first === "fork" ? [fork, upstream] : [upstream, fork];
+    for (const side of sides) side.commit("add", { "both.test.ts": side === fork ? "ours\n" : "theirs\n" });
+    fork.git("fetch", "-q", upstream.cwd, "master");
+    assert.throws(() => fork.git("merge", "-q", "FETCH_HEAD"), { status: 1 });
+    assert.equal(fork.git("status", "--porcelain"), "AA both.test.ts");
+    fork.commit("resolve", { "both.test.ts": "ours\ntheirs\n" });
+    const run = judge(...upstreamHead);
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.lines[0], "PASS upstream-changed\tboth.test.ts");
+  });
+}
+
+test("a rename of an existing test is not an addition; a new path cannot inherit an upstream name", (t) => {
+  const { upstream, fork, judge } = repositories(t);
+  upstream.commit("original", { "old.test.ts": "upstream" });
+  fork.git("fetch", "-q", upstream.cwd, "master");
+  fork.git("merge", "-q", "--ff-only", "FETCH_HEAD");
+  const imported = fork.git("rev-parse", "HEAD");
+  fork.git("mv", "old.test.ts", "new.test.ts");
+  fork.commit("move", {});
+
+  const move = judge(...upstreamHead, "--base", imported);
+  assert.equal(move.status, 0, move.stderr);
+  assert.deepEqual(move.lines, ["RESULT added_test_files=0 refused=0 new_cases_in_existing_unit_files=0"]);
+  const added = judge(...upstreamHead);
+  assert.equal(added.status, 1, added.stderr);
+  assert.equal(added.lines[0], "REFUSE unit-shaped\tnew.test.ts");
+
+  fork.git("mv", "new.test.ts", "old.test.ts");
+  fork.commit("move back with different content", { "old.test.ts": "ours" });
+  const returned = judge(...upstreamHead);
+  assert.equal(returned.status, 1, returned.stderr);
+  assert.equal(returned.lines[0], "REFUSE unit-shaped\told.test.ts");
+});
+
+test("different path bytes do not make an exact copy even if both names decode to the same text", (t) => {
+  const { upstream, fork, judge } = repositories(t);
+  for (const repo of [upstream, fork]) {
+    const bytes = repo === upstream ? Buffer.from([0xe9]) : Buffer.from("\ufffd");
+    writeFileSync(Buffer.concat([Buffer.from(repo.cwd + "/caf"), bytes, Buffer.from(".test.ts")]), "same");
+    repo.commit("add", {});
+  }
+  const run = judge(...upstreamHead);
+  assert.equal(run.status, 1, run.stderr);
+  assert.equal(run.lines[0], "REFUSE unit-shaped\tcaf\ufffd.test.ts");
+});
+
+test("a missing intermediate blob stops the check instead of shifting the remaining case counts", (t) => {
+  const { fork, judge } = repositories(t);
+  const base = fork.commit("existing tests", { "a.test.ts": "it('a')\n", "b.test.ts": "it('b')\n" });
+  fork.commit("intermediate", { "a.test.ts": "it('a')\nit('new')\n" });
+  const blob = fork.git("rev-parse", "HEAD:a.test.ts");
+  fork.commit("edit both", { "a.test.ts": "it('renamed')\n", "b.test.ts": "it('b')\nit('another')\n" });
+  const dir = path.join(fork.cwd, ".git");
+  renameSync(path.join(dir, "objects", blob.slice(0, 2), blob.slice(2)), path.join(dir, blob));
+
+  const run = judge("--base", base, "--report-only");
+  assert.notEqual(run.status, 0);
+  assert.ok(run.stderr.includes(blob), run.stderr);
+  assert.ok(!run.lines.some((line) => line.startsWith("RESULT")));
 });
 
 test("new cases in existing unit test files are counted, but not upstream's, moved ones or ones a merge dropped", (t) => {
