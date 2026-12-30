@@ -63,7 +63,7 @@ import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { forbidden } from "../errors.js";
-import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
+import { announceInstanceSettingsChange, peekInstanceSettings, readChildInstanceSettings, readThroughInstanceSettings } from "./instance-settings-cache.js";
 import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
@@ -660,6 +660,17 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     ): Promise<InstanceExperimentalSettingsWithManaged> => {
       const row = await getCachedRow(readOptions?.db);
       return toExperimentalView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
+    },
+
+    getChildWorkspaceDecision: async (tx: InstanceSettingsTransaction) => {
+      const row = await readChildInstanceSettings(db, () => getOrCreateRow(tx));
+      return toExperimentalView(row).enableIsolatedWorkspaces;
+    },
+
+    /** The experimental settings if this process still remembers them, else undefined. Asks nothing, so it is safe while locks are held. */
+    peekExperimental: (): InstanceExperimentalSettingsWithManaged | undefined => {
+      const row = peekInstanceSettings<EverydayRow>(db);
+      return row && projectExperimental(row);
     },
 
     updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
