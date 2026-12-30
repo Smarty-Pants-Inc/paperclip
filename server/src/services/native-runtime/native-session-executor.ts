@@ -49,7 +49,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
@@ -1513,7 +1513,9 @@ const WARM_CLOSE_FAILURE_CODES = new Set([
 export function warmCloseFailureFields(error: unknown): { failureCode: string; closeStage: string | null; closeReason: string | null } {
   const remote = readRemoteRunnerRecoveryError(error);
   const message = error instanceof Error ? error.message : "";
-  return { failureCode: WARM_CLOSE_FAILURE_CODES.has(message) ? message : "unknown",
+  // Its text is one of the Runner's own sentences; its code says that the close asked and that no save came of it.
+  const unrecoverable = error instanceof NativeSessionCloseUnrecoverableError ? error.code : null;
+  return { failureCode: unrecoverable ?? (WARM_CLOSE_FAILURE_CODES.has(message) ? message : "unknown"),
     closeStage: remote?.stage ?? null, closeReason: remote?.reason ?? null };
 }
 
@@ -14454,6 +14456,10 @@ async function performNativeCancellation(
           throw error;
         }
       }
+      // Fork: a cancelled run leaves no warm session, so nobody takes its bridge up again. End it now, while the sandbox is
+      // up for certain. A model that hangs keeps the execution for a minute; by then the run's lease is gone, which looks like
+      // a run lost to another controller, and that one's bridge is left alone. And a late command would wake a stopped sandbox.
+      void execution?.githubAccess?.stop({ preserveLaunchers: nativeRunsDetachingForRestart.has(runId) });
     }
     if (!options) return dispatched;
 
@@ -22459,7 +22465,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
       archivedStatePath,
     ],
     bypassSession: true,
-    timeoutMs: input.limitMs ?? 10_000,
+    timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS,
   });
   if (result.exitCode === 1 && !result.timedOut && input.priorIdentity) {
     const resolved = await resolveRunnerAuthorityCollision({ ...input, sourcePath, archivedStatePath,
@@ -27571,7 +27577,7 @@ async function createRunnerdBackendWithinSessionClaim(
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
             current: { db: input.db, execution: input.execution },
-            limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
+            ...(newPackInKeptSandbox ? { limitMs: besideNewPackLimitMs(true) } : {}),
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds

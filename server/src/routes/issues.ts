@@ -45,9 +45,10 @@ import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-fa
 import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
+import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueChanges, type IssueSummary } from "@paperclipai/shared";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -77,7 +78,7 @@ import { markIssueReadSchema } from "@paperclipai/shared";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
-import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
+import { monitorPoliciesEqual, policiesDifferBesidesMonitor, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
 import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { nativeReviewResumeOffer, resumeNativeReview } from "../services/native-runtime/resume-native-review.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
@@ -2387,15 +2388,14 @@ function summarizeIssueReferenceActivityDetails(
     | undefined,
 ) {
   if (!input) return {};
+  // Fork: `currentReferencedIssues`, every task ever named on this one, stays out of the entry: nobody reads it there. The
+  // pages show what an entry added or removed.
   return {
     ...(input.addedReferencedIssues.length > 0
       ? { addedReferencedIssues: input.addedReferencedIssues }
       : {}),
     ...(input.removedReferencedIssues.length > 0
       ? { removedReferencedIssues: input.removedReferencedIssues }
-      : {}),
-    ...(input.currentReferencedIssues.length > 0
-      ? { currentReferencedIssues: input.currentReferencedIssues }
       : {}),
   };
 }
@@ -4329,14 +4329,16 @@ export function issueRoutes(
     }) ?? noopTaskWatchdogService();
   const externalObjectsSvc = externalObjectService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
-    enabled: async () =>
-      (await instanceSettings.getExperimental()).enableExternalObjects === true,
+    enabled: async (connection) =>
+      (await instanceSettings.getExperimental({ db: connection })).enableExternalObjects === true,
+    peekEnabled: () => instanceSettings.peekExperimental()?.enableExternalObjects,
   });
-  const queuedCommentQueue = createQueuedCommentQueue(db, {
+  const commentQueue = (syncCommentExternalObjectsSafely: (id: string, tx: Db) => Promise<void>) => createQueuedCommentQueue(db, {
     syncCommentReferences: (commentId, tx) => issueReferencesSvc.syncComment(commentId, tx),
     deleteCommentReferenceSource: (commentId, tx) => issueReferencesSvc.deleteCommentSource(commentId, tx),
-    syncCommentExternalObjectsSafely: (commentId, tx) => externalObjectsSvc.syncCommentSafely(commentId, tx),
+    syncCommentExternalObjectsSafely,
   });
+  const queuedCommentQueue = commentQueue(externalObjectsSvc.syncCommentSafely);
   const routinesSvc = routineService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
   });
@@ -5129,6 +5131,8 @@ export function issueRoutes(
     resumeRequested?: boolean;
     reopened?: boolean;
     blockedToTodoRecovery?: boolean;
+    /** Fork: what the update really changed, from its receipt. */
+    changes?: IssueChanges;
     /** The caller reads on someone's behalf: say what the stale action's projection is, change nothing. */
     projectOnly?: boolean;
   }, dbOrTx: RecoveryRevalidationDb = db) {
@@ -5153,6 +5157,16 @@ export function issueRoutes(
     ) {
       return activeRecoveryAction;
     }
+
+    // Fork: the system resumes a crashed conversation by itself. A message, a document or a work product decides nothing
+    // about the task, so it does not end that plan: without the hold every automatic start is refused.
+    // Clients often send every field, so a repeated blocker list or policy is no decision either: only a changed one is.
+    // The task's timer is stored in its policy. It says when to look again, so a change of the timer alone is no decision.
+    const policy = input.changes?.executionPolicy;
+    const decidesTask = input.statusChanged || input.assigneeChanged || input.changes?.blockedByIssueIds
+      || (policy && policiesDifferBesidesMonitor(policy.from, policy.to))
+      || input.reopened || input.blockedToTodoRecovery || ["done", "cancelled"].includes(input.issue.status);
+    if (!decidesTask && isSystemHeldProviderCrash(activeRecoveryAction)) return activeRecoveryAction;
 
     if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;
@@ -18670,6 +18684,7 @@ export function issueRoutes(
             existing.assigneeUserId !== issue.assigneeUserId,
           blockersChanged: Array.isArray(req.body.blockedByIssueIds),
           executionPolicyChanged: req.body.executionPolicy !== undefined,
+          changes: issueChanges,
           monitorChanged,
           resumeRequested: resumeRequested === true,
           reopened,
@@ -20449,8 +20464,9 @@ export function issueRoutes(
       );
       if (!issue) return;
       const actor = getActorInfo(req);
+      const edits = commentQueue(await externalObjectsSvc.prepareCommentSync());
       const { queue, activityPublication } = await runQueuedCommentMutation(() =>
-        queuedCommentQueue.editQueuedComment({
+        edits.editQueuedComment({
           issue: buildQueuedCommentIssueContext(issue),
           actor,
           commentId,
@@ -20675,8 +20691,9 @@ export function issueRoutes(
       if (!issue) return;
       if (!(await assertIssueReadAllowed(req, res, issue))) return;
       const actor = getActorInfo(req);
+      const edits = commentQueue(await externalObjectsSvc.prepareCommentSync());
       const result = await runQueuedCommentMutation(() =>
-        queuedCommentQueue.discardQueuedComment({
+        edits.discardQueuedComment({
           issue: buildQueuedCommentIssueContext(issue),
           actor,
           commentId,
@@ -22224,9 +22241,10 @@ export function issueRoutes(
         : pendingQueueWake;
       let removed: IssueComment | null;
       if (queueWakeForCancellation) {
+        const edits = commentQueue(await externalObjectsSvc.prepareCommentSync());
         removed = (
           await runQueuedCommentMutation(() =>
-            queuedCommentQueue.discardQueuedComment({
+            edits.discardQueuedComment({
               issue: buildQueuedCommentIssueContext(issue),
               actor,
               commentId,
@@ -22288,6 +22306,7 @@ export function issueRoutes(
       deletedCommentIds: [] as string[],
       resolvedThreadIds: [] as string[],
     };
+    const syncLinks = await externalObjectsSvc.prepareCommentSync();
     const deleted = await svc.tombstoneComment(
       commentId,
       {
@@ -22299,7 +22318,7 @@ export function issueRoutes(
       {
         afterTombstone: async (deletedComment, tx) => {
           await issueReferencesSvc.syncComment(deletedComment.id, tx);
-          await externalObjectsSvc.syncCommentSafely(deletedComment.id, tx);
+          await syncLinks(deletedComment.id, tx);
           annotationCleanup =
             await documentAnnotationsSvc.cleanupForIssueCommentDeletion(
               issue.id,
@@ -22313,14 +22332,11 @@ export function issueRoutes(
               },
               tx,
             );
-          await Promise.all(
-            annotationCleanup.deletedCommentIds.map((annotationCommentId) =>
-              Promise.all([
-                issueReferencesSvc.deleteCommentSource(annotationCommentId, tx),
-                externalObjectsSvc.syncCommentSafely(annotationCommentId, tx),
-              ]),
-            ),
-          );
+          // Keep required deletes and sibling savepoints out of each optional sync's rollback.
+          for (const annotationCommentId of annotationCleanup.deletedCommentIds) {
+            await issueReferencesSvc.deleteCommentSource(annotationCommentId, tx);
+            await syncLinks(annotationCommentId, tx);
+          }
           await decisionTrainingSvc.scrubDeletedComments(
             {
               companyId: issue.companyId,
