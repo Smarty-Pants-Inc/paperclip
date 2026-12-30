@@ -114,6 +114,7 @@ import { cardMayReturnHeldInput, heldInputRestoredForCard } from "../services/st
 import { confirmNativeControllerStopped, NATIVE_CONTROLLER_HOST_UNVERIFIED } from "../services/native-runtime/native-controller-host-recovery.js";
 import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/owner-gone-attestation.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
+import { retryDeadlockVictim } from "../services/transient-lock-contention.js";
 import { retryNativeWorkspaceExport } from "../services/native-runtime/native-workspace-export-retry.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../services/native-runtime/native-cancellation-request.js";
 import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
@@ -463,6 +464,7 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS,
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
   readAcceptedPlanConfirmationTarget,
+  taskLeftToItsOwnRun,
   type IssuePostCommitAction,
 } from "../services/issues.js";
 import {
@@ -6520,7 +6522,7 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: { allowVisibleIssueWrite?: boolean; leaveFree?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6636,6 +6638,7 @@ export function issueRoutes(
       issue.id,
       actorAgentId,
       runId,
+      ...(options.leaveFree ? [{ leaveFree: true }] : []),
     );
     if (ownership.adoptedFromRunId) {
       const actor = getActorInfo(req);
@@ -6656,7 +6659,8 @@ export function issueRoutes(
         },
       });
     }
-    return true;
+    // Fork: allowed, and the task has no holder.
+    return options.leaveFree && !ownership.checkoutRunId ? "left_free" as const : true;
   }
 
   async function assertFreshTaskWatchdogSourceMutation(
@@ -16522,18 +16526,29 @@ export function issueRoutes(
    */
   async function assertNativeRunKeepsOwnExecutionLock(
     req: Request,
-    issue: { companyId: string; status: string; parentId: string | null; assigneeAgentId: string | null; assigneeUserId: string | null; checkoutRunId: string | null; executionRunId: string | null; conversationAgentId?: string | null; conversationUserId?: string | null; executionState?: unknown },
+    issue: { id: string; companyId: string; status: string; parentId: string | null; assigneeAgentId: string | null; assigneeUserId: string | null; checkoutRunId: string | null; executionRunId: string | null; conversationAgentId?: string | null; conversationUserId?: string | null; executionState?: unknown },
     requestedStatus: unknown = req.body.status,
     options: { allowStageApproval?: boolean } = {},
   ): Promise<"defer_final_status" | undefined> {
     const runId = req.actor.type === "agent" ? req.actor.runId : null;
     if (!runId || !req.actor.agentId || req.actor.agentId !== issue.assigneeAgentId) return;
-    if (runId !== issue.executionRunId && runId !== issue.checkoutRunId) return;
-    if (requestedStatus === undefined || requestedStatus === issue.status) return;
-    if (isConversation(issue)) return;
+    const keepsStatus = requestedStatus === undefined || requestedStatus === issue.status;
     const keepsAssignment =
       (req.body.assigneeAgentId === undefined || req.body.assigneeAgentId === issue.assigneeAgentId) &&
       (req.body.assigneeUserId === undefined || req.body.assigneeUserId === issue.assigneeUserId);
+    // Fork: a run that changed this task's priority and left it free can't change its status or hand it on, also if it took
+    // the task since. Whatever a person has sent there (a message, an answer, a Retry) belongs to the task's own next run.
+    // The save looks once more under the task's row lock (services/issues.ts): only then is no priority still on its way.
+    if (issue.status === "in_progress" && !(keepsStatus && keepsAssignment)) {
+      const written = await db.select({ entityId: activityLog.entityId, leftFree: sql<string | null>`${activityLog.details}->>'leftFree'` })
+        .from(activityLog).where(and(eq(activityLog.runId, runId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id)));
+      if (written.some(row => row.leftFree === "true")) {
+        throw taskLeftToItsOwnRun();
+      }
+    }
+    if (runId !== issue.executionRunId && runId !== issue.checkoutRunId) return;
+    if (keepsStatus) return;
+    if (isConversation(issue)) return;
     if (!keepsAssignment) return;
     const run = await heartbeat.getRun(runId, { stateOnly: true });
     if (!run || run.runtimeMode !== "native" || run.status !== "running"
@@ -16737,7 +16752,9 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true },
+        // Fork: a priority alone may change a free task without taking it. Any other field takes it, also a new one, and so
+        // does a priority while a review is under way: the policy step below may then hand the task on.
+        { allowVisibleIssueWrite: true, leaveFree: Object.keys(req.body).join() === "priority" && isPlainOwnWorkPatch(req.body, existing) },
       );
       if (!issueMutationAccess) return;
       if ((req.body.comment || req.body.summary) && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -17710,10 +17727,12 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
+      const leftFree = issueMutationAccess === "left_free";
       // A dependency block's issue.updated is its release authority. Make it
       // visible with the block so a later board decision can retire it.
+      // Fork: the line of a priority that leaves the task free is what keeps this run from closing the task or handing it on.
       const persistTransitionActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId) ||
+        leftFree || enteringReviewRequested || Boolean(reviewInteractionId) ||
         (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
@@ -18138,6 +18157,7 @@ export function issueRoutes(
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
+        ...(leftFree ? { expectedFreeTask: existing } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
@@ -18152,7 +18172,7 @@ export function issueRoutes(
         existing.status !== "done" &&
         updateFields.status === "done";
       const shouldCollectTerminalIssueActions =
-        updateFields.status === "done" || updateFields.status === "cancelled";
+        leftFree || updateFields.status === "done" || updateFields.status === "cancelled";
       const updateIssue = (tx?: Parameters<typeof svc.update>[2]) => {
         resolvedLockedOutputBlock = null;
         if (tx) {
@@ -18236,6 +18256,7 @@ export function issueRoutes(
               identifier: updated.identifier,
               authorizationReason: issueMutationAuthorizationReason,
               changes,
+              ...(leftFree ? { leftFree: true } : {}),
               ...(reviewInteractionId ? { reviewInteractionId } : {}),
               ...(commentBody ? { source: "comment" } : {}),
               ...(resumeRequested === true
@@ -18327,7 +18348,9 @@ export function issueRoutes(
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
-          issue = await db.transaction(async (tx) => {
+          // Fork: a priority that leaves the task free is saved again after a deadlock, like a save without a transaction of its own.
+          issue = await retryDeadlockVictim(() => db.transaction(async (tx) => {
+            postCommitIssueActions.length = 0;
             if (agentCommentUpdate && existing.conversationAgentId && existing.conversationAgentId !== actor.agentId) {
               // Acquire the company privacy-tree lock before assertAgentInteraction
               // locks the destination conversation row so concurrent peer PATCH and
@@ -18410,7 +18433,7 @@ export function issueRoutes(
             await persistTransitionActivity(tx, updated);
 
             return updated;
-          });
+          }), leftFree ? 3 : 1);
         } else {
           issue = await updateIssue();
         }
