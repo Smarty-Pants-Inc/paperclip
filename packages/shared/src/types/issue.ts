@@ -1247,9 +1247,10 @@ export interface IssueQueuedCommentEntry {
   /** An explicit Steer was recorded for this revision and is waiting for a safe send. */
   steeringPending?: true;
   /**
-   * Automatic delivery does not send this chat message into the live reply: the reply's run has not answered the
-   * message that woke it, so this one waits for its own next run (`next_run`), or it is queued behind such a
-   * message (`behind_held`). A person's own Steer still sends it.
+   * The page does not send this message into the live reply. `next_run`: it waits for its own next run, because it
+   * has a file, which Steer cannot carry, or because a chat's reply does not take it (saved before the run, or the
+   * run takes nothing more). `behind_held`: it is queued behind such a message; on a task the server may still send
+   * it in. In a chat a person's own Steer still sends a held text.
    */
   automaticHold?: "next_run" | "behind_held";
 }

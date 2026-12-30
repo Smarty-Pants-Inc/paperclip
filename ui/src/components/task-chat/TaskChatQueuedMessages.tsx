@@ -347,7 +347,9 @@ function SortableQueuedMessage({
   const immutableResponse = entry.source?.kind === "interaction";
   const questionAnswer = immutableResponse && entry.source?.interactionKind === "ask_user_questions";
   const showDeliveryAction = queue.targetRunId || queue.state === "deferred";
-  const showHandoff = queuedMessageHandsOff({ queue, entry, canInterrupt: Boolean(onInterrupt) });
+  // Fork: on a task only a file waits for the next run, and Steer cannot carry it: Interrupt can.
+  const showHandoff = (!conversationMode && entry.automaticHold === "next_run") ||
+    queuedMessageHandsOff({ queue, entry, canInterrupt: Boolean(onInterrupt) });
   const interruptUnavailableReason = queue.targetRunId && showHandoff
     ? queuedInterruptUnavailableReason(entry.comment.chatDeliveryIntent)
     : null;
@@ -503,11 +505,12 @@ function SortableQueuedMessage({
       {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : entry.steeringPending ? (
         <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
       ) : entry.automaticHold ? (
-        // Not sent into the live reply: it waits for its own next run. The person can still Steer the held message
-        // in; one queued behind it is not the queue's head, so no delivery action is offered for it.
+        // Not sent into the live reply: it waits for its own next run. In a chat the person can still Steer the held
+        // message in; one queued behind it is not the queue's head, so no delivery action is offered for it. On a
+        // task the one behind may still join the reply, so it is only said to be queued; it keeps Interrupt, never Steer.
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-held-${entry.comment.id}`}>
-          <span className="px-1 text-xs text-muted-foreground">Queued for next run</span>
-          {entry.automaticHold === "next_run" ? deliveryAction : null}
+          <span className="px-1 text-xs text-muted-foreground">{conversationMode || entry.automaticHold === "next_run" ? "Queued for next run" : "Queued"}</span>
+          {entry.automaticHold === "next_run" || (!conversationMode && showHandoff) ? deliveryAction : null}
         </span>
       ) : conversationMode && !agentStarting && queuedMessageSteersIntoLiveReply({ queue, entry, joinsLiveReply }) ? (
         // The server steers a plain Send into the live native reply; the agent reads it at its next step.

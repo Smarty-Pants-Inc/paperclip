@@ -408,36 +408,43 @@ async function fileCommentIds(executor: IssueQueueDb, issue: Pick<IssueRow, "com
 }
 
 /**
- * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
- * so a plain Send is not shown as joining it: one saved before the run was created or held from it (heldFromRun).
- * A person's Steer is still offered except while the run holds every message.
+ * Marks the queued entries the page must not show as joining the live reply. A message with a file waits for its own
+ * run (`next_run`): steering carries text alone (steerableCopy). In a chat so does one saved before the run was
+ * created or held from it (heldFromRun); a person's Steer is still offered for those except while the run holds every
+ * message. On a task a message behind a file (`behind_held`) has no Steer either: the file is the queue's head.
  */
 export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId"
   | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
-  queue: Pick<IssueQueuedCommentQueue, "entries" | "steeringDisposition">) {
+  queue: Pick<IssueQueuedCommentQueue, "entries" | "steeringDisposition">, forPage = true) {
   // Parked input left out of the run's opening keeps its steer, so it is not held.
   if (!wake || parseObject(wake.payload).preDispatchInputOnly === true) return;
   // A queue mutation's issue context (the four queue fields a route passes) has no chat binding: read it.
   const conversationAgentId = issue.conversationAgentId !== undefined ? issue.conversationAgentId
     : await executor.select({ conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
-  if (!conversationAgentId) return;
-  const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+  // A task's hold is for the page alone: delivery decides nothing by it, and looks for files only once it has its place.
+  if (!conversationAgentId && !forPage) return;
+  // A task's only hold is a file's, which needs nothing of the run (its saved input is large): both callers ask only while it runs.
+  const [run] = conversationAgentId ? await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
     companyId: heartbeatRuns.companyId, driverKind: heartbeatRuns.driverKind, createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId)));
-  if (!run || run.status !== "running") return;
+    .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId))) : [];
+  if (conversationAgentId && run?.status !== "running") return;
   // While the run holds, nothing more is steered (findAutomaticSteeringHead holds it and a person's Steer is refused):
   // the queue shows the next message held for its own turn and offers no Steer.
-  const separate = Boolean(await heldFromRun(executor, run, wake));
+  const separate = Boolean(conversationAgentId && await heldFromRun(executor, run, wake));
   if (separate) queue.steeringDisposition = "unsupported";
   // The boundary is the run's creation (or Infinity while it holds): a message saved before it is the pre-creation backlog, and the loop below marks it, as the head search holds it. It must
   // not return here: the boundary equals the creation time, so an early return on "boundary <= creation" skipped the marking for every chat run.
-  const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
+  const boundary = separate ? Infinity : conversationAgentId ? await chatSteeringBoundary(executor, issue, run) : -Infinity;
   const files = await fileCommentIds(executor, issue, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
-  // A file or a message from before this run waits for its own turn, without holding later texts.
+  // A file or a message from before this run waits for its own turn. In a chat it does not hold later texts.
+  let behindFile = false;
   for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
-    if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")
-      && (files.has(entry.comment.id) || new Date(entry.comment.createdAt).getTime() < boundary)) entry.automaticHold = "next_run";
+    if (entry.source?.kind === "interaction" || !isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")) continue;
+    if (files.has(entry.comment.id) || new Date(entry.comment.createdAt).getTime() < boundary) {
+      entry.automaticHold = "next_run";
+      behindFile ||= !conversationAgentId;
+    } else if (behindFile) entry.automaticHold = "behind_held";
   }
 }
 
@@ -797,7 +804,7 @@ export async function readBoardQueuedComments(input: {
     if (waitingCommentIds) queue.waitingCommentIds = waitingCommentIds;
   }
   if (queueState?.state === "deferred" && activeRun?.status === "running")
-    await markAutomaticHolds(input.executor, input.issue, activeRun.id, wake, queue);
+    await markAutomaticHolds(input.executor, input.issue, activeRun.id, wake, queue, input.queueState === undefined);
   if (wake && queuedInteractionId(wake.payload)) {
     // A chat's card answer goes as the chat's next turn (a person's own Steer included): the tray does not offer it.
     if (response?.source.requiresFreshSession || isPersonStopHeldAnswer(wake.payload)
