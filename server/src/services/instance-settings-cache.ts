@@ -1,4 +1,4 @@
-import { afterTransactionCommit } from "@paperclipai/db";
+import { afterTransactionCommit } from "@paperclipai/db/after-transaction-commit";
 import { is } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import { publishDatabaseWorkHint, publishDatabaseWorkSettled, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
