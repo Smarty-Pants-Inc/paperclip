@@ -181,6 +181,30 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { await db.execute(sql`drop trigger if exists steer_test_end_run on heartbeat_runs`); }
   }, 60_000);
 
+  it("releases an unanswered steer without fetching the rest of a large run context", async () => {
+    const f = await seedMessages({ preCreationFirst: true, reserveFirst: false });
+    await providerTook(f, f.second, 2);
+    expect(await drain(f.scope)).toEqual(["sent", "none"]);
+    const padding = "x".repeat(1024 * 1024);
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
+      contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ conversationSessionGeneration: 0, padding })}::jsonb`,
+    }).where(eq(heartbeatRuns.id, f.runId));
+
+    // Observe the JSONB values PostgreSQL actually returns, before the service reads their properties.
+    const returned: unknown[] = [];
+    const transform = db.$client.options.transform.value;
+    const previous = transform.from;
+    transform.from = (value, column) => {
+      if (column?.type === 3802) returned.push(value);
+      return previous ? previous(value, column) : value;
+    };
+    try {
+      expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.second]);
+    } finally { transform.from = previous; }
+    expect(JSON.stringify(returned).length).toBeLessThan(padding.length);
+    expect(returned).toContainEqual({ issueId: f.scope.issueId, conversationSessionGeneration: 0 });
+  }, 60_000);
+
   // The message steered out of a merged wake leaves its older neighbour in it. If the turn is cut before a reply, the steered message goes back into that wake, in order, for the next run.
   it("a merged wake's steered message goes back into the wake when the turn is cut before a reply", async () => {
     const f = await seedMessages({ preCreationFirst: true, reserveFirst: false });
