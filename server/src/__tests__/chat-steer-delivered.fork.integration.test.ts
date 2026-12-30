@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, agentWakeupRequests, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
@@ -196,6 +196,26 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await wakeIds()).toEqual({ ids: [f.first, f.second], status: "deferred_issue_execution" });
     // Once only.
     expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([]);
+  }, 60_000);
+
+  // Every look at a parked request of an ended run comes through here, so what the run saved is not loaded: a continuation weighs hundreds of kilobytes.
+  it.each(["an object", "text"])("a steered message comes back without loading what its run saved (context stored as %s)", async stored => {
+    const f = await seedMessages({ preCreationFirst: true, reserveFirst: false });
+    await providerTook(f, f.second, 2);
+    expect(await drain(f.scope)).toEqual(["sent", "none"]);
+    const [run] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    const context = { ...run!.context, conversationSessionGeneration: 3, executionContinuation: { messages: Array.from({ length: 4_000 }, () => randomUUID().repeat(2)) } };
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
+      contextSnapshot: (stored === "text" ? JSON.stringify(context) : context) as Record<string, unknown> }).where(eq(heartbeatRuns.id, f.runId));
+    const parse = JSON.parse;
+    let characters = 0;
+    const spy = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => { characters += String(text).length; return parse(text, reviver); });
+    try {
+      expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([f.second]);
+      expect(await releaseUncoveredSteeredWakes(db, { companyId: f.scope.companyId, runId: f.runId })).toEqual([]);
+    } finally { spy.mockRestore(); }
+    // A context that was saved as text is read whole, as before.
+    if (stored === "an object") expect(characters).toBeLessThan(50_000);
   }, 60_000);
 
   // The person discards the older message that was left in the wake: the message is deleted and the now-empty wake is cancelled, keeping its saved ids. The turn then fails before replying to the
