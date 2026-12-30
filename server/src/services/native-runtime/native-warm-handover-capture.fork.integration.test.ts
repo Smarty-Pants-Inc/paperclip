@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { chmod, mkdir, readFile, readdir, readlink, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -7,10 +7,9 @@ import { expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
-import { ingress, installProvider, sandbox, unseal } from "../../__tests__/helpers/warm-pi-box.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
-import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary, DurablePrpControlPlane,
-  inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
+import { hash, ingress, installProvider, sandbox, treeBytes, unseal } from "../../__tests__/helpers/warm-pi-sandbox.fork.js";
+import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary, DurablePrpControlPlane, inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
@@ -30,16 +29,6 @@ import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
-
-const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-
-async function treeBytes(root: string) {
-  let bytes = 0;
-  for (const file of await readdir(root, { recursive: true, withFileTypes: true })) {
-    if (file.isFile()) bytes += (await stat(join(file.parentPath, file.name))).size;
-  }
-  return bytes;
-}
 
 describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
