@@ -1,5 +1,6 @@
 [
   "server/src/__tests__/agy-launch-record.fork.integration.test.ts",
+  "server/src/services/native-runtime/github-message-on-its-way.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
   "server/src/services/native-runtime/native-adopted-runner-exit-continuation.fork.integration.test.ts",

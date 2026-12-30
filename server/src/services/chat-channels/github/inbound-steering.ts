@@ -9,13 +9,15 @@ import { logActivity } from "../../activity-log.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { chatMessageSteers } from "../../agent-chat-delivery.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
-import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
+import { notifyDeferredExecutionWork } from "../../deferred-execution-notifications.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../issue-queued-comment-queue.js";
 import { giveUpPlace, rejectOwnPlace } from "../../open-steering-acceptance.fork.js";
 import { acceptSteeredIdentity, keptPlace, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
 import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../queued-comment-steering.js";
 import { boundRunIssueId } from "../../run-task-binding.js";
 import { isLowTrustQuarantined } from "../../source-trust.js";
 import { NativeSessionSteeringError } from "../../native-runtime/native-session-executor.js";
+import { settleAutomaticSteeringSends } from "../../native-runtime/native-steering-delivery.js";
 import type { createInboundWakeAuthority } from "../inbound/wakeup-authorization.js";
 import { resolveGitHubReviewInstructions } from "./review-instructions.js";
 import { notifyGitHubReviewChecks } from "./review-check-work.js";
@@ -61,9 +63,42 @@ function steeringReceipt(payload: Record<string, unknown> | null): SteeringRecei
     ? value as SteeringReceipt : null;
 }
 
+/** Fork: the turn took GitHub's message only. Whatever joined its wake while that was on its way waits on, as the request its writer
+ * saved (`coalescedIntoWakeupRequestId`), in the writer's own name. A message without such a request, one from an agent, gets one. */
+async function releaseJoinedMessages(tx: Pick<Db, "select" | "insert" | "update" | "execute">, request: DurableChatWakeupRequest,
+  wake: typeof agentWakeupRequests.$inferSelect, now: Date): Promise<boolean> {
+  const joined = queuedCommentIdsFromWakePayload(wake.payload).filter(id => id !== request.commentId && isUuidLike(id));
+  if (!joined.length) return false;
+  const comments = await tx.select().from(issueComments).where(and(eq(issueComments.companyId, request.companyId),
+    eq(issueComments.issueId, request.issueId), inArray(issueComments.id, joined), isNull(issueComments.deletedAt)))
+    .orderBy(issueComments.createdAt, issueComments.id);
+  const saved = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, request.companyId),
+    eq(agentWakeupRequests.agentId, request.agentId), eq(agentWakeupRequests.status, "coalesced"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${request.issueId}`,
+    sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' = ${wake.id}`)).for("update");
+  for (const comment of comments) {
+    const type = comment.authorUserId ? "user" : comment.authorAgentId ? "agent" : "system";
+    const author = comment.authorUserId ?? comment.authorAgentId;
+    const own = saved.find(row => row.payload?.commentId === comment.id && row.requestedByActorType === type && row.requestedByActorId === author);
+    const { coalescedIntoWakeupRequestId: _joined, ...kept } = own?.payload ?? {};
+    const context = { issueId: request.issueId, taskId: request.issueId, source: "issue.comment", wakeReason: "issue_commented",
+      commentId: comment.id, wakeCommentId: comment.id };
+    const payload = withQueuedCommentIdsInWakePayload({ _paperclipWakeContext: context, ...kept, issueId: request.issueId, commentId: comment.id }, [comment.id]);
+    const [waiting] = own
+      ? await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null, updatedAt: now, payload })
+        .where(eq(agentWakeupRequests.id, own.id)).returning({ id: agentWakeupRequests.id })
+      : await tx.insert(agentWakeupRequests).values({ companyId: request.companyId, agentId: request.agentId, source: "automation", triggerDetail: "system",
+        reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: type, requestedByActorId: author,
+        requestedAt: comment.createdAt, payload }).returning({ id: agentWakeupRequests.id });
+    await notifyDeferredExecutionWork(tx, { companyId: request.companyId, requestId: waiting!.id });
+  }
+  return comments.length > 0;
+}
+
 async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWakeupRequest,
   marker: SteeringReceipt, turnId: string): Promise<boolean> {
-  return db.transaction(async tx => {
+  let released = false;
+  const consumed = await db.transaction(async tx => {
     const [task] = await tx.select({ id: issues.id, executionRunId: issues.executionRunId,
       continuationIdentityContextId: issues.continuationIdentityContextId }).from(issues).where(and(eq(issues.id, request.issueId),
       eq(issues.companyId, request.companyId))).for("update");
@@ -106,7 +141,8 @@ async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWa
       if (run.contextSnapshot && key in run.contextSnapshot) context[key] = run.contextSnapshot[key];
       else delete context[key];
     }
-    const now = new Date(), result = run.resultJson ?? {};
+    // Fork: the queue may have noted this message as its own send too. A note left open would keep every later message out of this turn.
+    const now = new Date(), result = settleAutomaticSteeringSends(run.resultJson ?? {}, request.id, request.commentId);
     await tx.update(heartbeatRuns).set({
       contextSnapshot: context,
       resultJson: { ...result, queuedSteeringAcknowledgements: {
@@ -114,8 +150,9 @@ async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWa
         [request.commentId]: { status: "acknowledged", queueId: request.id, turnId, acknowledgedAt: now.toISOString() },
       } }, updatedAt: now,
     }).where(eq(heartbeatRuns.id, run.id));
-    await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now })
-      .where(eq(agentWakeupRequests.id, wake.id));
+    released = await releaseJoinedMessages(tx, request, wake, now);
+    await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: run.id, finishedAt: now, updatedAt: now,
+      payload: withQueuedCommentIdsInWakePayload(wake.payload, [request.commentId]) }).where(eq(agentWakeupRequests.id, wake.id));
     await notifyGitHubReviewChecks(tx, { companyId: request.companyId, endpointId: action.endpointId, issueId: request.issueId });
     await tx.update(chatGitHubReviews).set({ runId: run.id,
       state: run.status === "running" ? "running" : run.status === "succeeded" ? "incomplete" : "error", updatedAt: now }).where(and(
@@ -128,6 +165,10 @@ async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWa
       details: { commentId: request.commentId, targetRunId: run.id, turnId, automatic: true } });
     return true;
   });
+  // They may go into the running turn too, as they would have by themselves.
+  if (consumed && released) void import("../../../modules/wake-queue/index.js").then(({ reconsiderQueuedCommentSteering }) =>
+    reconsiderQueuedCommentSteering(db, { companyId: request.companyId, issueId: request.issueId, agentId: request.agentId })).catch(() => undefined);
+  return consumed;
 }
 
 export async function recoverGitHubSteeredWake(db: Db, action: Action, request?: DurableChatWakeupRequest): Promise<boolean> {
