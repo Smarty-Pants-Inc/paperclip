@@ -5,7 +5,6 @@ import { expect, test } from "@playwright/test";
 import { json, setup } from "./agent-chat.shared";
 
 const earlier = "The previous execution needs to be checked.";
-const paused = "This conversation paused after a problem on our side.";
 
 const answer = "The work is complete.";
 for (const [code, started, previous] of [
@@ -55,15 +54,23 @@ for (const [code, started, previous] of [
       await page.goto(route);
       await expect(page.getByTestId("task-chat-history-content")).toBeVisible();
       const retry = page.getByTestId("task-execution-retry");
-      if (failed || (namesPrior && !answered)) {
-        await expect(page.getByText(paused, { exact: false })).toBeVisible();
-        await expect(retry).toBeEnabled();
-      }
+      const notice = page.getByRole("status", { name: "Task status" });
+      // Check history before clicking: a genuine retry starts a new turn.
       if (failed) await expect(page.getByText(earlier)).toHaveCount(0);
       else await expect(page.getByText(answered ? answer : earlier)).toBeVisible();
-      if (code === "chat_completion_superseded" && (answered || !namesPrior)) {
-        await expect(page.getByText(paused, { exact: false })).toHaveCount(0);
+
+      if (failed || (namesPrior && !answered)) {
+        await expect(notice.filter({ has: retry })).toBeVisible();
+        const [response] = await Promise.all([
+          page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === `/api/issues/${chat.id}/retry`),
+          retry.click(),
+        ]);
+        expect(response.request().postDataJSON()).toMatchObject({ observedRunId: failed ? run.id : prior.id });
+        expect(await json(response)).toMatchObject({ accepted: true, stale: false });
+      } else {
         await expect(retry).toHaveCount(0);
+        if (code === "chat_completion_superseded") await expect(notice).toHaveCount(0);
+        else await expect(notice).toBeVisible();
       }
     } finally {
       await sql.end();
