@@ -166,11 +166,13 @@ export async function createNativeGitHubAccess(input: {
     await verification?.catch(() => undefined);
     const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
     if (removeLaunchers) launcherOwners.delete(launcherDirectory);
+    const ownFolder = launcherLocation !== location;
     const results = await Promise.allSettled([
-      stopBridge(),
+      // Fork: the bridge's folder goes only after the bridge: its end reads there which program it is. Taken away beside
+      // that end, it could be gone first, and the bridge stayed in the sandbox for good, with its port.
+      stopBridge().finally(() => ownFolder || removeLaunchers ? cleanupGitHubOperationLaunchers(location) : undefined),
       new Promise<void>(resolve => server.close(() => resolve())),
-      ...(launcherLocation !== location ? [cleanupGitHubOperationLaunchers(location)] : []),
-      ...(removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
+      ...(ownFolder && removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
     ]);
     if (results.some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
@@ -208,7 +210,8 @@ export async function createNativeGitHubAccess(input: {
         hostApiUrl: url,
         enableSandboxDuplexBridge,
         duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(input.target),
-        onLog: input.onLog,
+        // Fork: a line that the run's log refuses does not take the start's hold on a bridge that is up.
+        onLog: async (stream, chunk) => { await input.onLog?.(stream, chunk).catch(() => undefined); },
       }));
       if (input.target?.kind === "remote" && !bridge) {
         throw new Error("GitHub session requires a remote callback bridge");
