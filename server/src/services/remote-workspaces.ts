@@ -56,7 +56,7 @@ import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachment
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-runtime/native-workspace-finalization-state.js";
-import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./native-runtime/provider-event-types.fork.js";
+import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./native-runtime/provider-attempt-outcome.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-proof.js";
 import {
