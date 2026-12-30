@@ -22320,14 +22320,11 @@ export function issueRoutes(
               },
               tx,
             );
-          await Promise.all(
-            annotationCleanup.deletedCommentIds.map((annotationCommentId) =>
-              Promise.all([
-                issueReferencesSvc.deleteCommentSource(annotationCommentId, tx),
-                externalObjectsSvc.syncCommentSafely(annotationCommentId, tx),
-              ]),
-            ),
-          );
+          // Keep required deletes and sibling savepoints out of each optional sync's rollback.
+          for (const annotationCommentId of annotationCleanup.deletedCommentIds) {
+            await issueReferencesSvc.deleteCommentSource(annotationCommentId, tx);
+            await externalObjectsSvc.syncCommentSafely(annotationCommentId, tx);
+          }
           await decisionTrainingSvc.scrubDeletedComments(
             {
               companyId: issue.companyId,

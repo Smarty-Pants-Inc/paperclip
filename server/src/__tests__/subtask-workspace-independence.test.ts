@@ -169,6 +169,34 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
     },
   );
 
+  it("uses the workspace choice enabled while a full pool of child requests waits to start", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const settings = instanceSettingsService(db);
+    await settings.updateExperimental({ enableIsolatedWorkspaces: false });
+    const pool = createDb(tempDb!.connectionString, { maxConnections: 2 });
+    try {
+      // A pre-transaction settings read can hit the cache even when both slots are held.
+      expect((await instanceSettingsService(pool).getExperimental()).enableIsolatedWorkspaces).toBe(false);
+      const slots = await Promise.all([pool.$client.reserve(), pool.$client.reserve()]);
+      const tasks = issueService(pool);
+      const children = Promise.all(slots.map((_, i) => tasks.createChild(fixture.parentIssueId, {
+        title: `Child ${i}`,
+        executionWorkspaceSettings: { mode: "shared_workspace" },
+      })));
+      try {
+        await settings.updateExperimental({ enableIsolatedWorkspaces: true });
+      } finally {
+        for (const slot of slots) slot.release();
+      }
+      for (const { issue } of await children) {
+        expectIndependentChild(issue, fixture);
+        expect(issue.executionWorkspaceSettings).toEqual({ mode: "shared_workspace" });
+      }
+    } finally {
+      await pool.$client.end({ timeout: 0 });
+    }
+  });
+
   it("createChild into another project does not carry the parent's strategy across the project boundary", async () => {
     const fixture = await seedParentWithRealizedWorkspace();
     const otherProjectId = randomUUID();

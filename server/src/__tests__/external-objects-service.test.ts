@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, is } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import {
   companies,
   applyPendingMigrations,
@@ -827,6 +828,25 @@ describeEmbeddedPostgres("externalObjectService", () => {
       sanitizedDisplayUrl: "https://github.com/acme/app/pull/42",
       matchedTextRedacted: "https://github.com/acme/app/pull/42",
     });
+  });
+
+  it("takes no transaction for standalone comments or documents when links are off", async () => {
+    const begin = vi.spyOn(db, "transaction");
+    const svc = externalObjectService(db, { enabled: () => false });
+    await svc.syncComment(randomUUID());
+    await svc.syncDocument(randomUUID());
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it("rechecks an enabled switch inside each standalone comment and document transaction", async () => {
+    const reads: boolean[] = [];
+    const svc = externalObjectService(db, { enabled: connection => {
+      reads.push(is(connection, PgTransaction));
+      return true;
+    } });
+    await svc.syncComment(randomUUID());
+    await svc.syncDocument(randomUUID());
+    expect(reads).toEqual([false, true, false, true]);
   });
 
   it("no-ops detection and summaries when external objects are disabled", async () => {

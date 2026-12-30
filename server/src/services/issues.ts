@@ -11701,10 +11701,7 @@ export function issueService(db: Db) {
       };
     },
 
-    createChild: async (parentIssueId: string, data: IssueChildCreateInput) => {
-      // Fork: asked before the transaction. Inside it, as many sub-tasks at once as the pool has connections wait for good.
-      const isolatedWorkspacesEnabled = (await instanceSettings.getExperimental()).enableIsolatedWorkspaces;
-      return db.transaction(async childTx => {
+    createChild: (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
       const childDb = childTx as unknown as Db;
       const parent = await childDb
         .select()
@@ -11799,6 +11796,9 @@ export function issueService(db: Db) {
         issueData.projectWorkspaceId === undefined && childInheritsParentProject
           ? (parent.projectWorkspaceId ?? null)
           : null;
+      const isolatedWorkspacesEnabled = (
+        await instanceSettings.getExperimental({ db: childDb })
+      ).enableIsolatedWorkspaces;
       const hasExplicitStorageWorkspaceOverride =
         issueData.workspaceSelection !== undefined ||
         issueData.projectWorkspaceId != null ||
@@ -11948,8 +11948,7 @@ export function issueService(db: Db) {
         issue: child,
         parentBlockerAdded: Boolean(blockParentUntilDone),
       };
-      });
-    },
+    }),
 
     decomposeAcceptedPlan: async (
       sourceIssueId: string,
