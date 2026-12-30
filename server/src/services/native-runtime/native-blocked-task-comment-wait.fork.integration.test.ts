@@ -128,6 +128,30 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeReason: "issue_assigned" } }).where(eq(heartbeatRuns.id, second.id));
       expect(await due(db), "no comment started it").toEqual([]);
     });
+    // Two wrote while a turn was at work: one request, asked by the first, with the second one's comment as its latest.
+    const join = async (db: Db) => {
+      const colleague = randomUUID();
+      await db.insert(agents).values({ id: colleague, companyId: t.companyId, name: "Colleague", role: "engineer", status: "active",
+        adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+      const [latest] = await db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "agent", authorAgentId: colleague, body: "And May?" }).returning();
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeCommentIds: [comment.id, latest!.id], wakeCommentId: latest!.id, commentId: latest!.id } })
+        .where(eq(heartbeatRuns.id, second.id));
+      await db.update(agentWakeupRequests).set({ payload: { issueId: t.issueId, commentId: latest!.id, mutation: "comment" } }).where(eq(agentWakeupRequests.id, second.wakeupRequestId!));
+      return latest!.id;
+    };
+    await branch(async db => {
+      await join(db);
+      expect(await due(db), "two wrote").toMatchObject([{ runId: second.id }]);
+    });
+    await branch(async db => {
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, await join(db)));
+      expect(await due(db), "two wrote, the second took it back").toMatchObject([{ runId: second.id }]);
+    });
+    await branch(async db => {
+      await join(db);
+      await db.update(agentWakeupRequests).set({ requestedByActorId: randomUUID() }).where(eq(agentWakeupRequests.id, second.wakeupRequestId!));
+      expect(await due(db), "two wrote, and somebody else asked").toEqual([]);
+    });
     if (status !== "blocked") {
       const context = (change: Record<string, unknown>) => (db: Db) => db.update(heartbeatRuns)
         .set({ contextSnapshot: { ...second.contextSnapshot, ...change } }).where(eq(heartbeatRuns.id, second.id));
