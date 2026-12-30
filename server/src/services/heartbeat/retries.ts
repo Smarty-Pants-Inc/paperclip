@@ -1022,6 +1022,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          // Fork: a later message's start in this chat can come before this plan, and takes this run's message along.
+          if (issueId && await (await import("../native-runtime/unheard-chat-messages.fork.js")).laterStartHasMessage(tx as unknown as Db, run, issueId))
+            return { outcome: "not_scheduled", errorCode: "issue_execution_lock_changed", issueId, details: { issueId },
+              reason: "A later start in this chat already has this run's message, so it is not planned again." };
           if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
               reason: "The task or its shared workspace wait changed before the retry was scheduled." };

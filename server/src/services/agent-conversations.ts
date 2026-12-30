@@ -338,7 +338,10 @@ export async function prepareConversationTurn(
         updatedAt: new Date(),
       })
       .where(eq(issues.id, issue.id));
-    const taken = await takeParked({ ...context, conversationSessionGeneration: generation });
+    const parked = await takeParked({ ...context, conversationSessionGeneration: generation });
+    // Fork: and what the person's fallen starts were given, also when something else has run in the chat since.
+    const taken = (reset ? null : await (await import("./native-runtime/unheard-chat-messages.fork.js"))
+      .withUnheardMessages(tx as unknown as Db, issue, run, parked ?? { ...context, conversationSessionGeneration: generation })) ?? parked;
     if (taken) for (const key of Object.keys(context)) if (!Object.hasOwn(taken, key)) delete context[key];
     const next = {
       ...context,
