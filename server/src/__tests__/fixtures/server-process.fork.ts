@@ -11,6 +11,7 @@ import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
+import { shareWork } from "../helpers/shared-work.fork.js";
 
 type Reply = { reply: number; value?: unknown; error?: { code: number; message: string } };
 const answers = new Map<number, (reply: Reply) => void>();
@@ -33,6 +34,7 @@ await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, can
   { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
 registerAssignedMcpGateway(db, createToolGatewayService(db));
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
+if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await shareWork(db, process.env.DATABASE_URL!, heartbeat);
 
 process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
   if ("reply" in message) {
