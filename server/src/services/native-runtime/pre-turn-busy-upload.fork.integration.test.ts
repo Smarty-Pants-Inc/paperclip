@@ -22,6 +22,7 @@ import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fo
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { keptPredecessorStop } from "../environment-run-orchestrator.js";
+import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -768,9 +769,11 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     let last = (await t.drain()).at(-1)!;
     if (delayed) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
       .where(sql`${environmentLeases.issueId} = ${t.issueId} and ${environmentLeases.providerLeaseId} = ${box}`);
+    // The box is held five minutes for its conversation, which it can't give away either.
+    await expect.poll(() => advanceStoredTime(t.db, WARM_CLOSE_HOLD_MS).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
     for (let i = 0; i < 8 && last.status !== "succeeded"; i++) last = await pass();
     expect(t.boxes.has(box!)).toBe(true);
-    expect(t.boxes.size).toBe(2);
+    expect(t.boxes.size, JSON.stringify([last.status, last.errorCode, last.error])).toBe(2);
     expect(last.status, last.error ?? "replacement").toBe("succeeded");
     expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(await t.heard(WORDS)).toBe(1);
