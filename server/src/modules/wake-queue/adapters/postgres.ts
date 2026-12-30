@@ -86,6 +86,7 @@ import {
   type DurableChatWakeupRequest,
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
+import { retryDeadlockVictim } from "../../../services/transient-lock-contention.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
@@ -309,16 +310,17 @@ async function deferredRunRetrySource(tx: Db, issueId: string, wake: DeferredWak
 }
 
 export type WakeQueuePostgresAdapterDeps = {
-  resolveResponsibleUserId: WakeQueueHost["resolveResponsibleUserId"];
-  getRoutineEnv: WakeQueueHost["getRoutineEnv"];
-  resolveSessionBeforeForWakeup: WakeQueueHost["resolveSessionBeforeForWakeup"];
+  [Port in keyof WakeQueueHost]: (
+    input: Parameters<WakeQueueHost[Port]>[0],
+    reader: Pick<Db, "select">,
+  ) => ReturnType<WakeQueueHost[Port]>;
 };
 
-function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
+function buildHost(tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   return {
-    resolveResponsibleUserId: deps.resolveResponsibleUserId,
-    getRoutineEnv: deps.getRoutineEnv,
-    resolveSessionBeforeForWakeup: deps.resolveSessionBeforeForWakeup,
+    resolveResponsibleUserId: (input) => deps.resolveResponsibleUserId(input, tx),
+    getRoutineEnv: (input) => deps.getRoutineEnv(input, tx),
+    resolveSessionBeforeForWakeup: (input) => deps.resolveSessionBeforeForWakeup(input, tx),
   };
 }
 
@@ -1349,7 +1351,7 @@ export function waitedOnSettledHoldSql(holdId: SQL | string, runId: SQL | string
         inner join status_decision_effects retry_effect on retry_effect.company_id = retry_decision.company_id
           and retry_effect.issue_id = retry_decision.issue_id and retry_effect.decision_id = retry_decision.id
         where retry_decision.company_id = ${agentWakeupRequests.companyId}
-          and retry_decision.issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
+          and retry_decision.issue_id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'issueId'`)}
           and retry_decision.run_id::text = ${runId}::text
           and retry_effect.effect_kind = 'schedule_retry' and retry_effect.target_type = 'agent_wakeup_request'
           and retry_effect.target_id = substr(${agentWakeupRequests.requestedByActorId}, ${"native-status-wake-dispatch:".length + 1})
@@ -1940,7 +1942,8 @@ export function createPostgresIssueWakeAdmission(db: Db) {
     }) => Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow>>,
   ): Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow> | null> {
     try {
-      return await db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
+      let evaluating = false;
+      const admit = () => db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
         // Archive locks the company before cancelling deferred receipts. Take
         // the same order here: promotion updates a receipt before run insertion.
         const status = await lockCompanyForAdmission(tx, companyId);
@@ -1981,6 +1984,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
         });
+        evaluating = true;
         return evaluate(tx, {
           lockedIssue,
           lockIssue,
@@ -2025,6 +2029,19 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           fresh: createFreshIssueRunStore(tx, companyId),
         });
       }));
+      // PostgreSQL ends one transaction of a deadlock and rolls it back whole. A lost wake is not sent again, so run the
+      // whole transaction again, but only while `evaluate` has not started. From then on, hand the error out as a result,
+      // so that the retry does not see it.
+      const attempt = await retryDeadlockVictim(async () => {
+        try {
+          return { outcome: await admit() };
+        } catch (error) {
+          if (evaluating) return { error };
+          throw error;
+        }
+      });
+      if ("error" in attempt) throw attempt.error;
+      return attempt.outcome;
     } catch (error) {
       if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
       throw error;
