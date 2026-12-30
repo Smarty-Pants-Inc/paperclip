@@ -136,11 +136,30 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
     where not origin_chain.direct_hit)`;
 }
 
-/** Whether a person asked for this run: a request that hangs on it, or on a run whose turn it goes on with, is a person's own
- * by its row. Its sender is a user; none that the company lists as a service account; no event that came by itself (a pushed
- * change, an opened issue: the record of its delivery tells); and the word has not been taken back. No reason, note or mark
- * counts: an agent can write those. The run before is what the server wrote: `retry_of_run_id`, or for a pause and a turn
- * without a result the server's own request. A new turn on the task has none, so an old message makes no later turn hers. */
+/** The requests saved behind a waiting run (an answered card, above all) that start when it has ended: the task is open, no
+ * other run holds it, the agent they are for may work, and they wait for nothing else. The server drops a comment for an
+ * agent that no longer has the task; an answer, or a comment that names another agent, does start. */
+function savedBehindRunSql(runId: SQL) {
+  return sql`select saved.* from heartbeat_runs waits
+    join issues task on task.company_id = waits.company_id and task.status not in ('done', 'cancelled')
+      and task.id = coalesce(waits.issue_id, waits.native_issue_id, ${canonicalExecutionUuid(sql`waits.context_snapshot->>'issueId'`)})
+    join agent_wakeup_requests saved on saved.company_id = task.company_id and saved.payload->>'issueId' = task.id::text
+      and saved.status = 'deferred_issue_execution' and saved.run_id is null
+    join agents reader on reader.id = saved.agent_id and reader.company_id = saved.company_id
+      and reader.lifecycle_state = 'ready' and reader.status not in ('paused', 'terminated', 'pending_approval')
+    where waits.id = ${runId} and saved.payload->>'executionWait' is null and saved.payload->>'preDispatchInputOnly' is distinct from 'true'
+      and (saved.agent_id = task.assignee_agent_id or saved.payload->>'mutation' = 'interaction' or coalesce(
+        saved.payload#>>'{_paperclipWakeContext,wakeReason}', saved.reason, '') not in ('issue_commented', 'issue_reopened_via_comment'))
+      and not exists (select 1 from heartbeat_runs held where held.id = task.execution_run_id and held.id <> waits.id
+        and held.status in ('queued', 'running', 'scheduled_retry'))`;
+}
+
+/** Whether a person asked for this run: a request that hangs on it, that waits behind it, or that hangs on a run whose turn it
+ * goes on with, is a person's own by its row. Its sender is a user; none that the company lists as a service account; no event
+ * that came by itself (a pushed change, an opened issue: the record of its delivery tells); and the word has not been taken
+ * back. No reason, note or mark counts: an agent can write those. The run before is what the server wrote: `retry_of_run_id`,
+ * or for a pause and a turn without a result the server's own request. A new turn on the task has none, so an old message
+ * makes no later turn hers. */
 export function askedByPersonSql(companyId: SQL, runId: SQL) {
   const run = sql`r.id, r.wakeup_request_id, coalesce(r.retry_of_run_id, (select ${canonicalExecutionUuid(sql`coalesce(own.payload->>'interruptedRunId',
       case when own.requested_by_actor_id = 'heartbeat' then own.payload->>'sourceRunId' end)`)}
@@ -150,7 +169,8 @@ export function askedByPersonSql(companyId: SQL, runId: SQL) {
       union all select ${run}, turn.depth + 1 from turn join heartbeat_runs r on r.company_id = ${companyId} and r.id = turn.before_id
         where turn.depth < ${PERSON_ORIGIN_CHAIN_DEPTH})
     select 1 from turn cross join lateral (select * from agent_wakeup_requests own where own.id = turn.wake_id
-      union all select * from agent_wakeup_requests joined where joined.company_id = ${companyId} and joined.run_id = turn.run_id) asked
+      union all select * from agent_wakeup_requests joined where joined.company_id = ${companyId} and joined.run_id = turn.run_id
+      union all select * from (${savedBehindRunSql(sql`turn.run_id`)}) behind where turn.depth = 0) asked
     where asked.company_id = ${companyId} and asked.requested_by_actor_type = 'user'
       and not exists (select 1 from companies c where c.id = ${companyId} and asked.requested_by_actor_id = any(c.service_account_user_ids))
       and not exists (select 1 from issue_comments taken where taken.deleted_at is not null
