@@ -16,7 +16,7 @@ import { DELIVERY_QUEUES } from "../../services/delivery-work-notifications.js";
 import { registerEnvironmentCleanupWork } from "../../services/environment-cleanup-work.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
 import { executionControlSchedule, registerExecutionControlWork } from "../../services/execution-control-work.js";
-import { deliverReconciledExecutions } from "../../services/execution-recovery-resolution.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { registerNativeCancellationDelivery } from "../../services/native-runtime/native-cancellation-delivery.js";
 import { registerNativeCommandTopics } from "../../services/native-runtime/native-command-delivery.js";
@@ -36,8 +36,8 @@ export function emergencyButton(db: Db, companyId: string, owner: string) {
 }
 
 /** The cleanup keeps its own pause of 30 s between two passes. A server stops four agents at a time, so an agent's own stop job can come late. */
-export async function startServerWorkers({ db, heartbeat, pluginWorkerManager }: { db: Db; heartbeat: ReturnType<typeof heartbeatService>;
-  pluginWorkerManager: PluginWorkerManager }, stopJobsRun = () => true) {
+export async function startServerWorkers({ db, heartbeat, pluginWorkerManager, settleNativeHolds }: { db: Db; heartbeat: ReturnType<typeof heartbeatService>;
+  pluginWorkerManager: PluginWorkerManager; settleNativeHolds?: boolean }, stopJobsRun = () => true) {
   const work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { console.error(error); } }), run = () => true;
   const lifecycle = startAgentLifecycle(db, createLifecycleDriver(db, pluginWorkerManager), stopJobsRun);
   lifecycle.setWake(work.register(DELIVERY_QUEUES.agentLifecycle, agentLifecycleDeliveryTask(lifecycle)).wake);
@@ -49,6 +49,11 @@ export async function startServerWorkers({ db, heartbeat, pluginWorkerManager }:
     heartbeat.registerNativeResultCommitWork(work, run), heartbeat.registerUnsafeWorkspaceExportWork(work, run),
     heartbeat.registerCancelledWorkspacePreservationWork(work, run), heartbeat.registerRetainedNativeSessionCleanupWork(work, run),
     heartbeat.registerNativeRunProjectionWork(work, run), heartbeat.registerNativeRecoveryNoticeWork(work, run),
+    ...(settleNativeHolds ? [
+      heartbeat.registerNativeStatusReassessmentWork(work, run),
+      registerExecutionControlWork(work, [{ queue: DELIVERY_QUEUES.executionDisposition, run: () => settleUnrecoverableExecutions(db),
+        next: executionControlSchedule(db).disposition }], run),
+    ] : []),
     heartbeat.registerActiveRunSilenceWork(work, run), heartbeat.registerNativePendingEffectWork(work, run),
     // It starts the turn that the check of assigned work has only recorded.
     registerExecutionControlWork(work, [{ queue: DELIVERY_QUEUES.executionContinuation, run: () => deliverReconciledExecutions(db, heartbeat.wakeup),

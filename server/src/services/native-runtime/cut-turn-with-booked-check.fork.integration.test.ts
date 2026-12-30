@@ -5,14 +5,13 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { activityLog, approvals, completionContracts, heartbeatRunEvents, issueApprovals, issues, nativeRunFinalizations, personStopReceipts } from "@paperclipai/db";
+import { activityLog, approvals, completionContracts, heartbeatRunEvents, issueApprovals, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
 import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
 import { startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
-import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { projectCommittedRun } from "./native-run-projection.js";
 
 describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a task with a check booked before", () => {
@@ -20,7 +19,7 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
   objectStorage(fixture);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopWork = async () => {};
   afterEach(async () => { await t?.releaseAnswer(); await stopWork(); stopWork = async () => {}; await t?.close(); });
-  const startWork = async () => { stopWork = await startServerWorkers(t); };
+  const startWork = async () => { stopWork = await startServerWorkers({ ...t, settleNativeHolds: true }); };
   const inHours = (hours: number) => new Date(Date.now() + hours * 60 * 60_000).toISOString();
   const bookedFor = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.monitorNextCheckAt?.toISOString();
   const statuses = async () => (await t.runs()).map(run => run.status);
@@ -55,27 +54,39 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
     return nextCheckAt;
   }
   /** A person writes, and the provider cuts the answering turn off in the middle. Form A: the turn's executor writes the end down. Form B: the pass
-   * that repairs ended runs from their saved result comes first. The server blocks the task until it has found that result. */
+   * that repairs ended runs from their saved result comes first. Blocking the task calls for a new look at the saved result. */
   async function cutTurn(form: "A" | "B", during?: (runId: string) => Promise<void>) {
     await t.cutNextTurn("cancelled");
     await t.waitForInput();
     await t.say("Check April too.");
     await turnsBegun(2);
-    const { id } = (await t.runs())[1]!;
+    const run = (await t.runs())[1]!;
+    const { id } = run;
     await during?.(id);
     await t.releaseAnswer();
     if (form === "B") await vi.waitUntil(async () => {
       const [coordinator] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
-      if (coordinator?.phase === "committed") await projectCommittedRun({ db: t.db, run: (await t.runs())[1]!, coordinator });
+      if (coordinator?.phase === "committed") await projectCommittedRun({ db: t.db, run, coordinator });
       return coordinator?.phase === "committed";
     }, { timeout: 60_000, interval: 1 });
-    await expect.poll(async () => (await statuses())[1], { timeout: 60_000 }).not.toBe("running");
-    const cut = (await t.runs())[1]!;
-    if (cut.status === "cancelled") await expect.poll(async () => {
-      await settleUnrecoverableExecutions(t.db);
-      return (await t.holds()).map(hold => hold.status);
-    }, { timeout: 60_000 }).toEqual(["resolved"]);
-    return cut;
+    const cut = await vi.waitUntil(async () => {
+      const ended = (await t.runs())[1]!;
+      return ended.status === "cancelled" ? ended : undefined;
+    }, { timeout: 60_000 });
+    // Release blocked the task. Observe the new decision and the settlement without doing either job in this poll.
+    await expect.poll(async () => {
+      const [decision] = await t.db.select({ reason: statusDecisions.reasonCode, state: statusDecisions.applicationState })
+        .from(nativeRunFinalizations).innerJoin(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId))
+        .where(eq(nativeRunFinalizations.runId, id));
+      const holds = (await t.holds()).map(({ status, cause, evidence }) => ({ status, cause, runId: evidence.runId }));
+      return { decision, holds };
+    }, { timeout: 60_000 }).toEqual({
+      decision: { reason: "prior_status_terminal_preserved", state: "applied" },
+      holds: [{ status: "resolved", cause: "native_continuation_requires_reconciliation", runId: id }],
+    });
+    expect(await t.db.select({ reason: statusDecisions.reasonCode }).from(statusDecisions).where(eq(statusDecisions.runId, id)))
+      .toContainEqual({ reason: "cancellation_run_only" });
+    return cut!;
   }
   /** The server starts again after this time, and looks at the task as it stands then. */
   async function later(ms: number) {
@@ -87,7 +98,8 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
   boxIt.each(["A", "B"] as const)("goes on by itself in the same conversation, once, and the check comes at its hour (form %s)", async form => {
     const nextCheckAt = await firstTurnBooksCheck();
     const cut = await cutTurn(form);
-    expect([cut.status, cut.errorCode, Boolean(cut.resultJson?.cancellation)]).toEqual(["cancelled", ...form === "A" ? ["cancelled", true] : [null, false]]);
+    expect([cut.status, cut.errorCode, cut.resultJson?.cancellation]).toEqual(form === "A"
+      ? ["cancelled", "cancelled", expect.objectContaining({ expected: false })] : ["cancelled", null, undefined]);
     await t.waitForInput();
     await later(0);
     await turnsBegun(3);
@@ -101,7 +113,8 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
   }, 900_000);
 
   /** What a person or the agent did in the cut turn, or just after it. */
-  const reasonsToWait: Record<string, { during?: (runId: string) => Promise<void>; after?: (runId: string) => Promise<unknown> }> = {
+  type Wait = "approval" | "agent_paused";
+  const reasonsToWait: Record<string, { wait?: Wait; during?: (runId: string) => Promise<void>; after?: (runId: string) => Promise<unknown> }> = {
     // The turn has ended, and its result isn't saved yet. That takes some 30 ms; here the database is slow just then.
     "a person's Stop as the turn had just ended": { during: async runId => {
       await t.db.execute(sql`create function slow_then() returns trigger language plpgsql as $$ begin perform pg_sleep(3); return new; end $$`);
@@ -113,11 +126,11 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
       await t.db.execute(sql`drop function slow_then() cascade`);
     } },
     "a person's Stop after the turn": { after: runId => personAsks("post", `heartbeat-runs/${runId}/cancel`) },
-    "an open approval": { after: async () => {
+    "an open approval": { wait: "approval", after: async () => {
       const [approval] = await t.db.insert(approvals).values({ companyId: t.companyId, type: "request_board_approval", requestedByAgentId: t.agentId, payload: {} }).returning();
       await t.db.insert(issueApprovals).values({ companyId: t.companyId, issueId: t.issueId, approvalId: approval!.id });
     } },
-    "a pause of the agent": { after: () => personAsks("post", `agents/${t.agentId}/pause`) },
+    "a pause of the agent": { wait: "agent_paused", after: () => personAsks("post", `agents/${t.agentId}/pause`) },
     "a check that the agent booked in the cut turn": { during: () => books(inHours(2)) },
     "a check that a person booked after the cut": { after: () => personAsks("patch", `issues/${t.issueId}`,
       { status: "in_progress", executionPolicy: { stages: [], monitor: { nextCheckAt: inHours(2), notes: "Look then.", scheduledBy: "board" } } }) },
@@ -130,13 +143,19 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
     const answer = await request(app)[method](`/api/${path}`).send(body);
     expect(answer.status, answer.text).toBeLessThan(300);
   }
+  async function stillWaiting(reason?: Wait) {
+    const check = await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+    expect(check?.verdict).toEqual(reason ? { kind: "ok", clause: "waiting", reason }
+      : { kind: "ok", clause: "pending_intent", intent: "scheduled_monitor" });
+    await vi.waitUntil(async () => (await t.runs()).length > 2, { timeout: 20_000 }).catch(() => undefined);
+    expect(await statuses()).toEqual(["succeeded", "cancelled"]);
+  }
   boxIt.each(Object.keys(reasonsToWait))("starts nothing after %s", async reason => {
     await firstTurnBooksCheck();
     const cut = await cutTurn("A", reasonsToWait[reason]!.during);
     await reasonsToWait[reason]!.after?.(cut.id);
     await later(5 * 60_000);
-    await vi.waitUntil(async () => (await t.runs()).length > 2, { timeout: 20_000 }).catch(() => undefined);
-    expect(await statuses()).toEqual(["succeeded", "cancelled"]);
+    await stillWaiting(reasonsToWait[reason]!.wait);
   }, 600_000);
 
   /** The transaction that writes the end is held open until the Stop waits for it: the route still reads the run as running, and finds it over. */
@@ -164,8 +183,7 @@ describeEmbeddedPostgres("a turn that is cut off without anybody's order, on a t
     expect(await t.db.select().from(personStopReceipts).where(eq(personStopReceipts.runId, cut.id)),
       "the Stop that waited for the run left a receipt").toHaveLength(1);
     await later(10 * 60_000);
-    await vi.waitUntil(async () => (await t.runs()).length > 2, { timeout: 20_000 }).catch(() => undefined);
-    expect(await statuses()).toEqual(["succeeded", "cancelled"]);
+    await stillWaiting();
     await t.say("Check May too.");
     await expect.poll(statuses, { timeout: 60_000 }).toEqual(["succeeded", "cancelled", "succeeded"]);
     const [first, , next] = await t.runs();
