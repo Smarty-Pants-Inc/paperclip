@@ -67,6 +67,77 @@ describe("a peer asking for a second read", () => {
     }
   }, 30_000);
 
+  it.each(["POST", "PATCH"])("does not report a new delivery for a same-run repeat via %s after the owner answered", async route => {
+    const { db } = server;
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    const target = randomUUID(), taskId = randomUUID();
+    await db.insert(agents).values({ id: target, companyId: f.companyId, name: "Reviewer", status: "active",
+      adapterType: "process", adapterConfig: { command: "/usr/bin/true" } });
+    await db.insert(issues).values({ id: taskId, companyId: f.companyId, assigneeAgentId: target, title: "Check plan",
+      status: route === "POST" ? "in_progress" : "in_review" });
+    const text = "Can you check the revised plan?";
+    const send = () => f.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+      operationId: route === "POST" ? "POST /api/issues/{id}/comments" : "PATCH /api/issues/{id}", pathParams: { id: taskId },
+      body: route === "POST" ? { body: text } : { comment: text },
+    } });
+    const first = await send();
+    const [saved] = await db.select().from(issueComments).where(eq(issueComments.issueId, taskId));
+    expect(saved).toMatchObject({ createdByRunId: f.runId, body: text });
+    const receipt = { ok: true, status: route === "POST" ? 201 : 200,
+      data: route === "POST" ? { id: saved!.id } : { comment: { id: saved!.id } } };
+    expect(first).toMatchObject(receipt);
+    await expect.poll(async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, target)))
+      .some(w => w.payload?.commentId === saved!.id), { timeout: 5_000 }).toBe(true);
+    await heartbeatService(db).drainActiveRunExecutions();
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: taskId, authorType: "agent", authorAgentId: target, body: "Checked." });
+    await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, taskId));
+    const repeat = await send();
+    expect(repeat).toMatchObject(receipt);
+    expect(repeat).not.toHaveProperty("data.delivery");
+    expect((await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).filter(c => c.body === text)).toHaveLength(1);
+  }, 30_000);
+
+  it.each(["POST", "PATCH"])("returns the saved %s without a receipt while its lookup is still pending", async route => {
+    const { db } = server;
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    const taskId = randomUUID(), patch = route === "PATCH";
+    await db.insert(issues).values({ id: taskId, companyId: f.companyId, title: "Check plan",
+      ...(patch ? { status: "cancelled", cancelledAt: new Date() } : { status: "done", completedAt: new Date() }) });
+    // Stall only the second full task projection or the refused resume's cancellation history.
+    const unsafe = db.$client.unsafe;
+    let reads = 0, blockedAt = 0, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    db.$client.unsafe = ((...args: Parameters<typeof unsafe>) => {
+      const query = unsafe(...args);
+      if (Array.isArray(args[1]) && args[1].includes(taskId) && (patch
+        ? args[0].includes("issue.tree_cancel_status_updated") : args[0].includes("from chat_conversations c") && ++reads === 2)) {
+        blockedAt = performance.now();
+        return { values: () => gate.then(() => query.values()) };
+      }
+      return query;
+    }) as typeof unsafe;
+    const send = f.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+      operationId: patch ? "PATCH /api/issues/{id}" : "POST /api/issues/{id}/comments", pathParams: { id: taskId },
+      body: patch ? { comment: "Please check.", resume: true } : { body: "Please check." },
+    } });
+    let answeredAt = 0;
+    send.then(() => { answeredAt = performance.now(); }, () => { answeredAt = performance.now(); });
+    try {
+      await expect.poll(() => blockedAt, { timeout: 5_000 }).toBeGreaterThan(0);
+      const [saved] = await db.select().from(issueComments).where(eq(issueComments.issueId, taskId));
+      expect(saved).toMatchObject({ body: "Please check.", createdByRunId: f.runId });
+      await expect.poll(() => answeredAt, { timeout: 3_500 }).toBeGreaterThan(0);
+      expect(answeredAt - blockedAt).toBeGreaterThanOrEqual(1_900);
+      expect(await send).toMatchObject({ ok: true, status: patch ? 200 : 201,
+        data: patch ? { comment: { id: saved!.id } } : { id: saved!.id } });
+      expect(await send).not.toHaveProperty("data.delivery");
+    } finally {
+      db.$client.unsafe = unsafe;
+      release();
+      await send;
+    }
+  }, 15_000);
+
   it.each(["comment_on_task", "POST", "PATCH", "PATCH with status"] as const)(
     "returns a cancelled follow-up to the sender via %s without starting work", async route => {
       const { db } = server;

@@ -16264,6 +16264,8 @@ export function issueService(db: Db) {
         createdAt?: Date | string | null;
         clientRequestId?: string;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
+        /** A repeated run/body write cannot attest to the original wake decision. */
+        onRunCommentReused?: () => void;
         /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
         headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
@@ -16575,6 +16577,7 @@ export function issueService(db: Db) {
             (rows: Array<typeof issueComments.$inferSelect>) => rows[0] ?? null,
           );
         if (existing) {
+          options?.onRunCommentReused?.();
           // Heartbeat's presentation resolver can intentionally select the
           // exact same prose that the agent already wrote while handling an
           // external-chat continuation. The first write is kept internal so
