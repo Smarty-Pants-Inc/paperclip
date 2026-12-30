@@ -486,7 +486,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     const second = await requirement(1, { ownerDatabaseId: database!.id, predicate: { kind: "requirement", recordRequirementId: first.id } });
     const saved = async (from = db) => (await from.select({ outcome: recordRequirements.cachedOutcome }).from(recordRequirements)
       .where(eq(recordRequirements.recordId, record!.id)).orderBy(recordRequirements.position)).map(({ outcome }) => outcome);
-    return { companyId, recordId: record!.id, second, saved };
+    return { companyId, recordId: record!.id, second, saved, requirement };
   }
 
   /** The agent's own instructions, kept as files, with one save in its history. */
@@ -521,15 +521,26 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     expect({ row, renewed: moved > 0 }).toEqual({ row: "free", renewed: true });
   }, 60_000);
 
-  it("keeps what a person decided about a requirement while the call evaluated it", async () => {
-    const run = await liveRun(), item = await recordWithRequirements(run), table = await holdTable(run, "responsibility_permissions");
-    const answer = run.call(() => listRecordRequirements(run.db, item.companyId, item.recordId));
+  it.each(["one day", "one microsecond"])("keeps an override %s later in both the reply and the dependent cache", async gap => {
+    const run = await liveRun(), item = await recordWithRequirements(run);
+    // Initially the second would resolve now, leaving the third waiting. The override predates its delay.
+    await item.requirement(2, { predicate: { kind: "time", afterRequirement: { recordRequirementId: item.second.id, delaySeconds: 7200 } } });
+    const row = eq(recordRequirements.id, item.second.id);
+    await run.outside.update(recordRequirements).set({ updatedAt: sql`'2020-01-01 00:00:00.000123Z'::timestamptz` }).where(row);
+    const table = await holdTable(run, "responsibility_permissions");
+    let reply: string[] = [];
+    const answer = run.call(async () => {
+      reply = (await listRecordRequirements(run.db, item.companyId, item.recordId)).map(({ outcome }) => outcome);
+    });
     await table.waitedFor(answer);
-    await run.outside.update(recordRequirements).set({ overrideOutcome: "not_applicable", cachedOutcome: "not_applicable", updatedAt: new Date() })
-      .where(eq(recordRequirements.id, item.second.id));
+    await run.outside.update(recordRequirements).set({
+      overrideOutcome: "not_applicable", cachedOutcome: "not_applicable", resolvedAt: new Date("2020-01-01T00:00:00Z"),
+      updatedAt: sql`${recordRequirements.updatedAt} + ${gap === "one day" ? "1 day" : "1 microsecond"}::interval`,
+    }).where(row);
     await table.letGo();
     expect(await answer).toBe("done");
-    expect(await item.saved()).toEqual(["met", "not_applicable"]);
+    const expected = ["met", "not_applicable", "met"];
+    expect({ reply, saved: await item.saved(run.outside) }).toEqual({ reply: expected, saved: expected });
   }, 60_000);
 
   it("saves no outcome for a call whose run was taken over while it evaluated", async () => {

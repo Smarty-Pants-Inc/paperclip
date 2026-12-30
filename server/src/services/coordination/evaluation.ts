@@ -395,8 +395,8 @@ export async function refreshRecordRequirementCacheInTx(params: {
   subjectView?: CanonicalRecordView;
   now?: Date;
   batchCtx?: EvaluationBatchContext;
-  /** Fork: the evaluation, made before this transaction. It's saved only if nobody has written the row since it was read. */
-  evaluated?: LiveEvaluatedRequirementState;
+  /** Evaluated outside the write transaction, from this exact tuple. */
+  prepared?: { evaluated: LiveEvaluatedRequirementState; version: string };
 }): Promise<{
   previousOutcome: RequirementOutcome;
   evaluated: LiveEvaluatedRequirementState;
@@ -407,7 +407,7 @@ export async function refreshRecordRequirementCacheInTx(params: {
   const previousOutcome = recordRequirement.cachedOutcome;
   const wasStale = Boolean(recordRequirement.cachedIsStaleReview);
 
-  const evaluated = params.evaluated ?? await evaluateRecordRequirementLiveInTx({
+  const evaluated = params.prepared?.evaluated ?? await evaluateRecordRequirementLiveInTx({
     tx,
     companyId,
     recordRequirement,
@@ -424,10 +424,11 @@ export async function refreshRecordRequirementCacheInTx(params: {
     .update(recordRequirements)
     .set(evaluatedCacheColumns(recordRequirement, evaluated, now))
     .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, recordRequirement.id),
-      params.evaluated ? sql`date_trunc('milliseconds', ${recordRequirements.updatedAt}) = ${recordRequirement.updatedAt.toISOString()}::timestamptz` : undefined))
+      params.prepared ? sql`${tupleVersion} = ${params.prepared.version}` : undefined))
     .returning();
+  if (params.prepared && !updatedRow) throw new CacheVersionChanged();
 
-  if (!wasStale && evaluated.isStaleReview && (updatedRow || !params.evaluated)) {
+  if (!wasStale && evaluated.isStaleReview) {
     const loaded = params.subjectView
       ? await tx
           .select({ databaseId: records.databaseId })
@@ -457,10 +458,15 @@ export async function refreshRecordRequirementCacheInTx(params: {
   return { previousOutcome, evaluated, updatedRow: updatedRow ?? recordRequirement };
 }
 
+// A PostgreSQL UPDATE creates a new tuple even if it wrote the very same timestamp.
+// Use both the inserting transaction and the tuple location, only for the lifetime of this refresh.
+const tupleVersion = sql<string>`xmin::text || ':' || ctid::text`;
+class CacheVersionChanged extends Error {}
+
 /** Fork: refreshes many requirements for a reader. They are evaluated in a READ ONLY transaction, each seeing the results
  * before it, and saved after it in a short one. The evaluation can take long, and inside a live run's own server call a
- * transaction that can write locks the row of that run's lease until its commit. A row that someone has written since it
- * was read keeps what they wrote; the reader still gets its own evaluation. */
+ * transaction that can write locks the row of that run's lease until its commit. If any tuple changed, roll back the whole batch:
+ * later evaluations may already depend on it. Neither return nor persist a losing evaluation. */
 export async function refreshRecordRequirementCaches(db: Db, params: {
   companyId: string;
   pairs: ReadonlyArray<{ rr: RecordRequirementRow; req: RequirementRow }>;
@@ -468,26 +474,43 @@ export async function refreshRecordRequirementCaches(db: Db, params: {
 }): Promise<RecordRequirementRow[]> {
   const { companyId, pairs } = params;
   if (pairs.length === 0) return [];
-  const unsaved = new Map<string, RecordRequirementRow>();
-  const evaluations = await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
-    const batchCtx = params.createBatchCtx?.();
-    const done: Array<{ rr: RecordRequirementRow; req: RequirementRow; evaluated: LiveEvaluatedRequirementState; now: Date }> = [];
-    for (const { rr, req } of pairs) {
-      const now = new Date();
-      const evaluated = await evaluateRecordRequirementLiveInTx({ tx, companyId, recordRequirement: rr, requirement: req, now, batchCtx, unsaved });
-      unsaved.set(rr.id, { ...rr, ...evaluatedCacheColumns(rr, evaluated, now) });
-      done.push({ rr, req, evaluated, now });
+  const scope = and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, pairs.map(p => p.rr.id)));
+  for (;;) {
+    const evaluations = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as DbOrTx;
+      const rows = await tx.select({ rr: recordRequirements, version: tupleVersion }).from(recordRequirements).where(scope);
+      const current = new Map(rows.map(row => [row.rr.id, row]));
+      const unsaved = new Map<string, RecordRequirementRow>();
+      const batchCtx = params.createBatchCtx?.();
+      const done = [];
+      for (const pair of pairs) {
+        const row = current.get(pair.rr.id);
+        if (!row || row.rr.requirementId !== pair.req.id) throw new HttpError(409, "Requirement list changed during refresh.");
+        const { rr, version } = row;
+        const now = new Date();
+        const evaluated = await evaluateRecordRequirementLiveInTx({
+          tx, companyId, recordRequirement: rr, requirement: pair.req, now, batchCtx, unsaved,
+        });
+        unsaved.set(rr.id, { ...rr, ...evaluatedCacheColumns(rr, evaluated, now) });
+        done.push({ rr, req: pair.req, prepared: { evaluated, version }, now });
+      }
+      return done;
+    }, { accessMode: "read only", isolationLevel: "repeatable read" });
+    try {
+      return await db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as DbOrTx;
+        const saved = new Map<string, RecordRequirementRow>();
+        // Different lists can overlap. Take their row locks in a common order.
+        for (const { rr, req, prepared, now } of evaluations.sort((a, b) => a.rr.id.localeCompare(b.rr.id))) {
+          const result = await refreshRecordRequirementCacheInTx({ tx, companyId, recordRequirement: rr, requirement: req, prepared, now });
+          saved.set(rr.id, result.updatedRow);
+        }
+        return pairs.map(pair => saved.get(pair.rr.id)!);
+      });
+    } catch (error) {
+      if (!(error instanceof CacheVersionChanged)) throw error;
     }
-    return done;
-  }, { accessMode: "read only" });
-  await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
-    for (const { rr, req, evaluated, now } of evaluations) {
-      await refreshRecordRequirementCacheInTx({ tx, companyId, recordRequirement: rr, requirement: req, evaluated, now });
-    }
-  });
-  return pairs.map(({ rr }) => unsaved.get(rr.id)!);
+  }
 }
 
 export async function assertRecordMutationAllowedByRequirementsInTx(params: {
