@@ -2431,9 +2431,15 @@ export async function finalizeNativeRun(input: {
       NATIVE_RESPONSE_WAKE_WAITING_REASON, "live_continuation_registered", "completion_evidence_incomplete", "prior_status_preserved_no_live_path",
       "run_failed_partial_evidence_preserved", "native_run_failed_continuation_exhausted", "cancellation_run_only",
     ].includes(proposedDecision.reasonCode ?? "");
+    // The decision that a stall's own takes the place of. What that one had to find unchanged at the commit still has to be,
+    // and so has the task's owner: a task that another agent or another run has by then gets no hold and no run from this one.
+    let beforeStall: typeof proposedDecision | null = null;
     if (stalledTurn && turnOutcome && !governanceGate && !ownQuestion && !reviewContext && !pauseHold) {
-      proposedDecision = ["todo", "in_progress"].includes(authoritativeIssue.status)
+      const ownTask = ["todo", "in_progress"].includes(authoritativeIssue.status)
         && authoritativeIssue.assigneeAgentId === run.agentId && !authoritativeIssue.assigneeUserId && !stoppedAsStalled(run)
+        && (authoritativeIssue.executionRunId === null || authoritativeIssue.executionRunId === run.id);
+      if (ownTask) beforeStall = proposedDecision;
+      proposedDecision = ownTask
         ? stalledTurnDecision(proposedDecision, stalledTurn, run, await personOfRun(input.db, run),
           await stalledTurnHold(input.db, run, authoritativeIssue.id, stalledTurn))
         // Someone moved the task on meanwhile: it keeps the status they gave it. So does a task whose stalled run the stop
@@ -2503,10 +2509,11 @@ export async function finalizeNativeRun(input: {
       );
     if (crossProcessWorkEnabled() && arbitrating.count === 0) throw new NativeFinalizationDeferredError("lease_busy");
     try {
+      const decidedOn = (beforeStall ?? decision).reasonCode;
       const repairBoardResponseWait =
         boardResponseWait !== null &&
         assessment.hasBlockingRemainingWork &&
-        ["completion_evidence_incomplete", "prior_status_preserved_no_live_path"].includes(decision.reasonCode ?? "");
+        ["completion_evidence_incomplete", "prior_status_preserved_no_live_path"].includes(decidedOn ?? "");
       const commitDecision = () => commitNativeStatusDecision({
         db: input.db,
         companyId: run.companyId,
@@ -2543,7 +2550,7 @@ export async function finalizeNativeRun(input: {
           || decision.reasonCode === PROVIDER_POLICY_REFUSAL
           // Fork: a refused turn that goes on, on the same model or another, takes the same locked owner check as the refusal.
           || (refusedTurn !== null && decision.reasonCode === NATIVE_RUN_FAILED_CONTINUED_REASON)
-          || decision.reasonCode === "native_run_failed_continuation_exhausted"
+          || beforeStall !== null || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
           || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
@@ -2553,17 +2560,17 @@ export async function finalizeNativeRun(input: {
           || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE || stoppedRetry
           ? { agentId: run.agentId, reviewContext, noQueuedChatRequest: stoppedCapRetry } : undefined,
         requireBoardResponseWaitSource:
-          decision.reasonCode === "board_response_waiting" || repairBoardResponseWait
+          decidedOn === "board_response_waiting" || repairBoardResponseWait
             ? boardResponseWait?.source
             : undefined,
         requireBoardResponseWaitOrigin:
-          decision.reasonCode === "board_response_waiting" ||
-          decision.reasonCode === "board_response_wait_superseded" ||
+          decidedOn === "board_response_waiting" ||
+          decidedOn === "board_response_wait_superseded" ||
           repairBoardResponseWait
             ? (boardResponseWaitOrigin ?? undefined)
             : undefined,
         requireExternalChatResponseWaitAuthorization:
-          ["external_chat_response_waiting", "preserved_result_status_unproven"].includes(decision.reasonCode ?? "")
+          ["external_chat_response_waiting", "preserved_result_status_unproven"].includes(decidedOn ?? "")
             ? { agentId: run.agentId, ...(publishedReviewContinuation ? { completionContinuationKey: publishedReviewContinuation.idempotencyKey } : {}) }
             : undefined,
         reviewResponsePresentation:
