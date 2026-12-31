@@ -363,7 +363,7 @@ export async function restartInputChangesPerson(db: Db, input: {
 }): Promise<boolean> {
   const { companyId, issueId, agentId, runId, context } = input;
   let firstLossId = input.verifiedRetrySourceId;
-  // A held recovery can use either a settled pin or a stage pin. Consecutive
+  // A recovery can use either a settled pin or a stage pin. Consecutive
   // failed uploads in a stage pin need not have automatic retry links. Start
   // the author check at the oldest upload in either proof (newest first).
   // The selector still revalidates the whole pin before using the checkpoint.
@@ -374,8 +374,7 @@ export async function restartInputChangesPerson(db: Db, input: {
       eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.returnOwnerAgentId, agentId),
       eq(issueRecoveryActions.id, context.recoveryActionId), sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${runId}`,
       or(sql`${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,held}' = 'true'::jsonb`,
-        sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,trigger}' = 'held_recovery'
-          and ${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,stage}' = 'true'::jsonb
+        sql`${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,stage}' = 'true'::jsonb
           and ${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,uploads,1}' is not null`)));
     if (held) {
       if (!held.first || !isUuidLike(held.first)) return true;

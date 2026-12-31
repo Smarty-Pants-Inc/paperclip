@@ -98,4 +98,23 @@ describeEmbeddedPostgres("uploads into a new sandbox that are refused more than 
     expect(answered!.before, "it knows nothing of the other conversation").toBe(0);
     expect((await t.opens()).map(open => open.event), saw).toEqual(["start", "start"]);
   }, 280_000);
+
+  // That note has no start of its own: it only stands in the task when the same person writes again.
+  boxIt.each([["the same person's", "resume"], ["another person's", "start"]])("with %s note between two refused starts the next one is a %s", async (whose, opening) => {
+    const id = randomUUID(), first = await savedAndGone(2);
+    await t.say("Check April.");
+    await t.drain();
+    await expectFallen(1);
+    await t.db.insert(authUsers).values({ id, name: "Colleague", email: `${id}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: id, principalType: "user", status: "active", membershipRole: "owner" });
+    await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user",
+      authorUserId: whose === "another person's" ? id : first.responsibleUserId!, body: "And May?" });
+    await t.say("Check June.");
+    await t.drain();
+    await expectFallen(2);
+    await untilHeard("Check June.");
+    const saw = await seen();
+    expect((await t.opens()).map(open => open.event), saw).toEqual(["start", opening]);
+    for (const said of ["Check April.", "And May?", "Check June."]) expect.soft(await t.heard(said), `${said} is heard once\n${saw}`).toBe(1);
+  }, 280_000);
 });
