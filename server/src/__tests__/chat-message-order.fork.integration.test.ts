@@ -325,6 +325,26 @@ if (process.argv[2] === "--report-server") {
         : change === "edit" ? [words[5], words[1], words[2]] : [words[0], words[2]]);
     }, 120_000);
 
+    it("a picture and then a text join the running reply in order, once each", async () => {
+      const finish = hold(0);
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+      const upload = await request(app).post(`/api/companies/${companyId}/issues/${issueId}/attachments`)
+        .attach("file", png, { filename: "garden.png", contentType: "image/png" }).expect(201);
+      const picture = await request(app).post(`${chat}/comments`).send({ body: "look at this", clientRequestId: randomUUID(),
+        attachmentIds: [upload.body.id] }).expect(201);
+      const text = await send("Check the leaves.");
+      await look();
+      expect(live.inbox.map(message => message.id)).toEqual([picture.body.id, text]);
+      expect(live.inbox[0]!.text).toContain("look at this");
+      expect(live.inbox[0]!.text).toContain("download_artifact");
+      expect(live.inbox[0]!.text).toContain(`artifactId: ${upload.body.assetId},`);
+      expect(live.inbox[1]!.text).toContain("Check the leaves.");
+      finish(); await settled();
+      expect(turns).toHaveLength(1);
+      expect(live.inbox).toHaveLength(2);
+    }, 120_000);
+
     it("a later text joins the running reply although one was put aside with Queue, and the board says so", async () => {
       const finish = hold(0);
       await start(); await send("Prepare the garden."); const live = await turn(0);
@@ -454,19 +474,16 @@ if (process.argv[2] === "--report-server") {
       expect((await settled()).slice(1)).toEqual([words.slice(0, 4), [""]]);
     }, 120_000);
 
-    it("two receipts of the opening for the same reply count as one", async () => {
+    it("a text sent after one reply has ended and before the next one exists goes in with the others", async () => {
       const finish = await ending(), next = hold(1);
-      await send(words[0]!); const saved = new Date(); finish();
-      const live = await turn(1);
-      // A delivery that was tried again while the reply was starting leaves a second receipt, merged into the same run.
-      const [{ id: _, ...receipt }] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
-        eq(agentWakeupRequests.runId, live.run))) as [typeof agentWakeupRequests.$inferSelect];
-      await db.insert(agentWakeupRequests).values({ ...receipt, status: "coalesced" });
-      await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
-        body: words[1]!, clientRequestId: randomUUID(), createdAt: saved, updatedAt: saved });
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      await deliverConversationComments(db, issue!, owner!.heartbeat.wakeup);
-      await send(words[2]!); await look(); next();
+      for (const word of words.slice(0, 2)) await send(word);
+      finish();
+      await waitForCondition("the first reply's end", async () => (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, turns[0]!.run)))[0]?.status === "succeeded", 30_000);
+      await send(words[2]!);
+      // The server starts the oldest one for her last text and files it a second time for the same reply.
+      await turn(1);
+      await look(); next();
       expect((await settled()).slice(1)).toEqual([words.slice(0, 3)]);
     }, 120_000);
 
