@@ -35,7 +35,7 @@ const pinTask: Steps = async (x) => {
     });
     await handle.focus(); await handle.press('Space'); await expect.poll(said).toBe('over its own place');
     // it listens for the next key only from a timer that the first one has started; a timer started now comes after that one
-    await x.browser.evaluate(() => new Promise<void>((go) => setTimeout(go)));
+    await x.browser.evaluate(() => new Promise<null>((go) => setTimeout(() => go(null))));
     await handle.press('ArrowUp'); await expect.poll(said).toBe('over another place');
     await handle.press('Space'); await expect.poll(said).toBe('dropped');
     await expect.poll(async () => (await pinned()).indexOf(x.task.title)).toBe(before.length - 2);
