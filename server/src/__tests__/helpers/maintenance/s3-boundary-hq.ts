@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
 export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void>; versioned?: boolean }) {
   const versioned = options?.versioned === true;
-  const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string; versionId: string }>();
+  const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string; versionId: string; sum?: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
   let headFailure: number | undefined, dropReused = false;
@@ -43,7 +43,9 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         reply(200, `<ListVersionsResult><IsTruncated>false</IsTruncated>${keys.map(key => `<Version><Key>${xml(key)}</Key><VersionId>null</VersionId></Version>`).join('')}</ListVersionsResult>`); return;
       }
       const nullVersion = options?.workspaceSnapshots && req.method === 'DELETE' && url.searchParams.get('versionId') === 'null';
-      if (!key || [...url.searchParams.keys()].some(name => name !== 'x-id' && !(nullVersion && name === 'versionId'))) throw new Error('Unknown S3 fixture operation/query');
+      // The server asks a versioned store about exactly the version that its upload made (native-harness-backup-store-check.fork.ts).
+      const askedVersion = versioned && req.method === 'HEAD' ? url.searchParams.get('versionId') : null;
+      if (!key || [...url.searchParams.keys()].some(name => name !== 'x-id' && !((nullVersion || askedVersion !== null) && name === 'versionId'))) throw new Error('Unknown S3 fixture operation/query');
       if (req.method === 'PUT') {
         const chunks: Buffer[] = []; let length = 0;
         for await (const chunk of req) { length += chunk.length; if (length > 17 * 1024 * 1024) throw new Error('S3 fixture object too large'); chunks.push(Buffer.from(chunk)); }
@@ -58,9 +60,12 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         if ((req.headers['if-none-match'] === '*' && previous) || (req.headers['if-match'] && previous?.etag !== req.headers['if-match'])) {
           res.setHeader('content-type', 'application/xml'); reply(412, '<Error><Code>PreconditionFailed</Code></Error>'); return;
         }
+        // Like S3, a versioned bucket refuses bytes that don't match the SHA-256 sent with them, and keeps that sum beside the version.
+        const sum = versioned ? req.headers['x-amz-checksum-sha256'] as string | undefined : undefined;
+        if (sum && createHash('sha256').update(bytes).digest('base64') !== sum) { res.setHeader('content-type', 'application/xml'); reply(400, '<Error><Code>BadDigest</Code></Error>'); return; }
         const total = [...objects.values()].reduce((sum, object) => sum + object.bytes.length, 0) - (previous?.bytes.length ?? 0) + bytes.length;
         if (bytes.length > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 || objects.size >= 2048) throw new Error('S3 fixture storage bound exceeded');
-        const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream'), versionId: randomUUID() };
+        const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream'), versionId: randomUUID(), sum };
         objects.set(key, object); res.setHeader('ETag', object.etag); if (versioned) res.setHeader('x-amz-version-id', object.versionId); reply(200); return;
       }
       if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
@@ -68,9 +73,10 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
       if (req.method === 'HEAD' && headFailure) { reply(headFailure); return; }
       if (req.method === 'GET') await options?.beforeGet?.(key);
       const object = objects.get(key);
-      if (!object) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
+      if (!object || askedVersion !== null && askedVersion !== object.versionId) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
       if (req.headers.range && !options?.workspaceSnapshots) throw new Error('Range is outside this small-object fixture contract');
       if (versioned) res.setHeader('x-amz-version-id', object.versionId);
+      if (object.sum && req.headers['x-amz-checksum-mode'] === 'ENABLED') { res.setHeader('x-amz-checksum-sha256', object.sum); res.setHeader('x-amz-checksum-type', 'FULL_OBJECT'); }
       res.setHeader('ETag', object.etag); res.setHeader('content-type', object.contentType);
       if (req.headers.range) {
         const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
