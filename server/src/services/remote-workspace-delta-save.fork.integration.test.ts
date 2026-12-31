@@ -48,7 +48,7 @@ async function tree(root: string) {
 }
 
 type Row = { how: number; body: Buffer };
-type Parts = { list: { entries: Array<{ path: string; type: string; size?: number; sha256?: string }> }; rows: Row[]; notes: Record<string, unknown> };
+type Parts = { list: { entries: Array<{ path: string; type: string; mode?: number; size?: number; sha256?: string }> }; rows: Row[]; notes: Record<string, unknown> };
 /** Opens an archive that needs a base, lets `change` alter it, and writes it again in good order. */
 const rewrite = (change: (parts: Parts) => void) => async (file: string) => {
   const bytes = await fs.readFile(file);
@@ -150,7 +150,7 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     expect(await objectNames(repo)).toBe(await objectNames(work.repo));
     expect(await git(repo, "show", `${work.stash}:code.ts`)).toBe("a change that was stashed and dropped");
     expect(await git(repo, "status", "--porcelain")).toBe("");
-    // What this build saves next is whole.
+    // With the setting off, what is saved next is whole.
     expect(await save((await next.save()).snapshotId)).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
   }, 180_000);
 
@@ -175,12 +175,14 @@ describe("a save that leaves out what the workspace's last whole save has", () =
   it("is whole when the box holds another save's list", async () => {
     const folder = await fs.mkdtemp(path.join(boxes.directory, "list-")), listPath = baseListPath(folder), snapshotId = randomUUID();
     await fs.writeFile(path.join(folder, "a"), "a");
-    const capture = (base?: { snapshotId: string; manifestDigest: string }) => workspaceArchive({ kind: "capture", cwd: folder,
-      archivePath: path.join(boxes.directory, `${randomUUID()}.pcws`), ...(base ? { base: { ...base, listPath } } : { keepList: { snapshotId, listPath } }) });
-    const { manifestDigest } = await capture();
-    expect((await capture({ snapshotId, manifestDigest })).schema).toBe(DELTA_WORKSPACE_ARCHIVE_FORMAT);
-    expect((await capture({ snapshotId: randomUUID(), manifestDigest })).schema).toBe(WORKSPACE_ARCHIVE_FORMAT);
-    expect((await capture({ snapshotId, manifestDigest: "0".repeat(64) })).schema).toBe(WORKSPACE_ARCHIVE_FORMAT);
+    const file = () => path.join(boxes.directory, `${randomUUID()}.pcws`), archivePath = file(), countsPath = file();
+    const { manifestDigest } = await workspaceArchive({ kind: "capture", cwd: folder, archivePath, countsPath });
+    const delta = async (base: { snapshotId: string; manifestDigest: string } | null) => (await workspaceArchive({ kind: "rebuild", archivePath, outputPath: file(),
+      expectedManifestDigest: manifestDigest, delta: { saveId: snapshotId, base, listPath, countsPath, overBytes: 0, upToBytes: Infinity } })).schema;
+    expect(await delta(null)).toBe(WORKSPACE_ARCHIVE_FORMAT);
+    expect(await delta({ snapshotId, manifestDigest })).toBe(DELTA_WORKSPACE_ARCHIVE_FORMAT);
+    expect(await delta({ snapshotId: randomUUID(), manifestDigest })).toBe(WORKSPACE_ARCHIVE_FORMAT);
+    expect(await delta({ snapshotId, manifestDigest: "0".repeat(64) })).toBe(WORKSPACE_ARCHIVE_FORMAT);
   });
 
   it("is refused by name when a sandbox hands it over by itself, before anything is stored", async () => {
@@ -194,7 +196,7 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     expect(readRemoteWorkspaceAuthority((await work.workspace()).metadata)).toMatchObject({ dirty: true, snapshotId: work.base });
   }, 180_000);
 
-  // What the upload checks for a row that names its base. In this build only the test makes such a row.
+  // What the upload checks for a row that names its base.
   it.each<[string, RegExp, (work: Work & { stash: string }) => (archivePath: string) => Promise<void>]>([
     ["the archive names another base", DELTA_INVALID, () => rewrite(parts => { (parts.notes.base as Record<string, unknown>).snapshotId = randomUUID(); })],
     ["the base is lost", BASE_INVALID, work => async () => (await object(work.base)).remove()],
@@ -210,6 +212,27 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     const refused = await rowOf(work.run.runId);
     expect(refused).toMatchObject({ status: "pending", objectKey: null, baseSnapshotId: work.base });
     expect(refused.metadata ?? {}).not.toHaveProperty("uploads");
+  }, 180_000);
+
+  // The save's row has the sum of the whole folder, made in the sandbox. What the store gives back is another folder, in good order in itself.
+  it.each<[string, (parts: Parts) => void]>([
+    ["a file has other rights", parts => { fileAt(parts, /^notes\.md$/).entry.mode = 0o755; }],
+    ["a file has become a folder", parts => { const { index, entry } = fileAt(parts, /^notes\.md$/); parts.rows.splice(index, 1); entry.type = "directory"; delete entry.size; delete entry.sha256; }],
+    ["a file that only the save had is missing", dropFile(/^notes\.md$/)],
+    ["a file that comes from the base is missing", dropFile(/^large\.bin$/)],
+  ])("refuses the start when %s, by the sum of the whole folder", async (_, change) => {
+    const work = await changed(await wholeSaved()); let sum = "";
+    const delta = await work.run.saveAgainstBase({ change: async file => {
+      const bytes = await fs.readFile(file); sum = createHash("sha256").update(bytes.subarray(10, 10 + bytes.readUInt32BE(6))).digest("hex");
+      await rewrite(change)(file);
+    } });
+    expect((await save(delta)).manifestDigest).not.toBe(sum);
+    // Without the right sum on the row this other folder opens: nothing else would notice.
+    const reference = (await getWorkspaceSnapshot(db, { companyId: work.companyId, workspaceId: (await work.workspace()).id, snapshotId: delta }))!;
+    await loadWorkspaceSnapshotArchive({ storage: boxes.server(), reference, targetPath: path.join(boxes.directory, `${randomUUID()}.pcws`) });
+    await db.update(snapshots).set({ manifestDigest: sum }).where(eq(snapshots.id, delta)); boxes.restart();
+    expect((await refusedStart(work)).message).toContain("remote_workspace_snapshot_delta_invalid");
+    expect(await save(delta)).toMatchObject({ status: "committed", baseSnapshotId: work.base });
   }, 180_000);
 
   it("refuses the start when one dropped stash is missing from the save", async () => {
