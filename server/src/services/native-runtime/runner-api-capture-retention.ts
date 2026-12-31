@@ -27,9 +27,10 @@ function terminalRunStatusList() {
   return sql.join(TERMINAL_RUN_STATUSES.map(status => sql`${status}`), sql`, `);
 }
 
-export async function runnerApiCaptureUsageBytes(tx: Db, companyId: string): Promise<number> {
+/** Every byte that counts against the company's limit: saved responses, open reservations and pending deletes. */
+export function runnerApiCaptureUsageSql(companyId: string) {
   const prefix = `${companyId}/runner-api/%`;
-  const [row] = await tx.execute<{ bytes: string | number }>(sql`
+  return sql`
     with company_reservations as materialized (
       select ${runnerApiResponseReservations.assetId} as asset_id,
         ${runnerApiResponseReservations.reservedBytes} as reserved_bytes
@@ -54,7 +55,11 @@ export async function runnerApiCaptureUsageBytes(tx: Db, companyId: string): Pro
     )
     select
       coalesce((select sum(byte_size) from captured_assets), 0)
-      + coalesce((select sum(reserved_bytes) from company_reservations where asset_id is null), 0) as bytes`);
+      + coalesce((select sum(reserved_bytes) from company_reservations where asset_id is null), 0) as bytes`;
+}
+
+export async function runnerApiCaptureUsageBytes(tx: Db, companyId: string): Promise<number> {
+  const [row] = await tx.execute<{ bytes: string | number }>(runnerApiCaptureUsageSql(companyId));
   return Number(row?.bytes ?? 0);
 }
 
