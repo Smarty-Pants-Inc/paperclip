@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { approvals, environmentLeases, issueApprovals, issueComments, issues, issueThreadInteractions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentWakeupRequests, approvals, environmentLeases, issueApprovals, issueComments, issues, issueThreadInteractions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -184,14 +184,24 @@ describeEmbeddedPostgres("the first look at the last turn gets no answer", () =>
     expect(retry.requestId).toBeTruthy();
     if (when === "before") expect((await saves()).some(state => ["scheduled", "running", "awaiting_evidence"].includes(state))).toBe(true);
     await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
-    // No recovery sweep or clock advance may rescue the immediate Retry.
-    if ((await t.drain()).length === 2 && when === "after") await nextStart();
-    await expectAnswer(when === "before" ? "new" : "same", 1);
-    const receiver = (await t.runs())[2]!.contextSnapshot;
-    expect(receiver?.taskRetryRequestId).toBe(retry.requestId);
     if (when === "before") {
-      expect(receiver?.workspaceContinuity).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: fallen.id });
-      expect(receiver?.preTurnRetrySession).toBeUndefined();
+      // A dirty writer's capture now precedes admission. No empty workspace,
+      // second press or clock advance: deliver the same receipt after the save.
+      expect(await t.drain()).toHaveLength(2);
+      expect(await t.heard(WORDS)).toBe(0);
+      const [waiting] = await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retry.requestId!));
+      expect(waiting).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await expect.poll(async () => { await saveFiles(); return saves(); }, { timeout: 60_000 }).toContain("complete");
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId, requestId: retry.requestId! });
+      await t.drain();
+    } else if ((await t.drain()).length === 2) await nextStart();
+    await expectAnswer("same", 1);
+    const receiver = (await t.runs())[2]!;
+    expect(receiver.contextSnapshot?.taskRetryRequestId).toBe(retry.requestId);
+    if (when === "before") {
+      expect(receiver.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "saved",
+        workspaceId: (fallen.runnerProfileJson!.remoteWorkspace as { workspaceId: string }).workspaceId });
+      expect(receiver.contextSnapshot?.preTurnRetrySession).toMatchObject({ receivingRunId: receiver.id, failedStartId: fallen.id });
     }
   }, 300_000);
 

@@ -11,10 +11,12 @@ export async function keepUntouchedConversation(db: Db, { companyId, runId, issu
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), inArray(issues.status, ["todo", "in_progress"]),
       sql`${heartbeatRuns.contextSnapshot}->'preTurnRetrySession' is null`,
       sql`not exists (select 1 from ${chatConversations} where company_id = ${companyId} and issue_id = ${issueId})`));
-  if (!start) return;
   const { personOwnedTaskWait } = await import("../fresh-continuation-fallback.js");
-  if (await personOwnedTaskWait(db, { companyId, ...start })) return;
-  const untouched = { beforeFirstTurn: true, providerEventsExist: false, savedConversationUntouched: true, replacementDenied: "saved_conversation_untouched" };
+  // A declined keep must survive settlement too. Otherwise the absence of a
+  // claim looks just like a fall that never tried to read the conversation.
+  const untouched = start && !await personOwnedTaskWait(db, { companyId, ...start })
+    ? { beforeFirstTurn: true, providerEventsExist: false, savedConversationUntouched: true, replacementDenied: "saved_conversation_untouched" }
+    : { savedConversationUntouched: false };
   await db.update(nativeRunFinalizations).set({
     failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify(untouched)}::jsonb`,
   }).where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),

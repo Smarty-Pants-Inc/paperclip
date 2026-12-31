@@ -388,7 +388,8 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
       // Fork: a claim is the only way to a launch. None was ever made, or the only one was given back before it asked for a Runner.
       const noRunnerAskedFor = coordinator.failureDetail?.noRunnerAskedFor === true
-        || (coordinator.attempt === 0 && coordinator.controllerGeneration === 0 && !coordinator.controllerBootId);
+        || (coordinator.attempt === 0 && coordinator.controllerGeneration === 0 && !coordinator.controllerBootId
+          && coordinator.failureDetail?.savedConversationUntouched !== false);
       const [settled] = await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure",
         ...(noRunnerAskedFor && !coordinator.leaseOwner ? { failureDetail: { ...coordinator.failureDetail,
           beforeFirstTurn: true, providerEventsExist: false, noRunnerAskedFor: true } } : {}),
