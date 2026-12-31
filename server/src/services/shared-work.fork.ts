@@ -9,8 +9,11 @@ const shared = new Set<DeliveryQueue>([
   q.externalConversationSettlement, q.nativeRecoveryNotices, q.nativeRunProjection,
   q.nativeStatusReassessment, q.nativeReviewResponse, q.nativePendingEffects,
   q.automaticCompletionReviews, q.obsoletePolicyReviews, q.instructionCommit, q.providerLimitResume,
+  q.strandedAssignments, q.assignedWorkInvariant, q.resolvedDependencies, q.staleIssueLocks,
+  q.orphanBlockers, q.activeRecoveryActions, q.taskWatchdogs,
+  q.deferredExecutionReceipts, q.taskRetryReceiptSettlement, q.nativeStatusWakeIntents,
 ]);
-let count: number | undefined;
+let count: number | undefined, said: boolean | undefined;
 function carriers() {
   const value = process.env.PAPERCLIP_SERVER_SHARED_WORK;
   if (value === undefined) return 0;
@@ -36,6 +39,10 @@ export function watchSharedWork(queue: DeliveryQueue, change: (active: boolean) 
     }
     clearTimeout(timer);
     timer = undefined;
+    if (self && said !== next) {
+      said = next;
+      logger.info({ carries: next, epoch: self.epoch, carriers: limit }, next ? "This server carries the shared work" : "This server leaves the shared work to others");
+    }
     if (active !== next) change(active = next);
   }
   update();
