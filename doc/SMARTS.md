@@ -11,6 +11,8 @@ people write in it at the same time. It is off until the experimental setting
 | `server/src/smarts/service/` | A small program of its own: the live connections, the log of edits, the rooms |
 | `server/src/smarts/supervisor.ts` | Starts, stops and restarts it |
 | `server/src/smarts/passthrough.ts` | Passes the live connections on to it; it listens on `127.0.0.1` only |
+| `server/src/smarts/service/finish.ts` | When a draft becomes a finished version |
+| `server/src/smarts/versions.ts` | Saves finished versions like any other write of a document |
 | `server/src/smarts/make.ts` | The one way to make a new Smart |
 | `server/src/routes/smart-documents.ts` | The addresses of one Smart, `/api/smarts/{id}` |
 | `packages/db/src/schema/smarts.ts` | Its tables. Only Paperclip's migrations create or change them |
@@ -43,6 +45,39 @@ people write in it at the same time. It is off until the experimental setting
   Raise it with a migration whenever an older service could not read or write the
   new form.
 
+## Finished versions
+
+Agents, search, links and approvals see a document's last finished version, never
+the draft. The process makes one of the draft
+
+- when the last person goes back or opens something else. Whoever only lost their
+  connection may be in the middle of a sentence, so that doesn't count;
+- after 5 minutes in which nobody has typed;
+- after 30 minutes of steady typing, at the next pause of 3 seconds, or 5 minutes
+  later without one;
+- right before the document is locked, and when Smarts are switched off. What people type
+  while it is being locked waits, and the lock looks once more in its own transaction. If it can't
+  be done just then, because the process is starting for example, the document isn't
+  locked, and whoever wanted to is told to try again (`503`). A server that doesn't run
+  the process can't have it done, so there that holds as long as something is unfinished.
+  A page that can't be made into a text at all is locked with the text it has.
+
+The times come from the saved edits, so a restart in between changes nothing. A
+restart by itself finishes nothing.
+
+The process keeps the version in `smart_versions`: a whole copy of the page, its
+title and its text. Then the server saves the text with the function that every
+write of a document uses, in the name of whoever typed last, and does everything
+that follows such a write. That function refuses any other text for a Smart: it
+compares the document, the title, the text and the author with the version that is
+named (`not-smart.ts`). Nobody's rights are asked about again here: every edit in
+a version was accepted while its author had the right to write. So a version is also
+made, in their name, if they have lost access since. If neither the text nor the title has changed, there is
+no new revision, because one would cancel an approval that waits. With a new
+revision, an approval of the old text ends in the same transaction. If a server on
+an older build has saved a text beside the draft, that text stays in the history,
+and the new revision says which one it replaces.
+
 ## Running it
 
 - **It needs people who sign in.** In `local_trusted` mode it doesn't start, and its
@@ -66,7 +101,7 @@ people write in it at the same time. It is off until the experimental setting
 
 ## Testing
 
-`server/src/__tests__/smarts*.integration.test.ts` start a real server with made-up
+`server/src/__tests__/smart*.integration.test.ts` start a real server with made-up
 people and use it from outside. To test the server as it is built for the image:
 
 ```sh
