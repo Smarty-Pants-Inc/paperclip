@@ -17,6 +17,7 @@ import { githubResponseCommentService } from "../services/chat-github-response-c
 import { agentWakeupRequests, chatActions, chatEndpointLeases, chatIdentityLinks, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
+import { DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS } from "../services/durable-chat-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -34,8 +35,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
 
   /** A GitHub chat task whose last run failed and whose recovery action holds it. The person's next chat message is
    * saved behind that hold; then the person closes the task on the board (the issues route). */
-  async function savedThenClosed(closeAs: "cancelled",
-    providerCase?: "review" | "same-head" | "paused" | "late-version" | "posting" | "busy" | "lost-receipt" | "shared-busy" | "shared-lost" | "shared-unposted",
+  async function savedThenClosed(closeAs: "cancelled" | "backlog",
+    providerCase?: "review" | "same-head" | "paused" | "late-version" | "late-lost" | "posting" | "busy" | "lost-receipt" | "shared-busy" | "shared-lost" | "shared-unposted",
     beforeRetry?: (id: string, retry: () => Promise<unknown>) => Promise<void>) {
     const f = await rev.reviewBotFixture();
     const heartbeat = heartbeatService(db);
@@ -87,6 +88,11 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
     let reopen: (() => Promise<number>) | undefined;
     let finishPost: (() => Promise<void>) | undefined;
     const followUp = () => say("42702", "please also check the migration");
+    /** The failed run is written once more after the message came, so the pause is newer than the message. */
+    const pauseAfterLaterWrite = () => f.wakeup.mockImplementation(async (agentId, options) => {
+      await db.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, failed!.id));
+      return heartbeat.wakeup(agentId, { ...options, allowRunCoalescing: false });
+    });
     if (automatic) {
       const pull = { number: 427, title: "Review", body: "", state: "open", draft: false,
         base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "b".repeat(40) }, user: { id: 42, login: "octocat" }, labels: [] };
@@ -114,7 +120,8 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
         expect(await reopen()).toBe(202);
         await waitForReview(2);
       }
-    } else if (providerCase === "lost-receipt" || retryShared) {
+    } else if (providerCase === "lost-receipt" || providerCase === "late-lost" || retryShared) {
+      if (providerCase === "late-lost") pauseAfterLaterWrite();
       f.setSupplementalProviderFetch(async (input, init) => {
         if (init?.method !== "POST" || !String(init.body).includes("Work is paused")) return undefined;
         f.setSupplementalProviderFetch(null);
@@ -144,12 +151,7 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       await withGitHubPublicationLease(db, { companyId: f.companyId, endpointId: f.endpoint.id,
         repositoryId: "97531", number: 427 }, f.providerFetch, followUp);
     } else {
-      if (providerCase === "late-version") {
-        f.wakeup.mockImplementation(async (agentId, options) => {
-          await db.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, failed!.id));
-          return heartbeat.wakeup(agentId, { ...options, allowRunCoalescing: false });
-        });
-      }
+      if (providerCase === "late-version") pauseAfterLaterWrite();
       await followUp();
     }
     await expect.poll(deferred, { timeout: 10_000 }).toHaveLength(providerCase === "same-head" ? 2 : 1);
@@ -221,6 +223,51 @@ describeEmbeddedPostgres("a saved chat message on a task the person then closed"
       expect(check).toMatchObject({ status: "processed", result: { state: "error" } });
       await checks.processPending();
       expect(s.writes).toHaveLength(1);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  /** Every try at its own time, until the saved message is given up. */
+  async function useUpAllTries(s: Awaited<ReturnType<typeof savedThenClosed>>) {
+    for (const wait of [...DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS, 0]) {
+      await s.heartbeat.resumeDeferredExecutionReceipts({ companyId: s.f.companyId });
+      await db.update(agentWakeupRequests).set({ createdAt: sql`${agentWakeupRequests.createdAt} - make_interval(secs => ${wait / 1000 + 1})`,
+        payload: sql`case when ${agentWakeupRequests.payload} ? 'chatResume' then jsonb_set(${agentWakeupRequests.payload}, '{chatResume,nextAttemptAt}',
+          to_jsonb(((${agentWakeupRequests.payload} #>> '{chatResume,nextAttemptAt}')::timestamptz - make_interval(secs => ${wait / 1000 + 1}))::text))
+          else ${agentWakeupRequests.payload} end` }).where(and(eq(agentWakeupRequests.companyId, s.f.companyId), eq(agentWakeupRequests.id, s.receipt.id)));
+    }
+    expect(await s.state()).toMatchObject({ status: "backlog", runs: [], receipt: { status: "skipped", error: "retry_exhausted:task_backlog" } });
+  }
+
+  it("completes the check of an automatic review that used up all its tries", async () => {
+    const s = await savedThenClosed("backlog", "review");
+    try {
+      await useUpAllTries(s);
+      await githubReviewCheckService(db, s.f.providerFetch).processPending();
+      expect(s.writes).toMatchObject([{ head_sha: "b".repeat(40), status: "completed", conclusion: "action_required" }]);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("says on the pause of a person's comment that it was not started, once it used up all its tries", async () => {
+    const s = await savedThenClosed("backlog", "paused");
+    try {
+      await useUpAllTries(s);
+      await s.responses.processPending();
+      const ack = await s.response();
+      expect(ack).toMatchObject({ status: "processed", result: { final: true } });
+      expect(s.f.responseComments.get(Number(ack!.result!.id))?.body).toContain("This follow-up was not started.");
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("says it on a pause that is newer than the message, also when the answer to the pause's POST was lost", async () => {
+    const s = await savedThenClosed("backlog", "late-lost");
+    try {
+      expect((await s.response())?.result?.id).toBeUndefined();
+      await useUpAllTries(s);
+      await s.responses.processPending();
+      await s.responses.processPending();
+      expect([...s.f.responseComments.values()].map(comment => String(comment.body).split("\n\n<!--")[0]))
+        .toEqual(["This follow-up was not started. Open the task in Paperclip for details."]);
+      expect(await s.response()).toMatchObject({ status: "processed", result: { final: true } });
     } finally { resetProcessRunAdmissionForTests(); }
   }, 120_000);
 

@@ -47,6 +47,7 @@
     "server/src/__tests__/chat-channels/github-setup-ping.fork.integration.test.ts": 35000,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 52606,
     "server/src/__tests__/chat-channels/message-after-stop.integration.test.ts": 9303,
+    "server/src/__tests__/chat-channels/message-out-of-tries.fork.integration.test.ts": 12000,
     "server/src/__tests__/chat-channels/person-stop-linked-message.fork.integration.test.ts": 11429,
     "server/src/__tests__/chat-channels/queued-message-sender-access.fork.integration.test.ts": 105000,
     "server/src/__tests__/chat-channels/slack-form-enrollment-wait.integration.test.ts": 12547,
