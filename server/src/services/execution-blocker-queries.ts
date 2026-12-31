@@ -165,6 +165,8 @@ export const blockerWakeupsStatements = preparedStatements((db: Db, shape: Singl
       commentId: sql<string | null>`${agentWakeupRequests.payload}->>'commentId'`,
       wakeCommentId: sql<string | null>`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentId}'`,
       wakeCommentIds: sql<unknown>`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}'`,
+      pauseKey: sql<string | null>`case when ${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
+        then ${agentWakeupRequests.idempotencyKey} end`,
       taskRetrySourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
       executionWaitReason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
       recoveryActionId: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}'`,

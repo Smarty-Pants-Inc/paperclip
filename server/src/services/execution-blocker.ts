@@ -46,6 +46,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { heldRecoveryStopAt } from "./held-recovery-stop-at.js";
+import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "./system-recovery-state.js";
 import { nativeManualAdmissionHoldMatches } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
@@ -479,6 +480,27 @@ function isGuid(value: unknown): value is string {
   return typeof value === "string" && GUID_RE.test(value);
 }
 
+/** The notice and the button must both wait for a live save, even if its first attempt overruns the window. */
+export function holdRecoveryInFlight(action: Pick<BlockerAction, "createdAt" | "evidence">, now = Date.now()) {
+  const recovery = readSystemRecovery(action.evidence);
+  const withinWindow = now < action.createdAt.getTime() + SYSTEM_RECOVERY_WINDOW_MS;
+  if (!recovery) return action.evidence.workspaceRestoreRecovery != null && withinWindow;
+  if (!["scheduled", "running", "awaiting_evidence"].includes(recovery.state)) return false;
+  const active = action.evidence.systemRecoveryActiveAt;
+  if (recovery.state === "running" && typeof active === "number" && active > now - 45_000) return true;
+  return recovery.deadlineAt !== null ? now < recovery.deadlineAt : withinWindow;
+}
+
+// Retry is new intent, not proof of a reusable workspace. Never relax the repair check itself.
+function pausedChatCanStartFresh(action: BlockerAction, runId: string) {
+  const e = action.evidence, recovery = readSystemRecovery(e);
+  return action.cause === "native_continuation_requires_reconciliation" && e.runId === runId
+    && e.workspaceRestoreFailure === "restore_failed" && hasRequiredWorkspaceRecovery(e)
+    && !e.workspaceOwnerRecovery && !e.sshWorkspaceRepair && !holdRecoveryInFlight(action)
+    && (e.systemRecovery == null || (recovery?.sourceRunId === runId && !recovery.freshAttemptRunId
+      && !recovery.nextAttemptAt && recovery.failure?.retryClass !== "recheck_evidence"));
+}
+
 function mayHaveCompletedRestoreRelease(action: BlockerAction): boolean {
   const ev = action.evidence;
   if (ev.workspaceRestoreFailure === "restore_unsafe_archive") return false;
@@ -636,8 +658,10 @@ function projectExecutionBlocker(input: {
       ? "Execution was cancelled; its source was not recorded."
       : run?.error ? withoutSqlStatementText(run.error, readRunFailureCause(run.resultJson)) : run?.error);
   const retryOffered = canRetry && (!chatBinding || recoveredFailure) && heldRetryOffersRetry(heldRefusal);
+  const freshRetry = retryOffered && workspaceRepairRequired && run?.status === "cancelled"
+    ? "To start a new turn, press Retry. The latest files may be missing in the new workspace." : null;
   const recoveryState = workspaceRecoveryState?.status === "recovered"
-    ? { ...workspaceRecoveryState, message: recoveredWorkMessage(run?.status, retryOffered) }
+    ? { ...workspaceRecoveryState, message: freshRetry ?? recoveredWorkMessage(run?.status, retryOffered) }
     : workspaceRecoveryState && { ...workspaceRecoveryState, canRetry: workspaceRecoveryState.canRetry && retryOffered,
       ...(workspaceRecoveryState.status === "queued" || workspaceRecoveryState.status === "recovering"
         ? { ...recoveryStop(heldRecoveryStopAt(action.evidence)), ...recoveryGeneration(action.evidence) } : {}) };
@@ -669,7 +693,7 @@ function projectExecutionBlocker(input: {
   if (run?.resultJson?.externalWorkspaceInspection && !restoreHold) {
     nextAction = "Verify the Grok connection, then send a new message to continue. The stopped work will not be replayed.";
   }
-  const shownAction = workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction);
+  const shownAction = freshRetry ?? workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction);
   const baseNextAction = retryOffered ? shownAction : withoutRetryAdvice(shownAction);
   const parkedWakeNote = parkedWakeCount > 0
     ? ` ${parkedWakeCount} saved ${parkedWakeCount === 1 ? "wake is" : "wakes are"} waiting for this task.` : "";
@@ -1054,9 +1078,9 @@ export async function listExecutionBlockersForIssues(
     if (exportSource && isGuid(exportSource.leaseId)) exportLeaseIdSet.add(exportSource.leaseId);
     const ownerCanRetry = Boolean(run && conversation?.assigneeAgentId === run.agentId && !["done", "cancelled"].includes(conversation.status));
     // The chat owner's task Retry asks for a new turn with the parked input, not a replay of the cancelled run.
-    // Keep the ordinary refusal checks below and require the same verified file repair as a recovered failure.
     const pausedChat = Boolean(restoreHold && action.status === "resolved" && action.outcome === "blocked"
-      && workspaceRecoveryState?.status === "recovered" && run?.runtimeMode === "native" && run.startedAt && run.finishedAt
+      && (workspaceRecoveryState?.status === "recovered" || action.evidence.workspaceRecovery == null)
+      && run?.runtimeMode === "native" && run.startedAt && run.finishedAt
       && run.nativeIssueId === issueId && conversation?.conversationAgentId === run.agentId && !withoutWorkspace
       && run.errorCode !== NATIVE_SESSION_CLEANUP_QUARANTINED && isManualOnlyPauseStop(run) && isRunCutByPause(run) && !isCompanyEmergencyStop(run)
       && savedIdsByIssue.has(issueId));
@@ -1145,8 +1169,10 @@ export async function listExecutionBlockersForIssues(
       && ctx.action.evidence.continuationDelivery === "pending");
     const eligibleContinuation = Boolean(!ctx.restoreHold && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
-    const retryPausedChat = ctx.pausedChat && !workspaceRepairRequired && (savedCountByIssue.has(ctx.issueId)
-      || isGuid(ctx.action.evidence.savedPersonWakeNoticeCommentId));
+    // The cancelled run named its own opening. Its exact hand-back still counts before the first notice exists.
+    const retryPausedChat = ctx.pausedChat && (savedCountByIssue.has(ctx.issueId) || isGuid(ctx.action.evidence.savedPersonWakeNoticeCommentId)
+      || wakeupsByIssue.get(ctx.issueId)?.some(w => !w.runId && w.pauseKey === `continuous-unanswered:${ctx.runId}`))
+      && (workspaceRepairRequired ? pausedChatCanStartFresh(ctx.action, ctx.run!.id) : ctx.workspaceRecoveryState?.status === "recovered");
     const recoveredFailure = retryPausedChat || Boolean(ctx.restoreHold && savedWorkOffersRetry(ctx.workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
     const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && !heldIssueIds.has(ctx.issueId)

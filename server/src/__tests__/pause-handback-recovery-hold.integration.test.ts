@@ -155,6 +155,23 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
   /** "Couldn't answer your message ... press Retry" notices in the chat. */
   const retryNotices = async (f: Chat) => (await db.select().from(issueComments).where(and(
     eq(issueComments.companyId, f.companyId), sql`${issueComments.body} like '%press Retry%'`))).map(comment => comment.body);
+  async function checkOffer(f: Chat, offered: boolean) {
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const blocker = await getExecutionBlocker(db, f.companyId, f.issueId);
+    const page = await taskInterruptionPresentation(db, issue!);
+    expect(blocker).toMatchObject({ workspaceRepairRequired: true, canRetry: offered });
+    expect(page).toMatchObject({ observedRunId: f.runId, canRetry: offered, state: offered ? "failed" : "working" });
+    const notices = await retryNotices(f);
+    expect(notices).toHaveLength(offered ? 1 : 0);
+    if (!offered) return;
+    expect(notices[0]).toContain("latest files may be missing");
+    expect(blocker!.nextAction).toContain("latest files may be missing");
+    const click = { db, companyId: f.companyId, issueId: f.issueId, actorId: f.userId, observedRunId: f.runId, idempotencyKey: randomUUID() };
+    expect(await requestTaskRetry(click)).toMatchObject({ accepted: true });
+    await requestTaskRetry(click);
+    await agedPass(f); await agedPass(f);
+    expect(await runsAfterStop(f)).toMatchObject([{ status: "queued", contextSnapshot: { wakeCommentIds: [f.firstId] } }]);
+  }
   const resume = async (f: Chat) => {
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
     await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
@@ -218,8 +235,7 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     expect(await waits()).toEqual(settled);
     expect(settled.length).toBeLessThanOrEqual(2);
     expect(signals.events.length).toBe(signalled);
-    // The files are saved and the hold still stands: the person is told to press Retry, once.
-    expect(await retryNotices(f)).toHaveLength(1);
+    await checkOffer(f, true);
   }, 60_000);
 
   // Only a receipt that keeps the Resume's claim is selected again; any other one is not
@@ -452,11 +468,10 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     expect(await retryNotices(f)).toEqual([]);
   }, 60_000);
 
-  // The person is told to press Retry when nothing will send the message on its own: the
-  // saved-work recovery gave up, it ran past its own deadline, or the receipt has no Pause claim.
+  // An expired window is not a reason to race a save that is still reporting progress.
   it.each(["recovery-exhausted", "recovery-past-deadline", "recovery-past-window", "first-attempt-heartbeating-past-window",
     "not-adopted-past-window", "no-pause-claim"] as const)
-  ("posts the press-Retry notice once while the hold stands (%s)", async shape => {
+  ("offers Retry once for stalled work, not during a live save (%s)", async shape => {
     const f = await seedPausedChat();
     await requeueNativePreDispatchInput(db, { id: f.runId, companyId: f.companyId });
     const action = await recordSavedNoReplayHold(f, { saved: false });
@@ -471,8 +486,7 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     if (shape === "recovery-past-window") await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
       systemRecoveryActiveAt: Date.now() - 31 * 60_000 }, createdAt: new Date(Date.now() - 31 * 60_000) })
       .where(eq(issueRecoveryActions.id, action.id));
-    // A first attempt still running past the window, its save still marking itself active every 15 s:
-    // that live mark must not move the window's start.
+    // A first attempt still running past the window marks itself active every 15 s.
     if (shape === "first-attempt-heartbeating-past-window") await db.update(issueRecoveryActions).set({ evidence: { ...evidence,
       systemRecovery: { ...recovery, state: "running", attemptId: randomUUID(), attempts: 1 }, systemRecoveryActiveAt: Date.now() },
       createdAt: new Date(Date.now() - 31 * 60_000) }).where(eq(issueRecoveryActions.id, action.id));
@@ -493,9 +507,10 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     await resume(f);
     for (let count = 0; count < 3; count += 1) await agedPass(f);
     expect(await runsAfterStop(f)).toEqual([]);
-    expect(await retryNotices(f)).toHaveLength(1);
+    const offered = shape !== "first-attempt-heartbeating-past-window" && shape !== "no-pause-claim";
+    expect(await retryNotices(f)).toHaveLength(offered ? 1 : 0);
     for (let count = 0; count < 2; count += 1) await agedPass(f);
-    expect(await retryNotices(f)).toHaveLength(1);
+    await checkOffer(f, offered);
   }, 60_000);
 
   it("waits while the hold's owed files are not yet adopted by recovery, within the window", async () => {
@@ -520,15 +535,15 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
     await agedPass(f);
     await agedPass(f);
     // In flight: nothing tells the person to press Retry yet.
-    expect(await retryNotices(f)).toEqual([]);
+    await checkOffer(f, false);
     await saveFiles(f, (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id)))[0]!);
     // The files are saved, but a Runner had started: the hold stands, so now the person is told, once.
     expect((await getExecutionBlocker(db, f.companyId, f.issueId))?.recoveryActionId).toBe(action.id);
     for (let count = 0; count < 2; count += 1) await agedPass(f);
     expect(await retryNotices(f)).toHaveLength(1);
     for (let count = 0; count < 2; count += 1) await agedPass(f);
-    expect(await retryNotices(f)).toHaveLength(1);
     expect(await runsAfterStop(f)).toEqual([]);
+    await checkOffer(f, true);
   }, 60_000);
 
   // The release leg itself, on the recorded run: before the files are saved the hold

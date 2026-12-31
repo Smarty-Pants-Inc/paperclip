@@ -109,7 +109,7 @@ import { createWorkScheduler } from "../work-scheduler.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
-import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { getExecutionBlocker, hasPendingRunCleanup, holdRecoveryInFlight } from "../execution-blocker.js";
 import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
@@ -297,7 +297,6 @@ import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { handOverWaitingStarts, hasRetainedExternalChatRetry, isForTheHolder, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, wordsWaitBehindTheStart, worksOnTheirAccess, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
-import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 import { columnPlaceholder, preparedStatement, preparedStatements, supportsPreparedStatements } from "../prepared-statements.js";
 
@@ -1096,18 +1095,6 @@ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<ty
   if (!waiting) return false;
   await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
   return true;
-}
-
-/** A hold's saved-work recovery that may still clear it: in flight within its own deadline,
- * or, before its first failure sets one, within the recovery window from the hold's creation.
- * That start never moves: a live save marks itself active every 15 s, so its mark cannot bound
- * the wait. Files still owed by a hold that recovery has not adopted yet count the same way. */
-function holdRecoveryInFlight(action: { createdAt: Date; evidence: Record<string, unknown> }, now = Date.now()) {
-  const recovery = readSystemRecovery(action.evidence);
-  const withinWindow = now < action.createdAt.getTime() + SYSTEM_RECOVERY_WINDOW_MS;
-  if (!recovery) return action.evidence.workspaceRestoreRecovery != null && withinWindow;
-  if (!["scheduled", "running", "awaiting_evidence"].includes(recovery.state)) return false;
-  return recovery.deadlineAt !== null ? now < recovery.deadlineAt : withinWindow;
 }
 
 /** A saved receipt a recovery hold refused keeps its Pause marks (deferred-execution-wait.ts).
@@ -3562,7 +3549,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             && blocker.canRetry !== true;
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
             body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved"
-              + (retryRefused ? "." : "; press Retry to continue."),
+              + (retryRefused ? "." : blocker.canRetry && blocker.workspaceRepairRequired && blocker.runStatus === "cancelled"
+                ? `. ${blocker.nextAction}` : "; press Retry to continue."),
             presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
           await tx.update(issueRecoveryActions).set({ evidence: {
             ...current.evidence, savedPersonWakeNoticeCommentId: notice!.id,
