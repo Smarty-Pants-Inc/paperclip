@@ -1,0 +1,61 @@
+// Fork: a server that lays deltas beside its whole saves compares them by itself. It reads both back from the store, one pair at a time, in a process of
+// its own. Nothing waits for that: no save, no end of a turn, no cleanup. The result stands on the whole save's row, in `metadata.beside.compared`.
+import { fork } from "node:child_process";
+import { randomInt } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { and, eq, sql } from "drizzle-orm";
+import { executionWorkspaceSnapshots as snapshots, type Db } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
+
+export type Pair = { companyId: string; workspaceId: string; saveId: string; besideId: string };
+/** `not_compared`: the base or one of the two is gone, or the comparison itself failed. `left_out`: by lot, because too many were waiting. */
+export type Comparison = { result: "equal" | "different" | "not_compared" | "left_out"; reason?: string; seconds?: number; entries?: number;
+  bytes?: { whole: number; delta: number; base: number } };
+
+/** So many pairs wait at most. Of one more, any of them is left out. */
+const MOST_WAITING = 5;
+const LIMIT_MS = 60 * 60_000;
+const waiting: Array<{ db: Db; pair: Pair }> = [];
+let working = false;
+
+/** Takes a pair up for comparison and returns at once. What waits here when the server ends is not compared: its row simply says nothing of a result. */
+export function compareLater(db: Db, pair: Pair) {
+  waiting.push({ db, pair });
+  if (waiting.length > MOST_WAITING) { const [left] = waiting.splice(randomInt(waiting.length), 1); void record(left!.db, left!.pair, { result: "left_out" }); }
+  if (!working) void work();
+}
+
+async function work() {
+  working = true;
+  for (let next = waiting.shift(); next; next = waiting.shift()) await record(next.db, next.pair, await compareInOwnProcess(next.pair));
+  working = false;
+}
+
+async function record(db: Db, pair: Pair, comparison: Comparison) {
+  if (comparison.result === "different") logger.error({ ...pair, ...comparison }, "The delta beside a workspace save does not make the same folder as the save itself");
+  await db.update(snapshots).set({ metadata: sql`jsonb_set(${snapshots.metadata}, '{beside,compared}', ${JSON.stringify({ ...comparison, at: new Date().toISOString() })}::jsonb)` })
+    .where(and(eq(snapshots.companyId, pair.companyId), eq(snapshots.executionWorkspaceId, pair.workspaceId), eq(snapshots.id, pair.saveId),
+      sql`${snapshots.metadata}->'beside'->>'id' = ${pair.besideId}`))
+    .catch((error: unknown) => logger.warn({ err: error, ...pair }, "The comparison of a workspace save with the delta beside it could not be recorded"));
+}
+
+async function compareInOwnProcess(pair: Pair): Promise<Comparison> {
+  let scratch: string | undefined;
+  try {
+    scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-compare-"));
+    const source = import.meta.url.endsWith(".ts"), entry = fileURLToPath(new URL(`./remote-workspace-delta-compare-process.fork.${source ? "ts" : "js"}`, import.meta.url));
+    const child = fork(entry, [JSON.stringify(pair), scratch], { cwd: path.dirname(entry), execArgv: source ? ["--import", "tsx"] : [], stdio: "ignore", timeout: LIMIT_MS, killSignal: "SIGKILL" });
+    // Neither the process nor its channel keeps this server from ending. Without the channel the process ends too.
+    child.unref(); child.channel?.unref();
+    return await new Promise<Comparison>(resolve => {
+      let found: Comparison = { result: "not_compared", reason: "process_ended" };
+      child.once("message", message => { found = message as Comparison; });
+      child.once("error", () => resolve({ result: "not_compared", reason: "process_not_started" }));
+      child.once("exit", () => resolve(found));
+    });
+  } catch { return { result: "not_compared", reason: "process_not_started" }; }
+  finally { if (scratch) await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
+}
