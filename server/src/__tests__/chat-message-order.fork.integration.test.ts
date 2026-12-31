@@ -14,7 +14,8 @@ import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent }
 import { errorHandler } from "../middleware/index.js";
 import { reconsiderQueuedCommentSteering, registerBoardQueuedCommentSteering } from "../modules/wake-queue/index.js";
 import { registerLocalRuntimeApiServer } from "../runtime-api.js";
-import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { configureAgentLifecycle, startAgentLifecycle } from "../services/agent-lifecycle.js";
+import { emergencyResumeCompany, emergencyStopCompany } from "../services/company-emergency-stop.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
@@ -331,6 +332,59 @@ if (process.argv[2] === "--report-server") {
       expect(await settled()).toEqual([[""], [words[0]], [words[1]]]);
       expect(board.sendWouldSteer).toBe(false);
       expect(board.entries[0].automaticHold).toBe("next_run");
+    }, 120_000);
+
+    it("keeps agent pauses set before and during Emergency STOP and delivers the waiting chat once", async () => {
+      await start();
+      const before = randomUUID(), untouched = randomUUID();
+      await db.insert(agents).values([before, untouched].map(id => ({
+        id, companyId, name: `Helper ${id}`, role: "engineer", status: "idle", adapterType: "paperclip_runner",
+      })));
+      const actor = { actorType: "user" as const, actorId: userId };
+      const lifecycle = startAgentLifecycle(db, createLifecycleDriver(db, createPluginWorkerManager()), () => true);
+      const press = (id: string, action: "pause" | "resume") => request(app).post(`/api/agents/${id}/${action}`).send({}).expect(200);
+      const read = async (id: string) => (await request(app).get(`/api/agents/${id}`).expect(200)).body;
+      const deliver = () => deliverConversationComments(db, { id: issueId, companyId, conversationAgentId: agentId }, owner!.heartbeat.wakeup);
+      try {
+        await press(before, "pause");
+        await lifecycle.sweep();
+        await emergencyStopCompany(db, companyId, { actor }, { cancelRun: owner!.heartbeat.cancelRun });
+        await lifecycle.sweep();
+        expect(await read(before)).toMatchObject({ lifecycleHolds: ["manual", "company_paused"] });
+        const stopped = { status: "paused", lifecycleState: "paused", lifecycleHolds: ["company_paused"] };
+        expect(await read(agentId)).toMatchObject(stopped);
+        expect(await read(untouched)).toMatchObject(stopped);
+
+        await press(agentId, "pause");
+        expect(await read(agentId)).toMatchObject({ lifecycleHolds: ["company_paused", "manual"] });
+        const message = await send(words[0]!);
+        await press(agentId, "resume");
+        await lifecycle.sweep();
+        expect(await read(agentId)).toMatchObject(stopped);
+        expect(await deliver()).toBe("deferred");
+        expect(turns).toHaveLength(0);
+        await press(agentId, "pause");
+        await emergencyResumeCompany(db, companyId, { actor });
+        await lifecycle.sweep();
+        const held = { status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] };
+        expect(await read(before)).toMatchObject(held);
+        expect(await read(agentId)).toMatchObject(held);
+        expect(await read(untouched)).toMatchObject({ lifecycleState: "ready", lifecycleHolds: [] });
+        expect(await deliver()).toBe("deferred");
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+
+        await press(agentId, "resume");
+        await lifecycle.sweep();
+        expect(await read(agentId)).toMatchObject({ lifecycleState: "ready", lifecycleHolds: [] });
+        expect(await read(before)).toMatchObject(held);
+        await owner!.heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+        await turn(0);
+        // A second pass over the same outbox must not give the provider a second input.
+        await deliver();
+        expect(await settled()).toEqual([[words[0]]]);
+        expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${message}`)))).toHaveLength(1);
+      } finally { await lifecycle.stop(); }
     }, 120_000);
 
     it("Pause and Resume respect the /new session between saved messages", async () => {
