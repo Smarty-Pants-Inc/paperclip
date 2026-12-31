@@ -64,7 +64,7 @@ import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefin
 import { resolveTaskToolArguments } from "./task-ref-resolver.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { bookWakeWhen } from "../issue-monitor-wake-when.fork.js";
-import { attachGitHubWatches, bookGitHubWatches } from "../github-wake.fork.js";
+import { attachGitHubWatches, bookGitHubWatches, reserveBookingLook } from "../github-wake.fork.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor, validateMonitorDates } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { maskedProjection } from "../withheld-answers.js";
@@ -4383,6 +4383,7 @@ export class PaperclipRunnerToolAuthority {
       }
       return { target, actor, trusted: taskTrust.kind === "standard" && runTrust.kind === "standard" };
     };
+    const look = receiptOnly ? undefined : reserveBookingLook(this.db, this.binding.agentId, input.monitor?.wakeWhen);
     const result = await this.#withMutationReceipt("set_task_monitor", input.idempotencyKey, input, async (tx, context) => {
       const { target, actor, trusted } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
@@ -4412,7 +4413,7 @@ export class PaperclipRunnerToolAuthority {
       await notifyIssueAttentionRetentionWork(tx, { companyId: this.binding.companyId, issueId: target.id });
       validateMonitorDates(input.monitor);
       const booking = await bookWakeWhen(tx, actor, target.companyId, input.monitor,
-        names => bookGitHubWatches(this.db, target, names, trusted));
+        names => bookGitHubWatches(this.db, target, names, trusted, look?.signal));
       const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor);
       attachGitHubWatches(target, patch, booking.github ?? null);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -4439,7 +4440,7 @@ export class PaperclipRunnerToolAuthority {
       replayed = true;
       replayStatus = target.status;
       replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
-    } });
+    } }).finally(look?.release);
     if (result === undefined) return undefined;
     if (publication) publishActivity(publication);
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };

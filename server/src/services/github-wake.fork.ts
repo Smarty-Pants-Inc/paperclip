@@ -30,10 +30,30 @@ function watches(issue: Issue, names: string[], booking: string): GitHubWait[] {
   });
 }
 
+// Reserve before acquiring a mutation connection. Each immediate look holds
+// that connection and borrows from the pool for the login. On small pools
+// leave room for unrelated work too. Never queue a booking behind a look.
+const bookingLooks = new Map<string, AbortController>();
+export function reserveBookingLook(db: Db, agentId: string, names?: string[]) {
+  if (!names?.some(parseGitHubWatch)) return;
+  // Mutations by the same agent also serialize on its row. Let a competing
+  // booking through instead of holding that lock through a network delay.
+  const earlier = bookingLooks.get(agentId);
+  if (earlier) {
+    earlier.abort();
+    return;
+  }
+  const capacity = Math.min(10, Math.floor((db.$client.options.max - 1) / 2));
+  if (bookingLooks.size >= capacity) return;
+  const controller = new AbortController();
+  bookingLooks.set(agentId, controller);
+  return { signal: controller.signal, release: () => { bookingLooks.delete(agentId); } };
+}
+
 // Called after authorization and receipt replay, while the target is locked.
 // Use the pool, not the mutation transaction, for credential work. A slow
 // installation lookup may outlive the deadline but cannot use a released tx.
-export async function bookGitHubWatches(db: Db, issue: Issue, names: string[], trusted: boolean) {
+export async function bookGitHubWatches(db: Db, issue: Issue, names: string[], trusted: boolean, look?: AbortSignal) {
   const booking = randomUUID();
   const waits = watches(issue, names, booking);
   if (waits.length !== names.length) throw unprocessable("Use repo#number or repo@<40-hex commit>:check name, optionally prefixed by owner/.");
@@ -42,14 +62,16 @@ export async function bookGitHubWatches(db: Db, issue: Issue, names: string[], t
   const state: WatchState = { booking, agentId: issue.assigneeAgentId!, responsibleUserId: issue.responsibleUserId,
     bookedAt, nextPollAt: nextSlot(bookedAt), seen: [] };
   if (!waits.length) return { notices, names: [], state: null };
-  const signal = AbortSignal.timeout(4_500);
   const answers = new Map<GitHubWait, Observation>();
-  if (trusted) await Promise.race([
-    lookAtGitHub(db, waits, bookedAt, signal, async (wait, result) => {
-      if (!signal.aborted) answers.set(wait, result);
-    }),
-    new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })),
-  ]);
+  if (trusted && look && !look.aborted) {
+    const signal = AbortSignal.any([look, AbortSignal.timeout(4_500)]);
+    await Promise.race([
+      lookAtGitHub(db, waits, bookedAt, signal, async (wait, result) => {
+        if (!signal.aborted) answers.set(wait, result);
+      }),
+      new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })),
+    ]);
+  }
   for (const wait of waits) {
     const { name } = wait.watch;
     const observation = answers.get(wait);
