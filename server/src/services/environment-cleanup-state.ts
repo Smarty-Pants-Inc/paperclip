@@ -1,7 +1,6 @@
 import { and, eq, or, sql } from "drizzle-orm";
 import { environmentLeases, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextReplacedSandboxCleanupAt } from "./replaced-sandbox-cleanup.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
 import { STOPPED_FOR_HOLDER_KEY } from "./sandbox-stop-and-retain.js";
@@ -162,11 +161,10 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
     ${pendingCleanupDeadlineSql()}))` }).from(environmentLeases).where(sql`${environmentLeases.status} = 'pending_cleanup'`);
   const [creation] = await db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());
-  const expiry = await nextAbandonedWorkspaceFileHoldExpiryAt(db);
   const warmStop = await nextWarmSandboxStopAt(db);
   const replaced = await nextReplacedSandboxCleanupAt(db, backoffMs);
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
-  const deadlines = [creation?.next, expiry, warmStop, replaced, buffered]
+  const deadlines = [creation?.next, warmStop, replaced, buffered]
     .filter((value): value is string | number => value != null).map(value => Math.max(earliest, Number(value)));
   if (row?.next != null) deadlines.push(Number(row.next));
   return deadlines.length ? Math.min(...deadlines) : null;
