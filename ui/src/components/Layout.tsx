@@ -41,6 +41,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { standsAloneAgentPage } from "../pages/agent-detail/stands-alone";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useShortMenus } from "../hooks/useShortMenus";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
@@ -327,7 +328,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       />
     )
   ) : null;
-  const secondarySidebar = showChatList ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+  // With the menus short, an agent's one page and a single run stand alone, without the list of the agent's pages.
+  const { short: shortMenus } = useShortMenus();
+  const agentPagesList = shellRoute.builtInContextualSurface === "agent" && Boolean(agentId)
+    && !(shortMenus && standsAloneAgentPage(companyPathSegments));
+  const secondarySidebar = showChatList ? <AgentConversationsSidebar /> : agentPagesList && agentId ? (
     <Suspense fallback={null}>
       <AgentContextualSidebar agentRef={agentId} />
     </Suspense>
@@ -341,7 +346,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     </div>
   ) : isAgentChatRoute ? (
     <AgentConversationsSidebar mobileSwitcher />
-  ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+  ) : agentPagesList && agentId ? (
     <Suspense fallback={null}>
       <AgentContextualMobileNav agentRef={agentId} />
     </Suspense>
