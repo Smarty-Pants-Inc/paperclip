@@ -733,8 +733,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   }
 
   async function runSaved(task: Awaited<ReturnType<typeof pendingCap>>, ids: string[]) {
-    const { worker, routes, runs, issueId, processWorker } = task;
-    await processWorker();
+    const { worker, routes, runs, issueId } = task;
     await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
     await routes.heartbeat.drainActiveRunExecutions();
     const consumers = (await runs()).filter(row => row.status === "succeeded").flatMap(row => row.contextSnapshot?.wakeCommentIds ?? []);
@@ -754,6 +753,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const ids = order === "quiet" ? [] : [await routes.agentComment(issueId, true)];
     if (!ids.length) expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({
       companyId, runId: second.id, now: second.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
+    await task.processWorker();
     await free();
     await runSaved(task, ids);
     expect((await runs()).find(row => row.id === second.id)).toMatchObject(ids.length
@@ -1312,6 +1312,9 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         const original = (await wakes()).find(w => w.payload?.commentId === first ||
           (w.payload?._paperclipWakeContext as { wakeCommentId?: string })?.wakeCommentId === first ||
           (route === "chat" && w.idempotencyKey?.startsWith("chat-inbound:")));
+        // The board can dispatch as soon as the slot opens, even before
+        // resumeQueuedRunsForAgent. Install the consumer while it is held.
+        await task.processWorker();
         await free();
         await runSaved(task, wanted);
         if (order === "scheduled" || order === "queued") {
@@ -1415,6 +1418,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(await db.select().from(issues).where(eq(issues.id, issueId)))
       .toMatchObject([{ status: "in_progress", executionRunId: null, checkoutRunId: null }]);
     expect((await runs()).filter(r => r.status === "queued")).toHaveLength(1);
+    await task.processWorker();
     await free!();
     await runSaved(task, [id!]);
   });
