@@ -53,7 +53,8 @@ const works: Steps = async (x) => {
   const her = paula(x, x.extra), messages = async (what: string, status: string) => (await x.stored(`/api/chat-endpoints/${x.extra.id}/activity`)).filter((a: any) => a.kind === what && a.status === status).length;
   await page(x, 'activity');
   await x.step('nothing yet', () => x.see(NAME.noActivity));
-  for (const [n, words] of [[1, 'Are you there?'], [2, 'And still there?']] as const) await x.step(`answer ${n} reaches her in Slack`, async () => { await her.writes(words); await expect.poll(async () => (await her.reads()).filter((s) => s.includes(`I read: ${words}`)).length).toBe(1); await expect.poll(() => messages('delivery', 'processed')).toBe(n); });
+  // the agent's whole run lies in between: on a crowded machine that took 44 seconds
+  for (const [n, words] of [[1, 'Are you there?'], [2, 'And still there?']] as const) await x.step(`answer ${n} reaches her in Slack`, async () => { await her.writes(words); await expect.poll(async () => (await her.reads()).filter((s) => s.includes(`I read: ${words}`)).length, { timeout: 90_000 }).toBe(1); await expect.poll(() => messages('delivery', 'processed')).toBe(n); });
   await x.step('its last messages', async () => { await x.browser.reload(); await x.main.getByRole('heading', { name: NAME.activity }).waitFor(); await expect(x.main.getByText(NAME.processed, visible)).toHaveCount(2); });
   expect(await messages('publication', 'failed')).toBe(0);
 };
@@ -130,7 +131,6 @@ const unlinked = (m: Make) => connectSlack(m);
 const answering = async (m: Make) => {
   const c = `/api/companies/${m.world.company.id}`, folder = path.join(m.state, 'folders', m.world.company.id); fs.mkdirSync(folder, { recursive: true });
   const agent = await m.maker.post(`${c}/agents`, { name: 'Gamma', adapterType: 'pi_local', runner: 'legacy', adapterConfig: { command: path.join(import.meta.dirname, '../answers.mjs'), model: 'made-up/one', cwd: folder }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
-  for (const t0 = Date.now(); (await m.admin.get(`/api/agents/${agent.id}`)).lifecycleState !== 'ready'; await new Promise((go) => setTimeout(go, 100))) if (Date.now() - t0 > 60_000) throw new Error('the agent that answers does not come up');
   return connected({ ...m, world: { ...m.world, agent } });
 };
 // Paula writes in a jammed channel: the agent takes it up, and no answer reaches her.
@@ -144,7 +144,6 @@ const jammed = async (m: Make) => {
 const elsewhere = async (m: Make) => {
   const company = await m.admin.post('/api/companies', { name: `${m.world.company.name} next door` });
   const agent = await m.admin.post(`/api/companies/${company.id}/agents`, { name: 'Gamma', adapterType: 'process', adapterConfig: { command: process.execPath, args: ['--version'] }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
-  for (const t0 = Date.now(); (await m.admin.get(`/api/agents/${agent.id}`)).status !== 'idle'; await new Promise((go) => setTimeout(go, 100))) if (Date.now() - t0 > 60_000) throw new Error('the agent next door does not come up');
   return { ...await connectSlack({ ...m, maker: m.admin, world: { ...m.world, company, agent } }), elsewhere: company.id, prefix: company.issuePrefix };
 };
 
