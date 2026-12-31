@@ -61,7 +61,16 @@ export async function workspaceArchive(input: {
   /** Optional inclusive bounds on the v1 size, including the header and manifest. */
   minExpandedBytes?: number;
   maxExpandedBytes?: number;
-}): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
+  /**
+   * Capture only: what the capture of the parent save checked in its Git repositories, from the server's own record
+   * of that save (remote-workspace-git-check.ts). Never pass anything that was read from a file in the sandbox.
+   */
+  checkedGit?: { states: string[]; packs: string[] };
+}): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number;
+  /** Set when the capture checked every Git repository it saved: the repositories and packs that passed, by content. */
+  gitCheck?: { schema: "paperclip.workspace-git-check.v1"; states: string[]; packs: string[] };
+  /** How much of that check had to run: repositories saved, histories connected, packs verified. */
+  gitCheckRuns?: { repositories: number; histories: number; packs: number } }> {
   const fs = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
   const path = await import("node:path");
@@ -525,6 +534,78 @@ export async function workspaceArchive(input: {
     // command, it reports what is missing beyond that: an object this repository really lost.
     if (await missesObjects() && await missesObjects("-c", "remote.paperclip-save.promisor=true")) fail("git_object_missing");
   };
+  // Raise this version, here and in remote-workspace-git-check.ts, whenever verifyGitObjects checks something else or
+  // the digests below cover something else. It is part of every digest, so an earlier record then matches nothing.
+  const gitCheckSchema = "paperclip.workspace-git-check.v1" as const;
+  const checkedGit = new Set([...input.checkedGit?.states ?? [], ...input.checkedGit?.packs ?? []]);
+  const gitStates = new Set<string>(), gitPacks = new Map<string, number>();
+  const gitCheckRuns = { repositories: 0, histories: 0, packs: 0 };
+  let gitVersion: string | undefined;
+  // The index's content without the file times, file numbers, owner and size of its entries. An ordinary `git status`
+  // rewrites those after a restore, and the connectivity check doesn't read them. Everything else counts, byte for
+  // byte: modes, objects, flags, names, the cache tree and the resolve-undo entries. Null, and so the whole check,
+  // for a damaged index, one split over two files, and any layout this doesn't know.
+  const gitIndexDigest = (bytes: Buffer, format: string) => {
+    const idBytes = format === "sha1" ? 20 : 32, end = bytes.length - idBytes;
+    if (end < 12 || bytes.toString("latin1", 0, 4) !== "DIRC") return null;
+    const version = bytes.readUInt32BE(4), count = bytes.readUInt32BE(8), trailer = bytes.subarray(end);
+    if (version < 2 || version > 4) return null;
+    if (trailer.some(byte => byte !== 0) && !crypto.createHash(format).update(bytes.subarray(0, end)).digest().equals(trailer)) return null;
+    const digest = crypto.createHash("sha256").update(bytes.subarray(0, 12));
+    let at = 12;
+    for (let entry = 0; entry < count; entry++) {
+      // Times, device and file number (24 bytes), mode (4), owner, group and size (12), object, flags, name.
+      const start = at, flags = start + 40 + idBytes;
+      if (flags + 2 > end) return null;
+      let name = flags + ((bytes.readUInt16BE(flags) & 0x4000) ? 4 : 2);
+      if (version === 4) { while (name < end && (bytes[name]! & 0x80)) name++; name++; }
+      const nul = bytes.indexOf(0, name);
+      if (nul < 0 || nul >= end) return null;
+      at = version === 4 ? nul + 1 : start + ((nul - start + 8) & ~7);
+      if (at > end) return null;
+      digest.update(bytes.subarray(start + 24, start + 28)).update(bytes.subarray(start + 40, at));
+    }
+    while (at < end) {
+      if (at + 8 > end) return null;
+      const signature = bytes.toString("latin1", at, at + 4), next = at + 8 + bytes.readUInt32BE(at + 4);
+      if (next > end || signature === "link") return null;
+      // Untracked files, the file system monitor and offsets into this file: rewritten with the times, never objects.
+      if (!["UNTR", "FSMN", "EOIE", "IEOT"].includes(signature)) digest.update(bytes.subarray(at, next));
+      at = next;
+    }
+    return digest.digest("hex");
+  };
+  // Names what the check below reads by content alone, never by a time or a file number. All of it is in the copy's
+  // own `.git`: refs, HEAD, objects, shallow and promisor boundaries, settings and index. So every file there counts,
+  // and nothing that this or a later Git reads can be forgotten in a list. A pack counts with its index files.
+  const gitContents = async (repo: string, format: string) => {
+    gitVersion ??= (await git(repo, ["version"])).trim();
+    const digest = (kind: string, content: unknown) => crypto.createHash("sha256")
+      .update(JSON.stringify([gitCheckSchema, gitVersion, format, kind, content])).digest("hex");
+    const root = path.join(repo, ".git"), names: string[] = [];
+    let known = true;
+    const visit = async (relative: string): Promise<void> => {
+      for (const entry of (await fs.readdir(path.join(root, relative), { withFileTypes: true }))) {
+        const next = relative ? `${relative}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) await visit(next); else if (entry.isFile()) names.push(next); else known = false;
+      }
+    };
+    await visit("");
+    const files = new Map<string, { sha256: string; size: number }>();
+    let nextName = 0;
+    const readers = await Promise.allSettled(Array.from({ length: Math.min(16, names.length) }, async () => {
+      while (nextName < names.length) {
+        const name = names[nextName++]!, file = path.join(root, name), content = await readStableFile(file, undefined, false);
+        const sha256 = name === "index" ? gitIndexDigest(await fs.readFile(file), format) : content.sha256;
+        if (sha256 === null) known = false; else files.set(name, { sha256, size: content.size });
+      }
+    }));
+    for (const reader of readers) if (reader.status === "rejected") throw reader.reason;
+    const packs = new Map([...files].filter(([name]) => /^objects\/pack\/[^/]+\.pack$/u.test(name)).map(([name, pack]) =>
+      [path.basename(name), { size: pack.size, digest: digest("pack", [".pack", ".idx", ".rev"]
+        .map(extension => files.get(name.replace(/\.pack$/u, extension))?.sha256 ?? null)) }] as const));
+    return { state: known ? digest("repository", names.sort().map(name => [name, files.get(name)!.sha256])) : null, packs };
+  };
   // The checks of `git fsck --full --no-dangling` without its single-threaded
   // re-hash of every packed object, which took ~20 s for a Paperclip-sized
   // history on every save. Connectivity proves every reachable object (refs,
@@ -534,10 +615,18 @@ export async function workspaceArchive(input: {
   // last. A pack without one was left by a fetch that was cut off: no object the
   // connectivity check found came from it. It stays in the copy as it is, because
   // nothing here can tell whether another store has what it holds.
+  // What the parent save's capture checked is not checked again if its content is the same: a whole repository, or a
+  // pack in one that changed. Loose objects are hashed each time.
   const verifyGitObjects = async (repo: string) => {
-    await verifyGitConnectivity(repo);
     const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
     if (!["sha1", "sha256"].includes(format)) failGitSetting(repo, "extensions.objectformat", "value_not_supported");
+    const contents = await gitContents(repo, format);
+    const unchanged = contents.state !== null && checkedGit.has(contents.state);
+    gitCheckRuns.repositories++;
+    if (!unchanged) {
+      gitCheckRuns.histories++;
+      await verifyGitConnectivity(repo);
+    }
     const objects = await gitStatePath(repo, "objects");
     const listing = async (directory: string) => fs.readdir(directory)
       .catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return [] as string[]; throw error; });
@@ -558,8 +647,14 @@ export async function workspaceArchive(input: {
     const threads = Math.max(1, Math.min(8, os.availableParallelism?.() ?? os.cpus().length));
     const names = new Set(await listing(packs));
     for (const name of [...names].filter(name => name.endsWith(".pack") && names.has(`${name.slice(0, -5)}.idx`)).sort()) {
-      await git(repo, ["index-pack", "--verify", `--threads=${threads}`, path.join(packs, name)]);
+      const pack = contents.packs.get(name);
+      if (!unchanged && !(pack && checkedGit.has(pack.digest))) {
+        gitCheckRuns.packs++;
+        await git(repo, ["index-pack", "--verify", `--threads=${threads}`, path.join(packs, name)]);
+      }
+      if (pack) gitPacks.set(pack.digest, pack.size);
     }
+    if (contents.state !== null) gitStates.add(contents.state);
   };
   const gitStateHash = async (repo: string, name: string) => {
     const file = await gitStatePath(repo, name);
@@ -1004,8 +1099,13 @@ export async function workspaceArchive(input: {
       }
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
+      // The receipt that carries this record holds 16 KiB. What doesn't fit is left out, smallest packs first, and is
+      // checked again at the next save. Without the source checks of a full capture there is no record.
+      const states = [...gitStates].slice(0, 150);
+      const packs = [...gitPacks].sort((a, b) => b[1] - a[1]).slice(0, 150 - states.length).map(([digest]) => digest);
       completed = true;
-      return { schema: compress ? compressedSchema : schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length };
+      return { schema: compress ? compressedSchema : schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length,
+        ...(gitCheckRuns.repositories ? { gitCheckRuns, ...(states.length || packs.length ? { gitCheck: { schema: gitCheckSchema, states, packs } } : {}) } : {}) };
     } catch (error) {
       return await refuseUnreadable(error, reading);
     } finally {
@@ -1432,5 +1532,5 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digestOrMax, modeOrMin] = process.argv.slice(2), budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,compressFiles:Number(digestOrMax)>0,maxExpandedBytes:Number(digestOrMax),minExpandedBytes:Number(modeOrMin)} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digestOrMax,consumeArchive:modeOrMin === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digestOrMax, modeOrMin, checkedGit] = process.argv.slice(2), budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,compressFiles:Number(digestOrMax)>0,maxExpandedBytes:Number(digestOrMax),minExpandedBytes:Number(modeOrMin),checkedGit:checkedGit ? JSON.parse(checkedGit) : undefined} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digestOrMax,consumeArchive:modeOrMin === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }

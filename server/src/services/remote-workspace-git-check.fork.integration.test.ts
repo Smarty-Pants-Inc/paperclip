@@ -1,0 +1,378 @@
+// test-budget:allow-standalone-db: a save's record of its Git checks lives in the real snapshot ledger, across restores.
+import { execFile } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { deflateSync } from "node:zlib";
+import { and, desc, eq, sql } from "drizzle-orm";
+import { afterAll, aroundEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { agents, closeRegisteredClients, companies, createDb, environmentLeases, environments, executionWorkspaces,
+  executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations } from "@paperclipai/db";
+import type { EnvironmentLease } from "@paperclipai/shared";
+import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { createMaintenanceS3Boundary } from "../__tests__/helpers/maintenance/s3-boundary.js";
+import { withMaintenanceProvider } from "../__tests__/helpers/maintenance/server-harness.js";
+import { createS3StorageProvider } from "../storage/s3-provider.js";
+import { createStorageService } from "../storage/service.js";
+import type { StorageService } from "../storage/types.js";
+import { workspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
+
+const exec = promisify(execFile);
+const git = async (cwd: string, ...args: string[]) => (await exec("git", ["-C", cwd, ...args], { maxBuffer: 64 * 1024 * 1024, env: {
+  PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture",
+  GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_EMAIL: "fixture@example.invalid" } })).stdout.trim();
+const EVERYTHING = { repositories: 1, histories: 1, packs: 1 }, NOTHING = { repositories: 1, histories: 0, packs: 0 };
+
+describe.skipIf(process.platform === "win32")("the Git checks of a save", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>, directory: string, storage: StorageService;
+  let ids: { company: string; agent: string; issue: string; environment: string };
+  /** What every sandbox of the test finds first in its PATH, and what happens to an archive after its capture's checks. */
+  let bin: string, afterCapture: ((archivePath: string) => Promise<Record<string, unknown>>) | null;
+
+  aroundEach(async run => {
+    const s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true });
+    await withMaintenanceProvider(s3.server, async endpoint => {
+      storage = createStorageService(createS3StorageProvider({ bucket: "maintenance-test", region: "us-east-1", endpoint, forcePathStyle: true }));
+      await run();
+      expect(s3.snapshot().errors).toEqual([]);
+    });
+  });
+  beforeAll(async () => {
+    vi.stubEnv("AWS_ACCESS_KEY_ID", "owned-fixture");
+    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "owned-fixture");
+    vi.stubEnv("AWS_SESSION_TOKEN", undefined);
+    directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "git-check-")));
+    database = await startEmbeddedPostgresTestDatabase("git-check-");
+    db = createDb(database.connectionString);
+    vi.stubEnv("DATABASE_URL", database.connectionString);
+    vi.stubEnv("PAPERCLIP_HOME", directory);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+  }, 120_000);
+  afterAll(async () => {
+    if (database) await closeRegisteredClients(database.connectionString);
+    await database?.cleanup();
+    vi.unstubAllEnvs();
+    if (directory) await fs.rm(directory, { recursive: true, force: true });
+  });
+  beforeEach(async () => {
+    ids = { company: randomUUID(), agent: randomUUID(), issue: randomUUID(), environment: randomUUID() };
+    bin = await fs.mkdtemp(path.join(directory, "bin-")); afterCapture = null;
+    await db.insert(companies).values({ id: ids.company, name: "TEST Git checks", issuePrefix: `G${ids.company.slice(0, 7)}` });
+    await db.insert(agents).values({ id: ids.agent, companyId: ids.company, name: "TEST worker", adapterType: "paperclip_runner" });
+    await db.insert(environments).values({ id: ids.environment, name: `sandbox-${ids.environment}`, driver: "sandbox", config: {} });
+    await db.insert(issues).values({ id: ids.issue, companyId: ids.company, title: "Saved work", status: "in_progress", assigneeAgentId: ids.agent });
+  });
+
+  /** A sandbox stand-in: the shipped scripts run as real processes in a folder of their own. */
+  function sandbox(lease: EnvironmentLease, remoteCwd: string): AdapterExecutionTarget {
+    const transfer: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({ operations: await Promise.all(operations.map(async operation => {
+      let bytesTransferred = 0;
+      for (const file of operation.files) {
+        await fs.mkdir(path.dirname(file.targetPath), { recursive: true });
+        await fs.cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory" });
+        if (file.kind === "file") bytesTransferred += (await fs.stat(file.targetPath)).size;
+      }
+      return { operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred };
+    })) });
+    const runner: CommandManagedRuntimeRunner = { syncIn: transfer, syncOut: transfer, execute: async input => {
+      const receipt = { pid: process.pid, startedAt: new Date().toISOString(), signal: null, timedOut: false };
+      try {
+        const { stdout, stderr } = await exec(input.command === "node" ? process.execPath : input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd,
+          timeout: input.timeoutMs, env: { PATH: `${bin}:${process.env.PATH}`, HOME: remoteCwd, TMPDIR: os.tmpdir(), ...input.env }, maxBuffer: 4 * 1024 * 1024 });
+        if (!afterCapture || !stdout.includes('"layout":"captured"')) return { ...receipt, stdout, stderr, exitCode: 0 };
+        const changed = { ...JSON.parse(stdout), ...await afterCapture(path.join(input.args![4]!, "captured", "workspace.pcws")) };
+        return { ...receipt, stdout: JSON.stringify(changed), stderr, exitCode: 0 };
+      } catch (error) {
+        const { code, stdout, stderr } = error as { code?: number; stdout?: string; stderr?: string };
+        return { ...receipt, exitCode: typeof code === "number" ? code : 1, stdout: stdout ?? "", stderr: stderr ?? "" };
+      }
+    } };
+    return { kind: "remote", transport: "sandbox", remoteCwd, runner, provider: lease.provider, leaseId: lease.id,
+      sandboxId: lease.providerLeaseId!, timeoutMs: 120_000 } as Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
+  }
+
+  const snapshot = async (id: string) => (await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, id)))[0]!;
+  const setRecord = async (snapshotId: string, record: Record<string, unknown> | null) => {
+    const { gitCheck: _, ...metadata } = (await snapshot(snapshotId)).metadata ?? {};
+    await db.update(executionWorkspaceSnapshots).set({ metadata: record ? { ...metadata, gitCheck: record } : metadata }).where(eq(executionWorkspaceSnapshots.id, snapshotId));
+  };
+  const record = async (snapshotId: string) => (await snapshot(snapshotId)).metadata?.gitCheck as { schema: string; states: string[]; packs: string[]; snapshotId: string };
+
+  /** The next run on the workspace, in a new sandbox that got the folder back from the save. */
+  async function nextRun(existingWorkspaceId: string | null = null) {
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: ids.company, agentId: ids.agent, nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+    const [row] = await db.insert(environmentLeases).values({ companyId: ids.company, environmentId: ids.environment, heartbeatRunId: runId,
+      issueId: ids.issue, provider: "boat", providerLeaseId: `test-${runId}`, status: "active" }).returning();
+    const remoteCwd = await fs.mkdtemp(path.join(directory, "sandbox-"));
+    const lease = row as EnvironmentLease, target = sandbox(lease, remoteCwd);
+    const workspace = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId, agentId: ids.agent,
+      environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId, source: { kind: "empty" } });
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace, runId, lease, target });
+    /** Saves the folder and tells how much of Git's checks ran. A boundary keeps the sandbox alive for the next save. */
+    const save = async (options: { boundary?: string; assertOwned?: () => Promise<void> } = {}) => {
+      const saved = await saveRemoteWorkspace({ db, storage, workspace: prepared.workspace, runId, lease: prepared.lease, target,
+        assertOwned: options.assertOwned ?? (async () => undefined), ...(options.boundary ? { boundary: options.boundary } : {}) });
+      const [operation] = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, runId),
+        eq(workspaceOperations.phase, "remote_workspace_snapshot"), sql`${workspaceOperations.metadata}->>'boundary' = ${options.boundary ?? "final"}`));
+      if (!options.boundary) {
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        const [current] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+        await db.update(executionWorkspaces).set({ metadata: { ...current!.metadata, remoteWorkspace: {
+          ...readRemoteWorkspaceAuthority(current!.metadata)!, location: null } } }).where(eq(executionWorkspaces.id, workspace.id));
+        await fs.rm(remoteCwd, { recursive: true, force: true });
+      }
+      return { ...saved, checks: (operation!.metadata!.saveTiming as { gitCheckRuns?: unknown }).gitCheckRuns };
+    };
+    return { root: prepared.remoteRoot, workspaceId: workspace.id, save };
+  }
+
+  const commit = async (repository: string, text: string) => {
+    await fs.writeFile(path.join(repository, "work.txt"), `${text}\n`.repeat(200));
+    await git(repository, "add", "."); await git(repository, "commit", "--quiet", "-m", text);
+  };
+  /** Git may compare whole seconds only, so the file gets a time that is years away. */
+  async function statusRewritesIndex(root: string, file: string) {
+    await fs.utimes(path.join(root, file), 1_000_000_000, 1_000_000_000);
+    await git(root, "status");
+  }
+  /** One pack, two loose commits after it, a branch and a tag. */
+  async function repository(root: string) {
+    await git(root, "init", "--quiet", "--initial-branch=main");
+    for (const text of ["first", "second", "third"]) await commit(root, text);
+    await git(root, "branch", "feature/one", "HEAD~1"); await git(root, "tag", "--annotate", "-m", "Released", "v1", "HEAD~2");
+    await git(root, "-c", "pack.writeReverseIndex=true", "gc", "--quiet");
+    await commit(root, "loose"); await commit(root, "newest");
+  }
+  const only = async (folder: string, ending: string) => path.join(folder, (await fs.readdir(folder)).find(name => name.endsWith(ending))!);
+  const loosePath = (root: string, object: string) => path.join(root, ".git/objects", object.slice(0, 2), object.slice(2));
+  /** Changes one byte, and puts the file's old times back. */
+  async function damage(file: string, at: (size: number) => number = size => size >> 1) {
+    const { atime, mtime, mode } = await fs.stat(file), bytes = await fs.readFile(file);
+    bytes[at(bytes.length)]! ^= 0xff;
+    await fs.chmod(file, 0o600); await fs.writeFile(file, bytes); await fs.chmod(file, mode & 0o777); await fs.utimes(file, atime, mtime);
+  }
+
+  it("run again only for what changed since the parent save, across new sandboxes", async () => {
+    const first = await nextRun();
+    await repository(first.root);
+    await fs.mkdir(path.join(first.root, "library")); await repository(path.join(first.root, "library"));
+    const saved = await first.save();
+    expect(saved.checks).toEqual({ repositories: 2, histories: 2, packs: 2 });
+    expect(await record(saved.snapshotId)).toMatchObject({ schema: "paperclip.workspace-git-check.v1", snapshotId: saved.snapshotId,
+      states: [expect.any(String), expect.any(String)], packs: [expect.any(String), expect.any(String)] });
+
+    // A rebuilt sandbox: other times and file numbers. `git status` writes them into the index, and a file changes.
+    const second = await nextRun(first.workspaceId), index = path.join(second.root, ".git/index"), before = await fs.readFile(index);
+    await statusRewritesIndex(second.root, "work.txt");
+    expect((await fs.readFile(index)).equals(before)).toBe(false);
+    await fs.writeFile(path.join(second.root, "notes.txt"), "not in Git\n");
+    const changedFile = await second.save();
+    expect(changedFile.checks).toEqual({ repositories: 2, histories: 0, packs: 0 });
+    expect((await record(changedFile.snapshotId)).states).toEqual((await record(saved.snapshotId)).states);
+
+    // A new commit is connected; the known packs aren't hashed again. The other repository is left alone.
+    const third = await nextRun(first.workspaceId);
+    await commit(third.root, "new work");
+    expect((await third.save({ boundary: "commit" })).checks).toEqual({ repositories: 2, histories: 1, packs: 0 });
+    // Between two saves of the same sandbox: a new pack is hashed, and later nothing is left to do.
+    await git(third.root, "repack", "--quiet", "-ad");
+    expect((await third.save({ boundary: "repack" })).checks).toEqual({ repositories: 2, histories: 1, packs: 1 });
+    await fs.appendFile(path.join(third.root, "notes.txt"), "more\n");
+    expect((await third.save()).checks).toEqual({ repositories: 2, histories: 0, packs: 0 });
+
+    const last = await nextRun(first.workspaceId);
+    await git(last.root, "fsck", "--full", "--strict");
+    expect(await git(last.root, "log", "--format=%s")).toBe("new work\nnewest\nloose\nthird\nsecond\nfirst");
+    expect(await git(last.root, "status", "--porcelain")).toBe("M notes.txt");
+  }, 120_000);
+
+  it("are recorded once for a quiet workspace whose save has no record, and for no capture that wasn't published", async () => {
+    const first = await nextRun();
+    await repository(first.root);
+    const saved = await first.save();
+    await setRecord(saved.snapshotId, null);
+    const { updatedAt } = await snapshot(saved.snapshotId);
+
+    // Checked in full and unchanged: the parent save holds these very bytes, so it gets the record.
+    const quiet = await nextRun(first.workspaceId);
+    expect(await quiet.save()).toMatchObject({ snapshotId: saved.snapshotId, unchanged: true, checks: EVERYTHING });
+    expect(await record(saved.snapshotId)).toMatchObject({ snapshotId: saved.snapshotId, states: [expect.any(String)] });
+    expect((await snapshot(saved.snapshotId)).updatedAt).toEqual(updatedAt);
+    const rebuilt = await nextRun(first.workspaceId);
+    expect(await rebuilt.save({ boundary: "rebuilt" })).toMatchObject({ snapshotId: saved.snapshotId, unchanged: true, checks: NOTHING });
+
+    // A capture that lost its run before publication leaves no record, on its own row or the parent's.
+    const parent = await record(saved.snapshotId);
+    await commit(rebuilt.root, "unpublished");
+    let asked = 0;
+    await expect(rebuilt.save({ boundary: "lost", assertOwned: async () => { if (++asked > 2) throw new Error("run_ended"); } })).rejects.toThrow("run_ended");
+    const [lost] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.executionWorkspaceId, first.workspaceId))
+      .orderBy(desc(executionWorkspaceSnapshots.generation)).limit(1);
+    expect(lost!.parentSnapshotId).toBe(saved.snapshotId);
+    expect(lost!.status).not.toBe("committed");
+    expect(lost!.metadata ?? {}).not.toHaveProperty("gitCheck");
+    expect(await record(saved.snapshotId)).toEqual(parent);
+
+    // The import of a local folder reads it once and checks nothing, so it has nothing to record.
+    const imported = path.join(directory, randomUUID());
+    await fs.mkdir(imported); await repository(imported);
+    const archive = (options: object) => workspaceArchive({ kind: "capture", cwd: imported, archivePath: path.join(directory, `${randomUUID()}.pcws`), ...options });
+    expect(await archive({ singlePass: true })).not.toHaveProperty("gitCheck");
+    expect(await archive({})).toHaveProperty("gitCheck");
+  }, 120_000);
+
+  it("all run for a record that doesn't fit: another check, workspace or Git, or a shortened list", async () => {
+    const first = await nextRun();
+    await repository(first.root);
+    const saved = await first.save(), fits = await record(saved.snapshotId), next = await nextRun(first.workspaceId);
+    const other = "0".repeat(64);
+    let round = 0;
+    const checks = async (changed: Record<string, unknown>) => {
+      await fs.writeFile(path.join(next.root, "notes.txt"), `round ${++round}\n`);
+      const [current] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, first.workspaceId));
+      const parent = readRemoteWorkspaceAuthority(current!.metadata)!.snapshotId!;
+      await setRecord(parent, { ...fits, snapshotId: parent, ...changed });
+      return (await next.save({ boundary: `round-${round}` })).checks;
+    };
+    expect(await checks({})).toEqual(NOTHING);
+    expect(await checks({ schema: "paperclip.workspace-git-check.v0" })).toEqual(EVERYTHING);
+    expect(await checks({ snapshotId: saved.snapshotId })).toEqual(EVERYTHING); // The record of another save, or of another workspace's.
+    expect(await checks({ states: [], packs: [other] })).toEqual(EVERYTHING);
+    expect(await checks({ states: [other] })).toEqual({ repositories: 1, histories: 1, packs: 0 });
+    expect(await checks({ states: [...fits.states, "not a digest"] })).toEqual(EVERYTHING);
+    expect(await checks({ packs: Array.from({ length: 151 }, () => fits.packs[0]) })).toEqual(EVERYTHING);
+    // A digest names content for one purpose: a known pack is no known repository.
+    expect(await checks({ states: fits.packs, packs: fits.packs })).toEqual({ repositories: 1, histories: 1, packs: 0 });
+    // The next sandbox image has another Git.
+    const realGit = (await exec("which", ["git"])).stdout.trim();
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh\nfor arg in "$@"; do [ "$arg" = version ] && { echo "git version 99.0.0"; exit 0; }; done\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+    expect(await checks({})).toEqual(EVERYTHING);
+  }, 120_000);
+
+  const damages: Array<[string, (root: string) => Promise<void>]> = [
+    ["a damaged pack", async root => damage(await only(path.join(root, ".git/objects/pack"), ".pack"))],
+    ["a damaged pack index", async root => damage(await only(path.join(root, ".git/objects/pack"), ".idx"))],
+    ["a damaged checksum of a pack index, which the history check doesn't read", async root =>
+      damage(await only(path.join(root, ".git/objects/pack"), ".idx"), size => size - 10)],
+    ["a damaged reverse index", async root => damage(await only(path.join(root, ".git/objects/pack"), ".rev"))],
+    ["a damaged loose object", async root => damage(loosePath(root, await git(root, "rev-parse", "HEAD:work.txt")))],
+    ["a loose object with other, valid content", async root => {
+      const file = loosePath(root, await git(root, "rev-parse", "HEAD:work.txt"));
+      const { atime, mtime } = await fs.stat(file);
+      await fs.rm(file); await fs.writeFile(file, deflateSync("blob 5\0other"), { mode: 0o444 }); await fs.utimes(file, atime, mtime);
+    }],
+    ["a loose commit with bytes behind its end, which only the history check reads", async root => {
+      const file = loosePath(root, await git(root, "rev-parse", "HEAD~1")), { atime, mtime } = await fs.stat(file);
+      await fs.chmod(file, 0o600); await fs.appendFile(file, "garbage"); await fs.utimes(file, atime, mtime);
+    }],
+    ["a missing object", async root => fs.rm(loosePath(root, await git(root, "rev-parse", "HEAD:work.txt")))],
+    ["a missing object of an old commit", async root => {
+      const file = await only(path.join(root, ".git/objects/pack"), ".pack");
+      await fs.rm(file); await fs.rm(file.replace(/\.pack$/u, ".idx"));
+    }],
+    ["a ref to nothing", async root => {
+      await fs.mkdir(path.join(root, ".git/refs/heads"), { recursive: true });
+      await fs.writeFile(path.join(root, ".git/refs/heads/lost"), `${"1".repeat(40)}\n`);
+    }],
+    ["an index whose cached tree doesn't exist", async root => {
+      // Every entry stays as it was, so `git ls-files --stage` answers the same.
+      const file = path.join(root, ".git/index"), { atime, mtime } = await fs.stat(file), entries = await git(root, "ls-files", "--stage");
+      const bytes = (await fs.readFile(file)).subarray(0, -20), tree = Buffer.from(await git(root, "rev-parse", "HEAD^{tree}"), "hex");
+      expect(bytes.includes(tree)).toBe(true);
+      bytes.fill(0x11, bytes.lastIndexOf(tree), bytes.lastIndexOf(tree) + 20);
+      await fs.writeFile(file, Buffer.concat([bytes, createHash("sha1").update(bytes).digest()])); await fs.utimes(file, atime, mtime);
+      expect(await git(root, "ls-files", "--stage")).toBe(entries);
+    }],
+    ["an index with a damaged time", async root => damage(path.join(root, ".git/index"), () => 13)],
+  ];
+
+  it("refuse every kind of damage with its old file times, in a restored folder and between two saves of the same one", async () => {
+    const first = await nextRun();
+    await repository(first.root);
+    await first.save();
+    const restored = await nextRun(first.workspaceId), gitDirectory = path.join(restored.root, ".git"), keep = path.join(directory, randomUUID());
+    const current = async () => readRemoteWorkspaceAuthority((await db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, first.workspaceId)))[0]!.metadata)!.snapshotId;
+    const publishes = async (boundary: string) => {
+      const before = await current(), outcome = await restored.save({ boundary }).then(result => result.checks, (error: Error) => error.message);
+      return { outcome, published: await current() !== before };
+    };
+    await fs.cp(gitDirectory, keep, { recursive: true, preserveTimestamps: true });
+    // First the parent save is the one that this sandbox was restored from, then one that it made itself.
+    for (const parent of ["restored", "saved here"]) {
+      const outcomes: Record<string, unknown> = {};
+      for (const [name, breakIt] of damages) {
+        await breakIt(restored.root);
+        outcomes[name] = await publishes(`${parent}: ${name}`);
+        await fs.rm(gitDirectory, { recursive: true });
+        await fs.cp(keep, gitDirectory, { recursive: true, preserveTimestamps: true });
+      }
+      const refused = { outcome: expect.stringMatching(/^remote_workspace_/), published: false };
+      expect(outcomes, parent).toEqual(Object.fromEntries(damages.map(([name]) => [name, refused])));
+      // The intact folder is saved from the same sandbox, and nothing is checked again.
+      await fs.writeFile(path.join(restored.root, "notes.txt"), `${parent}\n`);
+      expect(await publishes(`${parent}: intact`)).toEqual({ outcome: NOTHING, published: true });
+    }
+  }, 120_000);
+
+  it("refuse a folder whose saved archive was damaged after its checks", async () => {
+    const first = await nextRun();
+    await repository(first.root);
+    // The archive gets other bytes than the ones that were checked, with a matching list, and keeps the good record.
+    afterCapture = async archivePath => {
+      await damage(await only(path.join(first.root, ".git/objects/pack"), ".pack"));
+      await fs.rm(archivePath);
+      return await workspaceArchive({ kind: "capture", cwd: first.root, archivePath, singlePass: true });
+    };
+    const saved = await first.save();
+    afterCapture = null;
+    expect(await record(saved.snapshotId)).toMatchObject({ states: [expect.any(String)], packs: [expect.any(String)] });
+
+    const next = await nextRun(first.workspaceId);
+    await fs.writeFile(path.join(next.root, "notes.txt"), "more work\n");
+    await expect(next.save({ boundary: "damaged" })).rejects.toThrow(/^remote_workspace_/);
+  }, 120_000);
+
+  it("know an index in every form that Git writes, and check one split over two files each time", async () => {
+    const helper = path.join(directory, `${randomUUID()}.cjs`), { remoteWorkspaceArchiveScript } = await import("./remote-workspace-snapshot-archive.js");
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    const capture = async (root: string, checked?: { states: string[]; packs: string[] }) => {
+      const archivePath = path.join(directory, `${randomUUID()}.pcws`);
+      const { stdout } = await exec(process.execPath, [helper, "capture", root, archivePath, ...(checked ? ["0", "0", JSON.stringify(checked)] : [])]);
+      return JSON.parse(stdout) as { gitCheckRuns: unknown; gitCheck: { states: string[]; packs: string[] } };
+    };
+    const forms: Array<[string, (root: string) => Promise<unknown>, typeof NOTHING]> = [
+      ["version 2", async root => expect(((await fs.readFile(path.join(root, ".git/index"))).readUInt32BE(4))).toBe(2), NOTHING],
+      ["version 3", async root => {
+        await fs.writeFile(path.join(root, "planned.txt"), "planned\n"); await git(root, "add", "--intent-to-add", "planned.txt");
+        expect(((await fs.readFile(path.join(root, ".git/index"))).readUInt32BE(4))).toBe(3);
+      }, NOTHING],
+      ["version 4", async root => git(root, "update-index", "--index-version", "4"), NOTHING],
+      ["untracked files", async root => git(root, "update-index", "--force-untracked-cache"), NOTHING],
+      ["split", async root => git(root, "update-index", "--split-index"), { repositories: 1, histories: 1, packs: 0 }],
+    ];
+    for (const [name, change, expected] of forms) {
+      const root = path.join(directory, randomUUID());
+      await fs.mkdir(root); await repository(root);
+      for (const file of ["a", "folder/b", "folder/long name with ünicode.txt"]) {
+        await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true }); await fs.writeFile(path.join(root, file), `${file}\n`);
+      }
+      await git(root, "add", "."); await git(root, "commit", "--quiet", "-m", "More files");
+      await change(root);
+      const checked = (await capture(root)).gitCheck, index = await fs.readFile(path.join(root, ".git/index"));
+      await statusRewritesIndex(root, "folder/b");
+      expect((await fs.readFile(path.join(root, ".git/index"))).equals(index), name).toBe(false);
+      expect((await capture(root, checked)).gitCheckRuns, name).toEqual(expected);
+      // Any other change of the index counts, although no object, ref or time is new.
+      await git(root, "rm", "--quiet", "--cached", "a");
+      expect((await capture(root, checked)).gitCheckRuns, name).toEqual({ repositories: 1, histories: 1, packs: 0 });
+    }
+  }, 120_000);
+});

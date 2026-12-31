@@ -11,6 +11,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
@@ -47,6 +48,7 @@ import {
   beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
+import { savedWorkspaceGitCheck, withWorkspaceGitCheck } from "./remote-workspace-git-check.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
@@ -1407,10 +1409,13 @@ export async function saveRemoteWorkspace(input: {
         archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
     };
     const reusable = readSaveWork(operation.metadata)?.unknown === false;
+    // Only the server's own record of the parent save can spare this capture a part of its Git checks.
+    const checkedGit = existingUpload || seed || !snapshot.parentSnapshotId ? null : await savedWorkspaceGitCheck(input.db, {
+      companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: snapshot.parentSnapshotId });
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing,
+      operationId: operation.id, timing, checkedGit,
       compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
         && await runBeganTurn(input.db, input.workspace.companyId, input.runId),
       ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
@@ -1440,6 +1445,10 @@ export async function saveRemoteWorkspace(input: {
       await input.stoppedWriter.assertQuiet();
       await input.assertOwned();
     }
+    // What this capture checked belongs to the save that holds the captured files: the new one, or the parent if
+    // nothing changed. A parent without this record gets it here, so a quiet task isn't checked again after every rebuild.
+    const gitCheck = captured && "gitCheck" in captured && captured.gitCheck && captured.manifestDigest === saved.manifestDigest
+      && !(unchanged && isDeepStrictEqual(captured.gitCheck, checkedGit)) ? captured.gitCheck : null;
     const at = new Date();
     await input.db.transaction(async tx => {
       await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, operation.issueId);
@@ -1465,6 +1474,8 @@ export async function saveRemoteWorkspace(input: {
           eq(executionWorkspaceSnapshots.sha256, saved.sha256), eq(executionWorkspaceSnapshots.byteSize, saved.byteSize),
           eq(executionWorkspaceSnapshots.generation, saved.generation))).for("update");
         if (!parent) throw new Error("remote_workspace_snapshot_publication_changed");
+        if (gitCheck) await tx.update(executionWorkspaceSnapshots).set({ metadata: withWorkspaceGitCheck(saved.id, gitCheck) })
+          .where(and(eq(executionWorkspaceSnapshots.id, saved.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId)));
       }
       const authority: RemoteWorkspaceAuthority = { ...current, snapshotId: saved.id,
         dirty: boundary !== "final", writerRunId: boundary !== "final" ? input.runId : null };
@@ -1476,7 +1487,8 @@ export async function saveRemoteWorkspace(input: {
           isNull(executionWorkspaceSnapshots.byteSize), isNull(executionWorkspaceSnapshots.key), isNull(executionWorkspaceSnapshots.manifestDigest),
           sql`coalesce(${executionWorkspaceSnapshots.metadata}->'uploads', '[]'::jsonb) = '[]'::jsonb`
         )).returning({ id: executionWorkspaceSnapshots.id })
-        : await tx.update(executionWorkspaceSnapshots).set({ status: "committed", updatedAt: at }).where(and(
+        : await tx.update(executionWorkspaceSnapshots).set({ status: "committed", updatedAt: at,
+          ...(gitCheck ? { metadata: withWorkspaceGitCheck(saved.id, gitCheck) } : {}) }).where(and(
           eq(executionWorkspaceSnapshots.id, saved.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
           eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id), eq(executionWorkspaceSnapshots.status, "uploaded"))).returning({ id: executionWorkspaceSnapshots.id });
       if (!committed) throw new Error("remote_workspace_snapshot_publication_changed");
