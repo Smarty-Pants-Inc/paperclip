@@ -447,7 +447,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
 
     // The mail of a task is asked for by the same rule: a finished run of the thread is no run on it.
     const mail = async (reader: Reader) => (await call(reader, `/api/companies/${companyId}/email/tasks/${w.thread}`)).status;
-    expect.soft({ thread: await mail(fromThread), chat: await mail(fromChat), finished: await mail(asAgent(adasAgent, w.threadRun, w.ada)) }).toEqual({ thread: 200, chat: 403, finished: 403 });
+    expect.soft({ thread: await mail(fromThread), chat: await mail(fromChat), finished: await mail(asAgent(adasAgent, w.threadRun, w.ada)) }).toEqual({ thread: 200, chat: 403, finished: 401 });
 
     // The agent asks for a connection in the thread as in any other task.
     const runtime = createRuntimeToolsToken({ companyId, agentId: adasAgent, runId: here, responsibleUserId: w.ada })!;

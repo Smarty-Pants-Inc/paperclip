@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { and, asc, eq } from "drizzle-orm";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, plugins, type Db } from "@paperclipai/db";
 import { redactSensitiveText } from "../../redaction.js";
 import type { WarmNativeSessionCloseResult } from "../../services/native-runtime/native-session-executor.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
@@ -18,6 +18,15 @@ export type Controller = {
   pause(): Promise<WarmNativeSessionCloseResult>;
   /** Serves the board's task and agent routes from this process, signed in as the owner. Returns the address. */
   serve(): Promise<string>;
+  /** From now on this process does by itself what a server does: its routes, and its background passes on a task's runs. */
+  serveWithRecovery(): Promise<void>;
+  /** Whether it leaves new work to the other servers, as one does that is about to go. */
+  standBy(on: boolean): Promise<void>;
+  /** The clock went on in the database: its passes look at their hours again. */
+  look(): Promise<void>;
+  caughtUp(): Promise<boolean>;
+  /** A person's request to its routes. */
+  request(method: string, path: string, body?: unknown, key?: string): Promise<{ status: number; body: any }>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
 type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
@@ -47,9 +56,10 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
   provider: (method: string, params: unknown) => Promise<unknown>): Promise<Controller> {
   const { companyId, agentId, issueId, owner, environmentId } = ids;
   const [{ heartbeatService }, { registerAssignedMcpGateway }, { createToolGatewayService }, { closeWarmNativeSessionsForEnvironment },
-    { registerLocalRuntimeApiServer }] = await Promise.all([
+    { registerLocalRuntimeApiServer }, { environmentRuntimeService }, { createPluginWorkerManager }] = await Promise.all([
     import("../../services/heartbeat.js"), import("../../services/native-runtime/assigned-mcp-tools.js"), import("../../services/tool-gateway.js"),
-    import("../../services/native-runtime/native-session-executor.js"), import("../../runtime-api.js")]);
+    import("../../services/native-runtime/native-session-executor.js"), import("../../runtime-api.js"), import("../../services/environment-runtime.js"),
+    import("../../services/plugin-worker-manager.js")]);
   const api = createServer();
   registerLocalRuntimeApiServer(api);
   await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
@@ -58,7 +68,7 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
-  const pluginWorkerManager = { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
+  const pluginWorkerManager = { ...createPluginWorkerManager(), isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
     call: (_plugin: string, method: string, params: unknown) => provider(method, params).catch((error: Error) => {
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: redactSensitiveText(error.message) });
     }) } as unknown as PluginWorkerManager;
@@ -70,7 +80,67 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       eq(heartbeatRuns.agentId, agentId))).orderBy(asc(heartbeatRuns.createdAt))).at(-1)!;
     return { id, status, errorCode };
   };
+  let url = "", working = true;
+  let nextWakeAt: () => number | null = () => null;
   return {
+    async serveWithRecovery() {
+      const [{ createApp }, { createStorageService }, { createLocalDiskStorageProvider }, { createDeliveryWorkCoordinator }, { deploymentNotifications },
+        { registerEnvironmentCleanupWork }, { registerWorkspaceRecoveryWork }, { registerOwnershipReconciliationWork }, { executionControlSchedule, registerExecutionControlWork },
+        { deliverReconciledExecutions, settleUnrecoverableExecutions }, { DELIVERY_QUEUES }, { reconcileSafeNativeReplacements }, { verifyStoppedNativeSessionForAutomaticReplacement },
+        { registerControllerInstanceDb, registerControllerInstanceLeaseWork }] = await Promise.all([
+        import("../../app.js"), import("../../storage/service.js"), import("../../storage/local-disk-provider.js"),
+        import("../../services/delivery-work-coordinator.js"), import("../../services/deployment-notifications.js"),
+        import("../../services/environment-cleanup-work.js"), import("../../services/workspace-recovery-work.js"),
+        import("../../services/native-runtime/native-finalization-reconciler.js"), import("../../services/execution-control-work.js"),
+        import("../../services/execution-recovery-resolution.js"), import("../../services/delivery-work-notifications.js"),
+        import("../../services/native-runtime/native-safe-replacement.js"), import("../../services/native-runtime/native-session-executor.js"),
+        import("../../services/controller-instance-lease.js")]);
+      const { createDecisionWakeOriginAgent } = await import("../../services/decision-wakeup.js");
+      const files = `${process.env.PAPERCLIP_HOME}/app`;
+      const app = await createApp(db, { uiMode: "none", serverPort: 0, storageService: createStorageService(createLocalDiskStorageProvider(files)),
+        deploymentMode: "local_trusted", deploymentExposure: "private", allowedHostnames: ["127.0.0.1"], bindHost: "127.0.0.1", authReady: true,
+        companyDeletionEnabled: false, instanceId: randomUUID(), localPluginDir: `${files}/plugins`, managedPluginAutoInstall: [],
+        pluginWorkerManager, decisionServiceOptions: { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat.wakeup) } });
+      // The app looks for the plug-in's own files at its start. This one lives with the test.
+      await app.locals.bundledPluginsStartup;
+      await db.update(plugins).set({ status: "ready", lastError: null });
+      const http = createServer(app);
+      await new Promise<void>(resolve => http.listen(0, "127.0.0.1", resolve));
+      url = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+      const run = () => working, work = createDeliveryWorkCoordinator({ owner: db, canRun: run, onError: error => console.error(error) });
+      await deploymentNotifications(db, work, { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
+      registerControllerInstanceDb(db as never);
+      registerControllerInstanceLeaseWork(db, work);
+      const passes = [registerEnvironmentCleanupWork(db, work, { canRun: run, minimumSpacingMs: 1_000,
+        sweepPending: async backoffMs => { await heartbeat.sweepPendingCleanupLeases({ backoffMs }); } }),
+        registerWorkspaceRecoveryWork(db, work, environmentRuntimeService(db, { pluginWorkerManager }), heartbeat.resumeRemoteStopComments, run),
+        registerOwnershipReconciliationWork(db as never, work, run), heartbeat.registerResidualRecoveryWork(work, run),
+        heartbeat.registerIssueStateRecoveryWork(work, run), heartbeat.registerDeferredReceiptWork(work, run), heartbeat.registerRunDispatchWork(work, run),
+        heartbeat.registerScheduledRetryCancellationWork(work, run), heartbeat.registerNativeWorkspaceFinalizationWork(work, run),
+        heartbeat.registerNativeEnvironmentSettlementWork(work, run), heartbeat.registerNativeRunProjectionWork(work, run), heartbeat.registerNativeResultCommitWork(work, run)];
+      const schedule = executionControlSchedule(db), settle = async () => { await settleUnrecoverableExecutions(db); }, deliver = () => deliverReconciledExecutions(db, heartbeat.wakeup);
+      registerExecutionControlWork(work, [{ queue: DELIVERY_QUEUES.executionDisposition, run: settle, next: schedule.disposition },
+        { queue: DELIVERY_QUEUES.executionReplacement, next: schedule.replacement,
+          run: () => reconcileSafeNativeReplacements(db, new Date(), { verifyStoppedSession: run => verifyStoppedNativeSessionForAutomaticReplacement(db, run) }) },
+        { queue: DELIVERY_QUEUES.executionContinuation, run: deliver, next: schedule.continuation },
+        { queue: DELIVERY_QUEUES.executionPersonInput, run: async () => { await settle(); await deliver(); }, next: async () => null, spacingMs: 1_000 }], run);
+      nextWakeAt = work.nextWakeAt;
+      await Promise.all(passes.map(pass => pass.ready));
+    },
+    async standBy(on) { working = !on; },
+    async look() {
+      const { DELIVERY_QUEUES, notifyDeliveryWork } = await import("../../services/delivery-work-notifications.js");
+      await db.transaction(async tx => { for (const queue of Object.values(DELIVERY_QUEUES)) await notifyDeliveryWork(tx, queue); });
+    },
+    async caughtUp() {
+      const { idleWorkSnapshot } = await import("../../services/task-admission.js");
+      return !working || (idleWorkSnapshot().active === 0 && (nextWakeAt() ?? Infinity) > Date.now());
+    },
+    async request(method, path, body, key) {
+      const response = await fetch(url + path, { method, headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) }, ...(body == null ? {} : { body: JSON.stringify(body) }) });
+      const text = await response.text();
+      return { status: response.status, body: text ? JSON.parse(text) : null };
+    },
     async wake() {
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
         contextSnapshot: { issueId, taskId: issueId } });
