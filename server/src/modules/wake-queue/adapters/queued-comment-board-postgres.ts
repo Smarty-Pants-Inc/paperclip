@@ -406,10 +406,11 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
         and not ${w.payload} ? 'chatCompletionDeliveryIds' and (${c.id} is null or ${currentConversationCommentCondition()})))`)).orderBy(c.createdAt, c.id);
   const waiting = await waitingFileCommentIds(executor, issue, activeRun.id, all.flatMap(row => row.filed && row.id ? [row.id] : []));
   const rows = all.filter(row => !row.filed || !waiting.has(row.id!));
+  // Several receipts of the opening can belong to this run (a delivery tried again merges into it). One that still waits would steer the opening in twice.
   const [opening] = rows;
   if (rows.some(row => row.changed)) return rows.some(row => row.held) ? Infinity : created;
   return opening?.user && opening.at && opening.run === activeRun.id && opening.id === activeRun.contextSnapshot?.wakeCommentId &&
-    rows.every(row => row.ordinary && row.user === opening.user && (row === opening || row.id !== opening.id)) ? opening.at.getTime() : created;
+    rows.every(row => row.ordinary && row.user === opening.user && (row.run === activeRun.id || row.id !== opening.id)) ? opening.at.getTime() : created;
 }
 
 // The messages whose files the live turn can't take, by steerableCopy's own check. Read the attachment registry
