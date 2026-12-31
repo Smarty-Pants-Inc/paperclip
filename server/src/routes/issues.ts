@@ -19135,7 +19135,13 @@ export function issueRoutes(
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
-          issue = await db.transaction(async (tx) => {
+          issue = await retryDeadlockVictim(() => db.transaction(async (tx) => {
+            // Keep the channel work done before BEGIN, not receipts from a rolled-back attempt.
+            postCommitActivityPublications.length = patchChannelPublications.length;
+            postCommitIssueActions.length = 0;
+            stopRelayResult.value = null;
+            transactionalComment = null;
+            commentReused = false;
             if (agentCommentUpdate && existing.conversationAgentId && existing.conversationAgentId !== actor.agentId) {
               // Acquire the company privacy-tree lock before assertAgentInteraction
               // locks the destination conversation row so concurrent peer PATCH and
@@ -19237,7 +19243,7 @@ export function issueRoutes(
             await persistTransitionActivity(tx, updated);
 
             return updated;
-          });
+          }));
         } else {
           issue = await updateIssue();
         }
@@ -24335,6 +24341,20 @@ export function issueRoutes(
         issueBeforeCommentDecision = currentIssue;
         const updatePatch = {
           ...transition.patch,
+          // The decision was prepared before BEGIN. Never apply it to a different review.
+          beforeLockedUpdate: async (tx: Db, locked: typeof issueRows.$inferSelect) => {
+            if (locked.status !== "in_review" ||
+              !isDeepStrictEqual(locked.executionState, currentIssue.executionState) ||
+              !isDeepStrictEqual(locked.executionPolicy, currentIssue.executionPolicy)) {
+              throw conflict("This review has changed. Refresh the task to see its current state.", {
+                code: "execution_stage_changed",
+              });
+            }
+            await assertIssueReviewVerdictActorAllowed(tx, {
+              issue: locked,
+              actor: { type: actor.actorType, id: actor.actorId },
+            });
+          },
           status:
             typeof transition.patch.status === "string"
               ? transition.patch.status
@@ -24372,7 +24392,9 @@ export function issueRoutes(
         const postCommitActivityPublications: ActivityPublication[] = [];
         const postCommitIssueActions: IssuePostCommitAction[] = [];
         try {
-          txResult = await db.transaction(async (tx) => {
+          txResult = await retryDeadlockVictim(() => db.transaction(async (tx) => {
+            postCommitActivityPublications.length = 0;
+            postCommitIssueActions.length = 0;
             const insertedComment = await svc.addComment(
               id,
               req.body.body,
@@ -24430,7 +24452,7 @@ export function issueRoutes(
             }
 
             return { comment: insertedComment, issue: updated };
-          });
+          }));
         } catch (err) {
           if (err instanceof AutoApprovalIssueMissingError) {
             res.status(404).json({ error: "Issue not found" });

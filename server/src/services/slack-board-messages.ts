@@ -14,7 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityAfterCommit } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { slackBoardAuthor } from "./slack-board-authority.js";
 import { preparedStatement } from "./prepared-statements.js";
@@ -260,7 +260,7 @@ export async function mirrorSlackBoardComment(
         })
         .onConflictDoNothing();
     }
-    await logActivity(db as Db, {
+    await logActivityAfterCommit(db as Db, {
       companyId: comment.companyId,
       actorType: "user",
       actorId: comment.authorUserId,

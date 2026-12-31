@@ -34,7 +34,7 @@ import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
-import { connectionIntentDeliveries } from "@paperclipai/db";
+import { afterTransactionCommit, connectionIntentDeliveries } from "@paperclipai/db";
 import { isDeepStrictEqual } from "node:util";
 import {
   and,
@@ -185,6 +185,7 @@ import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
 import {
   logActivity,
+  logActivityAfterCommit,
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
@@ -1794,7 +1795,7 @@ async function resolveLinkedSecretProposal(
     outcome.actor.agentId ??
     outcome.actor.systemId ??
     "system";
-  await logActivity(db, {
+  await logActivityAfterCommit(db, {
     companyId: interaction.companyId,
     actorType,
     actorId,
@@ -2012,7 +2013,7 @@ async function emitInteractionResolvedTelemetry(
       ? (roleByAgentId.get(interaction.createdByAgentId) ?? undefined)
       : undefined;
 
-    withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
+    afterTransactionCommit(() => withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
       interactionKind:
         interaction.kind === "connection_intent" || interaction.kind === "suggest_routine"
           || interaction.kind === "propose_responsibility_bar" || interaction.kind === "propose_automation"
@@ -2029,7 +2030,7 @@ async function emitInteractionResolvedTelemetry(
       }),
       legacyInheritedRestriction:
         interaction.resolverPolicyProvenance === "legacy_inherited_restriction",
-    }));
+    })));
   } catch (error) {
     console.error(
       "[paperclip] Failed to emit interaction.resolved telemetry",
