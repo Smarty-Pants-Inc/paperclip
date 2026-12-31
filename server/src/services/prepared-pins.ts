@@ -14,7 +14,8 @@ export type PreparedPin =
   | "execution-blocker.verify-candidate"
   | "github.response-run-state"
   | "native.response-presentation"
-  | "native.run-projection";
+  | "native.run-projection"
+  | "recovery.assigned-batch";
 
 /** The mark itself, for a statement that is written out: right after its first SELECT, WITH or WITH RECURSIVE. */
 export function pinned(name: PreparedPin): SQL {
