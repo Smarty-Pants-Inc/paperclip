@@ -9,6 +9,7 @@ import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordina
 
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 
+import { stageGitHubWakeEvent } from "../../github-wake-event.fork.js";
 import { githubRepositoryInventoryItemFromPayload } from "./resources.js";
 
 import { dueChatAction, PROVIDER_EFFECT_STALE_MS } from "../../chat-action-work.js";
@@ -587,6 +588,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           .onConflictDoNothing()
           .returning({ id: chatActions.id });
         if (inserted[0]?.id) {
+          await stageGitHubWakeEvent(tx, currentEndpoint.companyId, eventType, parsedPayload);
           return { actionId: inserted[0].id, kind: "staged" } as const;
         }
 
