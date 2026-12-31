@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { unprocessable } from "../errors.js";
+import { removeEarlierConversation } from "./native-runtime/earlier-conversation-files.fork.js";
 import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError } from "./remote-workspace-transport.js";
 
@@ -187,6 +188,7 @@ const existing=stat(filename);
 if(existing && (existing.isSymbolicLink() || !existing.isFile()))throw Error('Unsafe runtime exclusion file');
 const temporary=path.join(root,'.ignore-'+crypto.randomUUID()+'.tmp');
 try{fs.writeFileSync(temporary,'*\n',{flag:'wx',mode:0o600});fs.renameSync(temporary,filename)}finally{fs.rmSync(temporary,{force:true})}
+${removeEarlierConversation}
 `;
 
 export function instructionGitExcludeFailureReason(result: {

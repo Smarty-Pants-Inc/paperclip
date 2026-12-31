@@ -96,6 +96,9 @@ export async function goBackToLastSavedTurn(_db: Db, _input: Session & { runId: 
 
 /** How a turn ends. When only the connection to its Runner broke, this server writes a "turn.failed" itself, in the Runner's name: that is no end. */
 const TURN_EVENTS = ["turn.started", "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"], ONLY_THE_CONNECTION = "notification_transport_failed";
+export const lastTurnEvent = sql<string | null>`(select turn.event_type from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id and turn.run_id = heartbeat_runs.id
+  and turn.event_type in (${sql.join(TURN_EVENTS.map(type => sql`${type}`), sql`, `)})
+  and coalesce(turn.payload#>>'{error,code}', turn.payload#>>'{prpEvent,payload,error,code}', '') <> ${ONLY_THE_CONNECTION} order by turn.seq desc limit 1)`;
 
 /**
  * Whether nothing says yet that the turn before this start was given up, and it has to be looked at: a person stopped the start that
@@ -119,9 +122,7 @@ export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId
 export async function newestRealTurn(db: Db, { companyId, agentId, issueId, sessionId, runId }: Session & { runId: string }) {
   const earlier = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, driver: heartbeatRuns.driverKind,
     actedFor: heartbeatRuns.responsibleUserId, heardNothing,
-    turn: sql<string | null>`(select turn.event_type from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id and turn.run_id = heartbeat_runs.id
-      and turn.event_type in (${sql.join(TURN_EVENTS.map(type => sql`${type}`), sql`, `)})
-      and coalesce(turn.payload#>>'{error,code}', turn.payload#>>'{prpEvent,payload,error,code}', '') <> ${ONLY_THE_CONNECTION} order by turn.seq desc limit 1)`,
+    turn: lastTurnEvent,
     // Not the run's own start: that can wake a sandbox that slept, and it is up only since then.
     turnBegan: sql<string | null>`(select extract(epoch from turn.created_at) * 1000 from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id
       and turn.run_id = heartbeat_runs.id and turn.event_type = 'turn.started' order by turn.seq desc limit 1)` })
@@ -237,14 +238,15 @@ async function restartedWithEveryFile({ lease, environment, target, inspect, sig
 }
 
 /** The conversation can hold what was read with that person's access. The words count too, not only who sent them on. */
-async function actsForTheSamePerson(db: Db, input: { companyId: string; runId: string; context: Record<string, unknown> }, actedFor: string | null): Promise<boolean> {
+export async function actsForTheSamePerson(db: Db, input: { companyId: string; runId: string; context: Record<string, unknown>; requireCommentsOn?: string }, actedFor: string | null): Promise<boolean> {
   const { companyId, runId, context } = input;
   const [run] = await db.select({ actsFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   if (!run || run.actsFor !== actedFor) return false;
   const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId])].filter((id): id is string => typeof id === "string" && id.length > 0);
   if (!ids.length) return true;
-  const written = await db.select({ by: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, ids)));
-  return written.every(({ by }) => by === null || by === actedFor);
+  const written = await db.select({ by: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, ids),
+    input.requireCommentsOn ? eq(issueComments.issueId, input.requireCommentsOn) : undefined));
+  return (!input.requireCommentsOn || written.length === ids.length) && written.every(({ by }) => by === null || by === actedFor);
 }
 
 /** The decision of `crashedTurn`, once the start has found nothing else that asks for a new conversation. */

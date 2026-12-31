@@ -531,7 +531,8 @@ export async function workspaceArchive(input: {
     excludedPaths.add(relative);
   }
   const excluded = (next: string) => input.exclude?.some(item => next === item || next.startsWith(`${item}/`))
-    || next === ".paperclip-runtime" || next.startsWith(".paperclip-runtime/");
+    || next === ".paperclip-runtime" || next.startsWith(".paperclip-runtime/")
+    || next === ".paperclip/earlier-conversations" || next.startsWith(".paperclip/earlier-conversations/");
   const walk = async (root: string, skipGit = false, statOnly = false) => {
     const entries: Entry[] = [];
     // One bound for the whole walk, including nested directories. Reserve each
