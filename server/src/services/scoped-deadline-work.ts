@@ -405,9 +405,10 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     if (carrying) dirty.add("*");
   }
   const worker = coordinator.register(options.queue, {
-    watchCarrier: change => watchSharedWork(options.queue, active => {
-      // A numbered controller can already be the successor on its first registration.
-      if (carrying === active) { dirty.clear(); dirty.add("*"); return; }
+    watchCarrier: change => watchSharedWork(options.queue, (active, leased) => {
+      // Without a lease a server starts with its ordinary first hint. A carrier reads everything once it has one: the
+      // carrier before it may have fallen with a hint about a row that did not change.
+      if (carrying === active && !(active && leased)) return;
       carrying = active;
       revision++;
       if (running) reset = true; else resetPass();

@@ -22,11 +22,11 @@ function carriers() {
   return 0;
 }
 
-export function watchSharedWork(queue: DeliveryQueue, change: (active: boolean) => void) {
+export function watchSharedWork(queue: DeliveryQueue, change: (active: boolean, leased: boolean) => void) {
   if (!shared.has(queue)) return;
   const limit = count ??= carriers();
   if (!limit) return;
-  let active: boolean | undefined, timer: ReturnType<typeof setTimeout> | undefined;
+  let active: boolean | undefined, leased = false, timer: ReturnType<typeof setTimeout> | undefined;
   function update(stable = false) {
     const { self, peers } = readRunControllerReadiness();
     // Before the first lease there is no evidence anyone else will serve.
@@ -43,7 +43,11 @@ export function watchSharedWork(queue: DeliveryQueue, change: (active: boolean) 
       said = next;
       logger.info({ carries: next, epoch: self.epoch, carriers: limit }, next ? "This server carries the shared work" : "This server leaves the shared work to others");
     }
-    if (active !== next) change(active = next);
+    // A server works before it has a lease. Its first one says whether it carries: tell that once, too.
+    if (active !== next || self && !leased) {
+      leased ||= !!self;
+      change(active = next, leased);
+    }
   }
   update();
   const unsubscribe = subscribeRunControllerReadiness(update);
