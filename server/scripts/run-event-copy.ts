@@ -41,7 +41,9 @@ try {
     const store = openCopyStore();
     try {
       if (args.action === "shorten") {
-        line = JSON.stringify(await shortenRuns(db, store, args.options));
+        const result = await shortenRuns(db, store, args.options);
+        line = JSON.stringify(result);
+        if (result.reason) process.exitCode = 1;
       } else if (args.action === "put-back") {
         line = JSON.stringify(await putBack(db, store, args.run));
       } else {

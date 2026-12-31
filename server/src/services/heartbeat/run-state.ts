@@ -2616,7 +2616,7 @@ export function createHeartbeatRunState(db: Db) {
             events = await readDatabaseEvents();
           } else if (afterSeq < mark.nextEventSeq - 1 && !await runContentDeleted(db, mark.companyId, runId)) {
             try {
-              const original = await originalPage(mark, afterSeq, pageLimit());
+              const original = await originalPage(db, mark, afterSeq, pageLimit());
               // Retry may have appended receipts since shortening. Those
               // are newer than the file, and must still be visible.
               const tail = events.filter(event => event.seq >= mark.nextEventSeq);
