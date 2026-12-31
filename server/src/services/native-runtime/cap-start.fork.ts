@@ -1,6 +1,7 @@
-import { and, desc, eq, exists, gt, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, ne, sql, isNull } from "drizzle-orm";
 import { agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
+import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { redactNativeResultText } from "../../redaction.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -41,6 +42,17 @@ export function withdrawnBeforeTurn(run: Pick<Run, "resultJson">) {
   return run.resultJson?.firstTurnDispatchCommitted !== true && fence?.errorCode === CAP_START_REFUSED;
 }
 
+/** Such a start is over here: its executor has given up exactly this claim, and under the fence no turn could begin. Nobody is left who
+ * could confirm its Stop, so nobody is waited for; with several servers its own server's name still stands on the claim. */
+export async function withdrawnStartLetGo(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId">, claim: { attempt: number }) {
+  const [row] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+    eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), eq(nativeRunFinalizations.phase, "terminal_failure"),
+      eq(nativeRunFinalizations.failureCode, "native_retry_cancelled"), eq(nativeRunFinalizations.attempt, claim.attempt),
+      isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.resultId)));
+  return row !== undefined && withdrawnBeforeTurn(row);
+}
+
 /** How long the start waits for the stopped run's own clean-up, from the decision to continue. */
 const CLEANUP_WAIT_MS = 30 * 60_000;
 const CLEANUP_LATE_MESSAGE = "The run before stopped at a limit, and its clean-up did not finish within 30 minutes. Retry the task to go on.";
@@ -65,10 +77,11 @@ async function waitsForTask(tx: Db, run: Run, issueId: string, source: string, e
   if (question) return "hold";
   if (await hasUnstartedChildReport(tx, scope)) return "input";
   // Input that only a run started otherwise may take along starts nothing itself: the continuation takes it.
+  // An answer that its author's Stop holds starts nothing either, until that person's next message.
   const [wake] = await tx.execute(sql`select 1 from ${agentWakeupRequests}
     where company_id = ${run.companyId} and agent_id = ${run.agentId} and run_id is null
       and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId}
-      and coalesce(payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb limit 1`);
+      and coalesce(payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb and ${notStopHeldAnswer} limit 1`);
   return wake ? "input" : null;
 }
 

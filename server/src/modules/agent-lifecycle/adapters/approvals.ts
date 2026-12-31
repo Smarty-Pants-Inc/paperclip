@@ -64,7 +64,12 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
       let agentId = typeof target === "string" ? target : typeof payload.agentId === "string" ? payload.agentId : null;
       if (applied && status === "approved") {
         if (agentId) {
-          const activated = await records.activatePendingApproval(agentId, approval ? payload : null, approval ? approval.requestedByUserId : userId);
+          const activated = await records.activatePendingApproval(
+            agentId,
+            approval ? payload : null,
+            approval ? approval.requestedByUserId : userId,
+            companyId,
+          );
           // An approval is approved only when its pending agent is actually activated; otherwise nothing is written.
           if (approval && !activated?.activated) throw unprocessable("The proposed hire is no longer pending.");
           if (!approval) applied = activated?.activated ?? false;
@@ -99,16 +104,22 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
           await effects.setAgentBudget(tx, publications, companyId, agentId, payload.budgetMonthlyCents, userId);
         }
       } else if (applied && agentId) {
-        if (approval) await records.rejectPendingHire(agentId);
+        if (approval) await records.rejectPendingHire(agentId, companyId);
         else {
           const before = await records.getById(agentId);
-          await createLifecycleStore(tx, effects).change(agentId, "reject");
-          applied = before?.lifecycleState !== "rejected";
+          if (before && before.companyId === companyId) {
+            await createLifecycleStore(tx, effects).change(agentId, "reject");
+            applied = before.lifecycleState !== "rejected";
+          } else {
+            applied = false;
+          }
         }
       }
-      return { approval, agent: agentId ? await records.getById(agentId) : null, applied,
+      const loadedAgent = agentId ? await records.getById(agentId) : null;
+      const scopedAgent = loadedAgent && loadedAgent.companyId === companyId ? loadedAgent : null;
+      return { approval, agent: scopedAgent, applied,
         activated: status === "approved" && applied,
-        hireApprovedAgentId: status === "approved" && applied ? agentId : null };
+        hireApprovedAgentId: status === "approved" && applied && scopedAgent ? agentId : null };
     });
   }
   return { decide };
