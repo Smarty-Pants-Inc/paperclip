@@ -1,3 +1,4 @@
+import { chooseDeltaBase, deltaRule, findDeltaBase, hasBase, hasShrunk, keepBeforeShrink, layDeltaBeside } from "./remote-workspace-delta-save.fork.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
@@ -44,14 +45,14 @@ import {
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
 import {
-  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, isUnresolvableDelta, loadWorkspaceSnapshotArchive,
+  BASE_INVALID, beginWorkspaceSnapshot, dropWorkspaceSnapshotBase, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, isUnresolvableDelta, loadWorkspaceSnapshotArchive,
   newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
-  type WorkspaceSnapshotStorageTiming,
+  type WorkspaceSnapshotRef, type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
 import { DELTA_WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
+import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveList } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
 import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachments, retiredRecoveryAttachments } from "./remote-workspace-recovery-attachments.js";
@@ -1259,6 +1260,13 @@ export async function saveRemoteWorkspace(input: {
     }
   }
   await input.assertOwned();
+  const storage = input.storage ?? getStorageService(), folder = { companyId: input.workspace.companyId, workspaceId: input.workspace.id };
+  const rule = deltaRule(folder.companyId, [expected.source, { repositories: input.repositories },
+    (input.workspace.metadata?.remoteWorkspaceSnapshotRepositories ?? {}) as { repositories?: NonNullable<RemoteWorkspaceSource["repositories"]> }]);
+  const asking = { ...folder, db: input.db, storage, runId: input.runId, epoch: expected.epoch };
+  // A recovery's capture, a stopped writer and a machine of one's own save whole, as before.
+  const mayLeaveOut = rule && !rule.sizesOnly && target.transport === "sandbox" && !input.recoveryCapture && !input.stoppedWriter ? rule : null;
+  const offered = mayLeaveOut && expected.snapshotId ? await findDeltaBase(asking, mayLeaveOut, expected.snapshotId) : null;
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
@@ -1270,7 +1278,7 @@ export async function saveRemoteWorkspace(input: {
     await input.stoppedWriter?.assertBinding(tx as unknown as Db);
     // A writer that ended without changing its files keeps its saved version.
     // A stopped SSH writer that reached the provider always needs the full capture.
-    if (boundary === "final" && !input.stoppedWriter && !input.recoveryCapture) {
+    if (boundary === "final" && !input.stoppedWriter && !input.recoveryCapture && !offered?.lost) {
       const baseline = readUnchangedBaseline(workspace.metadata);
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
@@ -1304,11 +1312,12 @@ export async function saveRemoteWorkspace(input: {
       eq(workspaceOperations.executionWorkspaceId, workspace.id), eq(workspaceOperations.heartbeatRunId, input.runId),
       eq(workspaceOperations.phase, "remote_workspace_snapshot"), sql`${workspaceOperations.metadata}->>'boundary' = ${boundary}`,
       sql`${workspaceOperations.metadata}->>'epoch' = ${String(current.epoch)}`,
-      // Only a later build begins a save that names a base, and this build can't finish one, nor one that the cleanup has
-      // ended since. It leaves that row as it is, and saves whole in a row of its own. A stopped writer still saves once for each boundary.
+      // A save that names a base is taken up again, but not once the cleanup has ended it. Then the row stays as it is, and the run
+      // saves in a row of its own. A stopped writer still saves once for each boundary.
       input.stoppedWriter ? undefined : sql`(${workspaceOperations.status} = 'succeeded' or not exists (select 1 from execution_workspace_snapshots begun
         where begun.company_id = ${workspaceOperations.companyId} and begun.execution_workspace_id = ${workspaceOperations.executionWorkspaceId}
-          and begun.source_operation_id = ${workspaceOperations.id} and begun.status not in ('committed', 'superseded') and begun.base_snapshot_id is not null))`,
+          and begun.source_operation_id = ${workspaceOperations.id} and begun.status not in ('committed', 'superseded', 'pending', 'uploaded')
+          and begun.base_snapshot_id is not null))`,
     )).orderBy(sql`case when ${workspaceOperations.metadata}->>'generation' ~ '^[0-9]+$'
       then (${workspaceOperations.metadata}->>'generation')::numeric end desc nulls last`).limit(1).for("update");
     if (previous) {
@@ -1383,11 +1392,17 @@ export async function saveRemoteWorkspace(input: {
         exportCleanup: { ...current.location, state: elect ? "cleaned" : "pending" },
         ...(elect ? { initialSeed: input.initialSeed } : {}) },
     }).returning();
-    return { kind: "registered" as const, operation: created! };
+    // Chosen and named here, under the workspace's lock: nothing can delete the base from now on, and no newer whole save can come between.
+    const base = mayLeaveOut && offered?.base && current.snapshotId === expected.snapshotId
+      && await chooseDeltaBase(tx, folder, mayLeaveOut, expected.snapshotId!, offered.base) ? offered.base : null;
+    if (base && mayLeaveOut?.mode === "on") await beginWorkspaceSnapshot(tx as unknown as Db, { ...folder, operationId: created!.id, runId: input.runId,
+      parentSnapshotId: current.snapshotId, generation, epoch: current.epoch, baseSnapshotId: base.id });
+    return { kind: "registered" as const, operation: created!, base };
   }).catch(error => { liveSaveInvocationIds.delete(invocationId); throw error; });
   if (reserved.kind === "unchanged") { liveSaveInvocationIds.delete(invocationId); return reserved.saved; }
   const { operation } = reserved;
-  let captured: Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>> | null = null;
+  type Captured = Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>>;
+  let captured = null as (Captured & { whole?: () => Promise<Captured>; beside?: () => Promise<Captured> }) | null;
   let publicationScratch: string | undefined;
   let failure: { code: string; cause?: string } | undefined;
   const timing: RemoteWorkspaceSaveTiming & { startedAt: number } = Object.assign(input.timing ?? {}, { startedAt: saveStarted });
@@ -1421,12 +1436,11 @@ export async function saveRemoteWorkspace(input: {
           savedAt: completed.finishedAt.toISOString(), unchanged: true as const };
       }
     }
-    const existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
+    let existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
       workspaceId: input.workspace.id, snapshotId: snapshot.id }) : null;
     if (existingUpload) timing.reusedUpload = true;
     const seed = operation.metadata?.initialSeed === undefined ? null : readInitialWorkspaceSeed(operation.metadata.initialSeed);
     if (seed) { timing.initialSeed = true; timing.byteSize = seed.byteSize; timing.entries = seed.entries; }
-    const storage = input.storage ?? getStorageService();
     const storageTiming = timing.storage ??= newWorkspaceSnapshotStorageTiming();
     // An archive identical to the committed parent is not saved again. Decide that from the
     // sandbox's capture receipt, before the archive is downloaded; the same check runs either way.
@@ -1435,34 +1449,60 @@ export async function saveRemoteWorkspace(input: {
     const findUnchanged = async (receipt: { manifestDigest: string; sha256: string; byteSize: number }) => {
       unchangedFor = `${receipt.manifestDigest}:${receipt.sha256}:${receipt.byteSize}`;
       return unchanged = await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: receipt.manifestDigest,
-        archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
+        archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming,
+        ...(mayLeaveOut?.mode === "on" && !offered?.lost ? { hasBase: (base: WorkspaceSnapshotRef) => hasBase(asking, base) } : {}) });
     };
     const reusable = readSaveWork(operation.metadata)?.unknown === false;
-    captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
-      // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
-      target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing,
-      compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
-        && await runBeganTurn(input.db, input.workspace.companyId, input.runId),
-      ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
-    await input.assertOwned();
-    const uploadStarted = performance.now();
-    if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
-    if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
-    const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
-      companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
-      manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
-      ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
-    timing.uploadMs = Math.max(0, Math.round(performance.now() - uploadStarted));
-    await input.assertOwned();
-    const publishStarted = performance.now();
-    let publicationArchive = captured?.archivePath;
-    if (!publicationArchive) {
-      publicationScratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-publication-"));
-      publicationArchive = path.join(publicationScratch, "workspace.pcws");
-      await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: publicationArchive });
+    // A save that was begun earlier goes on with the base that its row names, if the setting still allows it and the store has it.
+    let base = "base" in reserved && reserved.base || null;
+    if (snapshot.baseSnapshotId && !base && !existingUpload) {
+      const named = mayLeaveOut?.mode === "on" ? (await getWorkspaceSnapshot(input.db, { ...folder, snapshotId: snapshot.baseSnapshotId })) : null;
+      if (named && await hasBase(asking, named)) base = named;
+      else await dropWorkspaceSnapshotBase(input.db, { ...folder, snapshotId: snapshot.id });
     }
-    const capturedDirectories = await readRemoteWorkspaceArchiveDirectories(publicationArchive, saved.manifestDigest);
+    const capture = { remoteCwd: expected.location.remoteCwd,
+      // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
+      target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }), operationId: operation.id, timing,
+      compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
+        && await runBeganTurn(input.db, input.workspace.companyId, input.runId) };
+    captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ ...capture,
+      ...(mayLeaveOut ? { delta: { saveId: snapshot.id, base: base && { snapshotId: base.id, manifestDigest: base.manifestDigest }, beside: mayLeaveOut.mode === "beside" } } : {}),
+      ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+    const uploadAndRead = async () => {
+      await input.assertOwned();
+      const uploadStarted = performance.now();
+      if (captured && reusable && !captured.whole && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
+      if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
+      const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
+        companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
+        manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
+        ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
+      timing.uploadMs = Math.max(0, Math.round(performance.now() - uploadStarted));
+      await input.assertOwned();
+      const publishStarted = performance.now(), needed = saved.format === DELTA_WORKSPACE_ARCHIVE_FORMAT && !unchanged ? existingUpload?.base ?? base : null;
+      let publicationArchive = captured?.archivePath;
+      if (!publicationArchive) {
+        publicationScratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-publication-"));
+        publicationArchive = path.join(publicationScratch, "workspace.pcws");
+        await loadWorkspaceSnapshotArchive({ storage, reference: needed ? { ...saved, base: needed } : saved, targetPath: publicationArchive });
+      }
+      const list = await readRemoteWorkspaceArchiveList(publicationArchive, saved.manifestDigest);
+      // The base is asked for once more right before the save counts: this server can hold a copy of one that the store has lost.
+      if (needed && !await hasBase(asking, needed)) throw new Error(BASE_INVALID);
+      return { saved, publishStarted, ...list };
+    };
+    const { saved, publishStarted, directories: capturedDirectories, folder: size } = await uploadAndRead().catch(async (error: unknown) => {
+      if (!isUnresolvableDelta(error)) throw error;
+      // The same save starts over whole, once. The sandbox still has the whole archive of the same moment. Only when that is here is the base let go.
+      logger.warn({ err: error, ...folder, runId: input.runId, snapshotId: snapshot.id }, "A workspace save could not leave files to its base, so it starts over whole");
+      const refused = captured;
+      captured = refused?.whole ? await refused.whole() : await captureRemoteWorkspaceArchive(capture);
+      await refused?.cleanup();
+      await input.assertOwned();
+      await dropWorkspaceSnapshotBase(input.db, { ...folder, snapshotId: snapshot.id });
+      existingUpload = null;
+      return uploadAndRead();
+    });
     if (boundary === RECOVERED_REPOSITORIES && !input.repositories?.every(repo => capturedDirectories.has(repo.relativePath))) {
       throw new Error("remote_workspace_repository_missing");
     }
@@ -1497,6 +1537,8 @@ export async function saveRemoteWorkspace(input: {
           eq(executionWorkspaceSnapshots.generation, saved.generation))).for("update");
         if (!parent) throw new Error("remote_workspace_snapshot_publication_changed");
       }
+      // It wrote nothing, so it doesn't count among the deltas of that base.
+      if (unchanged) await dropWorkspaceSnapshotBase(tx, { ...folder, snapshotId: snapshot.id });
       const authority: RemoteWorkspaceAuthority = { ...current, snapshotId: saved.id,
         dirty: boundary !== "final", writerRunId: boundary !== "final" ? input.runId : null };
       const [committed] = unchanged
@@ -1507,9 +1549,11 @@ export async function saveRemoteWorkspace(input: {
           isNull(executionWorkspaceSnapshots.byteSize), isNull(executionWorkspaceSnapshots.key), isNull(executionWorkspaceSnapshots.manifestDigest),
           sql`coalesce(${executionWorkspaceSnapshots.metadata}->'uploads', '[]'::jsonb) = '[]'::jsonb`
         )).returning({ id: executionWorkspaceSnapshots.id })
-        : await tx.update(executionWorkspaceSnapshots).set({ status: "committed", updatedAt: at }).where(and(
+        : await tx.update(executionWorkspaceSnapshots).set({ status: "committed", updatedAt: at,
+          ...(rule ? { metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ folder: size })}::jsonb` } : {}) }).where(and(
           eq(executionWorkspaceSnapshots.id, saved.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
-          eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id), eq(executionWorkspaceSnapshots.status, "uploaded"))).returning({ id: executionWorkspaceSnapshots.id });
+          eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id), eq(executionWorkspaceSnapshots.status, "uploaded"),
+          eq(executionWorkspaceSnapshots.objectKey, saved.objectKey))).returning({ id: executionWorkspaceSnapshots.id });
       if (!committed) throw new Error("remote_workspace_snapshot_publication_changed");
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
       if (boundary === "final") {
@@ -1546,9 +1590,12 @@ export async function saveRemoteWorkspace(input: {
       await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
         action: unchanged ? "workspace.snapshot_skipped_unchanged" : "workspace.snapshot_saved", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
         details: { snapshotId: saved.id, generation: saved.generation, epoch: current.epoch, boundary } });
-      if (snapshot.parentSnapshotId && !unchanged) await tx.update(executionWorkspaceSnapshots).set({ status: "superseded",
-        deleteAfter: new Date(at.getTime() + loadSupersededSnapshotGraceMs()), updatedAt: at }).where(and(eq(executionWorkspaceSnapshots.id, snapshot.parentSnapshotId),
-        eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)));
+      if (snapshot.parentSnapshotId && !unchanged) {
+        const [before] = await tx.update(executionWorkspaceSnapshots).set({ status: "superseded",
+          deleteAfter: new Date(at.getTime() + loadSupersededSnapshotGraceMs()), updatedAt: at }).where(and(eq(executionWorkspaceSnapshots.id, snapshot.parentSnapshotId),
+          eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id))).returning();
+        if (rule && before && hasShrunk(size, before.metadata?.folder)) await keepBeforeShrink(tx, before);
+      }
     });
     timing.publishMs = Math.max(0, Math.round(performance.now() - publishStarted));
     if (boundary === "final" && captured && (captured.usedReadOnlyFallback
@@ -1560,6 +1607,7 @@ export async function saveRemoteWorkspace(input: {
         captured.usedReadOnlyFallback ? "sandbox_disk_full" : "sandbox_low_space",
       );
     }
+    if (captured?.beside && base && !unchanged) await layDeltaBeside({ ...folder, db: input.db, storage, saveId: saved.id, base, parentId: snapshot.parentSnapshotId!, fetch: captured.beside });
     return { snapshotId: saved.id, generation: saved.generation, sha256: saved.sha256, savedAt: at.toISOString(),
       ...(unchanged ? { unchanged: true as const } : {}) };
   } catch (error) {

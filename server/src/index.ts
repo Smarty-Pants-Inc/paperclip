@@ -75,6 +75,7 @@ import {
 import { registerNativeRunnerEvidenceRetentionWork } from "./services/native-runtime/native-runner-evidence-retention-work.js";
 import { gitRestorePointRetentionService, registerGitRestorePointWork } from "./services/git-restore-point-ledger.js";
 import { loadRemoteWorkspaceSnapshotRetention } from "./storage/config.js";
+import { reportDeltaSaveSetting } from "./services/remote-workspace-delta-save.fork.js";
 import { canRegisterSnapshotRetention, remoteWorkspaceSnapshotRetentionService, registerRemoteWorkspaceSnapshotRetentionWork } from "./services/remote-workspace-snapshot-retention.js";
 import { startStandardInitialSeed } from "./services/remote-workspace-transport.js";
 import {
@@ -868,6 +869,7 @@ async function startServerWithDatabaseTeardown(
   // Auth, routes, or child-runtime configuration capture any public URL.
   const restoredCloudRuntimeIdentity = await initializeCloudRuntimeIdentity(db as any);
   if (restoredCloudRuntimeIdentity) config = loadConfig();
+  reportDeltaSaveSetting();
   if (isCloudManagedInstance()) initializeRuntimeConfigConsumers(config);
   toolDiscoveryScheduler.configure({ concurrency: config.toolDiscoveryConcurrency, queueLimit: config.toolDiscoveryQueueLimit });
 
