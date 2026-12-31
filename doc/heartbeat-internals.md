@@ -561,7 +561,9 @@ process releases a run at most once after its own worker failed to start; when
 it claims that run again it continues, so the run fails as it does without
 cross-process work and the person can retry it. A worker that only missed its
 initialize deadline is the exception: the process releases the run again until
-that worker was late five times in a row.
+that worker was late five times in a row. Any other startup error ends this
+sequence, cancels the scheduled timeout retry and restores the usual failure
+handling for the run.
 
 A process also starts such a late worker again by itself, with no run and no
 restart: after 5, 15, 45 and 120 seconds, and then every 120 seconds for as long

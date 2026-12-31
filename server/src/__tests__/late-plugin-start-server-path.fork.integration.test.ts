@@ -141,6 +141,7 @@ await new Promise<void>(resolve => {
   const check = () => { if (existsSync(go)) { watcher.close(); resolve(); } };
   check();
 });
+if (existsSync(go + ".fail")) throw new Error("Worker startup failed");
 export default plugin;
 runWorker(plugin, import.meta.url);
 `);
@@ -194,6 +195,7 @@ for (const line of [{ type: "system", subtype: "init", session_id: "late-start" 
   beforeEach(async () => {
     await stopServer();
     await rm(go, { force: true });
+    await rm(go + ".fail", { force: true });
     await startServer();
     await logged("failed to activate plugin", 2);
   }, 400_000);
@@ -233,4 +235,19 @@ for (const line of [{ type: "system", subtype: "init", session_id: "late-start" 
     await logged("plugin activated successfully");
     expect(warningsOf(await signedIn())).toEqual([]);
   }, 400_000);
+
+  it("stops requeuing the run when a startup error breaks the timeout streak", async () => {
+    // After the two missed deadlines, every new worker exits immediately instead of timing out.
+    await writeFile(go + ".fail", "");
+    await writeFile(go, "");
+    const wake = await api("POST", `/agents/${agentId}/wakeup`, { source: "on_demand", triggerDetail: "manual" });
+    expect(wake.status).toBe(202);
+    expect(wake.body.id).toBeTruthy();
+    await expect.poll(async () => {
+      const { body } = await api("GET", `/heartbeat-runs/${wake.body.id}`);
+      return { status: body.status, error: body.error };
+    }, { timeout: 30_000, interval: 500 }).toEqual({
+      status: "failed", error: expect.stringContaining("its worker is not running"),
+    });
+  }, 60_000);
 });

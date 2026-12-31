@@ -1311,7 +1311,7 @@ export function pluginLoader(
       const { workerManager } = runtimeServices;
       const local = activations.get(pluginId)?.plugin;
       if (plugin?.status !== "ready") {
-        localRuntime.lateStarts.delete(pluginId);
+        clearLateLocalStart(pluginId);
         if (local || (plugin && workerManager.getWorker(pluginId))) {
           await teardownPluginRuntime(pluginId, (local ?? plugin)!.pluginKey, true);
         }
@@ -1348,6 +1348,12 @@ export function pluginLoader(
     });
     reconciles.set(pluginId, operation);
     return operation;
+  }
+
+  function clearLateLocalStart(pluginId: string) {
+    if (localRuntime?.lateStarts.delete(pluginId)) {
+      activationRetryScheduler.cancel(`plugin-activation:${pluginId}`);
+    }
   }
 
   /**
@@ -2867,7 +2873,7 @@ export function pluginLoader(
 
       const result = { plugin: activePlugin, success: true, registered };
       localActivations?.set(pluginId, result);
-      localRuntime?.lateStarts.delete(pluginId);
+      clearLateLocalStart(pluginId);
       return result;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
@@ -2920,6 +2926,8 @@ export function pluginLoader(
           );
         }
       } else if (registered.worker || localRuntime) {
+        // A hard failure ends the timeout streak. Do not let an earlier timeout keep a run in the queue.
+        if (!timedOut) clearLateLocalStart(pluginId);
         // The shared plugin row stays untouched, but this process spawned a
         // worker before the failure — tear down the partially-registered
         // runtime so a half-activated plugin does not linger locally.
