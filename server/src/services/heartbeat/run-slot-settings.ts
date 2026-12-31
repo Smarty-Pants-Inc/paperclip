@@ -27,7 +27,13 @@ export function runSlotShare(): number | null {
 }
 
 export type ModelSlots = NonNullable<InstanceGeneralSettings["runSlotsByModel"]>;
-export type ModelMaker = keyof ModelSlots;
+export type ModelMaker = "claude" | "gpt";
+
+/** Turns of agents with the engineer role need both a place on Claude and, if set, a helper place. */
+export function hasModelRoom(room: ModelSlots | null | undefined, maker: ModelMaker, engineer = false, used?: ModelSlots) {
+  const free = (key: keyof ModelSlots) => (room?.[key] ?? Infinity) > (used?.[key] ?? 0);
+  return free(maker) && (maker !== "claude" || !engineer || free("claudeHelpers"));
+}
 
 /** Read the singleton in the existing statement. No extra round trip (even with a cold settings cache),
  * no creating the settings row, and all controllers see a committed change on their next look. */
