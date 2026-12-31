@@ -1088,6 +1088,7 @@ export type CompactIssue = Pick<
   | "listProjection"
   | "unblockDescriptor"
   | "externalConversationState"
+  | "kvLabels"
   | "id"
   | "companyId"
   | "projectId"

@@ -320,6 +320,22 @@ function issueListSearchParams(filters?: IssueListFilters) {
   return params;
 }
 
+/** Pages by the unchanging id, so an update between two reads cannot move a task past the cursor. */
+async function readEveryIdPage<T extends { id: string }>(
+  readPage: (page: Pick<IssueListFilters, "limit" | "sortField" | "sortDir" | "afterId">) => Promise<T[]>,
+): Promise<T[]> {
+  const pageSize = 500;
+  const tasks = new Map<string, T>();
+  let afterId: string | undefined;
+  for (;;) {
+    const page = await readPage({ limit: pageSize, sortField: "id", sortDir: "asc", afterId });
+    for (const task of page) tasks.set(task.id, task);
+    if (page.length < pageSize) return [...tasks.values()];
+    afterId = page[page.length - 1]!.id;
+  }
+}
+
+
 export const issuesApi = {
   inboxMine: (companyId: string, options?: RequestOptions) => {
     const path = `/companies/${companyId}/inbox/mine`;
@@ -357,18 +373,14 @@ export const issuesApi = {
     filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">,
     options?: RequestOptions,
   ): Promise<Issue[] | CompactIssue[]> => {
-    const pageSize = 500;
-    const tasks = new Map<string, Issue | CompactIssue>();
-    let afterId: string | undefined;
-    for (;;) {
-      const page = await issuesApi.list(companyId, { ...filters, limit: pageSize, sortField: "id", sortDir: "asc", afterId }, options);
-      for (const task of page) tasks.set(task.id, task);
-      if (page.length < pageSize) return [...tasks.values()] as Issue[] | CompactIssue[];
-      afterId = page[page.length - 1]!.id;
-    }
+    return readEveryIdPage((page) => issuesApi.list(companyId, { ...filters, ...page }, options));
   }) as {
     (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection: "index" | "rows" }, options?: RequestOptions): Promise<CompactIssue[]>;
     (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention"> & { projection?: undefined }, options?: RequestOptions): Promise<Issue[]>;
+  },
+  /** {@link issuesApi.listAll} in the smaller rows that lists draw. */
+  listAllCompact: async (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">, options?: RequestOptions): Promise<CompactIssue[]> => {
+    return readEveryIdPage((page) => issuesApi.listCompact(companyId, { ...filters, ...page }, options));
   },
   list: (
     companyId: string,

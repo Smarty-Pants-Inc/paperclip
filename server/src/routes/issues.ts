@@ -3388,6 +3388,8 @@ function toCompactIssue(
     updatedAt: issue.updatedAt,
     ...(issue.labelIds ? { labelIds: issue.labelIds } : {}),
     ...(issue.labels ? { labels: issue.labels } : {}),
+    // Lists show key=value labels, which `labels` (tags only) does not carry.
+    ...(Object.keys(issue.kvLabels ?? {}).length > 0 ? { kvLabels: issue.kvLabels } : {}),
     ...(issue.blockedBy ? { blockedBy: issue.blockedBy } : {}),
     ...(issue.blockerAttention
       ? { blockerAttention: issue.blockerAttention }

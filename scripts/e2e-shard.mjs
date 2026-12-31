@@ -39,6 +39,8 @@ export const SERIAL_SPECS = [
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
+  "project-tasks-paged.fork.spec.ts",
+  "project-tasks-whole-view.fork.spec.ts",
 ];
 
 export const DEFAULT_PARALLEL_WORKERS = 2;
