@@ -474,14 +474,18 @@ describeEmbeddedPostgres("a start that never began", () => {
     await nextTry();
     await t.drain();
     expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked", startedAt: null });
+    // Move the recovery clock before occupying the agent. Moving every lease
+    // while the other task is at work can orphan that task's live Runner.
+    await done();
+    for (let round = 0; round < 80 && !(await t.holds()).length; round++) {
+      await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+      if (!(await t.holds()).length) await advanceStoredTimeBesideWork(t.db, 30_000);
+    }
     await whileBusy(async () => {
-      await done();
-      for (let round = 0; round < 80 && !(await t.runs()).some(run => run.status === "queued") && !(await t.holds()).length; round++) {
-        await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
-        await advanceStoredTimeBesideWork(t.db, 30_000);
-      }
-      expect((await t.runs()).some(run => run.status === "queued") || (await t.holds()).length > 0, await seen()).toBe(true);
-      await write(ben, JUNE);
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      const replacement = (await t.runs()).find(run => run.contextSnapshot?.issueId === t.issueId && run.status === "queued");
+      expect(replacement, await seen()).toMatchObject({ startedAt: null, contextSnapshot: { forceFreshSession: true } });
+      await plain(ben, JUNE);
     });
     const last = await answered(JUNE);
     expect(last.nativeSessionId, await seen()).not.toBe(good.nativeSessionId);
