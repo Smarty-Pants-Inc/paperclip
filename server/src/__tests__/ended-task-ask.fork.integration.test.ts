@@ -103,14 +103,14 @@ describe("a peer asking for a second read", () => {
     const taskId = randomUUID(), patch = route === "PATCH";
     await db.insert(issues).values({ id: taskId, companyId: f.companyId, title: "Check plan",
       ...(patch ? { status: "cancelled", cancelledAt: new Date() } : { status: "done", completedAt: new Date() }) });
-    // Stall only the second full task projection or the refused resume's cancellation history.
+    // Stall only the second read of the task's own row, which decides whom to wake, or the refused resume's cancellation history.
     const unsafe = db.$client.unsafe;
     let reads = 0, blockedAt = 0, release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     db.$client.unsafe = ((...args: Parameters<typeof unsafe>) => {
       const query = unsafe(...args);
       if (Array.isArray(args[1]) && args[1].includes(taskId) && (patch
-        ? args[0].includes("issue.tree_cancel_status_updated") : args[0].includes("from chat_conversations c") && ++reads === 2)) {
+        ? args[0].includes("issue.tree_cancel_status_updated") : args[0].startsWith('select "id", "company_id", "conversation_agent_id"') && ++reads === 2)) {
         blockedAt = performance.now();
         return { values: () => gate.then(() => query.values()) };
       }
