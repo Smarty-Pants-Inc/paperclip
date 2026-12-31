@@ -67,6 +67,7 @@
   "server/src/services/heartbeat/restart-recovery-kept-conversation.fork.integration.test.ts",
   "server/src/__tests__/handoff-after-restart.fork.integration.test.ts",
   "server/src/__tests__/per-turn-restart.fork.integration.test.ts",
+  "server/src/services/native-runtime/long-task-short-turn.fork.integration.test.ts",
   "server/src/services/heartbeat/recovery-checkpoint-writer.fork.integration.test.ts",
   "server/src/services/heartbeat/setup-failure-ends-run.fork.integration.test.ts",
   "server/src/services/recovery/own-block-on-another-hold.fork.integration.test.ts",
