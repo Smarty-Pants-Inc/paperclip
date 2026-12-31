@@ -11859,6 +11859,13 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   })) return;
   // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
   if ((await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox === "restarted") return;
+  // Fork: that Runner never worked in this sandbox, so none of its files can be here, whether its own sandbox is proven stopped yet or not. Whether
+  // its save may be brought in from there is asked where that is done.
+  if (!target.runnerTask && target.sandboxLeaseAcquisition.providerLeaseId) {
+    const workedIn = await input.db.select({ providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, input.execution.binding.companyId), eq(environmentLeases.heartbeatRunId, prior.runId)));
+    if (workedIn.length && workedIn.every(lease => lease.providerLeaseId !== null && lease.providerLeaseId !== target.sandboxLeaseAcquisition!.providerLeaseId)) return;
+  }
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.

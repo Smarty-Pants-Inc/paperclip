@@ -6,7 +6,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
-import { agents, heartbeatRunEvents, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, environmentLeases, heartbeatRunEvents, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -97,6 +97,34 @@ describeEmbeddedPostgres("a start that fails before its Runner has signed in", (
       // The change itself did take effect.
       if (change === "model") expect(last.runnerProfileJson?.nativeExecutionInput).toMatchObject({ provider: { model: "example/second" } });
     }, 300_000);
+
+  // The conversation's sandbox is gone for the start, and another one takes its place. Its first start falls while the save is on its way there, and the
+  // next one gets the same new sandbox. The old one waits to be cleared away meanwhile. None of its files can be in the new one.
+  boxIt.each(["is still being stopped", "could not be stopped yet", "was stopped or removed"] as const)("the conversation goes on in another sandbox while the old one %s", async state => {
+    const first = await finishedTurn("nothing"), [old] = t.boxes.keys();
+    let asked = 0, refused = 0, letGo = () => {};
+    const gate = new Promise<void>(resolve => { letGo = resolve; });
+    t.provider.resume = () => asked++ === 0 ? "expired" : undefined as never;
+    refuses = to => to.includes("/paperclip-runner/sessions/") && refused++ === 0;
+    t.provider.before = async (method, box) => {
+      if (box !== old || !["environmentStopLease", "environmentDestroyLease"].includes(method)) return;
+      if (state === "is still being stopped") await gate;
+      if (state === "could not be stopped yet") throw new Error("the provider can't stop it now");
+    };
+    const oldLease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first.id)))[0]!;
+    await t.say(WORDS); await t.drain();
+    const cleaning = t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    if (state === "is still being stopped") await expect.poll(async () => (await oldLease()).metadata?.pendingCleanupInFlight, { timeout: 15_000 }).toBe(true);
+    else await cleaning;
+    expect(Boolean((await oldLease()).metadata?.remoteExecutionTermination), "the end of the old sandbox is on record").toBe(state === "was stopped or removed");
+    try { for (let n = 1; n <= 4 && await t.heard(WORDS) === 0; n++) await pass(n); } finally { letGo(); await cleaning; }
+    const runs = await t.runs();
+    process.stdout.write(`ANOTHER SANDBOX, the old one ${state}: ${JSON.stringify({ boxes: t.boxes.size, runs: runs.map(r => [r.status, r.nativeSessionId, r.error?.slice(-90)]) })}\n`);
+    expect(refused, "the first start did fail").toBeGreaterThan(0);
+    expect(runs.map(r => [r.status, r.nativeSessionId])).toEqual([["succeeded", first.nativeSessionId], ["failed", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
+    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
 
   boxIt.each(["nothing", "instruction"] as const)("when every start fails, her run ends after three with the reason: %s changed", async change => {
     const first = await finishedTurn(change);
