@@ -20148,8 +20148,9 @@ async function executePaperclipNativeSessionAttempt(
               for (const publication of capPublications) publishActivity(publication);
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               // After the seal, so the note also covers the messages that joined this turn.
-              const signIns = await turnSignInNote(input.db, input.execution.binding).catch((error) => {
-                logger.warn({ err: error, runId: input.execution.binding.runId }, "the sign-ins of this turn's messages were not read");
+              const signIns = await turnSignInNote(input.db, input.execution.binding).catch((error: { code?: string; cause?: { code?: string } }) => {
+                // Never the error itself: it repeats the values of the failed statement.
+                logger.warn({ sqlState: error?.cause?.code ?? error?.code, runId: input.execution.binding.runId }, "the sign-ins of this turn's messages were not read");
                 return null;
               });
               return [admitted.text, signIns].filter(Boolean).join("\n\n") || null;

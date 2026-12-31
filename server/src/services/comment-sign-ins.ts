@@ -59,25 +59,26 @@ async function onLabel(tx: Pick<Db, "select">, commentId: string, work: (own: Db
 export async function recordCommentSignIn(tx: Pick<Db, "select">, comment: { id: string; issueId: string; companyId: string }, userId: string,
   signIn: RequestSignIn) {
   const saved = { userId, kind: signIn.kind, device: signIn.device, signedInAt: signIn.signedInAt,
-    textAt: sql`(select updated_at from issue_comments where id = ${comment.id}::uuid)` };
+    textAt: sql`(select updated_at from issue_comments where id = ${comment.id}::uuid and company_id = ${comment.companyId}::uuid)` };
   await onLabel(tx, comment.id, own => own.insert(issueCommentSignIns)
     .values({ commentId: comment.id, issueId: comment.issueId, companyId: comment.companyId, ...saved })
-    .onConflictDoUpdate({ target: issueCommentSignIns.commentId, set: saved }));
+    .onConflictDoUpdate({ target: issueCommentSignIns.commentId, set: saved, setWhere: eq(issueCommentSignIns.companyId, comment.companyId) }));
 }
 
 /** The text is gone, or now has an unknown sign-in. If this fails, the row stays and shows nowhere. */
-export async function removeCommentSignIn(tx: Pick<Db, "select">, commentId: string) {
-  await onLabel(tx, commentId, own => own.delete(issueCommentSignIns).where(eq(issueCommentSignIns.commentId, commentId)));
+export async function removeCommentSignIn(tx: Pick<Db, "select">, comment: { id: string; companyId: string }) {
+  await onLabel(tx, comment.id, own => own.delete(issueCommentSignIns).where(and(
+    eq(issueCommentSignIns.commentId, comment.id), eq(issueCommentSignIns.companyId, comment.companyId))));
 }
 
 /** The next `updated_at` of a message whose row is locked: later than its last one, whatever the servers' clocks say. */
 export const laterRevision = (last: Date, now: Date) => new Date(Math.max(now.getTime(), last.getTime() + 1));
 
 /** Before the message gets a new `updated_at` with its text unchanged: a label that still holds goes with it. */
-export async function keepCommentSignIn(tx: Pick<Db, "select">, commentId: string, updatedAt: Date) {
-  await onLabel(tx, commentId, own => own.update(issueCommentSignIns).set({ textAt: updatedAt }).where(and(
-    eq(issueCommentSignIns.commentId, commentId),
-    sql`${issueCommentSignIns.textAt} = (select updated_at from issue_comments where id = ${commentId}::uuid)`)));
+export async function keepCommentSignIn(tx: Pick<Db, "select">, comment: { id: string; companyId: string }, updatedAt: Date) {
+  await onLabel(tx, comment.id, own => own.update(issueCommentSignIns).set({ textAt: updatedAt }).where(and(
+    eq(issueCommentSignIns.commentId, comment.id), eq(issueCommentSignIns.companyId, comment.companyId),
+    sql`${issueCommentSignIns.textAt} = (select updated_at from issue_comments where id = ${comment.id}::uuid and company_id = ${comment.companyId}::uuid)`)));
 }
 
 /** One person's own messages on one task, newest first. The join keeps a row from outliving its author or its text. */
@@ -90,15 +91,15 @@ export function signInsOf(db: Pick<Db, "select">, input: {
   }).from(issueCommentSignIns)
     .innerJoin(issueComments, and(eq(issueComments.id, issueCommentSignIns.commentId), eq(issueComments.updatedAt, issueCommentSignIns.textAt)))
     .where(and(
-      eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueCommentSignIns.issueId, input.issueId),
+      eq(issueComments.companyId, input.companyId), eq(issueCommentSignIns.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueCommentSignIns.issueId, input.issueId),
       eq(issueComments.authorUserId, input.userId), eq(issueCommentSignIns.userId, input.userId),
       isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt),
       input.commentIds ? inArray(issueComments.id, input.commentIds) : undefined,
       input.afterCommentId ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (select cursor.created_at, cursor.id from issue_comments cursor
-        where cursor.id = ${input.afterCommentId}::uuid)` : undefined,
+        where cursor.id = ${input.afterCommentId}::uuid and cursor.issue_id = ${input.issueId}::uuid and cursor.company_id = ${input.companyId}::uuid)` : undefined,
       // An unknown lower bound is none: the page's oldest entry can be an answered card.
       input.fromCommentId ? sql`coalesce((${issueComments.createdAt}, ${issueComments.id}) >= (select cursor.created_at, cursor.id from issue_comments cursor
-        where cursor.id = ${input.fromCommentId}::uuid and cursor.issue_id = ${input.issueId}::uuid), true)` : undefined,
+        where cursor.id = ${input.fromCommentId}::uuid and cursor.issue_id = ${input.issueId}::uuid and cursor.company_id = ${input.companyId}::uuid), true)` : undefined,
     )).orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(limit);
 }
 
@@ -122,7 +123,7 @@ export async function wasTold(db: Pick<Db, "select">, chat: { companyId: string;
 /** The agent of every chat that was told, and every agent that is somebody's primary agent now, whatever that person's membership is. */
 export async function agentsToldSignIns(db: Pick<Db, "select">, companyId: string): Promise<string[]> {
   const rows = await withoutHoldingUp(db, tx => tx.select({ id: issues.conversationAgentId }).from(issueCommentSignIns)
-    .innerJoin(issues, eq(issues.id, issueCommentSignIns.issueId))
+    .innerJoin(issues, and(eq(issues.id, issueCommentSignIns.issueId), eq(issues.companyId, issueCommentSignIns.companyId)))
     .where(and(eq(issueCommentSignIns.companyId, companyId), eq(issueCommentSignIns.kind, "told")))
     .union(tx.select({ id: userCompanyPreferences.primaryAgentId }).from(userCompanyPreferences)
       .where(eq(userCompanyPreferences.companyId, companyId))));

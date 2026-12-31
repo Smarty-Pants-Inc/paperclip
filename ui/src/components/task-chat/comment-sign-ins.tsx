@@ -32,8 +32,8 @@ function inWords(signIns: readonly IssueCommentSignIn[]): ReadonlyMap<string, Si
 }
 
 /** The sign-ins the reader's own messages on this page came through. Asked again when one is written, edited or loaded. */
-export function CommentSignInsProvider({ issueId, userId, comments, children }: {
-  issueId?: string | null; userId?: string | null; comments: readonly OwnMessage[]; children: ReactNode;
+export function CommentSignInsProvider({ companyId, issueId, userId, comments, children }: {
+  companyId?: string | null; issueId?: string | null; userId?: string | null; comments: readonly OwnMessage[]; children: ReactNode;
 }) {
   const own = useMemo(() => {
     // Only saved messages have a UUID; the page also shows drafts on their way and answered cards as the reader's own.
@@ -45,7 +45,7 @@ export function CommentSignInsProvider({ issueId, userId, comments, children }: 
     return { oldest, updated: new Map(mine.map(comment => [comment.id, time(comment.updatedAt)])), revision: `${oldest}:${mine.length}:${changed}` };
   }, [comments, userId]);
   const { data } = useQuery({
-    queryKey: queryKeys.issues.commentSignIns(issueId ?? "", userId ?? "", own?.revision ?? ""),
+    queryKey: queryKeys.issues.commentSignIns(companyId ?? "", issueId ?? "", userId ?? "", own?.revision ?? ""),
     queryFn: issueId && own ? () => issuesApi.listCommentSignIns(issueId, own.oldest) : skipToken,
     staleTime: Infinity, placeholderData: keepPreviousData,
   });

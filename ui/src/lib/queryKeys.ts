@@ -448,8 +448,8 @@ export const queryKeys = {
     earlierComments: (issueId: string) => ["issues", "comments", issueId, "earlier"] as const,
     commentsList: (issueId: string) =>
       ["issues", "comments", issueId, "list"] as const,
-    commentSignIns: (issueId: string, userId: string, ownMessages: string) =>
-      ["issues", "comment-sign-ins", issueId, userId, ownMessages] as const,
+    commentSignIns: (companyId: string, issueId: string, userId: string, ownMessages: string) =>
+      ["issues", "comment-sign-ins", companyId, issueId, userId, ownMessages] as const,
     queuedComments: (issueId: string) =>
       ["issues", "queued-comments", issueId] as const,
     interactions: (issueId: string) =>

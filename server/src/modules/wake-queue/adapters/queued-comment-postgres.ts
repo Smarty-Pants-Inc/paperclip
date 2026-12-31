@@ -106,7 +106,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .then((rows) => rows[0] ?? null);
       // The words are now those of the sign-in that edited them.
       if (updated && textChanged && actor.actorType === "user") {
-        await (signIn ? recordCommentSignIn(tx, { id: commentId, issueId, companyId }, actor.actorId, signIn) : removeCommentSignIn(tx, commentId));
+        await (signIn ? recordCommentSignIn(tx, { id: commentId, issueId, companyId }, actor.actorId, signIn) : removeCommentSignIn(tx, { id: commentId, companyId }));
       }
       return updated !== null;
     },
@@ -145,7 +145,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning()
         .then((rows) => rows[0] ?? null);
-      if (row?.authorUserId) await removeCommentSignIn(tx, commentId);
+      if (row?.authorUserId) await removeCommentSignIn(tx, row);
       return row ? (row as IssueComment) : null;
     },
 

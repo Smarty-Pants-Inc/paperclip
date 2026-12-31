@@ -20842,7 +20842,7 @@ export function issueRoutes(
       };
       if (intent !== pendingInterrupt) {
         const updatedAt = laterRevision(comment.updatedAt, new Date());
-        await keepCommentSignIn(tx as unknown as Db, input.target.commentId, updatedAt);
+        await keepCommentSignIn(tx as unknown as Db, comment, updatedAt);
         await tx.update(issueComments).set({ chatDeliveryIntent: intent, updatedAt }).where(scope);
       } else if (!input.fromSavedIntent && pendingInterrupt.submission?.status === "unresolved") {
         // A matching explicit handoff can win the race with the saved attempt.

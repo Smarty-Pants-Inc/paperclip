@@ -16459,7 +16459,7 @@ export function issueService(db: Db) {
           .returning();
 
         if (!comment) return null;
-        if (comment.authorUserId) await removeCommentSignIn(tx, commentId);
+        if (comment.authorUserId) await removeCommentSignIn(tx, comment);
 
         await tx
           .update(issues)
@@ -16525,7 +16525,7 @@ export function issueService(db: Db) {
           .returning();
 
         if (!comment) return null;
-        await removeCommentSignIn(tx, commentId);
+        await removeCommentSignIn(tx, comment);
 
         await tx
           .update(issues)

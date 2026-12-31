@@ -71,7 +71,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     readTranscript(current, text);
     if (text.includes("Respond only with hello")) finish(current, "hello");
     // A message with WAIT keeps the turn open for the one that is steered into it. An URGENT one follows such a turn, whose
-    // words a new session still has in its history. HOLD is the journey's last such turn.
+    // words a new session still has in its history. The HOLD turns are the journey's last such ones.
     else if ((/\bWAIT\b/.test(text.split("Latest request from the user").at(-1)) && !text.includes("URGENT")) || text.includes("HOLD")) {
       const note = { id: `${current.id}:note`, type: "agentMessage", phase: "commentary", text: "Working on it." };
       send({ method: "item/started", params: { threadId, turnId: current.id, item: { ...note, text: "" } } });

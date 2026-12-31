@@ -352,6 +352,15 @@ test("a person's primary agent and the person can tell their sign-ins apart, and
     await write(phone, primary.id, "Joined after the change.");
     await expect.poll(() => answerTo("Joined after the change."), { timeout: 60_000 }).toBe("First: I can't tell which sign-in that came through. Then: I can't tell which sign-in that came through.");
     await sql`update agents set adapter_config = ${sql.json(configured)} where id = ${primary.id}`;
+    await quiet();
+    // A tool that is removed during the turn still gets that turn: the harness was started with it.
+    await write(computer, primary.id, "HOLD while the tool is removed.");
+    await working();
+    const { settings } = await call(computer.request, "GET", `companies/${company.id}/observability`);
+    await call(computer.request, "DELETE", `companies/${company.id}/observability`, { expectedRevision: settings.revision });
+    await write(phone, primary.id, "Joined after the removal.");
+    await expect.poll(() => answerTo("Joined after the removal."), { timeout: 60_000 }).toBe("First: I can't tell which sign-in that came through. Then: I can't tell which sign-in that came through.");
+    await quiet();
 
     // 6. Nobody else is told: another agent with its own key, and another member, read what they can read.
     const key = await call(computer.request, "POST", `agents/${other.id}/keys`, { name: "other agent" });

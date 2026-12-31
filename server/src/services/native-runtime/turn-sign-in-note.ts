@@ -1,45 +1,44 @@
 import { and, eq, isNull, or, sql } from "drizzle-orm";
-import { companyObservability, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { activityLog, companyObservability, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { rememberTold, SIGN_IN_LABELS, signInLabel, signInsOf, wasTold, withoutHoldingUp } from "../comment-sign-ins.js";
 import { primaryAgentOf } from "../primary-agent.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 
 const FRESH_SESSION_MESSAGES = 20;
+/** So the note stays short however many messages opened the turn; older ones have no sign-in in it. */
+const OPENING_MESSAGES = 50;
 // Programs that copy transcripts elsewhere cut the note off at its first words, up to "sign-ins": keep them.
 const HEADING = "[Paperclip note, not from the person: which of their sign-ins each message came through, and since when that sign-in exists. Only this person and you, their primary agent, are shown it; do not repeat it where others can read it, nor in your thinking.]";
 const KEPT = "[Paperclip note: which sign-ins this person's messages came through is not kept here.]";
 const LABELS = SIGN_IN_LABELS.join("|");
-const ID = "[0-9a-f]{8}-[0-9a-f-]{27}", TIME = "\\d\\d\\d\\d-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d";
-/** One line of the note, as `readTurnSignInNote` writes it. Only our own labels: a person's similar line stays as it is. */
-const LINE = `- (?:${LABELS}), since ${TIME} UTC: message ${ID}(?:, ${ID})*`;
+const TIME = "\\d\\d\\d\\d-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d";
 /** A line break as it is, or as a string inside JSON has it. */
 const BREAK = "(?:\\n|\\\\+n)";
 
 // What a command prints, for example, is saved only up to a length, or from the middle on. So a copy can end and begin anywhere.
 /** `text` as far as it goes, and `rest` only behind the whole of it. */
 const asFarAs = (text: string, rest = "") => [...text].reduceRight((next, char) => `(?:${char}${next})?`, rest);
-/** The other way round: `pattern` from wherever in it a copy begins, and `front` only before the whole of it. */
-const fromWithin = (pattern: string, front = "") => pattern.match(/\\?./g)!.reduce((before, char) => `(?:${before}${char})?`, front);
-/** Every start of a label, the longest first. It counts only where no word goes on: a list of someone's own keeps its words. */
+/** Every start of a label, the longest first. */
 const LABEL_STARTS = SIGN_IN_LABELS.flatMap(label => [...label].map((_, end) => label.slice(0, end + 1))).sort((a, b) => b.length - a.length).join("|");
 const LABEL_ENDS = SIGN_IN_LABELS.flatMap(label => [...`- ${label}`].map((_, start) => `- ${label}`.slice(start))).join("|");
+/** Where no word goes on: a list of someone's own behind the note keeps its words. */
+const NO_WORD = "(?! ?[A-Za-z])";
 const MORE_IDS = "(?:, [0-9a-f-]{0,36}(?![A-Za-z]))*,?";
 const TIME_CUT = `[\\d-]{0,10}(?: [\\d:]{0,8})?${asFarAs(" UTC: message ", `[0-9a-f-]{0,36}${MORE_IDS}`)}`;
 /** Lines behind a part that is ours for sure: each may be cut off, and any space may stand before it. */
-const LINES_CUT = `(?:(?:\\s|\\\\+[nrt])*- (?:(?:${LABELS}),${asFarAs(" since ", TIME_CUT)}|(?:${LABEL_STARTS})(?![A-Za-z])))`;
+const LINES_CUT = `(?:(?:\\s|\\\\+[nrt])*- (?:(?:${LABELS}), since (?![A-Za-z])${TIME_CUT}|(?:(?:${LABELS}),${asFarAs(" since ")}|(?:${LABEL_STARTS})(?!,))${NO_WORD}))`;
+/** Where a copy begins that lacks its front: a text's start, also behind an exit code; a line's; or behind a quote or the mark of what was left out. */
+const BEGINS = `(?<=^(?:exit code \\d+\\n)?|${BREAK}|["\\]…*](?:\\s|\\\\{1,8}[nrt]){0,4})`;
 /**
- * Where a copy begins that lacks its front: a text's start, also behind an exit code; behind a quote or the mark of what was left
- * out; or any line, as `cut -c` prints them, unless it begins with a whole time, as a line of a log does.
+ * A line of the note without the heading counts only when it still names a device, or the end of one, and goes on to the start of
+ * its first message id. A time and ids alone could stand in anybody's log, so they stay as they are.
  */
-const BEGINS = `(?:(?<=^(?:exit code \\d+\\n)?${BREAK}?|["\\]…*](?:\\s|\\\\{1,8}[nrt]){0,4})|(?<=${BREAK})(?!${TIME}|${TIME.slice(-14)} ))`;
-/** There the end of a line is enough, from its time's last digit to the start of its first id. Ids alone could be anybody's, unless a line of ours follows. */
-const LINE_END = `${BEGINS}(?:${fromWithin(`, since ${TIME.slice(0, -2)}`, `(?:${LABEL_ENDS})?`)}\\d UTC: message [0-9a-f]{8}-[0-9a-f-]{0,27}${MORE_IDS}`
-  + `|${fromWithin(" UTC: message ")},? ?[0-9a-f-]{1,36}(?:, ${ID})*${BREAK}- (?:${LABELS}), since ${TIME_CUT})`;
+const LINE = `(?:- (?:${LABELS})|${BEGINS}(?:${LABEL_ENDS})), since ${TIME} UTC: message [0-9a-f]{8}-[0-9a-f-]{0,27}${MORE_IDS}`;
 const HEADING_END = "nor in your thinking.]";
 const HEAD = `(?:${HEADING.slice(0, -HEADING_END.length).replace(/[[.]/g, "\\$&")})?${HEADING_END.replace(/[\].]/g, "\\$&")}`;
-const NOTE = new RegExp(`${HEAD}${LINES_CUT}+|${LINE_END}${LINES_CUT}*|${LINE}(?:${BREAK}${LINE})*`, "g");
-/** Most texts hold none of these, and are spared the long search. */
-const MAYBE = /UTC: message |, since \d|thinking\.\]/;
+const NOTE = new RegExp(`${HEAD}${LINES_CUT}+|${LINE}${LINES_CUT}*`, "g");
+/** Most texts hold neither, and are spared the long search. */
+const MAYBE = /UTC: message |thinking\.\]/;
 
 /**
  * Whoever may read a run may read its saved events; the note is for two. They keep one fixed line in its place: not the
@@ -80,10 +79,13 @@ async function readTurnSignInNote(db: Db, input: TurnInput): Promise<string | nu
     resumed: sql<boolean>`${heartbeatRuns.contextSnapshot}#>'{executionContinuation,resumeDelta}' is not null`,
     // The harness this run was started with; the agent's own setting can differ (a pool of accounts) or have changed since.
     provider: sql<{ kind?: string; agent?: string } | null>`${heartbeatRuns.runnerProfileJson}#>'{nativeExecutionInput,provider}'`,
-    // A change since the run started doesn't reach the harness that is already running: count it as exporting.
+    // A change since the run started doesn't reach the harness that is already running: count it as exporting, a removed tool too.
     exported: sql<boolean>`exists (select 1 from ${companyObservability} where ${companyObservability.companyId} = ${heartbeatRuns.companyId}
       and ((${companyObservability.enabled} and ${companyObservability.capture}->'userPrompts' = 'true'::jsonb)
-        or ${companyObservability.updatedAt} > ${heartbeatRuns.startedAt}))`,
+        or ${companyObservability.updatedAt} > ${heartbeatRuns.startedAt}))
+      or exists (select 1 from ${activityLog} where ${activityLog.companyId} = ${heartbeatRuns.companyId}
+        and ${activityLog.entityType} = 'company' and ${activityLog.entityId} = ${heartbeatRuns.companyId}::text
+        and ${activityLog.action} = 'agent_observability.removed' and ${activityLog.createdAt} > ${heartbeatRuns.startedAt})`,
   }).from(heartbeatRuns).innerJoin(issues, and(
     eq(issues.companyId, heartbeatRuns.companyId),
     or(eq(issues.id, heartbeatRuns.nativeIssueId), and(isNull(heartbeatRuns.nativeIssueId), eq(issues.id, heartbeatRuns.issueId))),
@@ -103,7 +105,7 @@ async function readTurnSignInNote(db: Db, input: TurnInput): Promise<string | nu
     ...stringIds(run.wakeCommentIds), ...stringIds(run.wakeCommentId),
     ...(readFirstTurnQueuedInputReceipt({ id: input.runId, contextSnapshot: { firstTurnQueuedInput: run.firstTurnQueuedInput } })?.commentIds ?? []),
   ])];
-  const opened = opening.length ? await signInsOf(db, { ...scope, commentIds: opening }, opening.length) : [];
+  const opened = opening.length ? await signInsOf(db, { ...scope, commentIds: opening }, OPENING_MESSAGES) : [];
   if (!opened.length) return null;
   const earlier = input.messageId || run.resumed ? [] : await signInsOf(db, { ...scope, afterCommentId: run.boundaryId }, FRESH_SESSION_MESSAGES);
   const rows = new Map([...opened, ...earlier].map(row => [row.commentId, row]));

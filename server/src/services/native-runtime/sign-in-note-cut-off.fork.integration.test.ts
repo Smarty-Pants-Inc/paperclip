@@ -59,21 +59,25 @@ it("leaves nothing of a person's sign-ins in a run's saved events, wherever a co
       const next = Array.from(dash, (_, less) => dash.slice(0, dash.length - less)).find(start => cut.endsWith(start)) ?? "";
       say(`it said: ${heading}${cut}${MARK}`, `it said: ${cut.length <= dash.length ? `${heading}${cut}` : `${KEPT}${next}`}${MARK}`);
     }
-    // And a copy that lacks its front, as `tail -c` prints it or a window that moves along a long line: from each possible place on. HQ's driver can
-    // put an exit code or its own mark before it, and `cut -c` cuts every line of a file. Behind the last line's time there are only message ids, which could be anybody's: they stay.
+    // And a copy that lacks its front, as `tail -c` prints it or a window that moves along a long line: from each possible place on. Pi's driver can
+    // put an exit code or its own mark before it, and `cut -c` cuts every line of a file. Once a line's device is gone, its time and ids stay: they could be anybody's.
     const others = ["exit code 1\n", "[REDACTED]", "***REDACTED***", '{"text":"', "another line\n"], head = `${heading}${dash.slice(0, -2)}`;
-    for (let start = 1; start < text.lastIndexOf(" UTC: message "); start++) for (const front of ["", others[start % others.length]!]) {
-      // A line that begins with a whole time could be anybody's log.
-      if (front.endsWith("line\n") && /^(?:\d{4}-\d\d-\d\d )?\d\d:\d\d:\d\d /.test(text.slice(start))) continue;
+    const second = text.lastIndexOf("- "), named = [text.indexOf(", since 2"), text.lastIndexOf(", since 2")] as const;
+    for (let start = 1; start < text.length; start++) for (const front of ["", others[start % others.length]!]) {
+      const rest = text.slice(start);
+      if (start >= named[1]) say(`${front}${rest}`, `${front}${rest}`);
+      else if (start >= named[0]) say(`${front}${rest}`, `${front}${text.slice(start, Math.max(start, second))}${KEPT}`);
       // Before the fixed line there can still be a piece of our heading, which says nothing.
-      say(`${front}${text.slice(start)}`, saved => saved.startsWith(front) && saved.endsWith(KEPT) && head.includes(saved.slice(front.length, -KEPT.length)));
+      else say(`${front}${rest}`, saved => saved.startsWith(front) && saved.endsWith(KEPT) && head.includes(saved.slice(front.length, -KEPT.length)));
     }
   }
-  // Someone's own words: a similar line without our heading, and what stands behind a whole note.
+  // Someone's own words: a similar line without our heading, a line of a log wherever it stands, and what stands behind a whole note.
   for (const own of ["- Safari on iPhone, since 2026-12-21", "- Chrome on macOS, since yesterday, UTC: message me", "Chrome on macOS, since 2026-12-21 06:00:00 UTC", "macOS, since yesterday UTC: message received",
     "since 2026-12-21 06:00:00 UTC: messages wait", `UTC: message ${asked[0]}`, `message ${asked[0]} not found`, `${asked[0]}, ${asked[1]}`, `It was sent 2026-12-21 10:11:12 UTC: message ${asked[0]}`,
-    `- Netscape, since 2026-12-21 10:11:12 UTC: message ${asked[0]}`, `log\n2026-12-21 10:11:12 UTC: message ${asked[0]} delivered`, `${asked[0]}\n- Safari is nice`]) say(own, own);
-  say(`${note}\n\n- Cats, and more`, `${KEPT}\n\n- Cats, and more`);
+    `- Netscape, since 2026-12-21 10:11:12 UTC: message ${asked[0]}`, `log\n2026-12-21 10:11:12 UTC: message ${asked[0]} delivered`, `${asked[0]}\n- Safari is nice`,
+    ...["2026-12-21 10:11:12", "10:11:12", "10:11", "at 10:11"].flatMap(at => ["", "exit code 1\n", "log\n", '{"line":"', "[REDACTED]"].map(front => `${front}${at} UTC: message ${asked[0]} delivered`)),
+    "---\n- Firefox, since 2023-01", "3\n- Chrome, since 2024 we ship it"]) say(own, own);
+  for (const own of ["\n\n- Cats, and more", "\n\n- Safari is nice", "\n- Chrome, and others"]) say(`${note}${own}`, `${KEPT}${own}`);
 
   for (const [index, output] of printed.entries()) {
     await port.appendEvent({ schema: "paperclip.prp.event.v3", schemaVersion: 3, sourceEventId: `${runnerId}:${index + 1}`, sourceInstanceId: runnerId, sourceSeq: index + 1,

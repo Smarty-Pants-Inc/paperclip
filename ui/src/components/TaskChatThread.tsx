@@ -7433,7 +7433,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
-    <CommentSignInsProvider issueId={issueId} userId={currentUserId} comments={comments}>
+    <CommentSignInsProvider companyId={companyId} issueId={issueId} userId={currentUserId} comments={comments}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
       <TaskChatInitialOverflow.Provider value={Boolean(issueId) && historyRevealed && initialOverflowRef.current?.key === historyKey && initialOverflowRef.current?.overflow === true}>
       <TaskChatScrollReady.Provider value={scrollLayoutReady && !scrollTargetPending}>
