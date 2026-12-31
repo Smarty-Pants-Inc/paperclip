@@ -1146,7 +1146,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
         const next = await claims(run);
         await first.breaks();
         // A press stays on record for whoever has the run, and its first sender writes nothing down.
-        await (presses ? new Promise(resolve => setTimeout(resolve, 3_000)) : givenUp());
+        await (presses ? new Promise(resolve => setTimeout(resolve, 3_000)) : givenUp()); // test-budget:allow-sleep: the first sender writes nothing down here, so there is nothing to wait for
         await next.looks();
         await becomesBens(run);
         await takenAgain(answer, presses);
@@ -1161,7 +1161,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
           await dialled(() => takesOver(run));
           await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
         } finally { await first.breaks(); }
-        await new Promise(resolve => setTimeout(resolve, 5_000));
+        await new Promise(resolve => setTimeout(resolve, 5_000)); // test-budget:allow-sleep: shows that the failed first sender moves nothing
         expect([await steered(), await answer.told(), await answer.status()]).toEqual([[["Ben", "pending"]], { steered: 1, opened: 0 }, "reserved"]);
         await t.release("steer");
         await becomesBens(run);
@@ -1191,7 +1191,7 @@ describeEmbeddedPostgres("a steered message whose acceptance is open", () => {
       await expect.poll(async () => (await t.steers()).length, { timeout: 30_000 }).toBe(1);
       await dialled(() => takesOver(run));
       // The first sender waits 10 s for the model's answer. Its server lives, and has lost the run.
-      await new Promise(resolve => setTimeout(resolve, 12_000));
+      await new Promise(resolve => setTimeout(resolve, 12_000)); // test-budget:allow-sleep: the first sender really waits 10 s for the answer
       expect([await steered(), await answer.status()], "the model can have both").toEqual([[["Ben", "pending"]], "reserved"]);
       await t.release("steer");
       await becomesBens(run);
