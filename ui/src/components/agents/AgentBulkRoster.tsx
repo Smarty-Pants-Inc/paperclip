@@ -6,9 +6,10 @@ import type { Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { bindAccount } from "@/lib/account-scope";
+import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
-import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
+import { agentDefaultModel, bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
@@ -123,6 +124,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   );
   const directoryLoaded = userDirectory.data !== undefined;
   const visible = visibleAgents;
+  const modelAnswers = useModelAnswers();
   const rosterIndex = useMemo(() => buildAgentRosterIndex(agents, accounts.data), [agents, accounts.data]);
   const selectable = visible.filter(a => !bulkAgentDisabledReason(a, cloud, harnessPolicy));
   const selectedAgents = useMemo(() => agents.filter(a => selected.includes(a.id) && !bulkAgentDisabledReason(a, cloud, harnessPolicy)), [agents, selected, cloud, harnessPolicy]);
@@ -201,6 +203,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
       </tr></thead>
       <tbody>{visible.map(agent => {
         const metadata = rosterIndex.byAgentId.get(agent.id)!;
+        // Fork: print the model that answers; the saved name stays on hover.
+        const answer = metadata.model.value.startsWith("model:") ? modelAnswer(modelAnswers, agentDefaultModel(agent)) : undefined;
         const creator = showCreatedBy
           ? resolveAgentCreatorProfile(agent.createdByUserId, userProfiles, directoryLoaded)
           : null;
@@ -210,7 +214,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
         {renderChat && <td>{renderChat(agent)}</td>}
         {visibleColumnSet.has("status") && <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agentDisplayStatus(agent)} />}</td>}
         {visibleColumnSet.has("harness") && <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>}
-        {visibleColumnSet.has("model") && <td className="text-xs">{metadata.model.label}</td>}
+        {visibleColumnSet.has("model") && <td className="text-xs" title={answer && savedNameNote(answer)}>{answer?.shown ?? metadata.model.label}</td>}
         {visibleColumnSet.has("connection") && <td className="text-xs">{metadata.connection.label}</td>}
         {showCreatedBy && (
           <td className="text-xs">

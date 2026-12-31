@@ -6,6 +6,7 @@ import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
   liveWarmSessionOwnerRetryAt,
+  liveWarmConversationOwner,
   predecessorWarmOwner,
   persistedWarmLifecyclePolicy,
   recordLegacyHostFallbackProof,
@@ -42,12 +43,13 @@ export async function waitForLiveWarmSessionOwner(input: {
   const priorWarm = persistedWarmLifecyclePolicy(prior?.runnerProfileJson);
   if (!priorWarm) return;
   const finishedAt = prior?.finishedAt ?? null;
-  const retryAt = await liveWarmSessionOwnerRetryAt({ owner, finishedAt,
-    idleTimeoutMs: priorWarm.idleTimeoutMs, now: input.now });
-  if (!retryAt || !owner.controllerBootId) return;
-  const checkpointedAt = await input.checkpointedAt();
+  const live = await liveWarmConversationOwner(input.db, { owner, finishedAt,
+    idleTimeoutMs: priorWarm.idleTimeoutMs, waitingRunId: binding.runId, now: input.now });
+  if (!live?.controllerBootId) return;
+  // The save that ends this wait is the named run's own; it says nothing of a later run's session.
+  const checkpointedAt = live.runId === input.priorRunId ? await input.checkpointedAt() : null;
   if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
-  throw new NativeControllerRecoveryWaitingError(retryAt, { runId: input.priorRunId, controllerBootId: owner.controllerBootId });
+  throw new NativeControllerRecoveryWaitingError(live.retryAt, { runId: live.runId, controllerBootId: live.controllerBootId });
 }
 
 /**
@@ -134,6 +136,36 @@ export function isIndeterminateControllerCommand(command: Record<string, unknown
       record(record(command.result).result).code === "execution_indeterminate"));
 }
 
+/** True for an unexecuted recovery barrier (`command_resume_probe_*` `runner.drain` with empty payload). */
+export function isUnsettledRecoveryProbeDrainCommand(command: Record<string, unknown>): boolean {
+  return (
+    command.type === "runner.drain" &&
+    command.status === "pending" &&
+    command.result == null &&
+    typeof command.commandId === "string" &&
+    command.commandId.startsWith("command_resume_probe_") &&
+    Object.keys(record(command.payload)).length === 0
+  );
+}
+
+/** True when `commands[index]` and every subsequent command are unexecuted recovery-probe drains. */
+export function isTrailingRecoveryProbeDrainCommand(
+  commands: readonly Record<string, unknown>[],
+  index: number,
+): boolean {
+  const command = commands[index];
+  if (!command || !isUnsettledRecoveryProbeDrainCommand(command)) return false;
+  if (!commands.slice(index + 1).every(isUnsettledRecoveryProbeDrainCommand)) return false;
+  if (!Number.isSafeInteger(command.controllerSeq)) return true;
+  const seq = Number(command.controllerSeq);
+  return commands.every(
+    (other) =>
+      !Number.isSafeInteger(other.controllerSeq) ||
+      Number(other.controllerSeq) <= seq ||
+      isUnsettledRecoveryProbeDrainCommand(other),
+  );
+}
+
 export function unsettledControllerCommands(commands: readonly Record<string, unknown>[]): Record<string, unknown>[] {
   const lastCompletedTurnStart = Math.max(-1, ...commands
     .filter(command => command.type === "turn.start" && command.status === "completed")
@@ -184,8 +216,16 @@ export function isSettledRemoteWarmControlState(control: Record<string, unknown>
   allowCompletedPiConversation = false): boolean {
   const commands = control.commands;
   const events = control.committedEvents;
-  if (!Array.isArray(commands) || unsettledControllerCommands(commands.map(record)).length > 0 ||
-      !Array.isArray(events) || Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) return false;
+  if (!Array.isArray(commands) || !Array.isArray(events)
+    || Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) return false;
+  const commandRecords = commands.map(record);
+  const trailingProbeSet = new Set(
+    commandRecords.filter((_, index) => isTrailingRecoveryProbeDrainCommand(commandRecords, index)),
+  );
+  const remainingUnsettled = unsettledControllerCommands(commandRecords).filter(
+    (command) => !trailingProbeSet.has(command),
+  );
+  if (remainingUnsettled.length > 0) return false;
   let terminalIndex = events.findLastIndex(event => record(event).eventType === "run.terminal");
   if (allowCompletedPiConversation) {
     terminalIndex = Math.max(terminalIndex, events.findLastIndex(event => record(event).eventType === "turn.completed"));
@@ -303,12 +343,12 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
-  const liveOwnerRetryAt = previous.session?.lifecyclePolicy?.mode === "warm"
-    ? await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
-        idleTimeoutMs: previous.session.lifecyclePolicy.idleTimeoutMs ?? null })
+  const liveOwner = previous.session?.lifecyclePolicy?.mode === "warm"
+    ? await liveWarmConversationOwner(input.db, { owner: prior.owner, finishedAt: prior.run.finishedAt,
+        idleTimeoutMs: previous.session.lifecyclePolicy.idleTimeoutMs ?? null, waitingRunId: binding.runId })
     : null;
-  if (liveOwnerRetryAt) {
-    throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
+  if (liveOwner) {
+    throw new NativeControllerRecoveryWaitingError(liveOwner.retryAt, { runId: liveOwner.runId, controllerBootId: liveOwner.controllerBootId! });
   }
   if (sourceProviderLeaseId === providerLeaseId) settledPredecessor = { runId: identity.runId, providerLeaseId };
   const checkpoint = input.loadCheckpoint(previous, previousProfile);

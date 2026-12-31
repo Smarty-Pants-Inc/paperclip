@@ -1,0 +1,1 @@
+ALTER TABLE "companies" ADD COLUMN "service_account_user_ids" text[] DEFAULT '{}'::text[] NOT NULL;

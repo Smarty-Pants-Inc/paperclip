@@ -1,5 +1,6 @@
 import { verifiedResourceCleanup } from "./cleanup-verification-proof.js";
 import { finishedIdleRun } from "./idle-work-proof.js";
+import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 
 /** The same exact release evidence used by the remote workspace owner. */
 function releasedRemoteLease(alias: string): string {
@@ -67,7 +68,7 @@ export function passiveRemoteWorkspace(alias: string): string {
         AND idle_remote_snapshot.company_id = ${alias}.company_id
         AND idle_remote_snapshot.execution_workspace_id = ${alias}.id
         AND idle_remote_snapshot.status = 'committed'
-        AND idle_remote_snapshot.format = 'paperclip.remote-workspace-archive.v1'
+        AND idle_remote_snapshot.format IN ('${WORKSPACE_ARCHIVE_FORMAT}', '${COMPRESSED_WORKSPACE_ARCHIVE_FORMAT}')
         AND idle_remote_snapshot.generation > 0 AND idle_remote_snapshot.epoch > 0
         -- An unchanged final save can reuse an older committed snapshot.
         AND CASE WHEN jsonb_typeof(${authority}->'epoch') = 'number' THEN

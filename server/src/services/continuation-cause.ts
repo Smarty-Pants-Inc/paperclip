@@ -7,13 +7,28 @@ import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-life
 import { REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "./remote-workspace-authority-error.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
-import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
+import {
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_STORAGE_PENDING_CODE,
+} from "./workspace-provider-failure.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
+import { PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX } from "./plugin-task-ownership.js";
+import {
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+} from "./workspace-recovery-codes.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "./native-runtime/native-staged-attachment-diagnostics.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -37,6 +52,9 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
   // An input only the person can shorten.
   "native_turn_prompt_exceeds_command_bound",
+  // Fork: a mode, or another setting of the turn, this agent's provider cannot do; it never gets better by itself.
+  "native_turn_start_refused",
+  "dot_remote_workspace_access_unavailable",
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
   // Provider usage limits that wait (and resume) as designed.
@@ -68,6 +86,10 @@ export const PERMANENT_FAILURE_CODES = [
   // Ours (T11c): a fresh continuation would replace a Pi conversation whose checkpoint is stale or missing.
   NATIVE_CHECKPOINT_RESUME_REFUSED,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
+  PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
@@ -83,17 +105,27 @@ const CHECKPOINT_REFUSAL_TEXT_SQL = [
 ] as const;
 
 /**
- * Infrastructure wait codes that own their own dedicated bounded retry lane
- * (`runner_revision_wait`, `runtime_update_wait`, `storage_unavailable_wait`).
- * Once that bounded wait exhausts, generic fresh-continuation must not override
- * the exhaustion, force a fresh session, or reset the retry counter into an
- * unbounded loop.
+ * Infrastructure wait and bounded workspace-preparation codes that own their
+ * own bounded retry lane (`runner_revision_wait`, `runtime_update_wait`,
+ * `storage_unavailable_wait`, or bounded `transient_failure` preparation
+ * retries for `workspace_storage_pending`, `workspace_storage_incomplete`, and
+ * `workspace_runtime_unavailable`). Once that bounded retry exhausts, generic
+ * fresh-continuation must not override the exhaustion, force a fresh session,
+ * or reset the retry counter into an unbounded loop.
  */
 export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   RUNNER_REVISION_MISMATCH_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   STORAGE_UNAVAILABLE_CODE,
+  WORKSPACE_STORAGE_PENDING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
 ] as const;
+
+export function isWaitRetryFailureCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && (DEDICATED_WAIT_RETRY_FAILURE_CODES as readonly string[]).includes(code);
+}
 
 export const RESTART_CLASS_FAILURE_CODES = [
   "native_restart_recovery_blocked", "native_continuation_requires_reconciliation", "native_session_interrupted",
@@ -125,7 +157,7 @@ export function isLegacyLaunchUnpreparedFailure(cause: string | null | undefined
 }
 
 const REUSABLE_SANDBOX_RESUME_FAILED = "reusable_sandbox_resume_failed";
-const TRANSIENT_SANDBOX_CAUSES = ["transport_timeout", "transport_closed", "sandbox_state_transition", "provider_rate_limited",
+export const TRANSIENT_SANDBOX_CAUSES = ["transport_timeout", "transport_closed", "sandbox_state_transition", "provider_rate_limited",
   "provider_unavailable"] as const;
 const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = ["openai_dot", "muse"] as const;
 const UNFINISHED_RUN_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
@@ -138,7 +170,7 @@ const TRANSIENT_SETUP_FAILURE_CODES = [
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE, "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
-  REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE,
+  REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;
@@ -149,7 +181,7 @@ const object = (value: unknown): Record<string, unknown> =>
 export function isSystemOwnedFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && code.length > 0 && !isPersonOwnedFailureCode(code)
     && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code)
-    && !(DEDICATED_WAIT_RETRY_FAILURE_CODES as readonly string[]).includes(code);
+    && !isWaitRetryFailureCode(code);
 }
 
 function isGitAuthenticationFailure(resultJson: unknown): boolean {

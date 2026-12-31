@@ -38,6 +38,7 @@ import {
   HintIcon,
   ToggleField,
 } from "../components/agent-config-primitives";
+import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
 import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
 import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
@@ -57,6 +58,9 @@ export function CompanySettings() {
   const cloud = useCloudInstance();
   const lifecycleAccess = useCompanyLifecycleAccess();
   const canArchive = lifecycleAccess.accessFor(selectedCompanyId).canArchive;
+  // The server lets the same people change "Smarties talk across orgs" as delete the organization: an active
+  // owner, an instance admin, or the local board. Everyone else sees the setting without a working switch.
+  const canSetCrossCompany = lifecycleAccess.accessFor(selectedCompanyId).canDelete;
   // Managed instances derive the task ID prefix from the company name, so a
   // rename here also renumbers the existing task IDs.
   const isCloudManaged = Boolean(cloud);
@@ -122,6 +126,13 @@ export function CompanySettings() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     }
+  });
+
+  const crossCompanyMutation = useMutation({
+    mutationFn: (enabled: boolean) => companiesApi.setPrimaryAgentsCrossCompany(selectedCompanyId!, enabled),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    },
   });
 
   const aiBillingPolicyMutation = useMutation({
@@ -484,6 +495,36 @@ export function CompanySettings() {
           </Button>
           {instructionsPrefixMutation.error ? (
             <span className="text-xs text-destructive">{describeError(instructionsPrefixMutation.error).body}</span>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Smarties */}
+      <div className="max-w-2xl space-y-4" data-testid="company-settings-smarties-section">
+        <div className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+          Smarties
+        </div>
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-muted-foreground">Smarties talk across orgs</span>
+              <HintIcon text="Lets each person's Smarty in this org message that person's Smarties in their other orgs. On by default." />
+            </div>
+            <ToggleSwitch
+              data-testid="company-settings-smarties-cross-org-toggle"
+              aria-label="Smarties talk across orgs"
+              checked={selectedCompany.primaryAgentsCrossCompanyEnabled !== false}
+              disabled={!canSetCrossCompany || crossCompanyMutation.isPending}
+              onCheckedChange={(enabled) => crossCompanyMutation.mutate(enabled)}
+            />
+          </div>
+          {!canSetCrossCompany ? (
+            <p className="text-xs text-muted-foreground" data-testid="company-settings-smarties-cross-org-owner-only">
+              Only an owner of this org or an instance admin can change this.
+            </p>
+          ) : null}
+          {crossCompanyMutation.error ? (
+            <p className="text-xs text-destructive">{describeError(crossCompanyMutation.error).body}</p>
           ) : null}
         </div>
       </div>

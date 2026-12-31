@@ -44,11 +44,12 @@ describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
   }, 120_000);
 
-  realProcessIt("a person's saved input waiting at the crash is for the board, not a fresh conversation", async () => {
+  realProcessIt("a person's saved input waiting at the crash goes with the kept conversation", async () => {
     const t = await task("exit", "message");
-    expect(await t.recover("ok")).toHaveLength(2);
-    expect(await t.holds()).toMatchObject([{ ownerType: "board", status: "active" }]);
-    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    const runs = await t.recover("ok");
+    expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+    expect((await t.holds()).filter(hold => hold.status === "active")).toEqual([]);
+    expect((await t.opens()).slice(0, 3)).toEqual(["thread/start:-", t.resume, t.resume]);
   }, 120_000);
 
   realProcessIt("a provider that refuses the kept resume cannot create a fresh successor", async () => {

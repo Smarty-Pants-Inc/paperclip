@@ -1,3 +1,4 @@
+import { maskFileKeys } from "./masked-patches.fork.js";
 import { notifyGitHubReviewProjection } from "./chat-channels/github/review-projection-work.js";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
 import { githubPublicationActionKey, publishedGitHubAssessmentForHead } from "./chat-channels/github/review-check-state.js";
@@ -31,6 +32,7 @@ import {
 import { readCurrentGitHubWakeLabels } from "./chat-channels/github/wake-authority.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
+import { automaticResponseHead, type ResponseGuard } from "./chat-channels/github/response-target.js";
 import { githubResponseCommentService, writeGitHubResponseComment } from "./chat-github-response-comments.js";
 import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -61,7 +63,7 @@ import {
 import { HttpError, conflict, forbidden, notFound } from "../errors.js";
 import {
   githubBotRepositoryClient,
-  githubBotRequest,
+  type GitHubBotRepositoryRequest,
 } from "./chat-github-client.js";
 import { githubChatPrincipalAccess } from "./chat-github-access.js";
 import {
@@ -70,6 +72,7 @@ import {
   githubReviewConclusion,
   githubReviewPathIsExcluded,
   githubReviewLineIsInPatch,
+  githubSavedReviewInstructions,
   githubReviewFindingIsEnabled,
   githubReviewSummaryWithFindings,
   validateGitHubReviewAssessment,
@@ -88,7 +91,6 @@ import {
   githubPreviousAssessment,
 } from "./chat-github-events.js";
 import { logActivity } from "./activity-log.js";
-import { githubReleaseHeadGuard, githubReleasePcrEdges } from "./chat-channels/github/release-ledger.js";
 import { deferredChatWakeDeclineForError, findIndependentInboundChatWake, recordDeferredChatWakeDecline, resumeDeferredChatWake } from "./durable-chat-wakeup.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -141,236 +143,6 @@ const hash = (value: unknown) =>
     .digest("hex");
 const marker = (kind: string, key: string) =>
   `<!-- paperclip-${kind}:${hash(key)} -->`;
-
-// Order of a PR's assessments. One assessment counts after
-// another by publication, not by submission: `publication_sequence` is
-// stamped once, in the commit that marks the assessment's publication
-// `processed`. The submit, processed and failed/cancelled commits take the
-// PR's order lock exclusively; readers that act on the order take it shared.
-type OrderWriter = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
-export type GitHubReviewOrderScope = {
-  companyId: string;
-  endpointId: string;
-  repositoryId: string;
-  pullNumber: number;
-};
-export async function lockGitHubReviewOrder(
-  tx: OrderWriter,
-  scope: GitHubReviewOrderScope,
-  mode: "exclusive" | "shared" = "exclusive",
-) {
-  const key = `github-review-order:${scope.endpointId}:${scope.repositoryId}:${scope.pullNumber}`;
-  await tx.execute(
-    mode === "shared"
-      ? sql`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`
-      : sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`,
-  );
-}
-const assessmentActionKey = (review: { issueId: string; id: string }) =>
-  `github_publication:${review.issueId}:assessment:${hash(review.id)}`;
-/** Takes the PR's order lock for an assessment publication; null for other operations. */
-async function lockAssessmentOrder(
-  tx: OrderWriter,
-  action: { companyId: string; endpointId: string; payload: Record<string, unknown> },
-) {
-  if (action.payload.operation !== "assessment" || typeof action.payload.reviewId !== "string") return null;
-  const [review] = await tx
-    .select({
-      id: chatGitHubReviews.id,
-      companyId: chatGitHubReviews.companyId,
-      endpointId: chatGitHubReviews.endpointId,
-      repositoryId: chatGitHubReviews.repositoryId,
-      pullNumber: chatGitHubReviews.pullNumber,
-    })
-    .from(chatGitHubReviews)
-    .where(
-      and(
-        eq(chatGitHubReviews.id, action.payload.reviewId),
-        eq(chatGitHubReviews.companyId, action.companyId),
-        eq(chatGitHubReviews.endpointId, action.endpointId),
-      ),
-    );
-  if (!review) return null;
-  await lockGitHubReviewOrder(tx, review);
-  return review;
-}
-/**
- * Call only while holding the PR's order lock exclusively. Allocates once and
- * returns the review's sequence (the existing one on a repeated commit).
- */
-async function allocatePublicationSequence(
-  tx: OrderWriter,
-  review: GitHubReviewOrderScope & { id: string },
-): Promise<number | null> {
-  await tx
-    .update(chatGitHubReviews)
-    .set({
-      publicationSequence: sql`(select coalesce(max(peer.publication_sequence), 0) + 1 from chat_github_reviews peer
-        where peer.company_id = ${review.companyId} and peer.endpoint_id = ${review.endpointId}
-          and peer.repository_id = ${review.repositoryId} and peer.pull_number = ${review.pullNumber})`,
-    })
-    .where(
-      and(
-        eq(chatGitHubReviews.id, review.id),
-        eq(chatGitHubReviews.companyId, review.companyId),
-        isNull(chatGitHubReviews.publicationSequence),
-      ),
-    );
-  const [stamped] = await tx
-    .select({ sequence: chatGitHubReviews.publicationSequence })
-    .from(chatGitHubReviews)
-    .where(eq(chatGitHubReviews.id, review.id));
-  return stamped?.sequence ?? null;
-}
-
-export const GITHUB_REVIEW_WRITER_RETURN_KIND = "github_review_writer_return";
-/**
- * Return states in which the writer's run already accepted a turn carrying the
- * return. Only `delivered_full` counts as full delivery; all three decide
- * `retired_by` versus `superseded`.
- */
-export const GITHUB_REVIEW_RETURN_ACCEPTED_STATES: readonly string[] = [
-  "delivered_full",
-  "delivered_partial",
-  "notice_only",
-];
-export type GitHubReviewOrderSettlement = "effective" | "unsettled" | "void";
-export type GitHubReviewReturnOrder = {
-  reviewId: string | null;
-  sequence: number | null;
-  /** Assessments on the PR published after this one, or not published: how each settled. */
-  peers: Array<{ reviewId: string; sequence: number | null; settlement: GitHubReviewOrderSettlement }>;
-} & (
-  | { decision: "current" }
-  | { decision: "unsettled"; pendingReviewIds: string[] }
-  | { decision: "superseded" | "retired_by"; byReviewId: string; bySequence: number }
-  | { decision: "void"; reason: "return_missing" | "review_missing" | "not_published" }
-);
-
-/**
- * Where a return's assessment stands in its PR's order. The return row's
- * `payload.reviewId` names the assessment; `result.state` says whether a turn
- * already accepted it.
- *
- * At a gate (admission, claim, seal, or a continuation), call it inside the
- * gate's transaction with the default `lock: "shared"`, after the task, run,
- * return, work-product, endpoint, resource and config locks, and before the
- * non-blocking registration lock. The writers stamp a sequence in the same
- * commit that makes an assessment effective, so `lock: "none"` gives a
- * consistent snapshot for read-only surfaces.
- *
- * Retirement after delivery is derived, never written: a delivered return has
- * no later gate, and the commit that publishes a newer assessment does not
- * touch lower return rows (that would invert the gates' lock order). So a
- * delivered return reads `retired_by` the highest later sequence on its PR
- * whenever one exists, and any continuation the ledger admits for it ends at
- * its gate.
- *
- * - `superseded` / `retired_by`: an assessment published later on the same PR
- *   (higher `publication_sequence`). `retired_by` when this return was already
- *   delivered. Terminal; no wake.
- * - `unsettled`: another assessment on the PR is stored but its publication is
- *   still `received` or retryable `failed`. Hold the return.
- * - `void`: this return's own assessment was never published. Terminal.
- * - `current`: deliverable as far as order goes.
- *
- * Cancelled and non-retryable failed publications are void: they neither hold
- * nor supersede. A processed assessment with no sequence (published before the
- * column existed) sorts before every stamped one.
- */
-export async function readReturnOrder(
-  tx: OrderWriter,
-  returnId: string,
-  options: { lock?: "shared" | "none" } = {},
-): Promise<GitHubReviewReturnOrder> {
-  const [row] = await tx
-    .select({ companyId: chatActions.companyId, endpointId: chatActions.endpointId, payload: chatActions.payload, result: chatActions.result })
-    .from(chatActions)
-    .where(and(eq(chatActions.id, returnId), eq(chatActions.kind, GITHUB_REVIEW_WRITER_RETURN_KIND)));
-  const reviewId = typeof row?.payload.reviewId === "string" ? row.payload.reviewId : null;
-  if (!row || !reviewId) return { reviewId, sequence: null, peers: [], decision: "void", reason: "return_missing" };
-  const [review] = await tx
-    .select({
-      id: chatGitHubReviews.id,
-      companyId: chatGitHubReviews.companyId,
-      endpointId: chatGitHubReviews.endpointId,
-      repositoryId: chatGitHubReviews.repositoryId,
-      pullNumber: chatGitHubReviews.pullNumber,
-    })
-    .from(chatGitHubReviews)
-    .where(and(
-      eq(chatGitHubReviews.id, reviewId),
-      eq(chatGitHubReviews.companyId, row.companyId),
-      eq(chatGitHubReviews.endpointId, row.endpointId),
-    ));
-  if (!review) return { reviewId, sequence: null, peers: [], decision: "void", reason: "review_missing" };
-  if (options.lock !== "none") await lockGitHubReviewOrder(tx, review, "shared");
-  const [own] = await tx
-    .select({ sequence: chatGitHubReviews.publicationSequence })
-    .from(chatGitHubReviews)
-    .where(eq(chatGitHubReviews.id, review.id));
-  const sequence = own?.sequence ?? null;
-  if (sequence === null) return { reviewId, sequence, peers: [], decision: "void", reason: "not_published" };
-  // Only later-published or not-yet-published assessments can bear on this one.
-  const candidates = await tx
-    .select({
-      id: chatGitHubReviews.id,
-      issueId: chatGitHubReviews.issueId,
-      sequence: chatGitHubReviews.publicationSequence,
-    })
-    .from(chatGitHubReviews)
-    .where(and(
-      eq(chatGitHubReviews.companyId, review.companyId),
-      eq(chatGitHubReviews.endpointId, review.endpointId),
-      eq(chatGitHubReviews.repositoryId, review.repositoryId),
-      eq(chatGitHubReviews.pullNumber, review.pullNumber),
-      sql`${chatGitHubReviews.id} <> ${review.id}`,
-      sql`${chatGitHubReviews.assessment} is not null`,
-      or(isNull(chatGitHubReviews.publicationSequence), gt(chatGitHubReviews.publicationSequence, sequence)),
-    ));
-  const unstamped = candidates.filter(candidate => candidate.sequence === null);
-  const actions = unstamped.length
-    ? await tx
-        .select({ providerActionId: chatActions.providerActionId, status: chatActions.status, result: chatActions.result })
-        .from(chatActions)
-        .where(and(
-          eq(chatActions.companyId, review.companyId),
-          eq(chatActions.endpointId, review.endpointId),
-          eq(chatActions.kind, "github_review_publication"),
-          inArray(chatActions.providerActionId, unstamped.map(assessmentActionKey)),
-        ))
-    : [];
-  const byKey = new Map(actions.map(action => [action.providerActionId, action]));
-  const peers = candidates.map(candidate => {
-    if (candidate.sequence !== null)
-      return { reviewId: candidate.id, sequence: candidate.sequence, settlement: "effective" as const };
-    const action = byKey.get(assessmentActionKey(candidate));
-    // No publication intent means the assessment can never publish: void.
-    const settlement: GitHubReviewOrderSettlement = !action
-      ? "void"
-      : action.status === "processed"
-        ? "effective"
-        : action.status === "received" || (action.status === "failed" && action.result?.retryable === true)
-          ? "unsettled"
-          : "void";
-    return { reviewId: candidate.id, sequence: null, settlement };
-  });
-  const later = peers
-    .filter((peer): peer is typeof peer & { sequence: number } => peer.sequence !== null)
-    .sort((a, b) => b.sequence - a.sequence)[0];
-  if (later) {
-    const delivered = GITHUB_REVIEW_RETURN_ACCEPTED_STATES.includes(String(row.result?.state ?? ""));
-    return {
-      reviewId, sequence, peers,
-      decision: delivered ? "retired_by" : "superseded",
-      byReviewId: later.reviewId,
-      bySequence: later.sequence,
-    };
-  }
-  const pendingReviewIds = peers.filter(peer => peer.settlement === "unsettled").map(peer => peer.reviewId);
-  if (pendingReviewIds.length) return { reviewId, sequence, peers, decision: "unsettled", pendingReviewIds };
-  return { reviewId, sequence, peers, decision: "current" };
-}
 const readSchema = z
   .object({
     section: z.enum([
@@ -610,7 +382,8 @@ export function githubChatReviewService(
     };
   }
   async function client(
-    source: Awaited<ReturnType<typeof scope>>,
+    // Fork: held recovery uses the same repository client and bounded pull read as begin_review.
+    source: { endpoint: { companyId: string; id: string }; repositoryId: string; repository: string },
     requestFetch = fetchImpl,
     traceRetryWait?: typeof traceGitHubProviderRetryWait,
   ) {
@@ -627,10 +400,17 @@ export function githubChatReviewService(
       prefix,
       request: <T>(
         path: string,
-        options?: Parameters<typeof githubBotRequest>[3],
+        options?: Parameters<GitHubBotRepositoryRequest>[1],
       ) =>
         github<T>(`${prefix}${path}`, options),
     };
+  }
+  // Fork: a second push may arrive while Stop is in flight. Never use the
+  // previous observation to choose the next run after a recovery hold.
+  async function heldReviewHead(target: { companyId: string; endpointId: string; repositoryId: string; repository: string; number: number }) {
+    const api = await client({ ...target, endpoint: { companyId: target.companyId, id: target.endpointId } });
+    const pull = await api.request<Pull>(`/pulls/${target.number}`);
+    return pull.number === target.number && pull.state === "open" ? pull.head.sha : null;
   }
   async function supersededAutomaticReview(
     source: Awaited<ReturnType<typeof scope>>,
@@ -652,11 +432,29 @@ export function githubChatReviewService(
         sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'pullNumber' = ${String(source.number)}`,
         sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'headSha' = ${currentCommit}`,
       ));
-    const wakeId = await findIndependentInboundChatWake(db, {
+    const wakeScope = {
       companyId: source.run.companyId, agentId: source.run.agentId, issueId: source.issue.id, runId: source.run.id,
       endpointId: source.endpoint.id, conversationId: source.conversation.id,
       sessionGeneration: source.conversation.sessionGeneration,
-    }, deliveries.map(delivery => delivery.id));
+    };
+    const deliveryIds = deliveries.map(delivery => delivery.id);
+    // Fork: remember the exact wake for the live head before issuing Stop. A
+    // withdrawal must not make an earlier, unrelated push its replacement.
+    const wakeId = !stopSupersededRun || !deliveryIds.length ? await findIndependentInboundChatWake(db, wakeScope, deliveryIds)
+      : await db.transaction(async tx => {
+        const [owner] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, wakeScope.companyId),
+          eq(issues.id, wakeScope.issueId), eq(issues.executionRunId, wakeScope.runId))).for("update");
+        if (!owner) return null;
+        const selected = await findIndependentInboundChatWake(tx as unknown as Db, wakeScope, deliveryIds);
+        if (!selected) return null;
+        const [bound] = await tx.update(heartbeatRuns).set({
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('supersedingReviewWakeId', ${selected}::text)`,
+        }).where(and(eq(heartbeatRuns.id, wakeScope.runId), eq(heartbeatRuns.companyId, wakeScope.companyId),
+          eq(heartbeatRuns.agentId, wakeScope.agentId), eq(heartbeatRuns.status, "running"),
+          sql`coalesce(${heartbeatRuns.resultJson}->>'supersedingReviewWakeId', ${selected}) = ${selected}`))
+          .returning({ id: heartbeatRuns.id });
+        return bound ? selected : null;
+      });
     const newer = deliveries.length > 0;
     if (wakeId && stopSupersededRun) {
       const stopped = await stopSupersededRun(source.run.id).then(
@@ -1058,6 +856,11 @@ export function githubChatReviewService(
       : client(source));
     if (name === "comment" || name === "update_comment") {
       const parsed = commentSchema.parse(input);
+      const expected = automaticResponseHead(source);
+      if (expected !== undefined) {
+        const pull = await api.request<Pull>(`/pulls/${source.number}`);
+        if (pull.head.sha !== expected) throw await supersededAutomaticReview(source, expected, pull);
+      }
       const actionId = await stage(
         source,
         name,
@@ -1208,6 +1011,15 @@ export function githubChatReviewService(
       const result = await api.request<Record<string, unknown>>(
         `/contents/${parsed.path.split("/").map(encodeURIComponent).join("/")}?ref=${parsed.revision === "head" ? pull.head.sha : pull.base.sha}`,
       );
+      // Fork: a file with a NUL byte is binary, as Git decides it. Its bytes say nothing to the reading agent, and as
+      // base64 they are often too large for one tool result.
+      if (result.encoding === "base64" && typeof result.content === "string") {
+        const bytes = Buffer.from(result.content, "base64");
+        if (bytes.includes(0)) {
+          return { untrusted: true, path: parsed.path, encoding: "none", binary: true,
+            content: `binary, ${Math.ceil(bytes.length / 1024)} KB`, sha: result.sha, size: result.size };
+        }
+      }
       // Provider URLs can contain credentials or direct download capabilities.
       return {
         untrusted: true,
@@ -1216,6 +1028,8 @@ export function githubChatReviewService(
         content: result.content,
         sha: result.sha,
         size: result.size,
+        // Fork: the keys that are masked in a patch are masked in the file too.
+        ...(result.encoding === "base64" && typeof result.content === "string" ? maskFileKeys(Buffer.from(result.content, "base64")) : {}),
       };
     }
     if (name === "begin_review") {
@@ -1232,6 +1046,13 @@ export function githubChatReviewService(
           "The PR head changed. Read current metadata before starting a review.",
           { reasonCode: "github_review_head_changed" },
         );
+      // Read with this call's scope: the configuration as saved now, which can
+      // be newer than the snapshot this request was admitted with.
+      const savedReviewInstructions = githubSavedReviewInstructions(
+        source.config.configuration,
+        source.config.revision,
+        source.repositoryId,
+      );
       const published = await publishedAssessmentForCorrection(source, pull);
       if (published) {
         const existing = await existingReviewForRun(source, pull);
@@ -1241,6 +1062,7 @@ export function githubChatReviewService(
           reviewedCommit: existing?.headSha ?? published.headSha,
           state: existing?.state ?? published.state,
           findingCategories: policySnapshot.findingCategories,
+          savedReviewInstructions,
         };
       }
       const review = await reviewForHead(source, pull);
@@ -1249,6 +1071,7 @@ export function githubChatReviewService(
         reviewedCommit: review.headSha,
         state: review.state,
         findingCategories: review.policySnapshot.findingCategories,
+        savedReviewInstructions,
       };
     }
     if (name === "submit_review") {
@@ -1344,12 +1167,6 @@ export function githubChatReviewService(
       );
       const nextState = assessment.complete ? "completed" : "incomplete";
       const staged = await traceGitHubPublication("stage", () => db.transaction(async (tx) => {
-        // The PR's order lock comes before the review row, as in the
-        // publication commits, so a repeated submit cannot deadlock with them.
-        // Submission allocates no order (publication does). A correction with no
-        // review row yet takes the same PR lock from its source.
-        await lockGitHubReviewOrder(tx, review ?? { companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
-          repositoryId: source.repositoryId, pullNumber: source.number });
         let targetId = review?.id;
         if (!targetId) {
           const meta = reviewRowMetadata(source, pull);
@@ -1649,7 +1466,6 @@ export function githubChatReviewService(
     )?.[1];
     if (!number || !binding?.repository.providerRepositoryId) {
       await db.transaction(async tx => {
-        await lockAssessmentOrder(tx, action);
         await notifyChatResponseAvailability(tx, { companyId: action.companyId, conversationId: action.conversationId ?? undefined });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
         await tx.update(chatActions).set({ status: "cancelled", result: { code: "publication_binding_unavailable", retryable: false }, updatedAt: new Date() })
@@ -1673,7 +1489,6 @@ export function githubChatReviewService(
           .where(eq(chatActions.id, actionId));
         if (!fresh || !publicationIsDue(fresh)) return;
         const session = action.payload.session as Session;
-        let releaseEdges: ReturnType<typeof githubReleasePcrEdges> | null = null;
         try {
           if (!session || session.companyId !== action.companyId)
             throw forbidden("Invalid GitHub publication binding");
@@ -1686,6 +1501,7 @@ export function githubChatReviewService(
             throw forbidden("GitHub publication context changed");
           await assertPublicationAuthority(source, action);
           const providerApi = await client(source, lease.fetch, traceGitHubProviderRetryWait);
+          let replyWriteStarted = fresh.result?.replyWriteStarted === true;
           const api: typeof providerApi = { ...providerApi, request: async (path, options) => {
             if (options?.method && ["POST", "PATCH"].includes(options.method) && /\/(?:comments|reviews)(?:\/|$)/.test(path)) {
               // Persist uncertainty before transport. A stale head or lost
@@ -1694,6 +1510,23 @@ export function githubChatReviewService(
                 await tx.update(chatActions).set({ result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || '{"replyWriteStarted":true}'::jsonb`, updatedAt: new Date() })
                   .where(eq(chatActions.id, action.id));
               });
+              const recheck = options.recheckResponse;
+              if (recheck && !replyWriteStarted) {
+                // A cached 401 proves this attempt did not land. If the guard
+                // refuses the resend, clear only this first attempt's marker.
+                options = { ...options, recheckResponse: async () => {
+                  try {
+                    await recheck();
+                  } catch (error) {
+                    await lease.commit(async tx => {
+                      await tx.update(chatActions).set({ result: sql`${chatActions.result} - 'replyWriteStarted'`, updatedAt: new Date() })
+                        .where(eq(chatActions.id, action.id));
+                    });
+                    throw error;
+                  }
+                } };
+              }
+              replyWriteStarted = true;
             }
             return providerApi.request(path, options);
           } };
@@ -1758,11 +1591,16 @@ export function githubChatReviewService(
           let receipt: Record<string, unknown>;
           let emitProcessedActionMessage = false;
           if (operation === "comment" || operation === "update_comment") {
+            const expected = automaticResponseHead(source);
+            const assertCurrent: ResponseGuard = async phase => {
+              if (phase === "write" && expected !== undefined) await currentHead(expected);
+              else await assertPublicationAuthority(await scope(session, true, lease.fetch), action);
+            };
             receipt = await writeGitHubResponseComment(db, source, api, lease, {
               body: String(action.payload.body), final: operation === "comment", versionAt: action.createdAt,
-            }, async () => assertPublicationAuthority(await scope(session, true, lease.fetch), action));
+            }, assertCurrent);
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
-              receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true, lease.fetch), action));
+              receipt as { id: string; url: string }, api, lease, assertCurrent);
             emitProcessedActionMessage = true;
           } else if (operation === "publish_artifact") {
             const parsed = parsePublishGitHubArtifactInput({
@@ -1853,13 +1691,6 @@ export function githubChatReviewService(
               .limit(1);
             if (!review?.assessment)
               throw conflict("Review assessment is unavailable");
-            // A head claimed by another open PR refuses this PR's publication.
-            const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
-              repositoryId: source.repositoryId, pullNumber: source.number, headSha: review.headSha });
-            if (!guard.allowed) throw conflict("github_review_head_owned");
-            releaseEdges = githubReleasePcrEdges(db, { companyId: action.companyId, endpointId: action.endpointId,
-              repositoryId: source.repositoryId, repository: source.repository, pullNumber: source.number },
-              review.headSha, `publication:${action.id}:${Number(fresh.result?.attempts ?? 0)}`);
             await currentHead(review.headSha);
             const assessment = validateGitHubReviewAssessment(
               review.assessment,
@@ -2079,7 +1910,7 @@ export function githubChatReviewService(
             const checkName = resolveGitHubReviewCheckName(
               review.policySnapshot.checkName,
             );
-            type NamedCheckRun = GitHubReviewCheckRun & { name?: string };
+            type NamedCheckRun = GitHubReviewCheckRun & { name?: string; output?: { summary?: string | null } };
             const checkBinding = {
               repositoryId: source.repositoryId,
               endpointId: source.endpoint.id,
@@ -2087,30 +1918,42 @@ export function githubChatReviewService(
               headSha: review.headSha,
               appId: source.endpoint.botExternalId,
             };
-            const checks = await api.request<{ check_runs: NamedCheckRun[] }>(
-              `/commits/${review.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
-            );
+            // filter=all: a newer run of the same name must not hide this assessment's own.
+            const listChecks = async (query: string, page: number) => (await api.request<{ check_runs: NamedCheckRun[] }>(
+              `/commits/${review.headSha}/check-runs?${query}&filter=all&page=${page}`,
+            )).check_runs;
+            const namedQuery = `check_name=${encodeURIComponent(checkName)}&per_page=100`;
+            const named = await listChecks(namedQuery, 1);
             const { allowBoardMetadata } = await currentHead(review.headSha);
-            const target = githubReviewCheckTarget(checkBinding, allowBoardMetadata, checks.check_runs);
-            const { externalId, nonPrivateDetailsUrl } = target;
-            let check: NamedCheckRun | undefined = target.check;
-            // If checkName was changed after an in_progress check was already
-            // posted (and before review.checkId was saved), locate that exact
-            // unfinished check run by external_id so it is completed rather
-            // than orphaned. Ignore already-completed checks from prior
-            // attempts so a repeat review publishes under the new checkName.
-            if (!check && !review.checkId) {
-              const allChecks = await api.request<{ check_runs: NamedCheckRun[] }>(
-                `/commits/${review.headSha}/check-runs?per_page=100`,
-              );
-              check = githubReviewCheckTarget(checkBinding, allowBoardMetadata,
-                allChecks.check_runs.filter((item) => item.status !== "completed")).check;
-            }
-            const existingCheckId =
-              check?.id ??
-              (review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
-                ? Number(review.checkId)
-                : null);
+            const { externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget(checkBinding, allowBoardMetadata, []);
+            // Only two checks may be rewritten: the one carrying this assessment's
+            // marker (its write landed but the reply was lost) and an unfinished
+            // one. GitHub sends no event when a completed check is rewritten with
+            // the same conclusion, so an earlier completed check is left as it
+            // was and this assessment gets a new one.
+            const writableCheck = (runs: NamedCheckRun[]): NamedCheckRun | undefined =>
+              runs.find((item) => String(item.app?.id) === checkBinding.appId
+                && item.output?.summary?.includes(publicationMarker)) ??
+              githubReviewCheckTarget(checkBinding, allowBoardMetadata,
+                runs.filter((item) => item.status !== "completed")).check;
+            // Only fall back to a saved ID if neither lookup lists it.
+            let savedCheckId = review.checkId && /^[1-9][0-9]*$/.test(review.checkId)
+              ? Number(review.checkId)
+              : null;
+            const findCheck = async (query: string, firstPage?: NamedCheckRun[]) => {
+              // Match the release reader's limit. A partial history is not a miss.
+              for (let page = 1; page <= 10; page++) {
+                const runs = page === 1 && firstPage ? firstPage : await listChecks(query, page);
+                const check = writableCheck(runs);
+                if (check) return check;
+                if (runs.some((item) => item.id === savedCheckId)) savedCheckId = null;
+                if (runs.length < 100) return undefined;
+              }
+              throw conflict("GitHub check history is too large to safely resolve a review publication");
+            };
+            // checkName may have changed after the check was posted.
+            const check = await findCheck(namedQuery, named) ?? await findCheck("per_page=100");
+            const existingCheckId = check?.id ?? savedCheckId;
             const effectiveCheckName = check?.name ?? checkName;
             // Persist a recovered check's ID before sending the completion
             // PATCH so a lost response on retry still targets this exact check
@@ -2131,7 +1974,6 @@ export function githubChatReviewService(
             }
             const detailsUrl = allowBoardMetadata ? (board ? `${board}/issues/${source.issue.id}` : null) : nonPrivateDetailsUrl;
             assertSummaryFindingPolicy((await currentHead(review.headSha)).policy);
-            await releaseEdges!.intent(lease.commit);
             const postedCheck = await api.request<{
               id: number;
               html_url: string;
@@ -2148,11 +1990,10 @@ export function githubChatReviewService(
                   title: assessment.complete
                     ? `${assessment.score}/5`
                     : "Incomplete review",
-                  summary: renderSummary(allowBoardMetadata, !allowBoardMetadata),
+                  summary: `${renderSummary(allowBoardMetadata, !allowBoardMetadata)}\n\n${publicationMarker}`,
                 },
               },
             });
-            await releaseEdges!.outcome(lease.commit, conclusion);
             await lease.commit(async (tx) => {
               await tx
                 .update(chatGitHubReviews)
@@ -2176,11 +2017,6 @@ export function githubChatReviewService(
             };
           } else throw forbidden("Unknown GitHub publication");
           await traceGitHubPublication("receipt.commit", () => lease.commit(async (tx) => {
-            // An assessment takes its place in the PR's order in the same
-            // commit that makes it effective, never at submission.
-            const order = await lockAssessmentOrder(tx, action);
-            // The review-return ledger stages its row for this sequence here.
-            const publicationSequence = order ? await allocatePublicationSequence(tx, order) : null;
             await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
             await tx
               .update(chatActions)
@@ -2243,12 +2079,9 @@ export function githubChatReviewService(
             });
           }));
         } catch (error) {
-          // A check write that may have landed leaves its intent unresolved.
-          await releaseEdges?.unknown(lease.commit, error).catch(() => {});
           if (error instanceof GitHubPublicationLeaseLost) return;
           const attempts = Number(fresh.result?.attempts ?? 0) + 1;
-          const headOwned = error instanceof Error && error.message === "github_review_head_owned";
-          const denied = (error instanceof HttpError && error.status === 403) || headOwned;
+          const denied = error instanceof HttpError && error.status === 403;
           const superseded =
             error instanceof Error &&
             error.message === "github_review_superseded";
@@ -2265,8 +2098,6 @@ export function githubChatReviewService(
                 );
             });
           await lease.commit(async (tx) => {
-            // Settling an assessment as failed or cancelled allocates nothing.
-            await lockAssessmentOrder(tx, action);
             await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
             await tx
               .update(chatActions)
@@ -2277,8 +2108,6 @@ export function githubChatReviewService(
                   ...(superseded || denied ? { retryable: false } : {}),
                   code: superseded
                     ? "stale_head"
-                    : headOwned
-                      ? "head_owned_by_other_pr"
                     : denied
                       ? "authorization_changed"
                       : "publication_failed",
@@ -2343,5 +2172,5 @@ export function githubChatReviewService(
     ));
     return row?.at ? new Date(row.at).getTime() : null;
   }
-  return { execute, readPublicationReceipt, processPending, nextPendingAt, scope };
+  return { execute, readPublicationReceipt, processPending, nextPendingAt, scope, heldReviewHead };
 }

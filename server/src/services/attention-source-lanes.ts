@@ -14,7 +14,7 @@ import {
 } from "@paperclipai/db";
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
-import { firstApprovalIssueId } from "./approval-visibility.js";
+import { firstApprovalIssueId, readableApprovalResponsibleUserId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
 import { loadDecisionLane } from "./attention-decision-lane.js";
@@ -44,7 +44,7 @@ import {
   filterSuspectReviews,
 } from "./attention-summary-enrichment.js";
 import { budgetService } from "./budgets.js";
-import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
+import { activeIssueInteractionCondition, deferrableInteractionCondition, listedForPersonCondition } from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
@@ -135,6 +135,7 @@ async function loadApprovalLane(
       .select({
         id: approvals.id,
         linkedIssueId: firstApprovalIssueId(),
+        readableApprovalUserId: readableApprovalResponsibleUserId(),
         type: approvals.type,
         status: approvals.status,
         requestedByAgentId: approvals.requestedByAgentId,
@@ -214,7 +215,8 @@ export async function loadInteractionLane(
         effectiveResolverPolicySource: issueThreadInteractions.effectiveResolverPolicySource,
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
-        active: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
+        active: listedForPersonCondition(),
+        waiting: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
         required: sql<boolean>`coalesce(not (${deferrableInteractionCondition()}), true)`,
         isDashboardIssue: sql<boolean>`exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
       })
@@ -224,7 +226,7 @@ export async function loadInteractionLane(
         sql`${issueThreadInteractions.status} = 'pending'`,
         questionIssueIds ? inUuidArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
         questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
-        questionIssueIds ? activeIssueInteractionCondition() : undefined,
+        questionIssueIds ? listedForPersonCondition() : undefined,
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
   );
@@ -234,7 +236,7 @@ export async function loadInteractionLane(
       (row.kind === "request_confirmation" || row.active) &&
       !row.isDashboardIssue,
   );
-  const pendingInteractionFacts: InteractionFact[] = rows.map((row) => ({
+  const pendingInteractionFacts: Array<InteractionFact & { active: boolean }> = rows.map((row) => ({
     id: row.id,
     companyId,
     issueId: row.issueId,
@@ -247,6 +249,8 @@ export async function loadInteractionLane(
     effectiveResolverPolicy: row.effectiveResolverPolicy,
     resolverPolicyProvenance: row.resolverPolicyProvenance,
     createdAt: row.createdAt,
+    // Not `active`: a question can stay listed for the person it names after it stopped holding the task.
+    active: row.waiting,
   }));
   return { feedInteractionRows, pendingInteractionFacts };
 }
@@ -262,6 +266,7 @@ type ActiveRecoveryActionFact = {
   id: string; companyId: string; issueId: string; sourceIssueId: string; status: string;
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; createdAt: Date;
   systemHeld: boolean;
+  fileHold: boolean;
   makerHeld: boolean;
   providerRunId: string | null;
 };
@@ -295,7 +300,12 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       cause: issueRecoveryActions.cause,
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly
-        ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
+        ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board')
+            and ${issueRecoveryActions.cause} in ('native_provider_usage_limit', 'native_restart_recovery_blocked')
+            then ${issueRecoveryActions.evidence}
+            when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.evidence} ? 'setupWait'
+            then jsonb_build_object('setupWait', ${issueRecoveryActions.evidence}->'setupWait', 'latestRunId', ${issueRecoveryActions.evidence}->'latestRunId')
+            else '{}'::jsonb end`
         : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
       nextAction: summaryOnly
         ? dismissedRecoveryIssueIds.length > 0
@@ -322,9 +332,10 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
-      systemHeld: row.systemHeld, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
+      systemHeld: row.systemHeld, fileHold: row.fileHold, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
     });
-    if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
+    // Fork: a resolved save can name the board while a check is pending. It is not an open board action.
+    if (row.status !== "resolved" && HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
   }
   return { recoveryRows, allActiveRecoveryIssueIds, activeRecoveryActionFacts };
 }
@@ -910,7 +921,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         .map((row) => row.issueId)
         .filter((id) => !alreadyLoaded(id));
       const allNeededIssueIds = [...neededExecutionIssueIds, ...neededInteractionIssueIds];
-      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0;
+      // Recovery cards on chat tasks need their conversation issue row too.
+      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0 || pre.recoveryRows.length > 0;
 
       // Project/workspace context is loaded only for the final visible page in
       // `attention.ts`; keep this lookup lean (`includeContext = false`) for

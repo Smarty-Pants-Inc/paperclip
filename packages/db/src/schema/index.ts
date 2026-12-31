@@ -286,6 +286,18 @@ export { agentCommentary } from "./agent_commentary.js";
 
 export { agentIdentityKeys } from "./agent_identity_keys.js";
 export { companyWorkloadIdentityKeys, type CompanyWorkloadIdentityKeyStatus } from "./company_workload_identity_keys.js";
+export {
+  primaryAgentLinks,
+  primaryAgentLinkAuditEvents,
+  primaryAgentLinkSigningKeys,
+  primaryAgentLinkSeenStatements,
+  type PrimaryAgentLinkSigningKeyStatus,
+  type PrimaryAgentLinkEndedReason,
+  type PrimaryAgentLinkMadeByKind,
+  type PrimaryAgentLinkPeerRefusal,
+} from "./primary_agent_links.js";
+export { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
+export { primaryAgentLinkMessages } from "./primary_agent_link_messages.js";
 
 export { chatVoiceReports } from "./chat_voice_reports.js";
 

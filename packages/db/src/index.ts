@@ -1,6 +1,7 @@
 export {
   createDb,
   databaseClientErrorCode,
+  DEFAULT_DATABASE_POOL_MAX,
   databaseClientOptionsFromEnv,
   type DatabaseClientOptions,
   withDedicatedDbConnection,
@@ -25,6 +26,12 @@ export {
   closeCheckpointDb,
   fileStorageDb,
   closeFileStorageDb,
+  healthDb,
+  closeHealthDb,
+  runEventsDb,
+  closeRunEventsDb,
+  accountingDb,
+  closeAccountingDb,
   closeRegisteredClients,
   getPostgresDataDirectory,
   ensurePostgresDatabase,
@@ -39,7 +46,7 @@ export {
   type Db,
   afterTransactionCommit,
 } from "./client.js";
-export { LONG_PREPARED_SELECT_HINT } from "./prepared-queries.js";
+export { LONG_PREPARED_SELECT_HINT, preparedPinHint } from "./prepared-queries.js";
 export {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -79,7 +86,7 @@ export {
 } from "./postgres-connection.js";
 
 export { databaseWorkScopeKey, primeDatabaseWorkTransactionId, signalDatabaseWork, subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "./work-signals.js";
-export { withDatabaseRequestFence, type DatabaseRequestFence } from "./request-fence.js";
+export { withDatabaseRequestFence, outsideDatabaseRequestFence, type DatabaseRequestFence } from "./request-fence.js";
 export { withDatabaseOperation } from "./response-capture.js";
 export {
   resolveProcessDatabasePoolBudget,
@@ -88,4 +95,4 @@ export {
   type ProcessDatabasePoolBudget,
   type ProcessDatabasePoolBudgetSource,
 } from "./pool-budget.js";
-export { databaseStatementCount } from "./statement-count.js";
+export { databaseStatementCount, recordDatabaseStatement } from "./statement-count.js";

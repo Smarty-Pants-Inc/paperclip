@@ -28,6 +28,10 @@ export const workspaceRestoreFailureCodesSql = sql.join(
   sql`, `,
 );
 
+// Migration 0597 sets this table's autovacuum_analyze_scale_factor to 1.0 (a storage parameter, which the schema
+// cannot express): every event allocation updates a run row, and an automatic ANALYZE of this table costs seconds of
+// CPU because it evaluates each partial-index predicate and index expression on 30,000 sampled rows. See
+// docs/performance/heartbeat-runs-analyze-frequency.md.
 export const heartbeatRuns = pgTable(
   "heartbeat_runs",
   {
@@ -372,6 +376,13 @@ export const heartbeatRuns = pgTable(
       .on(table.id)
       .where(sql`${table.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'`)
       .concurrently(),
+    // The ownership reconciler lists held interrupted preparations by id on every pass. Without this the
+    // listing walks the run history in id order. With it, the listing reads only candidates: legacy runs still
+    // marked as preparing, held or already settled. Their number grows with interruptions, not with history.
+    heldInterruptedPreparationIdx: index("heartbeat_runs_held_interrupted_preparation_idx")
+      .on(table.id)
+      .where(sql`${table.status} in ('interrupted', 'failed') AND ${table.runtimeMode} = 'legacy' AND ${table.runtimeModeResolvedAt} IS NULL AND ${table.executionStage} = 'preparing'`)
+      .concurrently(),
     wakeCommentIdsGinIdx: index("heartbeat_runs_wake_comment_ids_gin_idx")
       .using("gin", sql`(${table.contextSnapshot} -> 'wakeCommentIds')`)
       .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'wakeCommentIds') = 'array'`)
@@ -405,6 +416,21 @@ export const heartbeatRuns = pgTable(
     companyRetryOfActiveIdx: index("heartbeat_runs_company_retry_of_active_idx")
       .on(table.companyId, table.retryOfRunId)
       .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
+      .concurrently(),
+    // Every retry of a run, in any status: the run projection names the newest one as the successor.
+    companyRetryOfIdx: index("heartbeat_runs_company_retry_of_idx")
+      .on(table.companyId, table.retryOfRunId)
+      .where(sql`${table.retryOfRunId} IS NOT NULL`)
+      .concurrently(),
+    companyRevisionWaitRetryOfIdx: index("heartbeat_runs_company_revision_wait_retry_of_idx")
+      .on(
+        table.companyId,
+        table.retryOfRunId,
+        table.agentId,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .where(sql`${table.scheduledRetryReason} = 'runner_revision_wait' AND ${table.retryOfRunId} IS NOT NULL`)
       .concurrently(),
     companyLiveRecoveryActionIdx: index("heartbeat_runs_company_live_recovery_action_idx")
       .on(table.companyId, sql`(${table.contextSnapshot} ->> 'recoveryActionId')`)
@@ -449,6 +475,37 @@ export const heartbeatRuns = pgTable(
       .where(
         sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
       )
+      .concurrently(),
+    // Unscoped partial index for `scheduled_retry` ownership reconciliation and
+    // native finalization candidate scans (disjoint from queued/running indexes).
+    scheduledRetryIdIdx: index("heartbeat_runs_scheduled_retry_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} = 'scheduled_retry'`)
+      .concurrently(),
+    // Ownership reconciliation: `legacy_interrupted_preparation_hold` settling kind.
+    legacyInterruptedPrepIdx: index("heartbeat_runs_legacy_interrupted_prep_idx")
+      .on(table.id)
+      .where(sql`${table.status} IN ('interrupted', 'failed') AND ${table.runtimeMode} = 'legacy' AND ${table.runtimeModeResolvedAt} IS NULL AND ${table.executionStage} = 'preparing'`)
+      .concurrently(),
+    // Ownership reconciliation: `native_completed_turn_cleanup_hold` settling kind.
+    completedTurnCleanupQuarantinedIdx: index("heartbeat_runs_completed_turn_cleanup_quarantined_idx")
+      .on(table.id, table.companyId)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.status} = 'failed' AND ${table.errorCode} = 'native_session_cleanup_quarantined'`)
+      .concurrently(),
+    // Ownership invariant I3 (`checkAdmissionIndependence`) keyset scan on runs.
+    admissionRefusalUpdatedIdx: index("heartbeat_runs_admission_refusal_updated_idx")
+      .on(table.updatedAt, table.id)
+      .where(sql`${table.status} IN ('cancelled', 'failed') AND (${table.error} IS NOT NULL OR (${table.resultJson}->>'admissionBlockReason') IS NOT NULL)`)
+      .concurrently(),
+    // Native finalization reconciler candidate scans: recent committed runs and
+    // terminal-status anomalies (disjoint from queued/running/scheduled_retry indexes).
+    nativeFinishedAtIdx: index("heartbeat_runs_native_finished_at_idx")
+      .on(table.finishedAt, table.id)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.finishedAt} IS NOT NULL`)
+      .concurrently(),
+    nativeNonSettledTerminalIdx: index("heartbeat_runs_native_non_settled_terminal_idx")
+      .on(table.id)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.status} NOT IN ('queued', 'running', 'scheduled_retry') AND (${table.finishedAt} IS NULL OR ${table.status} NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out'))`)
       .concurrently(),
   }),
 );

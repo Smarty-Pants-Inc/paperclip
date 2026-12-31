@@ -18,11 +18,21 @@ import type { TaskChatAuthorKind, TaskChatItem, TaskChatMessageItem } from "./ta
 
 const LEGACY_RECOVERY_MARKER_WINDOW_MS = 15 * 60_000;
 
+const PRIMARY_AGENT_LINK_STATE_LABELS = {
+  not_confirmed: "not confirmed",
+  delivered: "delivered",
+  refused: "refused",
+  cancelled: "cancelled",
+  undelivered: "undelivered",
+} as const;
+
 export interface TaskChatAdapterContext {
   agentMap?: ReadonlyMap<string, AvatarAgent & { icon?: string | null }>;
   userLabelMap?: ReadonlyMap<string, string> | null;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   currentUserId?: string | null;
+  /** Whose chat this is. Unset on a task, a draft and a chat with no recorded owner. */
+  chatOwnerUserId?: string | null;
   /**
    * Task's current assignee. Agent comments from anyone else are cross-issue
    * writes and get a "for {user}" attribution chip (the open cross-task write design (attribution)).
@@ -87,6 +97,17 @@ export function isConversationSessionStartComment(
   );
 }
 
+/** The reason the server wrote into a "New session" notice: its "Conversation" section's "Reason" row. */
+function sessionStartReason(comment: IssueChatComment): string | null {
+  for (const section of comment.metadata?.sections ?? []) {
+    if (section.title !== "Conversation") continue;
+    for (const row of section.rows) {
+      if (row.type === "key_value" && row.label === "Reason" && row.value.trim()) return row.value.trim();
+    }
+  }
+  return null;
+}
+
 export function commentsToTaskChatItems(
   comments: IssueChatComment[],
   ctx: TaskChatAdapterContext = {},
@@ -116,11 +137,13 @@ export function commentsToTaskChatItems(
     if (comment.deletedAt) continue;
     if (isConversationSessionStartComment(comment)) {
       const resetAt = comment.authorType === "user" ? comment.conversationAnchorAt : null;
+      const reason = comment.authorType === "system" ? sessionStartReason(comment) : null;
+      const started = `This reply started a new conversation: the agent does not have the earlier one in front of it.${reason ? ` Reason: ${reason}.` : ""}`;
       items.push({ id: comment.id, kind: "marker", variant: "session_start", label: "New session",
         detail: comment.authorType === "system"
           ? lostFilesSessions.has(comment.id)
-            ? "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace."
-            : "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here."
+            ? `${started} Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace.`
+            : `${started} Your earlier messages are still here.`
           : "Earlier messages and files are still available.", createdAtIso: new Date(resetAt ?? comment.createdAt).toISOString() });
       continue;
     }
@@ -153,6 +176,13 @@ export function commentsToTaskChatItems(
         issueAssigneeAgentId: ctx.issueAssigneeAgentId,
         resolveUserLabel: (userId) => ctx.userLabelMap?.get(userId),
       })?.userName;
+      // A message over the person's link: from their own primary agent in another company (an agent's word, never
+      // the person's), or this primary agent's own copy with where it stands.
+      const linkMessage = comment.metadata?.primaryAgentLink;
+      if (linkMessage?.direction === "inbound") authorName = "Your primary agent in another company";
+      else if (linkMessage?.direction === "outbound" && linkMessage.state) {
+        authorName = `${authorName} · ${PRIMARY_AGENT_LINK_STATE_LABELS[linkMessage.state]}`;
+      }
     } else if (kind === "human") {
       authorName = humanAuthor!.authorName;
     }
@@ -188,12 +218,14 @@ export function commentsToTaskChatItems(
         authorUserId: comment.authorUserId,
         authorAvatarUrl: humanAuthor.avatarUrl,
         isCurrentUser: humanAuthor.isCurrentUser,
+        ownSide: ctx.chatOwnerUserId ? !comment.actorProfile?.trim() && comment.authorUserId === ctx.chatOwnerUserId : undefined,
       } : {}),
       ...(actorProfileAttribution ? { actorProfileAttribution } : {}),
       ...(comment.kvLabels && Object.keys(comment.kvLabels).length > 0 ? { kvLabels: comment.kvLabels } : {}),
       ...(comment.schemaBlocks && comment.schemaBlocks.length > 0 ? { schemaBlocks: comment.schemaBlocks } : {}),
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,
+      ...(kind === "human" && comment.metadata?.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
       ...(comment.questionReceipt ? { questionReceipt: comment.questionReceipt } : {}),
       origin: comment.origin ?? "comment",
       chatMessage: comment.metadata?.chatMessage,

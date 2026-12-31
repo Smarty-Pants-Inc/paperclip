@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { canonicalProviderPackJson, providerPackProxy, type AdmittedProviderPackReceipt, type ProviderPackIdentity } from "./provider-pack-compatibility.js";
@@ -7,6 +8,32 @@ import type { ProviderPackBinding } from "./remote-provider-pack-authority.js";
 
 export type PiPackPredecessor = { runId: string; providerPackDigest: string; successorDigest: string };
 export type ColdPiLaunch<T> = { runId: string; sourceRunId: string; receipt: AdmittedProviderPackReceipt; candidate: T };
+
+/** The driver a run's Pi provider was launched with. `insideAdmittedPack: false` says that the admitted pack's own driver is not
+ * the one that ran: an older runnerd keeps the command of the conversation's first pack. */
+export type PiPackDriver = { command: string; packRoot: string; insideAdmittedPack: boolean };
+
+/** runnerd's build metadata says whether a fresh run.attach may name a new driver command for a stopped Pi session. */
+export function readPiDriverCommandCapability(metadata: Record<string, unknown>): boolean {
+  return Array.isArray(metadata.piRunAttachCapabilities) && metadata.piRunAttachCapabilities.includes("driver_command");
+}
+
+/** From the attachment runnerd accepted, and the root of the pack this run was admitted on. */
+export function piPackDriver(attachment: Record<string, unknown> | null | undefined, packRoot: string | null): PiPackDriver | undefined {
+  const provider = attachment?.provider as Record<string, unknown> | null | undefined;
+  const command = provider?.kind === "pi_rpc" ? provider.command : undefined;
+  if (typeof command !== "string" || !command || !packRoot) return undefined;
+  const path = posix.relative(packRoot, command);
+  return { command, packRoot, insideAdmittedPack: posix.isAbsolute(command) && path !== "" && path !== ".." && !path.startsWith("../") };
+}
+
+/** A driver record read back from a run's profile. */
+export function savedPiPackDriver(value: unknown): PiPackDriver | undefined {
+  const driver = value as Partial<PiPackDriver> | null | undefined;
+  return driver && typeof driver === "object" && typeof driver.command === "string" && typeof driver.packRoot === "string"
+    && typeof driver.insideAdmittedPack === "boolean"
+    ? { command: driver.command, packRoot: driver.packRoot, insideAdmittedPack: driver.insideAdmittedPack } : undefined;
+}
 
 /** The mapped pack, not the saved workspace, must declare this exact predecessor.
  * A bad optional declaration must not invalidate an otherwise usable saved pack. */

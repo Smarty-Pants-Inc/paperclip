@@ -3,8 +3,9 @@ import { notifyCancelledWorkspacePreservation, type CancelledWorkspacePreservati
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, workspaceRestoreFailureCodesSql, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { readSystemRecovery } from "../system-recovery-state.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -18,7 +19,8 @@ import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { nativeRunNeverLaunchedRunner, settleUnchangedNativeWorkspace } from "../environment-lease-release-deferral.js";
 import type { NativeRestartRecoveryClaim } from "./native-restart-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "./native-workspace-finalization-ownership.js";
-import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
+import { handOffInterruptedSshStop } from "./stopped-ssh-workspace.js";
+import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-workspace-finalization-state.js";
@@ -26,9 +28,12 @@ import { pinFailedObservedWorkspace } from "./native-observed-workspace-preserva
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
+import { workerStillSavesRunFiles } from "../workspace-recovery-source.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
 import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
+import { nativeRunAskedForNoRunner } from "./stopped-before-runner.fork.js";
 import { recordStartupRefusalBeforeProviderTurn, settleStartupRefusedNativeWorkspace } from "./startup-refusal-follower.js";
+import { runNeverBeganAfterItsWait, waitEndedBeforeItBegan } from "./refused-waiter-end-receipt.js";
 
 const reusableLeasePolicies = ["reuse_by_environment", "reuse_by_execution_workspace"];
 
@@ -149,7 +154,9 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     let [run] = await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, selected.id), eq(heartbeatRuns.companyId, selected.companyId),
     )).for("update");
-    if (!run || run.runtimeMode !== "native" || (!options.allowPreterminal && run.status !== "failed")) return;
+    // Fork: a run that only waited and that the server ended as cancelled leaves its folder as a failed one does.
+    const endedWaiter = run?.status === "cancelled" && run.resultJson?.nativeCancellation == null && await runNeverBeganAfterItsWait(tx, run);
+    if (!run || run.runtimeMode !== "native" || (!options.allowPreterminal && run.status !== "failed" && !endedWaiter)) return;
     if (options.requireCancelledStop && (run.status !== "cancelled" || !hasAcknowledgedNativeRunStopRequest(run)
       || run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > Date.now())) return;
     const currentReference = workspaceRecoveryReference(run.runnerProfileJson);
@@ -163,6 +170,10 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!source || source.issueId !== issueId || source.metadata?.remoteCwd !== currentReference.remoteCwd
       || (source.executionWorkspaceId && source.executionWorkspaceId !== currentReference.workspaceId)) return;
     if (exhaustedAcceptedCopyback) {
+      // Fork: the hold which the failed save left already rescues these files. A second one for the same files would outlive
+      // that rescue: nothing settles it once the run has succeeded, and a person's message would wait on it for good.
+      if (!supersededExport && await workerStillSavesRunFiles(tx as unknown as Db, { companyId: run.companyId, issueId, runId: run.id,
+        cause: "native_workspace_sync_out_retry_exhausted" })) return;
       const remote = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
       if (run.status !== "failed" || !run.finishedAt || !run.completionContractId
         || run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > Date.now()
@@ -176,6 +187,11 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       )).limit(1);
       if (!accepted) return;
     }
+    // Fork: a person's Stop ended this start before it asked for a Runner, and its row is not closed yet. Nothing is recorded
+    // for an open row: the teardown under the closed one comes right after, and hands the folder on by the proof below, or
+    // records the save there.
+    if (options.allowPreterminal && !claim && !coordinator.resultId && run.status === "running" && hasRecordedUserStopRequest(run)
+      && await nativeRunAskedForNoRunner(tx, { companyId: run.companyId, runId: run.id })) return;
     // A run that ended without changing its files has nothing to keep: its
     // workspace is handed on at the saved version it started from. A warm
     // follow-up whose turn the controller refused unsent first records that proof,
@@ -201,6 +217,11 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       && run.runnerProfileJson?.nativeWorkspaceSync == null
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
         workspaceId: currentReference.workspaceId, runId: run.id })) return;
+    // The SSH driver has no retained sandbox. Its stopped writer is saved or
+    // handed to the board before lease release, not marked as a failed restore here.
+    if (source.provider === "ssh" && !coordinator.resultId && run.status === "cancelled"
+      && run.resultJson?.cancelledByActorType === "user" && hasAcknowledgedNativeRunStopRequest(run)
+      && run.runnerProfileJson?.nativeWorkspaceSync == null) return;
     // A stopped reusable sandbox is retained only with its exact stop receipt
     // while the workspace is still bound to this writer. Otherwise record nothing.
     if (!exhaustedAcceptedCopyback && source.status !== "active" && reusableLeasePolicies.includes(source.leasePolicy) && (!hasConfirmedSandboxStopAndRetain(source)
@@ -215,9 +236,13 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (retainFiles && !alreadyRetained) await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     let retained = !retainFiles || alreadyRetained ? run : await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run, { workspaceRestoreFailure: "restore_failed" }, source,
       // An exhausted copy-back really did not put the files back. Any other stopped run only has them retained.
-      // A failed run's files are saved by the system, so its hold is the system's from the start. A Stop's hold
-      // stays the board's: the board's repair proof (native-reconstruction-intervening-executions.ts) needs it.
-      { filesNotPutBack: exhaustedAcceptedCopyback || stoppedCopyBackProved, ownedBySystem: !exhaustedAcceptedCopyback && run.status === "failed" });
+      // A failed run's files are saved by the system, so its hold is the system's from the start. The heartbeat's
+      // failure path records that save before it writes the failed status, so a preterminal save of a still-running
+      // non-cancelled run is the same failed run's save. A Stop's hold stays the board's: the board's repair proof
+      // (native-reconstruction-intervening-executions.ts) needs it.
+      { filesNotPutBack: exhaustedAcceptedCopyback || stoppedCopyBackProved,
+        ownedBySystem: !exhaustedAcceptedCopyback && !options.requireCancelledStop
+          && (run.status === "failed" || endedWaiter || (options.allowPreterminal && run.status === "running")) });
     if (!retained || retainFiles && !hasRequiredWorkspaceRecovery(retained.resultJson)) return;
     if (options.allowPreterminal && coordinator.phase === "observed") {
       await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
@@ -424,18 +449,93 @@ export async function preserveCancelledNativeWorkspaces(db: Db) {
   }
 }
 
-/** A failed native run that is still the writer of its task's dirty prepared remote epoch, with no hold on its files. */
-function pendingFailedWriterWorkspace() {
-  return sql`${heartbeatRuns.runtimeMode} = 'native' AND ${heartbeatRuns.status} = 'failed'
+/** A failed native run that is still the writer of its task's dirty prepared remote epoch, saved or not.
+ * Fork: or one that only waited and that the server ended as cancelled (its task was closed, its notice is outdated). Nobody stopped
+ * it, so no Stop's receipt settles its folder. */
+function failedWriterHoldsDirtyEpoch() {
+  return sql`${heartbeatRuns.runtimeMode} = 'native' AND (${heartbeatRuns.status} = 'failed' OR (${heartbeatRuns.status} = 'cancelled'
+      AND ${heartbeatRuns.resultJson}->'nativeCancellation' IS NULL AND EXISTS (SELECT 1 FROM ${nativeRunFinalizations} WHERE ${waitEndedBeforeItBegan()})))
     AND ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'
     AND ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync' IS NULL
-    AND (${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
-      AND ${heartbeatRuns.resultJson}->>'workspaceRestoreFailure' IN (${workspaceRestoreFailureCodesSql})) IS NOT TRUE
     AND EXISTS (SELECT 1 FROM ${executionWorkspaces} WHERE ${executionWorkspaces.companyId} = ${heartbeatRuns.companyId}
       AND ${executionWorkspaces.id} = ${canonicalExecutionUuid(sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId'`)}
       AND ${executionWorkspaces.metadata}->'remoteWorkspace'->>'writerRunId' = ${heartbeatRuns.id}::text
       AND ${executionWorkspaces.metadata}->'remoteWorkspace'->>'dirty' = 'true'
       AND ${executionWorkspaces.metadata}->'remoteWorkspace'->>'epoch' = ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'epoch')`;
+}
+
+/** The run's own record carries no recorded save (hold) of its files. */
+function failedWriterSaveNotRecorded() {
+  return sql`(${heartbeatRuns.resultJson}->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
+      AND ${heartbeatRuns.resultJson}->>'workspaceRestoreFailure' IN (${workspaceRestoreFailureCodesSql})) IS NOT TRUE`;
+}
+
+/** A failed native run that is still the writer of its task's dirty prepared remote epoch, with no hold on its files. */
+function pendingFailedWriterWorkspace() {
+  return sql`${failedWriterHoldsDirtyEpoch()} AND ${failedWriterSaveNotRecorded()}`;
+}
+
+const failedWriterOwesSave = (run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId"
+  | "nativeIssueId" | "runtimeMode" | "driverKind" | "status" | "resultJson" | "runnerProfileJson">) =>
+  run.nativeIssueId !== null && ["failed", "cancelled"].includes(run.status) && workspaceRecoveryReference(run.runnerProfileJson)?.state === "prepared"
+  && !hasRequiredWorkspaceRecovery(run.resultJson) && !nativeRunHasNoWorkspaceAccess(run);
+
+/**
+ * Whether this failed native run still holds its task's dirty prepared epoch (its files are on that workspace
+ * only, on the sandbox its own lease names), and whether a save of them is recorded. `none`: it holds nothing,
+ * has no workspace access, or no lease of its own names that sandbox, so no save of these files can be recorded.
+ */
+export async function failedWriterWorkspaceSave(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">):
+  Promise<"none" | "owed" | "recorded"> {
+  const [held] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+    eq(heartbeatRuns.id, run.id), failedWriterHoldsDirtyEpoch()));
+  const reference = held ? workspaceRecoveryReference(held.runnerProfileJson) : null;
+  if (!held || !reference || nativeRunHasNoWorkspaceAccess(held)) return "none";
+  const [source] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, held.companyId), eq(environmentLeases.id, reference.leaseId),
+    eq(environmentLeases.heartbeatRunId, held.id), eq(environmentLeases.providerLeaseId, reference.providerLeaseId))).limit(1);
+  if (!source) return "none";
+  return failedWriterOwesSave(held) ? "owed" : hasRequiredWorkspaceRecovery(held.resultJson) ? "recorded" : "none";
+}
+
+/**
+ * The system's capture of a failed native writer's recorded save, while that writer still holds its task's dirty
+ * epoch: its `systemRecovery` while not yet settled (scheduled, running or awaiting evidence), else null.
+ */
+export async function pendingFailedWriterCapture(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) {
+  if (await failedWriterWorkspaceSave(db, run) !== "recorded") return null;
+  const [hold] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.fingerprint, `native-workspace:${run.id}`)))
+    .orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
+  const capture = hold ? readSystemRecovery(hold.evidence) : null;
+  return capture && ["scheduled", "running", "awaiting_evidence"].includes(capture.state) ? capture : null;
+}
+
+/**
+ * Whether the save a failed native writer owes is the system's to record (read only, the durable preservation
+ * work's own rule): the coordinator holds no result whose finalizer keeps the files, and it has ended, or the run's
+ * record proves it did no provider work. Otherwise the files stay with their own owner.
+ */
+export async function failedWriterSaveIsSystems(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const issueId = run.nativeIssueId;
+  if (!issueId) return false;
+  const [finalization] = await db.select().from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
+    eq(nativeRunFinalizations.issueId, issueId)));
+  if (!finalization || finalization.resultId) return false;
+  return finalization.phase === "terminal_failure" || await failedBeforeProviderWork(db, run);
+}
+
+const stoppedRunOwesSave = (run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId"
+  | "nativeIssueId" | "runtimeMode" | "driverKind" | "status" | "resultJson" | "runnerProfileJson">) =>
+  run.nativeIssueId !== null && hasAcknowledgedNativeRunStopRequest(run) && workspaceRecoveryReference(run.runnerProfileJson)?.state === "prepared"
+  && !hasRequiredWorkspaceRecovery(run.resultJson) && !nativeRunHasNoWorkspaceAccess(run);
+
+/** Fork: whether this stopped native run's files are on its own sandbox only, with no rescue of them written down yet. The work below
+ * writes it down, or finds that nothing was changed. */
+export async function stoppedWriterOwesSave(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">): Promise<boolean> {
+  const [held] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), pendingCancelledWorkspace()));
+  return held !== undefined && stoppedRunOwesSave(held);
 }
 
 function pendingCancelledWorkspace() {
@@ -452,13 +552,9 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
   type Entry = { id: string; companyId: string; dueAt: number };
   type Candidate = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId"
     | "runtimeMode" | "driverKind" | "status" | "resultJson" | "runnerProfileJson">;
-  const eligible = (run: Candidate) => run.nativeIssueId !== null && hasAcknowledgedNativeRunStopRequest(run)
-    && workspaceRecoveryReference(run.runnerProfileJson)?.state === "prepared"
-    && !hasRequiredWorkspaceRecovery(run.resultJson) && !nativeRunHasNoWorkspaceAccess(run);
+  const eligible = (run: Candidate) => stoppedRunOwesSave(run);
   // A failed writer whose save was never recorded: the same files obligation, with no Stop.
-  const eligibleFailedWriter = (run: Candidate) => run.nativeIssueId !== null && run.status === "failed"
-    && workspaceRecoveryReference(run.runnerProfileJson)?.state === "prepared"
-    && !hasRequiredWorkspaceRecovery(run.resultJson) && !nativeRunHasNoWorkspaceAccess(run);
+  const eligibleFailedWriter = (run: Candidate) => failedWriterOwesSave(run);
   const scopeCondition = (scope?: CancelledWorkspacePreservationScope) => scope ? and(
     eq(heartbeatRuns.companyId, scope.companyId), scope.runId ? eq(heartbeatRuns.id, scope.runId) : undefined) : undefined;
   async function load(scope: CancelledWorkspacePreservationScope | undefined, signal?: AbortSignal) {
@@ -529,6 +625,7 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
       return checkFailedWriter(entry, writer);
     }
     if (!canRun() || signal?.aborted) throw new Error("Cancelled workspace preservation stopped");
+    if (await handOffInterruptedSshStop(db, run)) return null;
     const controllerDeadline = run.controllerLeaseExpiresAt?.getTime();
     if (controllerDeadline && controllerDeadline > Date.now()) return { ...entry, dueAt: controllerDeadline };
     const [finalization] = await db.select().from(nativeRunFinalizations).where(and(

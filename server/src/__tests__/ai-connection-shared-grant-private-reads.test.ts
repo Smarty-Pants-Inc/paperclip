@@ -118,8 +118,14 @@ describe("shared AI connection: another person's private task never reaches the 
 
   it("RED: the read stays counted for good: a later clean run of the same conversation does not clear it", async () => {
     const f = await company();
+    const marker = `counted-marker-${randomUUID().slice(0, 8)}`;
+    const privateId = randomUUID();
+    await db.insert(issues).values({ id: privateId, companyId: f.companyId, title: `Carol's offer letter ${marker}`,
+      description: `Salary note ${marker}`, status: "todo", visibility: "private", privacyRootIssueId: privateId,
+      responsibleUserId: f.carol, assigneeAgentId: f.agentId });
     const carolsRun = await f.runOfS(f.carol);
-    await f.tools(carolsRun.id).execute({ tool: "get_task_context", callId: randomUUID(), arguments: {} });
+    const found = await f.tools(carolsRun.id).execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query: marker } }) as Found;
+    expect(found.tasks.some(task => task.id === privateId)).toBe(true);
     const c = await f.runtime(f.carol), d = await f.runtime(f.dave);
     const first = await savedBy(f.companyId, carolsRun.id, c);
     // carol's next turn continues her own conversation and reads nothing person-scoped.

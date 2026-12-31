@@ -26,18 +26,20 @@ import {
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
+import { loadSupersededSnapshotGraceMs } from "../storage/config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
-  RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, hasRemoteRecoveryAttachment,
-  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
+  RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
+  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, isRemoteWorkspaceCloneRefusedError, isRepositoryNotInSaveError, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
@@ -45,6 +47,7 @@ import {
   beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
+import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
@@ -60,6 +63,8 @@ import {
   releaseUnchangedRemoteWorkspaceWriterById, remoteWorkspaceRunReference as reference,
 } from "./remote-workspace-unchanged-release.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
+import { offerRetryWithout, REMOTE_WORKSPACE_SAVE_MISSING } from "./remote-workspace-missing-save-reason.fork.js";
+import { askedByRetry, currentMissingSave, findOlderSave, hasAnotherFolder, isThereAfterAll, lookedBefore, recordFetchedRepositories, recordMissingSave, setMissingSaveAside, type MissingSave } from "./remote-workspace-missing-save.fork.js";
 
 export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
@@ -359,7 +364,12 @@ export async function reserveRemoteWorkspace(input: {
       if (hold.kind === "unattributed") throw conflict(REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, { code: "remote_workspace_writer_pending" });
       if (authority.writerRunId === input.runId) return existing;
       const next: RemoteWorkspaceAuthority = { ...authority, source, epoch: authority.epoch + 1, writerRunId: input.runId };
+      // A failed checkout can leave the originals as the final save. Transfer
+      // the unfinished work only when this writer takes that exact snapshot.
+      const receipt = object(existing.metadata?.remoteWorkspaceSnapshotRepositories);
       const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...existing.metadata, remoteWorkspace: next,
+        ...(authority.snapshotId && receipt.snapshotId === authority.snapshotId && receipt.pendingSetupRunId
+          ? { remoteWorkspaceSnapshotRepositories: { ...receipt, pendingSetupRunId: input.runId } } : {}),
         ...(authority.snapshotId && existing.metadata?.remoteWorkspaceSnapshotRepositories === undefined
           ? { remoteWorkspaceSnapshotRepositories: { snapshotId: authority.snapshotId, repositories: authority.source.repositories ?? [] } } : {}),
       }, updatedAt: new Date() })
@@ -440,7 +450,9 @@ async function cleanupSavedExports(input: { db: Db; companyId: string; workspace
 
 function publishedWorkspaceDirectory(workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">,
   authority: RemoteWorkspaceAuthority) {
-  const publishedRoot = authority.snapshotId && (authority.location?.remoteCwd ?? workspace.providerRef);
+  // Fork: a conversation opens only in the folder it was saved in, so a folder whose save is missing keeps its name.
+  if (!authority.snapshotId) return currentMissingSave(workspace.metadata)?.directory ?? null;
+  const publishedRoot = authority.location?.remoteCwd ?? workspace.providerRef;
   if (!publishedRoot) return null;
   const directory = path.posix.basename(publishedRoot);
   const suffix = directory.slice(workspace.id.length);
@@ -486,6 +498,57 @@ async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: Envir
   return Boolean(snapshot && !["pending", "uploaded"].includes(snapshot.status));
 }
 
+// The originals-only checkpoint protects a failed acquisition, but it is not yet
+// the handoff. Keep checking the pins until a writer saves the completed setup.
+const RECOVERED_REPOSITORIES = "recovered_repositories";
+function awaitingRecoverySetup(workspace: Workspace, authority: RemoteWorkspaceAuthority) {
+  const receipt = object(workspace.metadata?.remoteWorkspaceSnapshotRepositories);
+  return !!authority.snapshotId && receipt.snapshotId === authority.snapshotId && !!authority.writerRunId
+    && receipt.pendingSetupRunId === authority.writerRunId;
+}
+
+function recoveryPin(recipe: InitialRecipe, repository: NonNullable<RemoteWorkspaceSource["repositories"]>[number]) {
+  return recipe.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
+}
+
+// Fork: a fresh workspace's independent repositories are prepared up to four at a time;
+// recovery keeps one repository at a time, as before.
+const REMOTE_REPOSITORY_PREPARE_CONCURRENCY = 4;
+
+/**
+ * Prepare independent repositories with a fixed concurrency ceiling. On failure,
+ * start no new preparation, let every started one settle, then throw the earliest
+ * failing entry in input order so the reported error does not depend on timing.
+ */
+async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: number, prepare: (item: T) => Promise<void>) {
+  if (items.length === 1) {
+    await prepare(items[0]!);
+    return;
+  }
+  const failures: Array<{ error: unknown } | undefined> = new Array(items.length);
+  let next = 0, failed = false;
+  const worker = async () => {
+    while (!failed) {
+      const index = next++;
+      if (index >= items.length) return;
+      try { await prepare(items[index]!); }
+      catch (error) { failures[index] = { error }; failed = true; return; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  const first = failures.find(failure => failure !== undefined);
+  if (first) throw first.error;
+}
+
+// Recovery can publish the first checkpoint after preparation's upload failed.
+// With no parent receipt, use the same sealed pins and additions as preparation.
+function setupPendingAtPublication(workspace: Workspace, authority: RemoteWorkspaceAuthority) {
+  if (authority.snapshotId) return awaitingRecoverySetup(workspace, authority);
+  const recipe = initialRecipe(workspace);
+  return recipe?.sealedAt && recipe.epoch !== authority.epoch
+    && authority.source.repositories?.some(repository => !recoveryPin(recipe, repository));
+}
+
 // The loss warning predates this decision. Serialize preparation and save retries on the
 // task: system comments have no author ID, so their request key alone is not unique.
 async function refuseInitialRecovery(input: { db: Db; runId: string }, recipe: InitialRecipe, epoch: number,
@@ -495,7 +558,8 @@ async function refuseInitialRecovery(input: { db: Db; runId: string }, recipe: I
     await lockWorkspaceRunParents(tx, companyId, input.runId, issueId);
     const workspace = await currentWorkspace(tx, companyId, workspaceId);
     const authority = readRemoteWorkspaceAuthority(workspace.metadata);
-    if (!authority || authority.epoch !== epoch || authority.writerRunId !== input.runId || authority.snapshotId
+    if (!authority || authority.epoch !== epoch || authority.writerRunId !== input.runId
+      || (authority.snapshotId && !awaitingRecoverySetup(workspace, authority))
       || initialRecipe(workspace)?.operationId !== recipe.operationId) return;
     const clientRequestId = `initial-recovery-stopped:${workspaceId}:${epoch}`;
     const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -550,6 +614,33 @@ function isLocalDiskFullError(error: unknown): boolean {
   return false;
 }
 
+/** Fork: the workspace without its missing save. It stands on the next older one of the same folder that the store still has. Without
+ * one it has no save, but only when the store has another folder of the company or when a person's Retry goes on without this one.
+ * `person_decides`: nothing proves the store to be the right one. `many_at_once`: too many folders have lost their newest save
+ * within the hour, and a person decides as well. `as_before`: the object is there after all, or the run is being
+ * stopped or lost, and nothing is given up. */
+async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: string; issueId?: string | null; lease: EnvironmentLease; storage?: StorageService },
+  authority: RemoteWorkspaceAuthority, saved: NonNullable<Awaited<ReturnType<typeof getWorkspaceSnapshot>>>, directory: string) {
+  const { companyId, objectKey } = saved, storage = input.storage ?? getStorageService();
+  if (await isThereAfterAll(storage, saved)) return "as_before";
+  const older = await findOlderSave(input.db, storage, saved);
+  const askedByPerson = await askedByRetry(input.db, { companyId, runId: input.runId, snapshotId: saved.id });
+  const decided = older !== null || askedByPerson || await hasAnotherFolder(input.db, storage, saved);
+  // All this takes a while. Somebody can have brought the object back meanwhile, or have stopped the run.
+  if ((await storage.headObject(companyId, objectKey)).exists) return "as_before";
+  if (!decided) {
+    await recordMissingSave(input.db, { companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, epoch: authority.epoch, objectKey, setAside: false });
+    return "person_decides";
+  }
+  const answer = await input.db.transaction(async tx => {
+    await lockWorkspaceRunParents(tx, companyId, input.runId, input.issueId);
+    return setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, lease: input.lease, askedByPerson });
+  });
+  if (answer === "many_at_once") logger.error({ companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id },
+    "Many saved workspaces are missing in the store within an hour, so this task waits for a person's Retry. Check whether the storage settings were changed");
+  return answer;
+}
+
 export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
@@ -567,8 +658,10 @@ export async function prepareRemoteWorkspace(input: {
   if (!initial || initial.writerRunId !== input.runId || !input.lease.environmentId || !input.lease.providerLeaseId
     || input.lease.companyId !== input.workspace.companyId || input.lease.heartbeatRunId !== input.runId) throw new Error("remote_workspace_binding_mismatch");
   await input.assertOwned?.();
-  const commands = [!initial.snapshotId ? input.provisionCommand : null, input.runtimeProvisionCommand];
-  const priorRecipe = initial.snapshotId ? null : initialRecipe(input.workspace);
+  const resumeSetup = awaitingRecoverySetup(input.workspace, initial);
+  const initialSetup = !initial.snapshotId || resumeSetup;
+  const commands = [initialSetup ? input.provisionCommand : null, input.runtimeProvisionCommand];
+  const priorRecipe = initialSetup ? initialRecipe(input.workspace) : null;
   const recovering = priorRecipe?.sealedAt && priorRecipe.epoch !== initial.epoch ? priorRecipe : null;
   const source = input.source ?? initial.source;
   let checkout = source;
@@ -590,6 +683,13 @@ export async function prepareRemoteWorkspace(input: {
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
+  // Fork: this folder's save was missing. Its repositories are fetched again, and one that refuses doesn't stop the start.
+  const missingSave = currentMissingSave(input.workspace.metadata), missing = initial.snapshotId ? null : missingSave;
+  const refused = new Set(missing || !missingSave?.refused.includes(".") ? [] : ["."]);
+  const leaveOut = (repositoryPath: string) => (error: unknown) => {
+    if (!missingSave || !isRemoteWorkspaceCloneRefusedError(error)) throw error;
+    refused.add(repositoryPath);
+  };
   // This call made the standard folder (no repositories), so its first version is known without a capture.
   let createdStandardFolder = false;
   // Where the restore spent its time and the storage requests it sent.
@@ -613,7 +713,7 @@ export async function prepareRemoteWorkspace(input: {
   }
   if (!sameAllocation) {
     if (initial.snapshotId) {
-      let step: RemoteWorkspaceRestoreStep = "snapshot_lookup";
+      let step: RemoteWorkspaceRestoreStep = "snapshot_lookup", saved: Awaited<ReturnType<typeof getWorkspaceSnapshot>> = null;
       try {
         const retiredCheckPromise = migration === null && !initial.dirty
           ? measureRunPhase("workspace.remote.retired_check", () => isRetiredOwnAllocation(input.db, input.workspace, input.lease, remoteRoot, initial.epoch))
@@ -621,6 +721,7 @@ export async function prepareRemoteWorkspace(input: {
         retiredCheckPromise.catch(() => undefined);
         const snapshot = await measureRunPhase("workspace.remote.snapshot_lookup", () => getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: initial.snapshotId! }));
         if (!snapshot) throw new Error("remote_workspace_snapshot_missing");
+        saved = snapshot;
         step = "snapshot_download";
         const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-restore-"));
         try {
@@ -643,12 +744,28 @@ export async function prepareRemoteWorkspace(input: {
             allocationFiles: migration ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
             replaceRetiredRoot }));
         } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
-      } catch (error) {
+      } catch (caught) {
+        let error = caught;
         // Cancellation keeps its own handling, as do lookup refusals.
         if ((error instanceof Error && error.name === "AbortError") || (error instanceof HttpError && step === "snapshot_lookup")) throw error;
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
-        if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"));
+        if (objectMissing && saved) {
+          // Fork: the key is without the prefix in the storage settings.
+          logger.warn({ companyId: saved.companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, objectKey: saved.objectKey },
+            "The store answers that a saved workspace object is not there");
+          // Fork: the folder's next older save takes its place. Without one the folder is made anew, as a first one, when the store
+          // proves that only this folder is gone. When it finds no other folder either, a person decides: Retry goes on without this save.
+          const answer = target.transport === "sandbox" && !migration && !initial.dirty
+            ? await withoutMissingSave(input, initial, saved, path.posix.basename(remoteRoot)).catch((failure: unknown) => { error = failure; return "no_answer" as const; }) : "as_before";
+          if (typeof answer !== "string") return prepareRemoteWorkspace({ ...input, workspace: answer });
+          if (answer !== "no_answer") {
+            const gone = new RemoteWorkspaceRestoreError(step, false, new Error(REMOTE_WORKSPACE_SAVE_MISSING));
+            if (answer !== "as_before") gone.message = offerRetryWithout(gone.message, initial.snapshotId!, answer === "many_at_once",
+              await lookedBefore(input.db, { companyId: saved.companyId, workspaceId: input.workspace.id, runId: input.runId, issueId: input.issueId, snapshotId: saved.id }));
+            throw gone;
+          }
+        }
         // Server /tmp exhaustion during snapshot download is not a storage provider outage
         // and retrying into the same full /tmp will fail again.
         if (step === "snapshot_download" && isLocalDiskFullError(error)) {
@@ -680,11 +797,17 @@ export async function prepareRemoteWorkspace(input: {
       }
     } else {
       try {
-        createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", async () => prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: recovering ? checkout : initial.source,
+        const folderSource = recovering ? checkout : missing && initial.source.kind === "git" ? { ...initial.source, branchMode: "create" as const } : initial.source;
+        const prepareFolder = async (source: RemoteWorkspaceSource) => prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source,
           preparationIdentity,
+          ...(missing && source.kind === "git" ? { pushedBranch: missing.branches["."] ?? source.branchName ?? undefined } : {}),
           reportCreated: initialWorkspaceSeedEnabled() && target.transport === "sandbox" && migration === null
             && initial.source.kind === "empty" && !initial.source.repositories?.length,
-          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) })) === true;
+          resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) });
+        createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", () => prepareFolder(folderSource).catch(error => {
+          leaveOut(".")(error);
+          return prepareFolder({ kind: "empty" });
+        })) === true;
       } catch (error) {
         if (recovering) return refuseInitialRecovery(input, recovering, initial.epoch, { path: "." }, error);
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"
@@ -706,29 +829,40 @@ export async function prepareRemoteWorkspace(input: {
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
       const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
-      for (const repository of sourceRepositories) {
+      // Fork: recovery prepares pinned repositories one at a time; a fresh workspace keeps the four-way ceiling.
+      await prepareRepositoriesBounded(sourceRepositories, recovering ? 1 : REMOTE_REPOSITORY_PREPARE_CONCURRENCY, async repository => {
         await input.assertOwned?.();
         // Only repositories already owned by the saved authority may rely on the
         // archive when their old local origin was intentionally omitted. New source
         // descriptors still follow normal acquisition and origin verification.
-        const pin = recovering?.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
+        const pin = recovering && recoveryPin(recovering, repository);
         // A new project can be unavailable independently of the recorded sources.
         // Do not let it prevent the replacement's first verified publication.
-        if (recovering && !pin) {
-          additions.push(repository);
-          continue;
-        }
-        await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
-          repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
-          restoreBranch: pin?.branch,
-          savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
-          resolveGitAuth }).catch(error => {
+        if (recovering && !pin) return;
+        const prepare = (again: MissingSave | null) => prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
+          repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: again ? undefined : repository.pinnedCommit,
+          restoreBranch: pin?.branch, pushedBranch: again?.branches[repository.relativePath],
+          savedArchive: !again && isSavedWorkspaceRepository(input.workspace, initial, repository),
+          resolveGitAuth });
+        // Fork: it was added after the older save that this folder came from.
+        const fetchedAgain = missingSave?.older?.snapshotId === initial.snapshotId && !isSavedWorkspaceRepository(input.workspace, initial, repository) ? missingSave : null;
+        await prepare(missing ?? fetchedAgain).catch(error => {
+          if (missingSave?.older?.snapshotId !== initial.snapshotId || !isRepositoryNotInSaveError(error)) throw error;
+          return prepare(missingSave);
+        }).catch(error => {
             if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
-            throw error;
+            leaveOut(repository.relativePath)(error);
           });
+      });
+      if (recovering) for (const repository of sourceRepositories) {
+        if (!recoveryPin(recovering, repository)) additions.push(repository);
       }
     });
   }
+  if (missingSave) await recordFetchedRepositories(input.db, input.workspace, { refused, heads: missing
+    // A main repository that refused isn't in the folder. The others are, and are named as well.
+    ? await inspectInitialRepositories(target, remoteRoot, { ...(refused.has(".") ? { kind: "empty" as const } : initial.source),
+      repositories: sourceRepositories.filter(repository => !refused.has(repository.relativePath)) }, input.workspace.projectWorkspaceId) : null });
   const recoveredFiles: Array<{ operationId: string; sourceRunId: string; path: string; provenance: string; retired?: true }> = [];
   if (!sameAllocation) {
     await measureRunPhase("workspace.remote.recovery_attachments", async () => {
@@ -781,9 +915,9 @@ export async function prepareRemoteWorkspace(input: {
   const eligible = input.deferInitialSave && target.transport === "sandbox" && initial.epoch === 1 && !initial.location
     && !initial.snapshotId && !priorRecipe && !migration && !recoveredFiles.length && !input.workspace.metadata?.remoteWorkspaceRecoverySourceRunIds
     && input.workspace.metadata?.workspaceFilesUnavailable === undefined;
-  const checked = eligible || recovering
+  const checked = eligible || (recovering && !resumeSetup)
     ? await inspectInitialRepositories(target, remoteRoot, source, input.workspace.projectWorkspaceId, recovering) : null;
-  if (recovering) {
+  if (recovering && !resumeSetup) {
     const mismatch = checkoutMismatch(recovering, checked);
     if (mismatch) return refuseInitialRecovery(input, recovering, initial.epoch, { path: mismatch.path });
   }
@@ -808,9 +942,15 @@ export async function prepareRemoteWorkspace(input: {
     // Files published here equal the saved version only when this preparation
     // started from a clean saved version and added nothing to it. Later writes
     // (provisioning, runner commands, saves) leave their own durable records.
-    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null
+    // Fork: preparing the same writer again on the exact locked allocation
+    // must not erase its original baseline. Never infer one from dirty files.
+    const original = readUnchangedBaseline(workspace.metadata);
+    const samePreparation = initial.dirty && current.dirty && current.location && original && !original.releasedAt
+      && original.epoch === authority.epoch && original.runId === input.runId && original.snapshotId === initial.snapshotId;
+    // Fork: a folder whose save was missing holds only what the next start fetches again, until something is written to it.
+    const unchangedBaseline: UnchangedBaseline | undefined = (initial.snapshotId || missing) && (!initial.dirty || samePreparation) && migration === null
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
-      && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
+      && (missing !== null || ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository)))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, input.lease.id),
       eq(environmentLeases.companyId, workspace.companyId))).for("update");
@@ -863,9 +1003,13 @@ export async function prepareRemoteWorkspace(input: {
     workspaceId: input.workspace.id, location: readRemoteWorkspaceAuthority(prepared.workspace.metadata)!.location!, target,
     assertOwned: input.assertOwned ?? (async () => undefined) }));
   try {
-    await measureRunPhase("workspace.remote.provision", () => provisionRemoteWorkspace({ db: input.db, companyId: input.workspace.companyId, workspaceId: input.workspace.id,
-      runId: input.runId, epoch: initial.epoch, remoteCwd: remoteRoot, target, assertOwned: input.assertOwned,
-      commands }));
+    const provision = (steps: typeof commands) => measureRunPhase("workspace.remote.provision", () => provisionRemoteWorkspace({
+      db: input.db, companyId: input.workspace.companyId, workspaceId: input.workspace.id,
+      runId: input.runId, epoch: initial.epoch, remoteCwd: remoteRoot, target, assertOwned: input.assertOwned, commands: steps }));
+    // A snapshot retry skips project setup, so checkpoint its effects with the
+    // originals. Per-run setup must instead see every checkout, at journal index 1.
+    if (resumeSetup && !additions.length) throw new Error("remote_workspace_provision_unverified");
+    if (!resumeSetup) await provision(additions.length ? [input.provisionCommand] : commands);
     if (!initial.snapshotId) {
       const pending = initialRecipe(prepared.workspace);
       const reprovisioned = commands.some(command => command?.trim());
@@ -894,20 +1038,27 @@ export async function prepareRemoteWorkspace(input: {
         ? peekStandardInitialSeed() : null;
       await measureRunPhase("workspace.remote.initial_save", () => saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
         assertOwned: input.assertOwned ?? (async () => undefined), boundary: "initial", initialSeed: seed ?? undefined }));
+    }
+    if (initialSetup) {
       if (recovering && additions.length) {
+        const acquired: typeof additions = [];
         for (const repository of additions) {
           try {
-            // The repository service reads the newly committed authority and saves
-            // each acquired checkout. A pending one stays in source, not the receipt.
-            await prepareRemoteWorkspaceRepository({ ...input, workspace: prepared.workspace, lease: prepared.lease, target, repository });
+            // Publish the complete checkout set and any setup output together.
+            const { pinnedCommit } = await prepareRemoteWorkspaceRepository({ ...input, workspace: prepared.workspace,
+              lease: prepared.lease, target, repository, deferSave: true });
+            acquired.push({ ...repository, pinnedCommit });
           } catch (error) {
             if (error instanceof Error && error.name === "AbortError") throw error;
             await input.assertOwned?.();
             await reportPendingRepository(input, recovering, initial.epoch);
-            throw new Error(`Additional repository pending: ${repository.relativePath}. Check the branch and access, then retry.`,
-              { cause: error });
+            throw new Error("Additional repository pending. Check the branch and access, then retry.",
+              { cause: pendingRepositoryCause(error) });
           }
         }
+        if (input.runtimeProvisionCommand?.trim()) await provision([null, input.runtimeProvisionCommand]);
+        await saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
+          assertOwned: input.assertOwned ?? (async () => undefined), boundary: RECOVERED_REPOSITORIES, repositories: acquired });
       }
       const [workspace] = await input.db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspace.id), eq(executionWorkspaces.companyId, input.workspace.companyId)));
       prepared.workspace = workspace!;
@@ -1046,6 +1197,8 @@ export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
+  /** Check physical exit outside the transaction, then the exact Stop binding under the publication locks. */
+  stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
 }) {
@@ -1053,7 +1206,7 @@ export async function saveRemoteWorkspace(input: {
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
   const expected = readRemoteWorkspaceAuthority(input.workspace.metadata);
   if (!expected?.location || expected.location.providerLeaseId !== input.lease.providerLeaseId || expected.location.leaseId !== input.lease.id) throw new Error("remote_workspace_save_binding_mismatch");
-  if (!expected.snapshotId) {
+  if (!expected.snapshotId || awaitingRecoverySetup(input.workspace, expected)) {
     await joinInitialSave(input, expected);
     // A failed replacement may reach recovery or finalization under a different boundary.
     // Never let those callers publish the branch tip that preparation already refused.
@@ -1074,9 +1227,10 @@ export async function saveRemoteWorkspace(input: {
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== expected.epoch || (current.writerRunId !== input.runId && current.dirty)) throw new Error("remote_workspace_authority_changed");
+    await input.stoppedWriter?.assertBinding(tx as unknown as Db);
     // A writer that ended without changing its files keeps its saved version.
-    // No capture runs; a repeated call returns the same version.
-    if (boundary === "final") {
+    // A stopped SSH writer that reached the provider always needs the full capture.
+    if (boundary === "final" && !input.stoppedWriter) {
       const baseline = readUnchangedBaseline(workspace.metadata);
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
@@ -1098,6 +1252,9 @@ export async function saveRemoteWorkspace(input: {
     if (previous) {
       if (previous.issueId !== issueId) throw new Error("remote_workspace_run_binding_changed");
       if (object(previous.metadata?.retiredSave).schema === RETIRED_SAVE_SCHEMA) throw new Error("remote_workspace_snapshot_retired");
+      // A stopped writer's save runs once per boundary. An earlier one that did not publish was rejected or
+      // abandoned, and its capture or upload can predate later writes: never reuse it.
+      if (input.stoppedWriter && previous.status !== "succeeded") throw new Error("remote_workspace_stopped_save_unpublished");
       const work = readSaveWork(previous.metadata);
       // A retry of a failed save reopens that boundary's operation.
       const reopened = previous.status === "failed" ? { status: "running", finishedAt: null, exitCode: null } : {};
@@ -1241,11 +1398,20 @@ export async function saveRemoteWorkspace(input: {
       await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: publicationArchive });
     }
     const capturedDirectories = await readRemoteWorkspaceArchiveDirectories(publicationArchive, saved.manifestDigest);
+    if (boundary === RECOVERED_REPOSITORIES && !input.repositories?.every(repo => capturedDirectories.has(repo.relativePath))) {
+      throw new Error("remote_workspace_repository_missing");
+    }
+    // A stopped writer's second check is the last step before publication.
+    if (input.stoppedWriter) {
+      await input.stoppedWriter.assertQuiet();
+      await input.assertOwned();
+    }
     const at = new Date();
     await input.db.transaction(async tx => {
       await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, operation.issueId);
       const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
       const current = readRemoteWorkspaceAuthority(workspace.metadata);
+      await input.stoppedWriter?.assertBinding(tx as unknown as Db);
       if (unchanged) {
         const [published] = await tx.select().from(workspaceOperations).where(and(eq(workspaceOperations.id, operation.id),
           eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
@@ -1282,6 +1448,7 @@ export async function saveRemoteWorkspace(input: {
       if (!committed) throw new Error("remote_workspace_snapshot_publication_changed");
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
       if (boundary === "final") {
+        await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
         await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
         // The hold ends with this commit; runs parked behind it start now.
@@ -1300,7 +1467,9 @@ export async function saveRemoteWorkspace(input: {
         && current.writerRunId === input.runId
         ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: current.epoch, runId: input.runId, snapshotId: saved.id } : undefined;
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
-        remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories },
+        remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories,
+          ...(boundary !== RECOVERED_REPOSITORIES && setupPendingAtPublication(workspace, current)
+            ? { pendingSetupRunId: input.runId } : {}) },
         ...firstPublication(workspace, current, saved.id, at, boundary === "initial"),
         ...(initialBaseline ? { [UNCHANGED_BASELINE_KEY]: initialBaseline } : {}),
       }, updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
@@ -1313,7 +1482,7 @@ export async function saveRemoteWorkspace(input: {
         action: unchanged ? "workspace.snapshot_skipped_unchanged" : "workspace.snapshot_saved", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
         details: { snapshotId: saved.id, generation: saved.generation, epoch: current.epoch, boundary } });
       if (snapshot.parentSnapshotId && !unchanged) await tx.update(executionWorkspaceSnapshots).set({ status: "superseded",
-        deleteAfter: new Date(at.getTime() + 7 * 86400_000), updatedAt: at }).where(and(eq(executionWorkspaceSnapshots.id, snapshot.parentSnapshotId),
+        deleteAfter: new Date(at.getTime() + loadSupersededSnapshotGraceMs()), updatedAt: at }).where(and(eq(executionWorkspaceSnapshots.id, snapshot.parentSnapshotId),
         eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)));
     });
     timing.publishMs = Math.max(0, Math.round(performance.now() - publishStarted));
@@ -1357,16 +1526,26 @@ export async function prepareRemoteWorkspaceRepository(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   repository: { id: string; relativePath: string; repoUrl: string; ref: string | null; pinnedCommit?: string; readOnly?: boolean };
   assertOwned?: () => Promise<void>; resolveGitAuth?: ReturnType<typeof createGitRemoteAuthProvider>; verifyOnly?: boolean; storage?: StorageService; deferSave?: boolean;
+  /** Fork: the branch recorded for this repository, used only when it is fetched again. */
+  pushedBranch?: string | null;
 }) {
   input = { ...input, workspace: await input.db.transaction(tx => currentWorkspace(tx, input.workspace.companyId, input.workspace.id)) };
   const authority = readRemoteWorkspaceAuthority(input.workspace.metadata);
   if (!authority?.location || authority.writerRunId !== input.runId || authority.location.leaseId !== input.lease.id
     || authority.location.providerLeaseId !== input.lease.providerLeaseId) throw new Error("remote_workspace_repository_binding_mismatch");
   await input.assertOwned?.();
-  const target = requireRemoteWorkspaceTarget(input.target);
-  const result = await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(authority.location.remoteCwd, input.repository),
-    ...input.repository, verifyOnly: input.verifyOnly, savedArchive: isSavedWorkspaceRepository(input.workspace, authority, input.repository),
-    resolveGitAuth: input.resolveGitAuth ?? await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) });
+  const target = requireRemoteWorkspaceTarget(input.target), savedArchive = isSavedWorkspaceRepository(input.workspace, authority, input.repository);
+  // Fork: fetched again after its save was missing, it stands where the remote is now. Its old commit may exist nowhere.
+  const missingSave = currentMissingSave(input.workspace.metadata), repositoryPath = remoteWorkspaceRepositoryPath(authority.location.remoteCwd, input.repository);
+  const resolveGitAuth = input.resolveGitAuth ?? await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
+  const prepare = (again: boolean) => prepareRemoteRepository({ target, remoteCwd: repositoryPath,
+    ...input.repository, ...(again ? { pinnedCommit: undefined, pushedBranch: input.pushedBranch ?? undefined } : {}),
+    verifyOnly: input.verifyOnly, savedArchive: savedArchive && !again, resolveGitAuth });
+  const result = await prepare(!savedArchive && missingSave !== null).catch(error => {
+    // Fork: it was added after the older save that this folder came from.
+    if (missingSave?.older?.snapshotId !== authority.snapshotId || !isRepositoryNotInSaveError(error)) throw error;
+    return prepare(true);
+  });
   await input.assertOwned?.();
   const descriptor = { ...input.repository, pinnedCommit: result.pinnedCommit };
   const requiresSave = !isSavedWorkspaceRepository(input.workspace, authority, descriptor);
@@ -1411,10 +1590,12 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     const saved = row ? await getWorkspaceSnapshot(db, input) : null;
     input.signal?.throwIfAborted();
     if (!saved) throw new Error("remote_workspace_snapshot_unavailable");
-    if (saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+    // Every limit counts the expanded files, so a workspace gets the same answer however its save is stored.
+    const expandedBytes = await savedWorkspaceExpandedBytes(storage, saved, input.signal);
+    if (expandedBytes > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * saved.byteSize + limits.maxEntries * 16 * 1024;
+    const reservation = 3 * expandedBytes + limits.maxEntries * 16 * 1024;
     if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }

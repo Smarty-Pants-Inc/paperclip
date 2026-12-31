@@ -26,7 +26,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
   type RemoteRecoveryLeaseMismatchField, type TerminatedRemoteAllocation } from "./native-runtime/remote-recovery-lease-mismatch.js";
-import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
+import { diskRestoringNote, sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
@@ -64,10 +64,13 @@ import { REUSABLE_SANDBOX_RESUME_BUDGET_MS, retryTransientResumeCall } from "./r
 import { ENVIRONMENT_DRIVER_TRAITS } from "./environment-driver-traits.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
 import { unlaunchedPortableTaskLease } from "./plugin-task-ownership.js";
+import { runSandboxTarget } from "./run-sandbox-use.fork.js";
 import {
   resolveEnvironmentExecutionTarget,
   resolveEnvironmentExecutionTransport,
+  type PreResolvedSandboxTargetConfig,
 } from "./environment-execution-target.js";
+import { parseEnvironmentDriverConfig } from "./environment-config.js";
 import {
   adapterExecutionTargetToRemoteSpec,
   type AdapterExecutionTarget,
@@ -107,6 +110,16 @@ async function allSettledOrThrow<T extends readonly Promise<unknown>[]>(
 // Error types
 // ---------------------------------------------------------------------------
 
+/**
+ * Same-run plugin task recovery refuses to start a replacement task when a
+ * prior lease is not this run's runner task, or when the prior task's stop is
+ * not confirmed. Both refusals carry a stable code so run-failure reporting
+ * groups each one separately. The message stays the bare code because
+ * restart recovery matches it.
+ */
+const NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH = "native_plugin_recovery_lease_mismatch";
+const NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED = "native_plugin_recovery_termination_unconfirmed";
+
 export type EnvironmentErrorCode =
   | "environment_not_found"
   | "environment_inactive"
@@ -122,6 +135,7 @@ export type EnvironmentErrorCode =
 export class EnvironmentRunError extends Error {
   code: EnvironmentErrorCode;
   environmentId?: string;
+  environmentName?: string; // Fork: names the provider that a waiting task waits for.
   driver?: string;
   provider?: string;
   cause?: unknown;
@@ -131,6 +145,7 @@ export class EnvironmentRunError extends Error {
     message: string,
     details?: {
       environmentId?: string;
+      environmentName?: string;
       driver?: string;
       provider?: string;
       cause?: unknown;
@@ -140,6 +155,7 @@ export class EnvironmentRunError extends Error {
     this.name = "EnvironmentRunError";
     this.code = code;
     this.environmentId = details?.environmentId;
+    this.environmentName = details?.environmentName;
     this.driver = details?.driver;
     this.provider = details?.provider;
     this.cause = details?.cause;
@@ -168,6 +184,24 @@ export interface EnvironmentAcquisitionResult {
   activityLogPromise?: Promise<void>;
   pluginTaskDescription?: PluginTaskDescription;
   sandboxLeaseAcquisition?: SandboxLeaseAcquisition;
+  /** Secret-free sandbox target config validated during lease acquisition. */
+  preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
+}
+
+function toPreResolvedSandboxTargetConfig(
+  environment: Pick<Environment, "driver" | "config">,
+): PreResolvedSandboxTargetConfig | undefined {
+  if (environment.driver !== "sandbox") return undefined;
+  const parsed = parseEnvironmentDriverConfig(environment);
+  if (parsed.driver !== "sandbox") return undefined;
+  return {
+    provider: parsed.config.provider,
+    timeoutMs: "timeoutMs" in parsed.config ? parsed.config.timeoutMs : null,
+    runnerLifecycleMode: parsed.config.runnerLifecycleMode,
+    runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
+    reuseLease: parsed.config.reuseLease,
+    streamRunLogs: parsed.config.streamRunLogs,
+  };
 }
 
 export interface EnvironmentRealizationResult {
@@ -393,6 +427,7 @@ export function environmentRunOrchestrator(
     configuredEnvironment?: Environment;
     issueId: string | null;
     agentId: string;
+    actingUserId?: string | null;
     heartbeatRunId: string;
     persistedExecutionWorkspace: Pick<ExecutionWorkspace, "id" | "mode"> | null;
     executionWorkspaceSettings: IssueExecutionWorkspaceSettings | null;
@@ -425,6 +460,7 @@ export function environmentRunOrchestrator(
         `Failed to acquire lease for environment "${input.environment.name}" (${input.environment.driver}): ${err instanceof Error ? err.message : String(err)}`,
         {
           environmentId: input.environment.id,
+          environmentName: input.environment.name,
           driver: input.environment.driver,
           cause: transient
             ? new EnvironmentProviderUnavailableError({ environmentId: input.environment.id, environmentName: input.environment.name,
@@ -588,6 +624,7 @@ export function environmentRunOrchestrator(
     issueId: string | null;
     heartbeatRunId: string;
     agentId: string;
+    actingUserId?: string | null;
     persistedExecutionWorkspace: Pick<ExecutionWorkspace, "id" | "mode"> | null;
     executionWorkspaceSettings: IssueExecutionWorkspaceSettings | null;
     runnerTaskProjectIds?: readonly string[];
@@ -595,7 +632,9 @@ export function environmentRunOrchestrator(
     /** Existing live runner recovery must use its original active lease, including ephemeral leases. */
     reattachRemoteLease?: { kind?: "sandbox"; leaseId: string; providerLeaseId: string; remoteCwd: string;
       /** A retired Runner's exit is owed: on an absence reply, ask the provider whether this allocation terminated. */
-      observeTermination?: true }
+      observeTermination?: true;
+      /** Fork: the run took this allocation, then waited before it brought anything in or started anything there. */
+      stillNew?: true }
       | { kind: "plugin_task"; leaseId: string; preparation?: true };
     /** A new controller must stop the previous plugin task before allocating a replacement. */
     recoverPluginTask?: boolean;
@@ -614,7 +653,9 @@ export function environmentRunOrchestrator(
       ));
       if (prior.some(lease => lease.metadata?.runnerTaskLease !== true || lease.environmentId !== environment.id ||
           lease.issueId !== input.issueId || lease.executionWorkspaceId !== (input.persistedExecutionWorkspace?.id ?? null) ||
-          lease.metadata?.agentId !== input.agentId)) throw new Error("native_plugin_recovery_lease_mismatch");
+          lease.metadata?.agentId !== input.agentId)) {
+        throw Object.assign(new Error(NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH), { code: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH });
+      }
       const errors: unknown[] = [];
       await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (_id, error) => { errors.push(error); });
       const pendingLeaseIds = prior.filter(lease => lease.status === "pending_cleanup").map(lease => lease.id);
@@ -630,7 +671,12 @@ export function environmentRunOrchestrator(
       // Same-run task resume requires every prior lease released with its receipt;
       // a stop recorded before a held release is not enough here.
       if (errors.length || (prior.length && !await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId))) {
-        throw new Error("native_plugin_recovery_termination_unconfirmed", { cause: errors[0] });
+        throw Object.assign(
+          new Error(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, { cause: errors[0] }),
+          // A plain cleanup error as the cause must not hide this refusal in
+          // run-failure reporting's uncoded catch-all group.
+          { code: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, groupsUncodedCause: true },
+        );
       }
     }
 
@@ -647,6 +693,7 @@ export function environmentRunOrchestrator(
       configuredEnvironment: selectedEnvironment,
       issueId: input.issueId,
       agentId: input.agentId,
+      actingUserId: input.actingUserId ?? null,
       heartbeatRunId: input.heartbeatRunId,
       persistedExecutionWorkspace: input.persistedExecutionWorkspace,
       executionWorkspaceSettings: input.executionWorkspaceSettings,
@@ -737,7 +784,9 @@ export function environmentRunOrchestrator(
         // Resume confirms allocation readiness. Its optional metadata may
         // describe the allocation root; keep the validated lease's workspace.
         const restartMetadata = sandboxRestartMetadata(lease, resumed);
-        sandboxLeaseAcquisition = { outcome: "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata };
+        // Fork: a run that waited for its session's owner takes its own, still new box as a first one.
+        sandboxLeaseAcquisition = { outcome: expected.stillNew ? "created" : "resumed", providerLeaseId: expected.providerLeaseId, ...restartMetadata,
+          ...diskRestoringNote(resumed.metadata) }; // Today's word of the provider, not the one the lease was first given with.
         if (Object.keys(restartMetadata).length) lease.metadata = { ...lease.metadata, ...restartMetadata, sandboxLeaseAcquisition };
       }
       leaseRecord = { environment, lease, leaseContext: buildEnvironmentLeaseContext(input) };
@@ -773,10 +822,12 @@ export function environmentRunOrchestrator(
     } else {
       [, executionTransport] = await allSettledOrThrow([activityLogPromise, resolveTransportPromise] as const);
     }
+    const preResolvedSandboxConfig = toPreResolvedSandboxTargetConfig(environment);
     return {
       environment, lease: leaseRecord.lease, leaseContext: leaseRecord.leaseContext, executionTransport,
       ...(input.deferActivityLog ? { activityLogPromise } : {}),
       ...(sandboxLeaseAcquisition ? { sandboxLeaseAcquisition } : {}),
+      ...(preResolvedSandboxConfig ? { preResolvedSandboxConfig } : {}),
     };
   }
 
@@ -830,6 +881,7 @@ export function environmentRunOrchestrator(
     effectiveExecutionWorkspaceMode: string | null;
     persistedExecutionWorkspace: ExecutionWorkspace | null;
     runnerTaskProjectIds?: readonly string[];
+    preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
     deferInitialSave?: boolean;
     signal?: AbortSignal;
     assertOwned?: () => Promise<void>;
@@ -864,7 +916,9 @@ export function environmentRunOrchestrator(
       }
       const target = withAcquisitionReceipt(await measureRunPhase("environment.realize.remote_target", () => resolveEnvironmentExecutionTarget({
         db, companyId, adapterType, environment, leaseId: lease.id, leaseMetadata: lease.metadata,
-        lease, environmentRuntime, duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
+        lease, environmentRuntime,
+        ...(input.preResolvedSandboxConfig ? { preResolvedSandboxConfig: input.preResolvedSandboxConfig } : {}),
+        duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       })));
       if (!target || target.kind !== "remote" || (target.transport === "sandbox" && (!target.runner || target.runnerTask))) {
         throw new EnvironmentRunError("transport_resolution_failed", "Remote workspace storage requires a remote file transport");
@@ -917,7 +971,7 @@ export function environmentRunOrchestrator(
         workspaceRealization: { mode: "in_place", authoritativeRoot: prepared.remoteRoot,
           pathAliases: [], outboundRestorePaths: [] },
       };
-      return { lease, workspaceRealization, executionTarget,
+      return { lease, workspaceRealization, executionTarget: await runSandboxTarget(db, lease, executionTarget),
         remoteExecution: adapterExecutionTargetToRemoteSpec(executionTarget), persistedExecutionWorkspace };
     }
 
@@ -1109,6 +1163,7 @@ export function environmentRunOrchestrator(
         lease,
         environmentRuntime,
         ...(supportsTasksResult !== undefined ? { supportsTasks: supportsTasksResult } : {}),
+        ...(input.preResolvedSandboxConfig ? { preResolvedSandboxConfig: input.preResolvedSandboxConfig } : {}),
         signal: input.signal,
         duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       })));
@@ -1166,7 +1221,7 @@ export function environmentRunOrchestrator(
     return {
       lease,
       workspaceRealization,
-      executionTarget,
+      executionTarget: await runSandboxTarget(db, lease, executionTarget),
       remoteExecution: adapterExecutionTargetToRemoteSpec(executionTarget),
       persistedExecutionWorkspace,
     };

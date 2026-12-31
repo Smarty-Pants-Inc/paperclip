@@ -25,7 +25,13 @@ const managedEnvironmentMocks = vi.hoisted(() => {
 const cloudMigrationMocks = vi.hoisted(() => ({ migrate: vi.fn(async () => null), qualify: vi.fn(async () => null) }));
 vi.mock("../services/cloud-configuration-migration.js", () => ({ migrateCloudConfiguration: cloudMigrationMocks.migrate }));
 vi.mock("../services/cloud-configuration-qualification.js", () => ({ qualifyCloudConfigurationForCurrentImage: cloudMigrationMocks.qualify }));
-vi.mock("../telemetry.js", () => ({ initTelemetry: cloudRuntimeStartupMocks.telemetry, getTelemetryClient: vi.fn(() => null) }));
+vi.mock("../telemetry.js", () => ({
+  initTelemetry: cloudRuntimeStartupMocks.telemetry,
+  getTelemetryClient: vi.fn(() => null),
+  createPluginWorkerTelemetrySink: vi.fn(() => vi.fn(() => "refused" as const)),
+  setServerTelemetryPluginSink: vi.fn(),
+  shutdownTelemetry: vi.fn(async () => {}),
+}));
 // Keep this shutdown fixture on a single controller with no deployment channels.
 const volumeFreeMocks = vi.hoisted(() => ({
   config: vi.fn((): string | null => null),
@@ -143,8 +149,9 @@ const {
       watchdogs: { reconciliationSnapshot: () => ({ revision: "startup-watchdogs:1", reconciled: true }), stop: vi.fn(async () => {}) } })),
     registerDeferredReceiptWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerProviderLimitResumeWork: vi.fn((_coordinator: unknown, _canRun: () => boolean, _prepareChatRetry?: () => unknown) => ({ ready: Promise.resolve() })),
-    registerRunDispatchWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(),
-      retries: { reconciliationSnapshot: () => ({ revision: "startup-retries:1", reconciled: true }), stop: vi.fn(async () => {}) } })),
+    registerQueuedRunDispatchWork: vi.fn(() => ({ ready: Promise.resolve(), wake: vi.fn() })),
+    registerScheduledRetryDispatchWork: vi.fn(() => ({ ready: Promise.resolve(), wake: vi.fn(),
+      reconciliationSnapshot: () => ({ revision: "startup-retries:1", reconciled: true }), stop: vi.fn(async () => {}) })),
     registerScheduledRetryCancellationWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerStoppedInstructionCollectionWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve() })),
     registerRetainedNativeSessionCleanupWork: vi.fn((_coordinator: unknown, _canRun: () => boolean) => ({ ready: Promise.resolve(), stop: vi.fn() })),
@@ -441,6 +448,7 @@ vi.mock("../services/routine-run-status.js", async importOriginal => ({
 }));
 
 vi.mock("../services/index.js", () => ({
+  companySkillService: () => ({ listLocalSkillSources: async () => [], refreshLocalSkills: vi.fn() }),
   tagConnectionOAuthTokenSecrets: vi.fn(async () => 0),
   recordExistingCredentialDestinations: vi.fn(async () => ({
     recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {},

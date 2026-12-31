@@ -9,6 +9,8 @@ export async function loadBoardBootstrap(db: Db, principal: {
   userId: string;
   companyIds: readonly string[];
   isInstanceAdmin?: boolean;
+  /** The companies whose agents' personal choices it may read; by default its companies. */
+  preferenceScope?: readonly string[] | "local_implicit";
 }): Promise<BoardBootstrap> {
   const accessibleIds = [...new Set(principal.companyIds)];
   const [companies, access, workspacePreference] = await Promise.all([
@@ -19,7 +21,7 @@ export async function loadBoardBootstrap(db: Db, principal: {
           companyIds: accessibleIds,
         })
       : boardAuthService(db).resolveBoardAccess(principal.userId),
-    workspacePreferenceService(db).get(principal.userId),
+    workspacePreferenceService(db, principal.preferenceScope ?? accessibleIds).get(principal.userId),
   ]);
   const accessible = new Set(accessibleIds);
   return {

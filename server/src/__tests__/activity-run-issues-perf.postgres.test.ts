@@ -255,7 +255,14 @@ describe.skipIf(!support.supported)("activityService.issuesForRun and run redact
     capture = false;
 
     const queriesWithKnownRun = [...capturedQueries];
-    expect(queriesWithKnownRun.some((query) => /\bheartbeat_runs\b/i.test(query))).toBe(false);
+    // Fork design difference (Ruling C, signed): the projected display status reads heartbeat_runs through one indexed EXISTS.
+    expect(queriesWithKnownRun.some((query) =>
+      [...query.matchAll(/\bheartbeat_runs\b/gi)].some((match) => {
+        const at = match.index ?? 0;
+        return !/\bFROM\s+$/i.test(query.slice(0, at))
+          || !/^\s+display_run\b/i.test(query.slice(at + match[0].length));
+      }),
+    )).toBe(false);
     expect(queriesWithKnownRun.length).toBeLessThanOrEqual(2);
 
     const withFallbackLookup = await svc.issuesForRun(f.runId, readCondition);
@@ -283,8 +290,17 @@ describe.skipIf(!support.supported)("activityService.issuesForRun and run redact
         priority: "medium",
       },
     ];
-    expect(withKnownRun).toEqual(expected);
-    expect(withFallbackLookup).toEqual(expected);
+    // Fork design difference (Ruling C, signed): the projected display status reads heartbeat_runs through one indexed EXISTS.
+    expect(withKnownRun).toHaveLength(expected.length);
+    expect(withKnownRun.map((row) => row.issueId)).toEqual(expected.map((entry) => entry.issueId));
+    expected.forEach((entry, index) => {
+      expect(withKnownRun[index]).toMatchObject(entry);
+    });
+    expect(withFallbackLookup).toHaveLength(expected.length);
+    expect(withFallbackLookup.map((row) => row.issueId)).toEqual(expected.map((entry) => entry.issueId));
+    expected.forEach((entry, index) => {
+      expect(withFallbackLookup[index]).toMatchObject(entry);
+    });
   });
 
   it("keeps contextIssueId in sorted position without duplication when it is already present in activity_log", async () => {

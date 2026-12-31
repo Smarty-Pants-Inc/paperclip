@@ -2,8 +2,8 @@ import { notifyInstructionCollection } from "./instruction-collection-notificati
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
-import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { and, eq, exists, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { agents, environmentLeases, environments, agentInstructionWorkingCopies as copies, fileStorageDb, type Db } from "@paperclipai/db";
 import { runSshCommand, syncDirectoryToSsh, restoreWorkspaceFromSshExecution } from "@paperclipai/adapter-utils/ssh";
 import { pointWorktreesToRun } from "@paperclipai/adapter-utils/worktree-run-paths";
 import { prepareAdapterExecutionTargetRuntime, runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget, type PreparedAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
@@ -12,7 +12,8 @@ import { AGENT_FILES_CONTRACT, AgentFileLimitError, agentFileStore, agentStorage
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import { excludeRuntimeFromRemoteGit } from "./agent-instruction-files.js";
 import { installPreparedAgentDirectory } from "./prepared-agent-directory.js";
-import { resolveInstructionActor } from "./agent-instruction-authorization.js";
+import { authorizeInstructionRead, resolveInstructionActor } from "./agent-instruction-authorization.js";
+import { withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { HttpError, conflict, notFound } from "../errors.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
@@ -20,7 +21,7 @@ import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { agentDirectoryBaselineDigest, agentDirectoryProbeProgram, observeLocalAgentDirectory } from "./agent-directory-probe.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 import { cachedAgentFileManifest, captureAgentFileCheckpoint, checkpointBaseline, checkpointSnapshot, type AgentFileManifest } from "./agent-file-checkpoints.js";
-import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import { withSingleAdvisoryLock } from "./session-advisory-lock.js";
 import { logger } from "../middleware/logger.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 
@@ -44,6 +45,12 @@ export function isAgentDirectorySaveFailure(row: Pick<Copy, "state" | "errorCode
 }
 const transports = new Map<string, PreparedAdapterExecutionTargetRuntime>();
 const key = (row: Pick<Copy, "companyId" | "runId">) => `${row.companyId}:${row.runId}`;
+/** How many copies of earlier runs one cleanup takes along; the command must stay far below the shell's length limit. */
+const MAX_LEFT_COPIES = 100;
+function sandboxCopyRoot(row: Copy, remoteCwd: string): string {
+  const origin = typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId);
+  return path.posix.join(remoteCwd, ".paperclip-runtime", "agent-files", row.agentId, origin);
+}
 function sandboxTransferRoot(row: Copy, remoteCwd: string): string {
   const origin = typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId);
   return path.posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "agent-file-transfers", row.agentId, origin);
@@ -66,7 +73,7 @@ export function unverifiedRefusal(row: Pick<Copy, "receipt">): RefusedSave | nul
 function actor(row: Copy): AuthorizationActor {
   return { type: "agent", companyId: row.companyId, agentId: row.agentId, runId: row.runId, onBehalfOfUserId: row.responsibleUserId };
 }
-export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string, runId: string) => Promise<Copy | null>, patch: (row: Copy, values: Partial<typeof copies.$inferInsert>, condition?: SQL) => Promise<Copy>, environmentRuntime?: EnvironmentRuntimeService) {
+export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string, runId: string) => Promise<Copy | null>, patch: (row: Copy, values: Partial<typeof copies.$inferInsert>, condition?: SQL, tx?: Db) => Promise<Copy>, environmentRuntime?: EnvironmentRuntimeService) {
   const store = agentFileStore(db);
   async function insertCopy(values: typeof copies.$inferInsert) {
     return db.transaction(async tx => {
@@ -93,8 +100,18 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (!row || row.agentId !== agentId || row.state !== "warm_saved" || row.errorCode || !await owns(row)) return false;
     const entry = baseline(row).entries.get(row.entryFile);
     if (entry?.kind !== "file" || entry.hash !== row.receipt?.sessionEntryHash) return false;
-    return store.locked(companyId, agentId, actor(row), false, async (_tx, _agent, root) =>
-      directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash);
+    const copyActor = actor(row);
+    return withSharedAgentFileProjectionRead(
+      fileStorageDb(db),
+      { companyId, id: agentId },
+      (agent) => (agentInstructionsBundleMode(agent) !== "external" ? resolveManagedInstructionsRoot(agent) : null),
+      async (tx, agent, root) => {
+        await authorizeInstructionRead(tx, copyActor, agent);
+        return directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash;
+      },
+      () => store.locked(companyId, agentId, copyActor, false, async (_tx, _agent, root) =>
+        directorySnapshotSha256(checkpointSnapshot(await cachedAgentFileManifest(root))) === row.baseHash),
+    );
   }
   async function transport(row: Copy, target: AdapterExecutionTarget, recovering: boolean, tryPreparedBase = false,
     notify?: (message: string) => Promise<void>) {
@@ -150,16 +167,41 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     if (!value || typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest) || typeof value.identity !== "string") throw new Error("Invalid agent directory observation");
     return value as { digest: string; identity: string };
   }
-  async function prepareCopy(input: { companyId: string; agentId: string; runId: string; target?: AdapterExecutionTarget | null; cwd: string; warm?: boolean; reuseRunId?: string; existing?: Copy | null; onWarmHandoff?: (copy: Copy) => void; onNotice?: (message: string) => Promise<void> }, serialHeld = false): Promise<Copy | null> {
-    const [agentResult, boundResult, prefetchedCopyResult] = await Promise.allSettled([
-      db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))),
-      resolveInstructionActor(db, { type: "agent", companyId: input.companyId, agentId: input.agentId, runId: input.runId }),
-      input.reuseRunId
-        ? get(input.companyId, input.reuseRunId)
-        : !serialHeld && input.existing !== undefined
-          ? Promise.resolve(input.existing)
-          : get(input.companyId, input.runId),
-    ]);
+  async function prepareCopy(input: {
+    companyId: string;
+    agentId: string;
+    runId: string;
+    target?: AdapterExecutionTarget | null;
+    cwd: string;
+    warm?: boolean;
+    reuseRunId?: string;
+    existing?: Copy | null;
+    prefetched?: {
+      agentResult: PromiseSettledResult<(typeof agents.$inferSelect)[]>;
+      boundResult: PromiseSettledResult<AuthorizationActor>;
+      reuseCopyResult?: PromiseSettledResult<Copy | null>;
+    };
+    onWarmHandoff?: (copy: Copy) => void;
+    onNotice?: (message: string) => Promise<void>;
+  }, serialHeld = false): Promise<Copy | null> {
+    const usePrefetched = !serialHeld && input.prefetched !== undefined;
+    const [agentResult, boundResult, prefetchedCopyResult] = usePrefetched
+      ? [
+          input.prefetched!.agentResult,
+          input.prefetched!.boundResult,
+          input.reuseRunId
+            ? input.prefetched!.reuseCopyResult ?? (await Promise.allSettled([get(input.companyId, input.reuseRunId)]))[0]!
+            : ({ status: "fulfilled" as const, value: input.existing ?? null }),
+        ]
+      : await Promise.allSettled([
+          db.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))),
+          resolveInstructionActor(db, { type: "agent", companyId: input.companyId, agentId: input.agentId, runId: input.runId }),
+          input.reuseRunId
+            ? get(input.companyId, input.reuseRunId)
+            : !serialHeld && input.existing !== undefined
+              ? Promise.resolve(input.existing)
+              : get(input.companyId, input.runId),
+        ]);
     if (agentResult.status === "rejected") throw agentResult.reason;
     const [agent] = agentResult.value;
     if (!agent) throw notFound("Agent not found");
@@ -180,7 +222,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         const [successor] = await insertCopy({ runId: input.runId, companyId: input.companyId, agentId: input.agentId, responsibleUserId: bound.onBehalfOfUserId!,
           entryFile: current.entryFile, baseHash: current.baseHash, localRoot: current.localRoot, executionRoot: current.executionRoot, location: current.location, state: "prepared", receipt });
         let handedOff = false;
-        try { return await store.locked(input.companyId, input.agentId, bound, false, async (_tx, lockedAgent, canonical) => {
+        const completeHandoff = async (tx: Parameters<Parameters<typeof store.locked>[4]>[0], lockedAgent: Parameters<Parameters<typeof store.locked>[4]>[1], canonical: string) => {
           // The reservation's earlier check is only a hint. Serialize this last
           // validation and ownership transfer with every canonical writer.
           if (current.entryFile !== deriveBundleState(lockedAgent).entryFile ||
@@ -198,9 +240,21 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
           if (runtime) transports.set(key(successor!), runtime);
           transports.delete(key(current));
           await patch(current, { state: "superseded", receipt: { schema: AGENT_FILES_CONTRACT, warm: true, successorRunId: input.runId,
-            ...(current.receipt?.refusedSave ? { refusedSave: current.receipt.refusedSave } : {}) } });
+            ...(current.receipt?.refusedSave ? { refusedSave: current.receipt.refusedSave } : {}) } }, undefined, tx as unknown as Db);
           return successor!;
-        }); } catch (error) {
+        };
+        try {
+          return await withSharedAgentFileProjectionRead(
+            fileStorageDb(db),
+            { companyId: input.companyId, id: input.agentId },
+            (lockedAgent) => (agentInstructionsBundleMode(lockedAgent) !== "external" ? resolveManagedInstructionsRoot(lockedAgent) : null),
+            async (tx, lockedAgent, canonical) => {
+              await authorizeInstructionRead(tx, bound, lockedAgent);
+              return completeHandoff(tx, lockedAgent, canonical);
+            },
+            () => store.locked(input.companyId, input.agentId, bound, false, completeHandoff),
+          );
+        } catch (error) {
           // No process used this proposed owner. Remove it after the canonical
           // lock releases so the same run can restore a fresh directory.
           if (!handedOff) await db.delete(copies).where(and(eq(copies.companyId, input.companyId), eq(copies.runId, input.runId)));
@@ -331,7 +385,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
       // Preparation failed before a provider could start using this copy.
       row = await patch(row, { state: "unavailable", processStoppedAt: new Date(), errorCode: "AGENT_FILES_PREPARE_FAILED",
         errorMessage: "Agent files could not be staged. The temporary copy was discarded.", nextAttemptAt: null });
-      await release(row, input.target);
+      await release(row, input.target, { directoryLocked: serialHeld });
       throw error;
     }
   }
@@ -642,7 +696,8 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     if (row.receipt?.warm === true && !completed.has(row.state)) {
       row = await checkpoint(row, target, true);
-      await release(row, target);
+      // Only a checkpoint that read the sandbox ends in one of these states.
+      await release(row, target, { sandboxJustRead: row.state === "saved" || row.state === "unchanged" });
       return (await get(row.companyId, row.runId))!;
     }
     if (completed.has(row.state)) { await release(row); return (await get(row.companyId, row.runId))!; }
@@ -700,7 +755,50 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     }
     return row;
   }
-  async function release(row: Copy, target?: AdapterExecutionTarget | null) {
+  /** Whether a lease of this company still holds the sandbox: this run's own while it is kept for the next turn, or
+   * that of the run that took the sandbox over. A sandbox with only a pending stop or destroy is not held. */
+  async function sandboxHeld(lease: typeof environmentLeases.$inferSelect): Promise<boolean> {
+    if (!lease.provider || !lease.providerLeaseId || !lease.environmentId) return false;
+    const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.environmentId, lease.environmentId),
+      eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+      inArray(environmentLeases.status, ["active", "retained"]), isNull(environmentLeases.releasedAt),
+    )).limit(1);
+    return Boolean(held);
+  }
+  /** Removes this copy from its running sandbox, together with the copies that earlier runs of the agent left there.
+   * Only the agent's directory lock keeps a run from preparing one of those again meanwhile: without it they stay. */
+  async function removeFromSandbox(row: Copy, target: Extract<AdapterExecutionTarget, { kind: "remote" }>,
+    lease: typeof environmentLeases.$inferSelect | null, directoryLocked: boolean): Promise<boolean> {
+    if (row.executionRoot !== sandboxCopyRoot(row, target.remoteCwd)) throw new Error("Agent directory cleanup path changed");
+    const left = !directoryLocked || target.transport !== "sandbox" || !lease || target.leaseId !== lease.id
+      || !lease.environmentId || !lease.provider || !lease.providerLeaseId ? []
+      : (await db.select().from(copies).where(and(
+        eq(copies.companyId, row.companyId), eq(copies.agentId, row.agentId), ne(copies.runId, row.runId),
+        eq(copies.location, `remote:${lease.environmentId}`),
+        inArray(copies.state, [...completed]), sql`${copies.receipt}->>'sandboxCopyLeft' = 'true'`,
+        // A run can have held more than one sandbox: the lease that the copy itself recorded must be of this one, in this
+        // environment. A lease whose environment was deleted proves nothing any more, so its copy stays.
+        exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, row.companyId), eq(environmentLeases.environmentId, lease.environmentId),
+          eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+          eq(environmentLeases.heartbeatRunId, copies.runId), sql`${environmentLeases.id}::text = ${copies.receipt}->'cleanup'->>'leaseId'`))),
+      )).limit(MAX_LEFT_COPIES)).filter(copy => copy.executionRoot === sandboxCopyRoot(copy, target.remoteCwd));
+    const paths = [row, ...left].flatMap(copy => target.transport === "sandbox"
+      ? [copy.executionRoot, sandboxTransferRoot(copy, target.remoteCwd)] : [copy.executionRoot]);
+    const quoted = paths.map(p => `'${p.replaceAll("'", `'"'"'`)}'`).join(" ");
+    const removed = await runAdapterExecutionTargetShellCommand(row.runId, target, `rm -rf -- ${quoted}`,
+      { cwd: target.remoteCwd, env: {}, timeoutSec: 15 }).then(result => result.exitCode === 0 && !result.timedOut, () => false);
+    if (removed && left.length > 0) {
+      await db.update(copies).set({ receipt: sql`${copies.receipt} - 'sandboxCopyLeft' - 'cleanup'`, updatedAt: new Date() }).where(and(
+        eq(copies.companyId, row.companyId), inArray(copies.runId, left.map(copy => copy.runId)),
+        sql`${copies.receipt}->>'sandboxCopyLeft' = 'true'`));
+    }
+    return removed;
+  }
+  /** `sandboxJustRead`: the same close has just read this copy from its sandbox, so the sandbox is awake. */
+  async function release(row: Copy, target?: AdapterExecutionTarget | null,
+    { sandboxJustRead = false, directoryLocked = true }: { sandboxJustRead?: boolean; directoryLocked?: boolean } = {}) {
     // A terminal save failure is not a completed removal obligation. Keep the
     // baseline, host projection and remote directory; no automatic save retry
     // exists for this state. Do not even clean the cached transport's scratch.
@@ -729,21 +827,23 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     const cleanupLeaseId = (row.receipt?.cleanup as { leaseId?: string } | undefined)?.leaseId;
     // Maintenance may run while the collector is still cached. A cached target
     // cannot override the current lease's stopped/destroyed/uncertain state.
-    const remoteUnavailable = row.location !== "local" && !destroyed && (!lease || terminated
-      || Boolean(lease && (lease.releasedAt || lease.status !== "active"))
-      || Boolean(cleanupLeaseId && (!lease || cleanupTarget?.kind === "remote" && cleanupTarget.leaseId !== lease.id)));
+    const leaseEnded = !lease || terminated || Boolean(lease.releasedAt) || lease.status !== "active";
+    const remoteUnavailable = row.location !== "local" && !destroyed && (leaseEnded
+      || Boolean(cleanupLeaseId && cleanupTarget?.kind === "remote" && cleanupTarget.leaseId !== lease.id));
     // A failed collection leaves the only copy of any changes in the sandbox:
     // remove the host projection, never the sandbox copy.
     const keepRemote = isAgentDirectoryCollectionFailure(row);
-    if (remoteUnavailable) cleanupPending = !keepRemote;
+    let sandboxCopyLeft = false;
+    if (remoteUnavailable && leaseEnded) {
+      // This run's lease can no longer reach the sandbox, and a sleeping sandbox is never woken for a cleanup. Remove the
+      // copy only while that very sandbox is awake and held. Otherwise it stays there: a later close in the same sandbox
+      // takes it along, or it goes with the sandbox. The host's part ends below, so there is nothing to wait or retry for.
+      sandboxCopyLeft = !keepRemote && !(sandboxJustRead && lease && cleanupTarget?.kind === "remote"
+        && cleanupTarget.leaseId === lease.id && await sandboxHeld(lease)
+        && await removeFromSandbox(row, cleanupTarget, lease, directoryLocked).catch(() => false));
+    } else if (remoteUnavailable) cleanupPending = !keepRemote;
     else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && cleanupTarget?.kind === "remote") {
-      const expected = path.posix.join(cleanupTarget.remoteCwd, ".paperclip-runtime", "agent-files", row.agentId, typeof row.receipt?.materializationRunId === "string" ? row.receipt.materializationRunId : String(row.receipt?.directoryRunId ?? row.runId));
-      if (row.executionRoot !== expected) throw new Error("Agent directory cleanup path changed");
-      const paths = cleanupTarget.transport === "sandbox" ? [expected, sandboxTransferRoot(row, cleanupTarget.remoteCwd)] : [expected];
-      const quoted = paths.map(p => `'${p.replaceAll("'", `'"'"'`)}'`).join(" ");
-      const remoteCleanupFailed = await runAdapterExecutionTargetShellCommand(row.runId, cleanupTarget, `rm -rf -- ${quoted}`,
-        { cwd: cleanupTarget.remoteCwd, env: {}, timeoutSec: 15 }).then(result => result.exitCode !== 0 || result.timedOut, () => true);
-      cleanupPending ||= remoteCleanupFailed;
+      if (!await removeFromSandbox(row, cleanupTarget, lease, directoryLocked)) cleanupPending = true;
     } else if (!destroyed && !keepRemote && row.processStoppedAt && completed.has(row.state) && row.location !== "local") {
       // Rebind only the current host-owned lease. Never acquire a replacement.
       cleanupPending ||= !await cleanupRemoteAfterRestart(row).catch(() => false);
@@ -760,6 +860,7 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
         ...(row.receipt?.directoryRunId ? { directoryRunId: row.receipt.directoryRunId } : {}),
         ...(row.receipt?.refusedSave ? { refusedSave: row.receipt.refusedSave } : {}),
         ...(keepRemote && row.location !== "local" && !destroyed ? { sandboxCopyRetained: true, cleanup: row.receipt?.cleanup } : {}),
+        ...(sandboxCopyLeft ? { sandboxCopyLeft: true, cleanup: row.receipt?.cleanup } : {}),
         ...(cleanupPending ? { cleanup: row.receipt?.cleanup, ...(destroyedOnly ? { cleanupDestroyedOnly: true } : {}) } : {}) },
         nextAttemptAt: cleanupPending ? new Date(Date.now() + 30_000) : null });
     }
@@ -861,12 +962,20 @@ export function agentDirectoryWorkingCopyService(db: Db, get: (companyId: string
     // collection/cleanup operations in Postgres, without holding row locks over I/O.
     // Test instrumentation only (disarmed in production): restart chaos fails the Nth attempt with the lock's own conflict.
     crashPoint("agent_directory.operation_lock.before_acquire", { fail: () => new AgentDirectoryOperationBusyError() });
-    return withDedicatedDbConnection(db, dedicated => dedicated.transaction(async tx => {
-      const [lock] = await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${`agent-directory:${row.companyId}:${row.agentId}`}, 0)) as acquired,
-        (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
-      if (lock?.acquired !== true) throw new AgentDirectoryOperationBusyError();
-      return withWorkspaceLockKeepalive(tx as unknown as Db, Number(lock.idle_timeout_ms), run);
-    }));
+    // Fork: read only, as in native-workspace-finalization-ownership.ts: it only keeps the advisory lock, and must not
+    // hold the lease row of the run whose server call it's opened in.
+    return withSingleAdvisoryLock(
+      db,
+      `agent-directory:${row.companyId}:${row.agentId}`,
+      {
+        tryOnly: true,
+        readOnly: true,
+        onBusy: () => {
+          throw new AgentDirectoryOperationBusyError();
+        },
+      },
+      run,
+    );
   }
   return { prepare: (input: Parameters<typeof prepareCopy>[0]) => prepareCopy(input), hasChanges, adopt, canReuse, recoverUnavailable,
     recoverStoppedRemote: (row: Copy) => serial(row, current => current.receipt?.retainedByRunId ? Promise.resolve(current) : recoverStoppedRemote(current), "agent_directory_collect"),

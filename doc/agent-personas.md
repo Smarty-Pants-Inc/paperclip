@@ -13,6 +13,17 @@ character on the same engine (ClipLab v0.2.0, see PROVENANCE.md). New agents get
 backfilled with the same ID-based mapping used by legacy clients. Duplicating
 an agent generates another assignment. Export/import preserves it.
 
+A build can add a character pack with more character sets
+(`packages/shared/src/character-sets.ts`, empty here). The pack's default set is
+drawn for every record that holds `cap-v1`, and is never stored. Another set that
+a person or the agent chooses is stored as the record's `characterVersion`, with
+its `paletteId`. A write refuses a set that the server does not have. A read of
+a stored record shows such a set as `cap-v1`, and keeps the palette and the
+uploaded picture.
+
+A pack may also export `mountLook` from `ui/src/lib/character-pack.ts`: its own
+control for choosing a look, on the agent's Identity page. Without it, nothing shows.
+
 ## Rendering and URLs
 
 `GET /api/agent-avatars/cap-v1/bubblegum-sky/rest.png?size=24&scale=2`
@@ -51,6 +62,12 @@ cap-v1 is frozen: change the version when changing palette values, poses,
 rendering, or dependencies in a way that changes pixels. Keep old versions
 available. The SVG exporter approximates 3D gradients with a planar gradient;
 front-facing identity portraits minimize the difference from WebGL.
+
+For a pack's set, the worker does not use ClipLab. It imports `still.mjs` from
+`PAPERCLIP_CHARACTER_STILLS_DIR` and calls `still(request, sharp)`, which returns
+the PNG. The request holds `appearance`, `pose`, `size`, `scale` and `muted`.
+The pack owns how it draws and which files it reads. The server caches the result
+in the same way.
 
 ## Components
 

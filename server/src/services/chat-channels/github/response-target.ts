@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { chatActions, chatConversations, chatDeliveries, chatEndpoints, type Db } from "@paperclipai/db";
+import type { GitHubBotRepositoryRequest } from "../../chat-github-client.js";
 import { forbidden, HttpError } from "../../../errors.js";
 
 export type GitHubResponseSource = {
@@ -8,11 +9,29 @@ export type GitHubResponseSource = {
     "id" | "companyId" | "assignedAgentId" | "botExternalId" | "botUsername"
   > & { setup: unknown };
   conversation: Pick<typeof chatConversations.$inferSelect, "id" | "issueId" | "externalThreadId">;
-  delivery: Pick<typeof chatDeliveries.$inferSelect, "id" | "principalId" | "createdAt">;
+  delivery: Pick<typeof chatDeliveries.$inferSelect, "id" | "principalId" | "createdAt" | "normalizedEvent">;
   number: number;
   replyId: string | null;
   repositoryId?: string;
 };
+
+export function automaticResponseHead(source: GitHubResponseSource) {
+  const automatic = source.delivery.normalizedEvent.githubAutomatic as { context: { headSha: string } } | undefined;
+  if (!automatic) return;
+  if (!automatic.context?.headSha) throw forbidden("Automatic GitHub review has no bound head");
+  return automatic.context.headSha;
+}
+
+export type ResponseGuard = (phase?: "write") => Promise<void>;
+
+export async function mutateResponse<T>(
+  api: { request: GitHubBotRepositoryRequest }, path: string, method: "POST" | "PATCH", body: string,
+  assertCurrent: ResponseGuard,
+) {
+  const recheckResponse = () => assertCurrent("write");
+  await recheckResponse();
+  return api.request<T>(path, { method, body: { body }, recheckResponse });
+}
 
 /** A pull request's main conversation; inline review threads add `:rc:<id>`. */
 const MAIN_PULL_THREAD = "^github:[^:]+:[1-9][0-9]*$";
@@ -67,8 +86,8 @@ export async function retireLegacyResponsePlaceholder(
   source: GitHubResponseSource,
   result: typeof chatActions.$inferSelect["result"],
   current: { id: string; url: string },
-  api: { request<T>(path: string, options?: { method?: string; body?: unknown }): Promise<T> },
-  assertCurrent: () => Promise<void>,
+  api: { request: GitHubBotRepositoryRequest },
+  assertCurrent: ResponseGuard,
 ) {
   if (!result?.id || String(result.id) === current.id || result.final === true) return;
   if (!/^[1-9][0-9]*$/.test(String(result.id))) throw forbidden("Invalid GitHub response receipt");
@@ -78,10 +97,8 @@ export async function retireLegacyResponsePlaceholder(
     const old = await api.request<{ id: number; body?: string; user?: { login?: string } }>(`${item}/${result.id}`);
     if (old.user?.login !== source.endpoint.botUsername || !old.body?.includes(requestResponseMarker(source)))
       throw forbidden("GitHub response is no longer owned by this App");
-    await assertCurrent();
-    await api.request(`${item}/${old.id}`, { method: "PATCH", body: {
-      body: `See the [current review](${current.url}).\n\n${requestResponseMarker(source)}\n<!-- paperclip-response-state:final -->`,
-    } });
+    await mutateResponse(api, `${item}/${old.id}`, "PATCH",
+      `See the [current review](${current.url}).\n\n${requestResponseMarker(source)}\n<!-- paperclip-response-state:final -->`, assertCurrent);
   } catch (error) {
     const details = error instanceof HttpError ? error.details as { providerStatus?: number } | undefined : undefined;
     if (details?.providerStatus !== 404) throw error;

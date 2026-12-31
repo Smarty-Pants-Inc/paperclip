@@ -1,5 +1,6 @@
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { endPrimaryAgentLinksFor, onPrimaryAgentLinkMembershipChanged } from "./primary-agent-links.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -8,6 +9,7 @@ import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notificat
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { retireConnectionIntentGrants } from "./tool-access/connection-intent-policies.js"; // Fork: member departure revokes personal grants.
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -32,6 +34,7 @@ import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnR
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
+import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
 import { queueMemberGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import {
@@ -294,6 +297,7 @@ export function accessService(db: Db) {
         .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIdsToDelete)))
         .orderBy(companySecrets.id).for("update", { noWait: true });
     }
+    await retireConnectionIntentGrants(tx, companyId, grantIds); // Fork: identify affected agents before removing delegations.
     await lockAgentRuntimeEvents(tx, companyId, { allActive: true });
     const removedDelegations = grantIds.length === 0 ? [] : await tx
       .delete(connectionGrantDelegations)
@@ -641,6 +645,9 @@ export function accessService(db: Db) {
       await dropInboxReadOnReactivation(tx as unknown as Db, {
         companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
       });
+      if (existing.principalType === "user" && existing.status !== nextStatus) {
+        await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, existing.principalId, nextStatus);
+      }
       const updated = await tx
         .update(companyMemberships)
         .set({
@@ -847,6 +854,8 @@ export function accessService(db: Db) {
         .where(eq(companyMemberships.id, existing.id))
         .returning()
         .then((rows) => rows[0] ?? existing);
+      // The person's primary agent links in this company end with the membership; a later return never restores them.
+      await endPrimaryAgentLinksFor(tx as unknown as Db, companyId, existing.principalId, "membership_ended");
 
       return {
         member: archived,
@@ -909,7 +918,12 @@ export function accessService(db: Db) {
   ) {
     const target = new Set(companyIds);
 
-    await memberAccessTransaction(async (tx) => {
+    const result = await memberAccessTransaction(async (tx) => {
+      const changes: {
+        archived: MembershipRow[];
+        reactivated: MembershipRow[];
+        inserted: MembershipRow[];
+      } = { archived: [], reactivated: [], inserted: [] };
       // Serialize every company-access removal/reactivation with personal OAuth
       // completion, which locks the same membership row before writing secrets.
       const existing = await tx
@@ -958,10 +972,15 @@ export function accessService(db: Db) {
         for (const membership of toArchive) {
           await sweepMemberConnectionAccess(tx, membership.companyId, membership.principalId, now);
         }
-        await tx
+        const archivedRows = await tx
           .update(companyMemberships)
           .set({ status: "archived", updatedAt: now })
-          .where(inArray(companyMemberships.id, toArchive.map((row) => row.id)));
+          .where(inArray(companyMemberships.id, toArchive.map((row) => row.id)))
+          .returning();
+        changes.archived.push(...archivedRows);
+        for (const membership of toArchive) {
+          await endPrimaryAgentLinksFor(tx as unknown as Db, membership.companyId, userId, "membership_ended");
+        }
         await tx
           .delete(principalPermissionGrants)
           .where(
@@ -981,32 +1000,38 @@ export function accessService(db: Db) {
               await notifyChatCompanyAuthorityChange(tx, { companyId });
               await notifyMuseContactVerification(tx,{companyId,operatorId:userId});
             }
-            await tx
+            const [reactivatedRow] = await tx
               .update(companyMemberships)
               .set({
                 status: "active",
                 membershipRole: existingMembership.membershipRole ?? "operator",
                 updatedAt: new Date(),
               })
-              .where(eq(companyMemberships.id, existingMembership.id));
+              .where(eq(companyMemberships.id, existingMembership.id))
+              .returning();
+            if (reactivatedRow) changes.reactivated.push(reactivatedRow);
+            // Restored access advances the person's link history, as every membership change does; an end stays.
+            await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
           }
           continue;
         }
         await notifyChatCompanyAuthorityChange(tx, { companyId });
         await notifyMuseContactVerification(tx,{companyId,operatorId:userId});
-        await tx.insert(companyMemberships).values({
+        const [insertedRow] = await tx.insert(companyMemberships).values({
           companyId,
           principalType: "user",
           principalId: userId,
           status: "active",
           membershipRole: "operator",
-        });
+        }).returning();
+        if (insertedRow) changes.inserted.push(insertedRow);
       }
+
+      return changes;
     });
     invalidateMembershipReadCache(db, { userId });
     invalidatePermissionGrantReadCache(db, { userId });
-
-    return listUserCompanyAccess(userId);
+    return result;
   }
 
   async function ensureMembership(
@@ -1031,6 +1056,9 @@ export function accessService(db: Db) {
             await notifyChatCompanyAuthorityChange(tx, { companyId });
           }
           await dropInboxReadOnReactivation(tx as unknown as Db, { companyId, principalType, principalId, previousStatus: existing.status, nextStatus: status });
+          if (principalType === "user" && existing.status !== status) {
+            await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, principalId, status);
+          }
           const updated = await tx
             .update(companyMemberships)
             .set({ status, membershipRole, updatedAt: new Date() })
@@ -1292,7 +1320,10 @@ export function accessService(db: Db) {
       await dropInboxReadOnReactivation(tx as unknown as Db, {
         companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
       });
-      return tx
+      if (existing.principalType === "user" && existing.status !== nextStatus) {
+        await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, existing.principalId, nextStatus);
+      }
+      const updated = await tx
         .update(companyMemberships)
         .set({
           membershipRole: nextMembershipRole,
@@ -1302,9 +1333,66 @@ export function accessService(db: Db) {
         .where(eq(companyMemberships.id, existing.id))
         .returning()
         .then((rows) => rows[0] ?? existing);
+      const roleRank: Record<string, number> = { viewer: 1, operator: 2, admin: 3, owner: 4 };
+      const orderedRoles = ["viewer", "operator", "admin", "owner"] as const;
+      const prevRole = normalizeHumanRole(existing.membershipRole, "operator");
+      const nextRole = normalizeHumanRole(nextMembershipRole, "operator");
+      if (
+        existing.principalType === "user" &&
+        data.membershipRole !== undefined &&
+        roleRank[nextRole]! < roleRank[prevRole]!
+      ) {
+        const nextAllowedKeys = new Set(grantsForHumanRole(nextRole).map((grant) => grant.permissionKey));
+        if (nextRole === "viewer") {
+          const viewerKeys = [...nextAllowedKeys];
+          await tx
+            .delete(principalPermissionGrants)
+            .where(
+              viewerKeys.length === 0
+                ? and(
+                    eq(principalPermissionGrants.companyId, companyId),
+                    eq(principalPermissionGrants.principalType, existing.principalType),
+                    eq(principalPermissionGrants.principalId, existing.principalId),
+                  )
+                : and(
+                    eq(principalPermissionGrants.companyId, companyId),
+                    eq(principalPermissionGrants.principalType, existing.principalType),
+                    eq(principalPermissionGrants.principalId, existing.principalId),
+                    notInArray(principalPermissionGrants.permissionKey, viewerKeys),
+                  ),
+            );
+        } else {
+          const revokedHigherRoleKeys = Array.from(
+            new Set(
+              orderedRoles
+                .filter((role) => roleRank[role]! > roleRank[nextRole]!)
+                .flatMap((role) => grantsForHumanRole(role).map((grant) => grant.permissionKey))
+                .filter((key) => !nextAllowedKeys.has(key)),
+            ),
+          );
+          if (revokedHigherRoleKeys.length > 0) {
+            await tx
+              .delete(principalPermissionGrants)
+              .where(
+                and(
+                  eq(principalPermissionGrants.companyId, companyId),
+                  eq(principalPermissionGrants.principalType, existing.principalType),
+                  eq(principalPermissionGrants.principalId, existing.principalId),
+                  inArray(principalPermissionGrants.permissionKey, revokedHigherRoleKeys),
+                ),
+              );
+          }
+        }
+      }
+      return updated;
     });
     if (result) {
       invalidateMembershipReadCache(db, {
+        companyId,
+        principalType: result.principalType as PrincipalType,
+        principalId: result.principalId,
+      });
+      invalidatePermissionGrantReadCache(db, {
         companyId,
         principalType: result.principalType as PrincipalType,
         principalId: result.principalId,

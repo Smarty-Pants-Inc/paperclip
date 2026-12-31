@@ -64,6 +64,7 @@ import {
   startFetchRejectionDiagnostics,
 } from "./fetch-rejection-origin";
 import { readChunkLoadRecoveryOutcome, readChunkLoadRecoveryPriorOutcome } from "./chunk-load-recovery";
+import { isApiFetchNetworkFailure } from "./api-fetch-network-failure";
 import { isIntentionalAbortReason } from "./intentional-abort";
 import { readPluginModuleOrigin } from "./plugin-module-origins";
 import { browserBuildCommit } from "./build-commit";
@@ -364,6 +365,7 @@ export function buildBrowserSentryInitOptions(
         isUnhandledRejection
         && (
           isIntentionalAbortReason(hint.originalException)
+          || isApiFetchNetworkFailure(hint.originalException)
           || isPostHogRequestTimeout(hint.originalException)
           || isInjectedPageScriptError(event)
         )

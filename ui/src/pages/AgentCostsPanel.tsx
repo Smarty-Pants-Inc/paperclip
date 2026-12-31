@@ -9,6 +9,7 @@ import { PageSkeleton } from "../components/PageSkeleton";
 import { Button } from "@/components/ui/button";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
 import { costsByAgentModelQueryOptions, costsByAgentQueryOptions } from "../lib/costs-queries";
+import { modelTotalsLabel, useModelAnswers } from "@/lib/model-answers";
 import { billingTypeDisplayName, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
 
 export function agentCostRow(rows: readonly CostByAgent[] | undefined, agentId: string): CostByAgent | null {
@@ -22,6 +23,7 @@ export function agentModelCostRows(rows: readonly CostByAgentModel[] | undefined
 }
 
 export function AgentCostsPanel({ agentId, agentName, companyId }: { agentId: string; agentName: string; companyId: string }) {
+  const modelAnswers = useModelAnswers();
   const { preset, setPreset, customFrom, setCustomFrom, customTo, setCustomTo, from, to, customReady } = useDateRange();
   const reportFrom = ["custom", "mtd", "ytd"].includes(preset) ? from || undefined : undefined;
   const reportTo = preset === "custom" ? to || undefined : preset;
@@ -90,7 +92,7 @@ export function AgentCostsPanel({ agentId, agentName, companyId }: { agentId: st
                         <div className="truncate text-foreground">
                           {providerDisplayName(model.provider)}
                           <span className="mx-1 text-muted-foreground">/</span>
-                          <span className="font-mono">{model.model}</span>
+                          <span className="font-mono">{modelTotalsLabel(modelAnswers, model.model)}</span>
                         </div>
                         <div className="truncate text-xs text-muted-foreground">
                           {providerDisplayName(model.biller)} · {billingTypeDisplayName(model.billingType)}

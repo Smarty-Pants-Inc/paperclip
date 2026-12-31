@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { modelSettingLabel, useModelAnswers } from "@/lib/model-answers";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Filter, User } from "lucide-react";
@@ -79,9 +80,10 @@ export function useAgentRosterFilters(companyId: string | null, agents: Agent[] 
   const rawFilters = selection.companyId === companyId ? selection.filters : emptyAgentRosterFilters;
   const accounts = useQuery(aiConnectionsQueryOptions(companyId));
   const userDirectory = useQuery(companyUserDirectoryQueryOptions(companyId));
+  const modelAnswers = useModelAnswers();
   const index = useMemo(
-    () => buildAgentRosterIndex(agents, accounts.data, userDirectory.data?.users),
-    [agents, accounts.data, userDirectory.data?.users],
+    () => buildAgentRosterIndex(agents, accounts.data, userDirectory.data?.users, model => modelSettingLabel(modelAnswers, model)),
+    [agents, accounts.data, userDirectory.data?.users, modelAnswers],
   );
   const filters = useMemo(
     () => normalizeAgentRosterFilters(rawFilters, index.options),

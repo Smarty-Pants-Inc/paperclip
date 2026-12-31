@@ -17,6 +17,7 @@ import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-cla
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
+import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
@@ -185,11 +186,17 @@ export async function loadLatestInterruptionRuns(
     "personStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
+    "finalizationReasonCode" jsonb,
     "providerFailure" jsonb,
+    "providerAccountRefusal" jsonb,
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
     "workspaceRestoreRecovery" jsonb,
-    "failureCause" jsonb
+    "failureCause" jsonb,
+    "continuationScheduling" jsonb,
+    "preDispatchTaskWait" jsonb,
+    "predecessorRetirementFallback" jsonb,
+    "nativePreDispatchFailure" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -259,6 +266,7 @@ export async function loadLatestInterruptionRuns(
       error: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'setup_failed'
         and ${heartbeatRuns.error} = 'Project is outside this low-trust boundary.'
         or ${heartbeatRuns.errorCode} = 'workspace_validation_failed'
+        or ${heartbeatRuns.errorCode} = 'remote_workspace_restore_failed'
         -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.
         or ${heartbeatRuns.errorCode} = 'setup_failed'
           and ${heartbeatRuns.error} ~ '^(Execution workspace provision|Workspace seed|Runtime provision) command "'
@@ -310,6 +318,10 @@ export async function loadLatestInterruptionRuns(
             'recoveryProviderFailure', ${nrf.failureDetail}->'recoveryProviderFailure',
             'providerEventsExist', ${nrf.failureDetail}->'providerEventsExist'))) end`,
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      // Fork: why the try before this one could not read the saved conversation (unread-saved-conversation.fork.ts).
+      savedConversationWait: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${STORAGE_UNAVAILABLE_WAIT_RETRY_REASON} then (
+        select replace(left(tried.error, 600), ' (runner_harness_state_mismatch: resumed_unavailable)', '') from heartbeat_runs tried join native_run_finalizations ended on ended.run_id = tried.id
+        where tried.id = ${heartbeatRuns.retryOfRunId} and ended.failure_detail->>'savedConversationUnread' is not null) end`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while
@@ -372,10 +384,18 @@ export async function loadLatestInterruptionRuns(
           'dispatched', coalesce(${rjCol("nativeCancellation")}->'dispatched' = 'true'::jsonb, false),
           'intentAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'intentAuditId'`, 160)},
           'acknowledgementAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'acknowledgementAuditId'`, 160)}),
+        'finalizationReasonCode', ${boundedJsonString(rjCol("finalizationReasonCode"), 80)},
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
+        -- The typed account refusal that ended the run, beside its first failure: the account repair reads it first.
+        'providerAccountRefusal', ${rjCol("providerAccountRefusal")},
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
         'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},
+        'failureCause', ${boundedJsonString(rjCol("failureCause"), 80)},
+        'continuationScheduling', ${boundedJsonString(rjCol("continuationScheduling"), 32)},
+        'preDispatchTaskWait', ${rjCol("preDispatchTaskWait")},
+        'predecessorRetirementFallback', ${rjCol("predecessorRetirementFallback")},
+        'nativePreDispatchFailure', ${rjCol("nativePreDispatchFailure")},
         'savedCommitsNotRestored', coalesce(${rjCol("failureCause")} = to_jsonb(${GIT_CACHE_RESTORATION_FAILED_CODE}::text), false)
       ) else '{}'::jsonb end`.as("result_json"),
     })
@@ -764,6 +784,7 @@ export function deriveRecoveryActionViews(params: {
         if (row.status !== "active" && row.status !== "escalated" && !row.hasReplayBlocked) return false;
         const aiOwnedCause =
           row.cause === "configuration_incomplete"
+          || row.cause === "dot_remote_workspace_access_unavailable"
           || row.cause === "stranded_assigned_issue"
           || row.cause === "native_provider_terminal_failed"
           || isAiAuthenticationFailure(row.cause);

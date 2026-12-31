@@ -1,9 +1,10 @@
+import { cameAfter } from "./native-run-order.fork.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
-import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
+import { currentControllerProcessStamp, sameProcessSpace, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -30,10 +31,11 @@ import {
 } from "../native-local-process-stop.js";
 import { randomUUID } from "node:crypto";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, not, notExists, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
+import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import {
   agents,
   environmentLeases,
@@ -48,6 +50,7 @@ import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
+import { waitsBeforeNativeRetrySql } from "../pre-dispatch-execution-evidence.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
 import { persistActivity } from "../activity-log.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST, requestNativeControllerStopConfirmation } from "./native-controller-host-recovery.js";
@@ -67,6 +70,7 @@ import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery
 import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuation-fallback.js";
 import { requestNativeStartupCleanup, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-startup-cleanup.js";
 import { readNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
+import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-provider-process-event-types.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt,
   SystemRecoveryFailure, type SystemRecoveryState } from "../system-recovery-state.js";
 
@@ -152,6 +156,7 @@ export type NativeRestartRecoveryClaim =
 
 export type NativeRestartRecoveryDisposition =
   | NativeRestartRecoveryClaim
+  | { kind: "ordinary_retry"; runId: string }
   | {
       kind: "awaiting_evidence" | "blocked" | "already_finalized";
       runId: string;
@@ -183,13 +188,27 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
  * The warm owner's own record that it closed the run's warm session (its idle or hand-over close succeeded and
  * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
  * live-owner wait checks; `updatedAt` is left as it is, since the owner proof reads it.
+ * Fork: `closedBy` names the run that held the session when it closed, if that is not the run the record stands on, and the claim
+ * it held it under. A later claim of that run may open the session again, so nothing is written once there is one.
  */
-export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date }) {
-  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString() };
+export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string;
+  controllerGeneration?: number;
+  closedBy?: { runId: string; at: Date; controllerGeneration?: number } }) {
+  const { closedBy } = input;
+  const holder = closedBy && closedBy.runId !== input.runId ? closedBy : null;
+  const generation = holder ? undefined : closedBy?.controllerGeneration ?? input.controllerGeneration;
+  const closed = { controllerBootId: input.controllerBootId, at: (closedBy?.at ?? new Date()).toISOString(),
+    ...(holder ? { heldByRunId: holder.runId, heldByGeneration: holder.controllerGeneration } : {}) };
+  const held = alias(nativeRunFinalizations, "closed_session_owner");
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
-      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
+      generation === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, generation),
+      holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
+        eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
+        eq(held.controllerGeneration, holder.controllerGeneration))))));
+  await giveBackWaitersSandbox(db, input); // Fork
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
@@ -226,6 +245,66 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   }, { ...currentProcessProbe(), readOnly: true });
   if (proof.verdict !== "alive") return null;
   return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
+}
+
+/**
+ * Fork: the live owner that a run waits for, and asks to hand the conversation over. That is the named run's controller. But
+ * its record of a close speaks for one session, the one a single run held, and not for the conversation: a later run may have
+ * opened the next session on another controller and ended without success, so nobody names it. Then that later run is the
+ * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
+ * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
+ * the run has ended, only an event its Runner sent proves one. A run that fell while Pi opened the conversation has such events
+ * and holds nothing either. It can be the named one, because a saved copy can hold its Runner's state; then a run after it can
+ * hold the conversation without being named, as after a close. What this process holds itself it knows without asking. The run
+ * that held the closed session is looked at again as well, once it was claimed anew after that close. Nor does a run wait that goes on
+ * without the newest turn in another sandbox, because that turn failed and nobody can save it any more.
+ */
+export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: Parameters<typeof warmConversationHolder>[1]): ReturnType<typeof warmConversationHolder> {
+  const held = await warmConversationHolder(db, input);
+  if (!held) return null;
+  const { goesOnWithoutHeldSession } = await import("./last-saved-turn-pin.fork.js");
+  return await goesOnWithoutHeldSession(db, { companyId: input.owner.companyId, runId: input.waitingRunId }) ? null : held;
+}
+
+async function warmConversationHolder(db: Pick<Db, "select">, input: {
+  owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
+  finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
+}): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
+  const { owner, now } = input;
+  const retryAt = await liveWarmSessionOwnerRetryAt(input);
+  const { runFellOpeningConversation } = await import("./fallen-start.fork.js");
+  // A start that fell names its crash in this very record. Nobody else is asked about.
+  const fell = async (run: { runId: string; companyId: string; failureDetail?: unknown }) =>
+    (run.failureDetail as { providerCrash?: unknown } | null | undefined)?.providerCrash != null && await runFellOpeningConversation(db, run);
+  if (!warmSessionOwnerClosed(owner) && !await fell(owner)) return retryAt && { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown; heldByGeneration?: unknown } } | null)?.warmSessionClosed ?? {};
+  // No session outlives its run by more than its idle time and the margin for its close.
+  const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
+  const holder = alias(heartbeatRuns, "closed_session_run");
+  const later = await db.select({ owner: nativeRunFinalizations, finishedAt: heartbeatRuns.finishedAt,
+    profile: sql<unknown>`jsonb_build_object('nativeExecutionInput', jsonb_build_object('session', jsonb_build_object('lifecyclePolicy',
+      ${heartbeatRuns.runnerProfileJson}#>'{nativeExecutionInput,session,lifecyclePolicy}')))` })
+    .from(holder)
+    // The runs of a conversation follow each other, so the order of their starts is the order of their sessions.
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, holder.companyId), eq(heartbeatRuns.agentId, holder.agentId),
+      eq(heartbeatRuns.nativeIssueId, holder.nativeIssueId), eq(heartbeatRuns.nativeSessionId, holder.nativeSessionId),
+      ne(heartbeatRuns.id, input.waitingRunId),
+      sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= coalesce(${holder.startedAt}, ${holder.createdAt})`))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), isNotNull(nativeRunFinalizations.controllerBootId)))
+    .where(and(eq(holder.companyId, owner.companyId), eq(holder.id, typeof heldByRunId === "string" ? heldByRunId : owner.runId),
+      or(ne(heartbeatRuns.id, holder.id), typeof heldByGeneration === "number" ? ne(nativeRunFinalizations.controllerGeneration, heldByGeneration) : undefined),
+      sql`coalesce(${heartbeatRuns.finishedAt}, ${nativeRunFinalizations.updatedAt}) > ${openSince}::timestamptz`,
+      sql`${nativeRunFinalizations.failureDetail} #>> '{warmSessionClosed,controllerBootId}' is distinct from ${nativeRunFinalizations.controllerBootId}::text`,
+      exists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+        eq(heartbeatRunEvents.runId, heartbeatRuns.id), or(isNotNull(heartbeatRunEvents.sourceEventId),
+          and(isNull(heartbeatRuns.finishedAt), inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))))))))
+    .orderBy(desc(sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`));
+  for (const run of later) {
+    const policy = persistedWarmLifecyclePolicy(run.profile);
+    const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });
+    if (at && !await fell(run.owner)) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
+  }
+  return null;
 }
 
 /**
@@ -303,12 +382,13 @@ export async function predecessorWarmOwner(
   }
   const priorWarm = persistedWarmLifecyclePolicy(prior.run.runnerProfileJson);
   if (!priorWarm) return null;
-  return named(await liveWarmSessionOwnerRetryAt({
-    owner: prior.owner,
+  return liveWarmConversationOwner(tx, {
+    owner: { ...prior.owner, runId: prior.run.id, companyId: run.companyId },
     finishedAt: prior.run.finishedAt,
     idleTimeoutMs: priorWarm.idleTimeoutMs,
+    waitingRunId: run.id,
     now,
-  }));
+  });
 }
 
 export function nextNativeProviderAttempt(
@@ -462,6 +542,67 @@ async function nativeExecutionStartedSince(tx: Pick<Db, "select">, runId: string
     ))
     .limit(1);
   return started !== undefined;
+}
+
+/**
+ * Whether the run cleanly reconciled an active session (`session.reconciled`)
+ * in the current attempt window since the previous recovery claim, with no
+ * terminal failure/interruption event in that window and no settled terminal
+ * turn on the reconciliation payload. A clean reattach ends that interruption
+ * even when the continued turn runs past `NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS`
+ * before emitting a completed item or tool event.
+ */
+async function cleanReattachSincePreviousClaim(
+  tx: Pick<Db, "select">,
+  input: {
+    runId: string;
+    coordinator: {
+      attempt: number;
+      recoveryHistory: ReadonlyArray<RecoveryClaimProgressEntry>;
+    };
+  },
+): Promise<boolean> {
+  const previous = previousRecoveryClaim(input.coordinator.recoveryHistory);
+  if (previous === "none" || previous === "unrecorded") return false;
+  const adoptedProviderWork = !previous.launchesRunner && input.coordinator.attempt === previous.attempt;
+  const window = adoptedProviderWork ? { seq: previous.watermark }
+    : await providerAttemptWindowStart(tx, {
+      runId: input.runId,
+      sinceSeq: previous.watermark,
+      providerAttempt: input.coordinator.attempt,
+    });
+  if (window === "unstarted") return false;
+  const rows = await tx
+    .select({
+      eventType: heartbeatRunEvents.eventType,
+      payload: heartbeatRunEvents.payload,
+    })
+    .from(heartbeatRunEvents)
+    .where(and(
+      eq(heartbeatRunEvents.runId, input.runId),
+      gt(heartbeatRunEvents.seq, window.seq),
+      inArray(heartbeatRunEvents.eventType, [
+        "session.reconciled",
+        "turn.failed",
+        "turn.cancelled",
+        "turn.interrupted",
+        "session.failed",
+      ]),
+    ))
+    .orderBy(desc(heartbeatRunEvents.seq));
+  if (rows.length === 0) return false;
+  if (rows.some((row) => row.eventType !== "session.reconciled")) return false;
+  const reconciled = rows[0]!;
+  const event = (reconciled.payload as Record<string, unknown> | null)?.prpEvent;
+  const eventPayload = typeof event === "object" && event !== null && !Array.isArray(event)
+    ? (event as Record<string, unknown>).payload
+    : null;
+  if (typeof eventPayload === "object" && eventPayload !== null && !Array.isArray(eventPayload)) {
+    const details = eventPayload as Record<string, unknown>;
+    if (details.terminalTurnId != null) return false;
+    if (details.activeTurnId === null || details.activeProviderTurnId === null) return false;
+  }
+  return true;
 }
 
 async function nativeRunEventWatermark(tx: Pick<Db, "select">, runId: string): Promise<number> {
@@ -829,15 +970,7 @@ const SESSION_OPEN_PROVIDER_EVENT_TYPES: ReadonlySet<string> = new Set([
   "harness.ready", "session.started", "session.resumed", "session.updated",
 ]);
 
-export const NATIVE_PROVIDER_PROCESS_EVENT_TYPES = [
-  "harness.ready",
-  "session.started",
-  "session.resumed",
-  "session.updated",
-  "turn.started",
-  "provider.event",
-  "provider.rpc_result",
-] as const;
+export { NATIVE_PROVIDER_PROCESS_EVENT_TYPES };
 
 function parsedProcessStart(value: unknown): Date | null {
   const parsed = typeof value === "string" ? new Date(value) : null;
@@ -878,6 +1011,45 @@ export function nativeProviderProcessIdentities(
     }
   }
   return identities;
+}
+
+/** The PID space that recorded a run's local process. A legacy row with no
+ * processHostHash is judged in its controller's recorded host; with neither
+ * recorded the space is unverifiable. */
+function runRecordedProcessHostHash(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "processHostHash">,
+  controllerHostHash: string | null | undefined,
+): string | null {
+  return run.processHostHash ?? controllerHostHash ?? null;
+}
+
+/** The stable cause of a native run failure, kept apart from mutable
+ * process-ownership diagnostics in heartbeatRuns.errorCode. Legacy rows
+ * without the recorded cause fall back to that error code. */
+export function nativeFailureRecoveryCause(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode">,
+  failureDetail?: Record<string, unknown> | null,
+): string | null {
+  const cause = failureDetail?.recoveryCause;
+  return typeof cause === "string" && cause.length > 0 ? cause : run.errorCode;
+}
+
+/** A local Runner stop is not proof its provider stopped. Only a live or
+ * ambiguous child needs the restart owner's verdict; a dead or recycled PID
+ * stays on the ordinary retry path with all its admission checks. */
+export async function providerNeedsRestartOwner(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "errorCode" | "runnerProfileJson" | "processHostHash">,
+  controllerHostHash?: string | null,
+  failureDetail?: Record<string, unknown> | null): Promise<boolean> {
+  if (nativeFailureRecoveryCause(run, failureDetail) !== "native_runner_process_exited") return false;
+  const profile = run.runnerProfileJson;
+  const checkpoint = profile?.sessionCheckpoint;
+  if (profile?.nativeWorkspaceSync != null || profile?.remoteWorkspace != null || !checkpoint || typeof checkpoint !== "object") return false;
+  const identities = nativeProviderProcessIdentities(checkpoint as Record<string, unknown>, []);
+  if (!identities.length) return false;
+  if (!sameProcessSpace(runRecordedProcessHostHash(run, controllerHostHash))) return true;
+  const observed = await evaluateNativeProviderProcesses({ identities });
+  return observed.livePids.length > 0 || observed.ambiguousLivePids.length > 0;
 }
 
 export type NativeLocalRunnerStopProof =
@@ -1053,7 +1225,7 @@ export function classifyNativeRunnerRecoveryEvidence(input: {
  * hasNativeExecutionStartEvidence, the controller's own process-start and
  * identity records do not count: a relaunched runner that exited before run.prepare
  * has those, but nothing the runner itself sent. */
-async function hasNativeRunnerOriginatedEvidence(
+export async function hasNativeRunnerOriginatedEvidence( // Fork: also asked by runner-orders.fork.ts
   tx: Pick<Db, "select">, run: { companyId: string; id: string },
 ): Promise<boolean> {
   const [event] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
@@ -1075,7 +1247,8 @@ export async function carriesSettledPredecessorSession(
   if (typeof providerSessionId !== "string" || !providerSessionId || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.companyId, run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
   )).limit(1);
@@ -1091,7 +1264,8 @@ export async function carriesSettledPredecessorSessionLineage(
   if (typeof providerSessionId !== "string" || !providerSessionId || !sessionIdBefore || !run.nativeSessionId) return false;
   const [predecessor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    ne(heartbeatRuns.id, run.id), lt(heartbeatRuns.createdAt, run.createdAt), isNotNull(heartbeatRuns.finishedAt),
+    // Fork: earlier is the run that started earlier. A run that waited can carry the session of one made after it.
+    ne(heartbeatRuns.id, run.id), not(cameAfter(run.companyId, run.id)), isNotNull(heartbeatRuns.finishedAt),
     inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${providerSessionId}`,
     or(eq(heartbeatRuns.sessionIdBefore, sessionIdBefore), eq(heartbeatRuns.sessionIdAfter, sessionIdBefore)),
@@ -1119,6 +1293,7 @@ async function hasNativeRunEvent(
   return event !== undefined;
 }
 
+import { giveBackWaitersSandbox } from "../waiter-sandbox.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 
 export { hasNativeExecutionStartEvidence };
@@ -1245,6 +1420,35 @@ function readStartupCancellationErrorCode(resultJson: Record<string, unknown> | 
   return typeof code === "string" && code.length > 0 ? code : null;
 }
 
+/** Shown to people on a run that restart recovery ended: plain words only. */
+const ENDED_RUN_NEXT_ACTION = "This run stopped before it finished. Your saved work is kept.";
+
+/** Settles the scheduled-resume notice of a retry that a newer run superseded.
+ * The pass that settles holds skips a run with a recorded successor, so the
+ * notice would stay open. Only the run's own agent-held notice is closed:
+ * never another run's, nor one that a person or the system took over. */
+async function settleSupersededResumeNotice(tx: Db, scope: { companyId: string; issueId: string; runId: string }) {
+  const [notice] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, scope.companyId),
+    eq(issueRecoveryActions.sourceIssueId, scope.issueId),
+    sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+    eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    eq(issueRecoveryActions.ownerType, "agent"),
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${scope.runId}`,
+    sql`${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'`,
+    sql`${issueRecoveryActions.wakePolicy}->>'runId' = ${scope.runId}`,
+  )).for("update").limit(1);
+  if (!notice) return;
+  await issueRecoveryActionService(tx).resolveActiveForIssue({
+    companyId: scope.companyId,
+    sourceIssueId: scope.issueId,
+    actionId: notice.id,
+    status: "cancelled",
+    outcome: "cancelled",
+    resolutionNote: "A newer run continued this task, so this run's scheduled resume was cancelled.",
+  });
+}
+
 /**
  * Settles a deferred retryable_failure run cleanly without flipping it to
  * native_restart_recovery_blocked or raising a board-owned recovery hold.
@@ -1258,11 +1462,17 @@ async function retireRetryableNativeRun(
     restartKind: NativeRestartKind;
     recoveryRequestId: string | null;
     now: Date;
+    checkpointIdentityMatches?: boolean;
     outcome:
       | { kind: "cancelled" }
       | { kind: "superseded"; successorRunId: string };
+    /** Receives the run row this retirement wrote, for the caller's post-commit report. */
+    onRetiredRun?: (run: typeof heartbeatRuns.$inferSelect) => void;
+    /** Write the run only while restart recovery may still end it, as a blocked
+     * restart write does. Returns null when the run already moved on. */
+    fenceRunProjection?: boolean;
   },
-) {
+): Promise<{ kind: "blocked"; runId: string; reason: string } | null> {
   const { run, coordinator, controller, restartKind, recoveryRequestId, now, outcome } = input;
   const dispositionReason = outcome.kind === "cancelled"
     ? "native_retry_cancelled"
@@ -1282,53 +1492,20 @@ async function retireRetryableNativeRun(
     processPid: run.processPid,
     processStartedAt: run.processStartedAt,
     hasCheckpoint: coordinator.failureDetail?.checkpointExists === true,
+    checkpointIdentityMatches: input.checkpointIdentityMatches,
     hasProviderEvidence:
       coordinator.failureDetail?.providerSessionEstablished === true ||
       coordinator.failureDetail?.providerEventsExist === true,
     stderrTail: run.stderrExcerpt,
   });
 
-  await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
-  await tx
-    .update(nativeRunFinalizations)
-    .set({
-      phase: "terminal_failure",
-      leaseOwner: null,
-      leaseExpiresAt: null,
-      nextAttemptAt: null,
-      controlDeadlineAt: null,
-      failureCode,
-      failureDetail: {
-        ...coordinator.failureDetail,
-        reason: dispositionReason,
-        ...(outcome.kind === "superseded" ? { successorRunId: outcome.successorRunId } : {}),
-      },
-      recoveryState: "blocked",
-      recoveryRequestId,
-      recoveryHistory: appendBoundedRecoveryHistory(event),
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(nativeRunFinalizations.runId, run.id),
-        eq(nativeRunFinalizations.companyId, run.companyId),
-        eq(nativeRunFinalizations.attempt, coordinator.attempt),
-        eq(nativeRunFinalizations.phase, "retryable_failure"),
-        isNull(nativeRunFinalizations.resultId),
-      ),
-    );
-
-  await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
-  await notifyNativeEnvironmentSettlement(tx, { companyId: run.companyId, runId: run.id });
-  await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
-  await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
-  await notifyUnsafeWorkspaceExportRunChange(tx, run);
-
   const cancelledErrorCode =
     readStartupCancellationErrorCode(run.resultJson) ??
     (["native_session_interrupted", "native_restart_recovery_blocked"].includes(run.errorCode ?? "")
       ? null
       : run.errorCode);
+  // The run is written before its coordinator: the fence reads the run's
+  // retry coordinator as a blocked restart write does.
   const [updatedRun] = await tx
     .update(heartbeatRuns)
     .set({
@@ -1347,8 +1524,50 @@ async function retireRetryableNativeRun(
       nativePhaseUpdatedAt: now,
       updatedAt: now,
     })
-    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+      input.fenceRunProjection ? nativeRestartRunEndable(tx) : undefined))
     .returning();
+  if (input.fenceRunProjection && !updatedRun) return null;
+
+  await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+  const [retiredCoordinator] = await tx
+    .update(nativeRunFinalizations)
+    .set({
+      phase: "terminal_failure",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: null,
+      controlDeadlineAt: null,
+      failureCode,
+      failureDetail: {
+        ...coordinator.failureDetail,
+        reason: dispositionReason,
+        // The saved one tells people to resume this run, which never runs again.
+        nextAction: ENDED_RUN_NEXT_ACTION,
+        ...(outcome.kind === "superseded" ? { successorRunId: outcome.successorRunId } : {}),
+      },
+      recoveryState: "blocked",
+      recoveryRequestId,
+      recoveryHistory: appendBoundedRecoveryHistory(event),
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(nativeRunFinalizations.runId, run.id),
+        eq(nativeRunFinalizations.companyId, run.companyId),
+        eq(nativeRunFinalizations.attempt, coordinator.attempt),
+        eq(nativeRunFinalizations.phase, "retryable_failure"),
+        isNull(nativeRunFinalizations.resultId),
+      ),
+    )
+    .returning({ runId: nativeRunFinalizations.runId });
+  if (input.fenceRunProjection && !retiredCoordinator) throw new Error("native_restart_blocked_coordinator_changed");
+
+  await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
+  await notifyNativeEnvironmentSettlement(tx, { companyId: run.companyId, runId: run.id });
+  await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
+  await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+  await notifyUnsafeWorkspaceExportRunChange(tx, run);
 
   await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId: coordinator.issueId });
   await tx
@@ -1372,7 +1591,14 @@ async function retireRetryableNativeRun(
       ),
     );
 
+  // A cancelled retry records no successor: the pass that settles holds still
+  // decides its notice, and links it to the run's workspace recovery.
+  if (outcome.kind === "superseded") {
+    await settleSupersededResumeNotice(tx, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id });
+  }
+
   if (updatedRun) {
+    input.onRetiredRun?.(updatedRun);
     await preserveNativeFailedWorkspace(
       tx,
       updatedRun,
@@ -1399,14 +1625,10 @@ function namespaceWaitStartedAt(history: unknown, reason: string): number | null
   return since;
 }
 
-/** `rootDb` is the root handle that wakes the run's workspace-busy waiters after commit. */
-async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">, rootDb: Db,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status">, now: Date, reason: string) {
-  const [updated] = await tx.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure",
-    nativePhaseUpdatedAt: now, executionStatusDeliveryId: randomUUID(), finishedAt: now,
-    errorCode: "native_restart_recovery_blocked", error: reason, updatedAt: now,
-  }).where(and(
-    eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+/** The run projection restart recovery may still end: live, queued or holding
+ * its same-run retry. A terminal or committed projection is never written again. */
+function nativeRestartRunEndable(tx: Pick<Db, "select">) {
+  return and(
     eq(heartbeatRuns.runtimeMode, "native"),
     or(
       inArray(heartbeatRuns.status, ["running", "queued"]),
@@ -1427,6 +1649,18 @@ async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">, r
         ),
       )),
     ),
+  );
+}
+
+/** `rootDb` is the root handle that wakes the run's workspace-busy waiters after commit. */
+async function writeBlockedNativeRestartRun(tx: Pick<Db, "select" | "update">, rootDb: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status">, now: Date, reason: string) {
+  const [updated] = await tx.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure",
+    nativePhaseUpdatedAt: now, executionStatusDeliveryId: randomUUID(), finishedAt: now,
+    errorCode: "native_restart_recovery_blocked", error: reason, updatedAt: now,
+  }).where(and(
+    eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+    nativeRestartRunEndable(tx),
   )).returning();
   if (updated && run.status === "running") wakeWorkspaceWaitersAfterCommit(rootDb, run.id);
   return updated ?? null;
@@ -1733,7 +1967,14 @@ export async function claimNativeRestartRecoveries(input: {
       // settle, and keep its sandbox lease from the orphan-lease sweep.
       const lockLostBootstrapRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.failureDetail?.recoveryMode === "bootstrap_retry" && row.issueExecutionRunId !== row.run.id;
-      const releasedRemoteRetry = failedRemoteRetry && row.issueExecutionRunId === null;
+      // Fork: the run that holds the task's lock can be waiting for the folder of this very writer. Neither could go on then: the waiter not
+      // before this retry has ended, this retry not without the lock. The waiter has done nothing yet, so this retry takes the lock back.
+      // Nothing can change that meanwhile: every start first locks the task's row, which is locked here, and then its own, locked now.
+      const waiterId = failedRemoteRetry && row.issueExecutionRunId && row.issueExecutionRunId !== row.run.id
+        ? (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, row.run.companyId),
+          eq(heartbeatRuns.id, row.issueExecutionRunId), waitsBeforeNativeRetrySql(row.run, issue.id, issue.executionRunId)))
+          .for("update", { skipLocked: true }))[0]?.id ?? null : null;
+      const releasedRemoteRetry = failedRemoteRetry && (row.issueExecutionRunId === null || waiterId !== null);
       const unansweredRunnerReplacement = row.coordinator.failureDetail?.adoptedRunnerUnanswered === true
         && row.coordinator.attempt === NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT;
       const exhaustedRemoteRetry = failedRemoteRetry && row.coordinator.attempt >= 3 && !unansweredRunnerReplacement;
@@ -1783,18 +2024,20 @@ export async function claimNativeRestartRecoveries(input: {
         if (!updated.length) throw new Error("native_retry_deferral_claim_changed");
         return { kind: "blocked", runId: row.run.id, reason, retryAt, transitionUnchanged } as const;
       };
+      // The newer run that superseded this failed remote retry. The retry can
+      // never run again, but it is retired only where it was held before: after
+      // the ownership checks below resolve its controller.
+      let supersededByRunId: string | null = null;
       if (failedRemoteRetry || lockLostBootstrapRetry) {
-        const source = alias(heartbeatRuns, "native_retry_source");
         const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .innerJoin(source, and(eq(source.companyId, row.run.companyId), eq(source.id, row.run.id)))
           .where(and(
-            eq(heartbeatRuns.companyId, row.run.companyId),
-            or(gt(heartbeatRuns.createdAt, source.createdAt), and(
-              eq(heartbeatRuns.createdAt, source.createdAt), gt(heartbeatRuns.id, source.id),
-            )),
+            eq(heartbeatRuns.companyId, row.run.companyId), ne(heartbeatRuns.id, row.run.id),
+            // Fork: a run made later can have worked before this one, while this one waited.
+            cameAfter(row.run.companyId, row.run.id),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
             sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
+            failedRemoteRetry ? sql`not ${waitsBeforeNativeRetrySql(row.run, issue.id, issue.executionRunId)}` : undefined,
           )).limit(1);
         if (newer) {
           if (lockLostBootstrapRetry) {
@@ -1809,14 +2052,19 @@ export async function claimNativeRestartRecoveries(input: {
               recoveryRequestId: input.recoveryRequestId ?? null,
               now,
               outcome: { kind: "superseded", successorRunId: newer.id },
+              // The run leaves its pending retry here: report the terminal failure after commit.
+              onRetiredRun: (retired) => {
+                if (isNewTerminalRunFailure(row.run, retired)) terminalRunToReport = retired;
+              },
             });
           }
           const deferred = await deferRemoteRetry("native_retry_source_superseded", true);
           if (deferred) return deferred;
+          supersededByRunId = newer.id;
         }
       }
       const resumptionAgent = needsResumptionAdmission
-        ? await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })
+        ? await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator, waiterId })
         : null;
       if (needsResumptionAdmission && !resumptionAgent && !admission.exhausted) {
         const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
@@ -2106,12 +2354,28 @@ export async function claimNativeRestartRecoveries(input: {
         )
         .orderBy(desc(heartbeatRunEvents.id))
         .limit(100);
+      const checkpointProviderIdentities = nativeProviderProcessIdentities(checkpointRecord, []);
       const providerProcessIdentities = nativeProviderProcessIdentities(checkpointRecord, providerEvents);
+      const localProviderRetry = !remoteProcess && row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
+        && nativeFailureRecoveryCause(row.run, row.coordinator.failureDetail) === "native_runner_process_exited"
+        && checkpointProviderIdentities.length > 0;
+      // A checkpointed provider PID recorded in another process space is
+      // unverifiable here, never proven alive or dead by a local probe.
+      const providerSpaceUnknown = !remoteProcess && checkpointProviderIdentities.length > 0
+        && !sameProcessSpace(runRecordedProcessHostHash(row.run, row.coordinator.controllerHostHash));
       const providerProcesses = await evaluateNativeProviderProcesses({
-        identities: (remoteProcess ? [] : providerProcessIdentities).filter(
+        identities: (remoteProcess || providerSpaceUnknown ? [] : providerProcessIdentities).filter(
           (identity) => identity.pid !== row.run.processPid,
         ),
       });
+      if (localProviderRetry) {
+        // Routing preceded these locks. A pause must not spend the retry, and a provider
+        // that exited in the meantime no longer needs restart recovery to refuse it.
+        const eligible = await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator });
+        if (!eligible || (!providerSpaceUnknown && !providerProcesses.livePids.length && !providerProcesses.ambiguousLivePids.length)) {
+          return { kind: "ordinary_retry", runId: row.run.id } as const;
+        }
+      }
       const hasProviderEvidence =
         hasCheckpointProviderIdentity || providerEvents.length > 0;
 
@@ -2334,7 +2598,8 @@ export async function claimNativeRestartRecoveries(input: {
       const progressRestartCredit = cleanDrainSuspension
         ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
         : progressCredit;
-      const interruptionProgressed = progressCredit.noProgressRestarts === 0;
+      const interruptionProgressed = progressCredit.noProgressRestarts === 0
+        || await cleanReattachSincePreviousClaim(tx, { runId: row.run.id, coordinator: row.coordinator });
       const priorInterruptionStart = previousInterruptionStartedAt(row.coordinator.recoveryHistory);
       const progressInterruptionStartedAt = !interruptionProgressed && priorInterruptionStart !== null
         ? priorInterruptionStart : now.getTime();
@@ -2355,7 +2620,7 @@ export async function claimNativeRestartRecoveries(input: {
         processStartMatches: exactRunnerIdentity,
         knownProviderProcessAlive: providerProcesses.livePids.length > 0,
         knownProviderProcessIdentityAmbiguous:
-          providerProcesses.ambiguousLivePids.length > 0,
+          providerSpaceUnknown || providerProcesses.ambiguousLivePids.length > 0,
         hasCheckpoint: hasCheckpoint && !portablePreparation && !remoteRunnerNeverReceivedCommands && !(unclaimedBootstrap && inheritedCheckpointOnly)
           && !remoteRunnerNeverLaunched && !remoteFollowUpNeverAttached && !(remoteBootstrapProvenIncomplete && reboundSessionOnly)
           && !remoteBootstrapRestartDeferredBeforeLaunch,
@@ -2436,10 +2701,32 @@ export async function claimNativeRestartRecoveries(input: {
           : interruptionExpired ? "native_interruption_deadline_exceeded" : classification.reason);
       // No person is asked to inspect or reconcile: unless the cause is the
       // person's, the fresh-continuation fallback continues the task.
-      // Shown to people: plain words only. A person's Stop or pause keeps the
-      // task as they asked; otherwise the fallback continues it.
-      const nextAction = "This run stopped before it finished. Your saved work is kept.";
+      // A person's Stop or pause keeps the task as they asked; otherwise the
+      // fallback continues it.
+      const nextAction = ENDED_RUN_NEXT_ACTION;
 
+      if (!claimKind && supersededByRunId) {
+        // Its controller is resolved: the superseded retry ends keeping its own
+        // first error, under the blocked write's projection fence.
+        const retired = await retireRetryableNativeRun(tx as unknown as Db, {
+          run: row.run,
+          coordinator: row.coordinator,
+          controller,
+          restartKind: input.restartKind,
+          recoveryRequestId: input.recoveryRequestId ?? null,
+          now,
+          checkpointIdentityMatches,
+          outcome: { kind: "superseded", successorRunId: supersededByRunId },
+          fenceRunProjection: true,
+          // The run leaves its pending retry here: report the terminal failure after commit.
+          onRetiredRun: (retiredRun) => {
+            if (isNewTerminalRunFailure(row.run, retiredRun)) terminalRunToReport = retiredRun;
+          },
+        });
+        // Discard any legacy takeover proof audit recorded earlier in this transaction.
+        if (!retired) throw blockedWriteMiss;
+        return retired;
+      }
       if (!claimKind) {
         const generation = row.coordinator.controllerGeneration;
         const event = historyEntry({
@@ -2527,6 +2814,18 @@ export async function claimNativeRestartRecoveries(input: {
               eq(issues.checkoutRunId, row.run.id),
             ),
           );
+        if (!preserveExecutionBinding) await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun);
+        // The hold is the system's only while the same transaction recorded the
+        // run's save and system recovery adopted it; otherwise a person owns it.
+        const savedWorkspace = !preserveExecutionBinding && (await tx.select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, row.run.companyId),
+            eq(issueRecoveryActions.sourceIssueId, row.coordinator.issueId),
+            eq(issueRecoveryActions.fingerprint, `native-workspace:${row.run.id}`),
+            eq(issueRecoveryActions.status, "resolved"),
+            eq(issueRecoveryActions.ownerType, "system"),
+            sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+          )).limit(1)).length > 0;
         if (
           preserveExecutionBinding || (row.issueAssigneeAgentId === row.run.agentId &&
           !["done", "cancelled"].includes(row.issueStatus))
@@ -2537,7 +2836,7 @@ export async function claimNativeRestartRecoveries(input: {
             companyId: row.run.companyId,
             sourceIssueId: row.coordinator.issueId,
             kind: "active_run_watchdog",
-            ownerType: "board",
+            ownerType: savedWorkspace ? "system" : "board",
             returnOwnerAgentId: row.run.agentId,
             cause: "native_restart_recovery_blocked",
             fingerprint: `native-restart:${row.run.id}`,
@@ -2557,7 +2856,6 @@ export async function claimNativeRestartRecoveries(input: {
             wakePolicy: null,
             supersedeOnIdentityChange: true,
           });
-        if (!preserveExecutionBinding) await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun);
         return { kind: "blocked", runId: row.run.id, reason } as const;
       }
 
@@ -2627,6 +2925,20 @@ export async function claimNativeRestartRecoveries(input: {
       const generation = row.coordinator.controllerGeneration + 1;
       const leaseOwner = `${controller.bootId}:${generation}:${randomUUID()}`;
       const retiredRunner = claimKind === "reattach_remote_runner" ? runnerRetirement : null;
+      // Fork: an earlier server may have archived the inherited Pi conversation
+      // before its replacement Runner failed to sign in. Explain an already
+      // admitted bootstrap; this read grants no recovery or replacement right.
+      const [archived] = claimKind === "bootstrap_incomplete" && failedRemoteRetry && reboundSessionOnly
+        && row.run.driverKind === "pi_rpc" && checkpointRecord.driverKind === "pi_rpc"
+        && settledFailure?.originalFailureCode === "runner_ingress_startup_failed"
+        && settledFailure.providerEventsExist === false && remoteBootstrapProof === "bootstrap_incomplete"
+        ? await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.companyId, row.run.companyId), eq(heartbeatRunEvents.agentId, row.run.agentId),
+          eq(heartbeatRunEvents.runId, row.run.id), eq(heartbeatRunEvents.eventType, "run.performance.span"),
+          sql`${heartbeatRunEvents.payload} @> '{"schema":"paperclip.run-performance-span.v1","span":"provider.session.archive_before_replacement","outcome":"ok"}'::jsonb`,
+        )).limit(1) : [];
+      const conversationResetReason = archived
+        ? "The previous run attempt archived the saved conversation before the Runner could sign in." : undefined;
       const event = historyEntry({
         now,
         restartKind: input.restartKind,
@@ -2681,6 +2993,7 @@ export async function claimNativeRestartRecoveries(input: {
             : {}),
           recoveryHistory: appendBoundedRecoveryHistory({
             ...event, progressWatermarkSeq, progressAttempt, noProgressRestarts: restartCredit.noProgressRestarts,
+            ...(conversationResetReason ? { conversationResetReason } : {}),
             interruptionStartedAt,
             ...(retiredRunner ? { retiredRunnerCommandId: retiredRunner.commandId } : {}),
             ...(attemptKeptForProgress ? { attemptKeptForProgress } : {}),
@@ -2691,6 +3004,8 @@ export async function claimNativeRestartRecoveries(input: {
         })
         .where(
           and(
+            // Fork: bind the archive history and its notice to the same company.
+            eq(nativeRunFinalizations.companyId, row.run.companyId),
             eq(nativeRunFinalizations.runId, row.run.id),
             eq(nativeRunFinalizations.attempt, row.coordinator.attempt),
             eq(nativeRunFinalizations.phase, row.coordinator.phase),
@@ -2740,6 +3055,13 @@ export async function claimNativeRestartRecoveries(input: {
           errorCode: null,
           nativePhase: "observed",
           nativePhaseUpdatedAt: now,
+          // Fork: preserve an existing reason. Only session.started publishes the notice.
+          ...(conversationResetReason && !profile.sessionContinuity ? {
+            runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionContinuity}', ${JSON.stringify({
+              freshWithPriorConversation: true, reason: conversationResetReason, previousNativeSessionId: row.run.nativeSessionId,
+              previousProviderSessionId: checkpointRecord.providerSessionId,
+            })}::jsonb)`,
+          } : {}),
           ...(claimKind === "reattach_existing_runner" ||
           claimKind === "reattach_remote_runner"
             ? {}
@@ -2750,10 +3072,10 @@ export async function claimNativeRestartRecoveries(input: {
               }),
           updatedAt: now,
         })
-        .where(eq(heartbeatRuns.id, row.run.id));
+        .where(and(eq(heartbeatRuns.companyId, row.run.companyId), eq(heartbeatRuns.id, row.run.id)));
 
       if (releasedRemoteRetry && resumptionAgent) {
-        await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now });
+        await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now, waiterId });
       }
 
       claimScope = { companyId: row.run.companyId, issueId: row.coordinator.issueId, controller, remote: Boolean(durableAuthority || portablePreparation) };

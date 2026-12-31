@@ -92,7 +92,10 @@ async function continues(saved: Record<string, unknown> | null, lastRunId: strin
  * native-task-session-publication.ts), with the publication context heartbeat prepares for an organization grant:
  * the identity session-preparation.ts records and the continued conversation's carry (a fresh one here).
  */
-async function publishedBy(input: { company: string; agent: string; person: string; runtime: Runtime; steerBy?: string }) {
+async function publishedBy(input: { company: string; agent: string; person: string; runtime: Runtime; steerBy?: string; failed?: true }) {
+  // A failed turn whose result was accepted is published from the same checkpoint (native-task-session-publication.ts).
+  const terminal = input.failed ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed" as const, runTerminalState: "failed" as const }
+    : CONTROL_PLANE_CONFORMANCE_TERMINAL;
   const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), contractId = randomUUID(), runner = randomUUID(), control = randomUUID();
   await db.insert(issues).values({ id: issueId, companyId: input.company, title: "Published", status: "in_progress", assigneeAgentId: input.agent });
   await db.insert(completionContracts).values({ id: contractId, companyId: input.company, issueId, revision: 1,
@@ -124,11 +127,11 @@ async function publishedBy(input: { company: string; agent: string; person: stri
     sharedAudience: { continued: false, previous: null } } as NativeTaskSessionPublicationContext;
   const snapshot: PersistedNativeSession = { backendKind: "mock", sessionId, identity: { companyId: input.company, agentId: input.agent, issueId, runId, sessionId },
     providerSessionId: "provider-thread", activeTurnId: null, pendingRuntimeRequests: [], goal: null,
-    semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL };
+    semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal };
   const port = new PaperclipControlPlanePort(db, binding, { taskSessionPublication: context, taskSessionPublicationOwner: owner });
   await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: snapshot.identity, sourceInstanceId: runner });
   await new PaperclipControlPlanePort(db, binding).completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT,
-    terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: "published-turn" });
+    terminal, turnId: "published-turn" });
   await db.insert(agentTaskSessions).values({ companyId: input.company, agentId: input.agent, adapterType: "claude_local", taskKey: issueId,
     goalSourceId: `${runner}:${runId}`, goalSourceCursor: 4 });
   await port.checkpointSession(snapshot);
@@ -363,8 +366,8 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         record: { version: 4, runId: published.runId, persons: ["carol"], historyKnown: true, personScopedReads: false }, daveContinues: true });
     });
 
-    // After alice's accepted Steer the turn acts as alice, so its later reads may use her personal credential: it is her turn, and not even its
-    // writer continues over it.
+    // After alice's accepted Steer the turn acts as alice, so its later reads may use her personal credential: it is her turn, so alice, whose own
+    // Steer was accepted, continues it, and no one else does, not even its writer.
     it("A1/B1: a published turn steered by a person who holds a personal credential never continues for anyone else, its writer included", async () => {
       await alicesSecret(`steer-${randomUUID().slice(0, 8)}`);
       const a = await prepare("alice");
@@ -375,7 +378,31 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         bobContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, bob, "bob"),
         aliceContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, a, "alice") };
       console.log("OBS published-steer", JSON.stringify(observed));
-      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: false });
+      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: true });
+    });
+
+    it("A1/B1, failed result: the row published with an accepted failed result carries the record, so another person continues", async () => {
+      const { company, agent, runtime } = await cleanCompany();
+      const c = await runtime("carol"), d = await runtime("dave");
+      const published = await publishedBy({ company, agent, person: "carol", runtime: c, failed: true });
+      const observed = { outcome: published.outcome, lastRunId: published.row.lastRunId === published.runId,
+        record: (published.row.sessionParamsJson as Record<string, unknown> | null)?.paperclipSharedAudience ?? null,
+        daveContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, d, "dave", company) };
+      expect(observed).toEqual({ outcome: "published", lastRunId: true,
+        record: { version: 4, runId: published.runId, persons: ["carol"], historyKnown: true, personScopedReads: false }, daveContinues: true });
+    });
+
+    it("A1/B1, failed result: a failed turn steered by a person who holds a personal credential never continues for anyone else", async () => {
+      await alicesSecret(`steer-failed-${randomUUID().slice(0, 8)}`);
+      const a = await prepare("alice");
+      const published = await publishedBy({ company: companyId, agent: agentId, person: "bob", runtime: await prepare("bob"), steerBy: "alice",
+        failed: true });
+      const bob = await prepare("bob");
+      const observed = { outcome: published.outcome,
+        persons: [...(((published.row.sessionParamsJson as Record<string, unknown> | null)?.paperclipSharedAudience as { persons?: string[] } | undefined)?.persons ?? [])].sort(),
+        bobContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, bob, "bob"),
+        aliceContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, a, "alice") };
+      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: true });
     });
 
     it("B2: a Resume of another person's earlier run is judged on that run, never on the task session row's clean record", async () => {

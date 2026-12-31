@@ -214,7 +214,7 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
     const call = () => gateway.executeTool({ ...auth, sessionToken: auth.bearerToken, tool: target.name, parameters: { query: "x" } });
     await call();
     const count = (pattern: RegExp) => recorder.statements.filter((statement) => pattern.test(statement)).length;
-    const policyAgentRead = /^select "id" from "agents" where \("agents"\."id" = \$1 and "agents"\."company_id" = \$2\)/;
+    const policyAgentRead = /^select "id".* from "agents" where \("agents"\."id" = \$1 and "agents"\."company_id" = \$2\)/;
     const policyIssueRead = /^select "company_id", "project_id" from "issues"/;
     const activityCompanyRead = /^select "default_responsible_user_id" from "companies"/;
     const identityRead = /^select "active_identity_context_id" from "heartbeat_runs"/;
@@ -258,7 +258,7 @@ describeEmbeddedPostgres("assigned tool gateway hot path", () => {
     let decided: DecidedToolAccessContext | undefined;
     const decision = await policy.decide(input, { captureContext: (context) => { decided = context; } });
     expect(decided?.input).toBe(input);
-    const agentReads = () => recorder.statements.filter((statement) => /^select "id" from "agents" where/.test(statement)).length;
+    const agentReads = () => recorder.statements.filter((statement) => /^select "id".* from "agents" where/.test(statement)).length;
     const before = agentReads();
     await policy.writeAudit(input, decision, undefined, decided);
     expect(agentReads()).toBe(before);

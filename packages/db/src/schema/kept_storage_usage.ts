@@ -4,7 +4,7 @@ import { bigint, boolean, check, pgTable } from "drizzle-orm/pg-core";
 // One instance-owned row: what counts against the kept-storage limit while connection content deletion is off.
 // kept_bytes is the recorded size of the stored-object deletion queue's kept rows (every row but files); reserved_bytes
 // is the bytes held by company deletions claimed but not yet torn down (each company at its largest entry in
-// companies.deletion_reservations). Database triggers (migration 0597) keep both in step with every write to those rows,
+// companies.deletion_reservations). Database triggers (migration 0648) keep both in step with every write to those rows,
 // at the commit of the transaction that writes them, so a check of the limit compares this one row and no company's rows.
 // Server startup maintenance and the standalone demo reseed repair the row from the queue and reservations
 // before allowing any checks, since a table-by-table restore can leave the row stale.

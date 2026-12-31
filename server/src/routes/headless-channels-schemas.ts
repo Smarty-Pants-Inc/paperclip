@@ -48,8 +48,10 @@ import {
   type ThreadDetailView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { withholdHeldAnswers } from "../services/held-answer-reads.js";
 import {
   addChannelMember,
   dispatchManagedChannelPoolBestEffort,
@@ -67,6 +69,7 @@ import {
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
+import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
   buildChannelViews,
@@ -997,6 +1000,7 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
+      if (b.visibility === "private") assertNewPrivateRootAllowed("task");
       let labelPatch: Record<string, string> | undefined;
       if (b.labels !== undefined || b.kvLabels !== undefined) {
         labelPatch = validateWritableKvLabelsOrThrow({
@@ -1114,6 +1118,10 @@ export function headlessChannelsSchemasRoutes(
       const committedEvents: BoardEventView[] = [];
 
       const updatedView = await db.transaction(async (tx) => {
+        // A move must read its project under the same lock as an ordinary edit.
+        if (nextProjectId && newPrivateRootsDisabled()) {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${targetIssue.companyId}`}, 0))`);
+        }
         const [locked] = await tx
           .select()
           .from(issues)
@@ -1194,6 +1202,7 @@ export function headlessChannelsSchemasRoutes(
           updates.resultSchemaRef = nextResultSchemaRef;
         }
         if (nextProjectId !== undefined) {
+          await assertMoveAllowed(tx, locked, { projectId: nextProjectId });
           updates.projectId = nextProjectId;
           if (nextProjectId) {
             const [projRow] = await tx
@@ -1217,6 +1226,8 @@ export function headlessChannelsSchemasRoutes(
         }
         if (typeof b.title === "string" && b.title.trim()) {
           updates.title = b.title.trim();
+          // Fork: named by its caller, as in the issue PATCH; its next change is then a replaced title, not a provisional one.
+          updates.titleNeedsGeneration = false;
         }
         if (b.description !== undefined) {
           updates.description =
@@ -1233,6 +1244,13 @@ export function headlessChannelsSchemasRoutes(
           .set(updates)
           .where(eq(issues.id, locked.id))
           .returning();
+
+        // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
+        // Fork: so is a replaced title.
+        if ((locked.channelId && locked.visibility !== "private" && saved!.visibility === "private")
+          || replacedTitleIsWithdrawn(locked, saved!.title)) {
+          await recordTaskContentWithdrawn(tx, { companyId: locked.companyId, issueIds: [saved!.id] });
+        }
 
         if (locked.channelId) {
           await tx
@@ -1701,13 +1719,15 @@ export function headlessChannelsSchemasRoutes(
         ]);
 
       const identifier = issueView.identifier;
+      const cards = actor.principalType === "agent"
+        ? await withholdHeldAnswers(db, targetIssue.companyId, interactionRows) : interactionRows;
       const detail: ThreadDetailView = {
         kind: "thread",
         issue: issueView,
         comments: commentRows.map((c) =>
           serializeCommentView(c, identifier, issueView.cursor),
         ),
-        interactions: interactionRows.map((i) =>
+        interactions: cards.map((i) =>
           mapInteractionRowToView(i, identifier, issueView.cursor),
         ),
         cursor: latestCursor,

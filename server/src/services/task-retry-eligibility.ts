@@ -5,10 +5,16 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 const UNSTARTED_SUPERSEDED_RUN_CODES = [
   "recovery_no_longer_needed",
   "issue_closed_before_start",
+  "issue_blocked",
   "issue_execution_lock_changed",
   "issue_disposition_repair_superseded",
 ];
-const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
+export const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed"; // Fork: also read by legacy-execution-recovery.ts
+/** A conversation's completion-report turn that the heartbeat cancels before dispatch because the report it was woken
+ * for is no longer current (ChatCompletionSupersededError). It began no work, so it is never the task's attempt: the
+ * conversation keeps showing its own latest turn, not a failed one with Retry. Only the pre-dispatch cancel records this
+ * code; a supersede after dispatch may have begun fails the run instead, and that run stays an attempt. */
+const PRE_DISPATCH_SUPERSEDED_COMPLETION_CODE = "chat_completion_superseded";
 
 export function isSuppressedDispositionRepairRun(run: {
   status: string;
@@ -26,7 +32,7 @@ export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.s
   errorCode: SQL | typeof heartbeatRuns.errorCode } = heartbeatRuns) {
   return sql`not (${run.status} = 'cancelled' and ((${run.startedAt} is null
     and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))
-    or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))`;
+    or coalesce(${run.errorCode}, '') in (${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}, ${PRE_DISPATCH_SUPERSEDED_COMPLETION_CODE})))`;
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {

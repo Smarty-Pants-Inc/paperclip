@@ -1,12 +1,13 @@
-import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
+import { LIVE_APP_CONTRACT, liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
-import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../connection-instructions.js";
+import { connectionInstructionsWithUnavailableNotice, type ConnectionReplay } from "../connection-instructions.js";
 import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
-import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNotNull, isNull, ne, not, notExists, notInArray, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import {
   heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
 } from "@paperclipai/db";
@@ -20,12 +21,21 @@ import {
   parseNativeExecutionInput,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
+import { nativeSha256 } from "./canonical.js";
+import { sameModelRoute } from "../heartbeat/model-route.fork.js";
+import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { archiveWorkAt, lastClaimAt, lastWorkedAt } from "./native-run-order.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
+import { notUnreadStart } from "./unread-saved-conversation.fork.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { fellOpeningConversation } from "./fallen-start.fork.js";
+import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
+import { piModelRefusedBeforeTurn } from "./failed-before-provider-turn.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -80,7 +90,7 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
-  options?: { codeModeEnabled?: boolean; liveApps?: boolean },
+  options?: { codeModeEnabled?: boolean; interactiveDecisionViewsEnabled?: boolean; liveApps?: boolean },
 ): string {
   // Ours: the deployment switch is the outer gate. While it is off (the default)
   // the served contract is exactly the earlier v20 one, whatever the instance's
@@ -110,6 +120,7 @@ export function nativeToolContractFingerprintForTarget(
             "always_advertised_run_issue_agent_binding_gated_current_task_description.v2",
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
           ...(scriptTool ? { runPaperclipScript: "experimental_enable_code_mode_gated.v1", codeModeEnabled } : {}),
+          ...(options?.interactiveDecisionViewsEnabled ? { interactiveDecisionViewsEnabled: true } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -240,9 +251,11 @@ export function resolveValidLockedToolContractFingerprint(input: {
   const allowed = new Set<string>();
   for (const liveApps of [false, true]) {
     for (const codeModeEnabled of [false, true]) {
-      allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-        codeModeEnabled, liveApps,
-      }));
+      for (const interactiveDecisionViewsEnabled of [false, true]) {
+        allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+          codeModeEnabled, interactiveDecisionViewsEnabled, liveApps,
+        }));
+      }
     }
   }
   if (input.providerKind === "codex") {
@@ -415,6 +428,7 @@ export { NATIVE_SESSION_PROVIDER_EVENT_TYPES };
 export async function nativeSessionProviderEvidence(
   db: Pick<Db, "select">,
   runIds: string[],
+  companyId?: string,
 ): Promise<Set<string>> {
   if (!runIds.length) return new Set();
   const rows = await db
@@ -422,6 +436,8 @@ export async function nativeSessionProviderEvidence(
     .from(heartbeatRunEvents)
     .where(
       and(
+        // Fork: keep session selection inside the requesting company.
+        companyId === undefined ? undefined : eq(heartbeatRunEvents.companyId, companyId),
         inArray(heartbeatRunEvents.runId, runIds),
         inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
       ),
@@ -429,6 +445,9 @@ export async function nativeSessionProviderEvidence(
     .groupBy(heartbeatRunEvents.runId);
   return new Set(rows.map((row) => row.runId));
 }
+
+// Fork: transient selection authority, not a field a stored run can supply.
+const keptForSuccessor = Symbol("keptForSuccessor");
 
 type NativeSessionResumeSelection = {
   companyId: string;
@@ -439,9 +458,13 @@ type NativeSessionResumeSelection = {
   beforeCreatedAt: Date;
   /** Recovery discovery must retain an ineligible newest progress barrier. */
   includeProgressBarrier?: boolean;
+  /** Fork: look for the last good turn behind starts that fell while the conversation opened, or that never reached a
+   * Runner. Only for the journal to go on from. Admission keeps naming the fallen start itself, as its repeat must. */
+  passFallenStarts?: boolean;
+  /** Fork: runs that the caller has proved to have left the conversation as they found it. */
+  passOver?: string[];
 };
 
-const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
@@ -452,7 +475,27 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     } catch { /* measuring only */ }
     return null;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  // Fork: this run goes on from the last saved turn. The turns behind it are neither resumed from nor searched again.
+  const back = input.currentRunId ? await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId }) : null;
+  if (back) {
+    const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
+    return saved?.id === back.savedRunId ? saved : null;
+  }
+  const barrier = await selectNativeSessionResumeBarrier(db, input, input.passOver ?? []);
+  // Fork: only this decision's successor may use the pin. An upload
+  // failure is never a source; require the exact writer immediately behind it.
+  if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
+    const pin = await readKeptRestart(db, input, barrier);
+    if (pin && !pin.stage) return { ...barrier, [keptForSuccessor]: input.currentRunId };
+    if (pin?.stage) {
+      for (const id of pin.uploads) {
+        if (!await nativeRunHasNoProviderWork(db, input, id, { allowDispatchHandoff: true, allowProcessStartup: true })) return barrier;
+      }
+      const writer = await selectNativeSessionResumeBarrier(db, input, [...pin.uploads, ...pin.stopped ?? []]);
+      if (writer?.id === pin.writerId && !writer.supersededByFreshContinuation &&
+        nativeSha256(writer.runnerProfileJson.sessionCheckpoint) === pin.writerDigest) return writer;
+    }
+  }
   // A failed follow-up may have started a process/controller without a turn.
   // Select its inherited source only when every skipped run has no own
   // checkpoint, result or provider progress and inherited that exact session.
@@ -534,19 +577,19 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
     || record(evidence.profile?.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1"
     || checkpoint.activeTurnId != null
     || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
-  if (await readProviderAttemptOutcome(db, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
-  return !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id);
+  if (await readProviderAttemptOutcome(db, { companyId: input.companyId, runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
+  return !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id);
 }
 
 /** Ordinary inherited followers can start a process/controller without a turn. */
 async function isUnstartedInheritedFollowUp(
   db: Db,
   input: NativeSessionResumeSelection,
-  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null; supersededByFreshContinuation: boolean;
+  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null;
+    supersededByFreshContinuation: boolean;
     processPid: number | null; processGroupId: number | null; processStartedAt: Date | null;
-    runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
+    runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown; driverKind?: string } },
 ): Promise<boolean> {
-  if (run.supersededByFreshContinuation) return false;
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
@@ -554,6 +597,27 @@ async function isUnstartedInheritedFollowUp(
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  // A recorded continuation revokes the failed writer, not the predecessor's conversation.
+  // Only skip it to the exact inherited checkpoint (source fields and cursor checked above).
+  if (run.status === "failed" && identity.runId === run.id && identity.companyId === input.companyId
+    && identity.agentId === input.agentId && identity.issueId === input.issueId && checkpoint.cursor == null) {
+    // Fork: a pre-turn failure can still belong to a live or retrying coordinator.
+    const failed = await preTurnFailure(db, { ...input, runId: run.id });
+    if (failed) return failed.lease === null && (failed.phase === null || failed.phase === "terminal_failure")
+      && !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id);
+    if (input.passFallenStarts && checkpoint.terminal == null && run.runnerProfileJson.nativeControllerRecovery == null
+      && (await fellOpeningConversation(db, { ...input, runId: run.id }) || (!await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: run.id })
+        && await nativeRunHasNoProviderWork(db, input, run.id, { allowDispatchHandoff: true, allowProcessStartup: true })))
+      && !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id)) return true;
+  }
+  if (run.supersededByFreshContinuation) return false;
+  // Fork: the controller journal can exist without any provider work. Only
+  // pass over a proved refusal of this exact inherited checkpoint; the caller
+  // still compares both provider ids and the cursor against the writer.
+  if (!input.includeProgressBarrier && run.status === "failed" && identity.runId === run.id &&
+      identity.companyId === input.companyId && identity.issueId === input.issueId && identity.agentId === input.agentId &&
+      checkpoint.driverKind === "pi_rpc" && checkpoint.terminal == null && checkpoint.semanticResult == null &&
+      piModelRefusedBeforeTurn({ ...run, driverKind: run.runnerProfileJson.driverKind ?? null })) return true;
   // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for
   // a run with no process identity, its own session identity, no cursor and no controller recovery; any of those may
   // mean a turn started.
@@ -644,10 +708,27 @@ export async function nativeRunHasNoProviderWork(db: Db,
       PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence.failureCode ?? "") &&
       (evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null ||
         await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: runId }))) return false;
-  return !(await nativeSessionProviderEvidence(db, [runId])).has(runId);
+  return !(await nativeSessionProviderEvidence(db, [runId], input.companyId)).has(runId);
 }
 
+const consumer = alias(heartbeatRuns, "resume_consumer");
+
 async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
+  const scope = and(
+    input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId),
+    eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
+    notUnreadStart(), // Fork
+  );
+  // Fork: the newest state is the one of the run that worked last, not of the run made last. The window sorts plain
+  // columns before anything reads a profile or an event.
+  // Physical reads without a receiving run are offline archive and migration checks, not live restores.
+  const archive = input.includeProgressBarrier && !input.currentRunId;
+  const recent = db.$with("native_resume_recent").as(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(scope)
+    .orderBy(sql`${heartbeatRuns.finishedAt} desc nulls first`, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
   const candidates = db.$with("native_resume_candidates").as(db
     .select({
       id: heartbeatRuns.id,
@@ -660,21 +741,14 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
       hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`.as("has_checkpoint"),
+      workedAt: (archive ? archiveWorkAt() : lastWorkedAt()).as("worked_at"),
+      claimedAt: sql<Date>`coalesce(${lastClaimAt()}, ${heartbeatRuns.createdAt})`.as("claimed_at"),
+      begunAnew: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`.as("begun_anew"),
     })
     .from(heartbeatRuns)
-    .where(
-      and(
-        input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
-        eq(heartbeatRuns.companyId, input.companyId),
-        eq(heartbeatRuns.agentId, input.agentId),
-        eq(heartbeatRuns.nativeIssueId, input.issueId),
-        eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-      ),
-    )
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-    .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
+    .where(and(scope, inArray(heartbeatRuns.id, db.select({ id: recent.id }).from(recent)))));
   const terminalStatuses = [...LEGACY_RETRY_SOURCE_TERMINAL_STATUSES];
-  const barrier = db.$with("native_resume_barrier").as(db
+  const progress = db.$with("native_resume_progress").as(db
     .select()
     .from(candidates)
     .where(and(skippedRunIds.length ? notInArray(candidates.id, skippedRunIds) : undefined, or(
@@ -689,13 +763,45 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       exists(db.select({ runId: heartbeatRunEvents.runId })
         .from(heartbeatRunEvents)
         .where(and(
+          eq(heartbeatRunEvents.companyId, input.companyId),
           eq(heartbeatRunEvents.runId, candidates.id),
           inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
         ))),
-    )))
-    .orderBy(desc(candidates.createdAt), desc(candidates.id))
+    ))));
+  // Fork: a run that has not ended has no last save yet. The newest-made one still stands in the way, whenever it last worked,
+  // and past any other open run only the newest-made state is taken, as before.
+  const newestMade = sql`(select made.id from ${progress} made order by made.created_at desc, made.id desc limit 1)`;
+  const barrier = db.$with("native_resume_barrier").as(db
+    .select()
+    .from(progress)
+    .orderBy(
+      desc(and(not(inArray(progress.status, terminalStatuses)), sql`${progress.id} = ${newestMade}`)!),
+      // A decision to begin anew after a run stands over every run claimed before it. Their late events do not lift it.
+      sql`exists (select 1 from ${progress} decided where decided.begun_anew and decided.claimed_at > ${progress}.claimed_at)`,
+      sql`${progress.workedAt} desc nulls last`, desc(progress.createdAt), desc(progress.id))
     .limit(1));
-  const [run] = await db.with(candidates, barrier)
+  // Fork: a run that has done nothing yet starts now, whenever it was made: every run known to have worked and ended is
+  // before it. The creation cut stays for a run that has begun, for a state without any record of when it was saved, and
+  // while any other run of the conversation has not ended.
+  const startsNow = input.currentRunId ? exists(db.select({ id: consumer.id }).from(consumer).where(and(
+    eq(consumer.id, input.currentRunId), eq(consumer.companyId, input.companyId), eq(consumer.agentId, input.agentId),
+    inArray(consumer.status, ["queued", "running"]), isNull(consumer.processPid), isNull(consumer.processGroupId), isNull(consumer.processStartedAt),
+    isNull(consumer.sessionIdAfter), isNull(consumer.nativePhase),
+    sql`coalesce(${consumer.runnerProfileJson}->'sessionCheckpoint', 'null'::jsonb) = 'null'::jsonb`,
+    sql`coalesce(${consumer.runnerProfileJson}->'nativeExecutionInput', 'null'::jsonb) = 'null'::jsonb`,
+    notExists(db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.currentRunId)))),
+    notExists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, input.companyId), eq(heartbeatRunEvents.runId, input.currentRunId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES, ...OWN_PROCESS_START_EVENT_TYPES]))))))) : undefined;
+  const madeInTime = sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`;
+  // With an open peer only the newest-made state, made in time, can be used. Recovery must see a
+  // refused barrier, not an empty history that might be mistaken for permission to start fresh.
+  const peerAllows = or(
+    notExists(db.select({ id: progress.id }).from(progress).where(not(inArray(progress.status, terminalStatuses)))),
+    and(sql`${barrier.id} = ${newestMade}`, madeInTime),
+  )!;
+  const [run] = await db.with(recent, candidates, progress, barrier)
     .select({
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
@@ -706,6 +812,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       runtimeMode: heartbeatRuns.runtimeMode,
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
+      ...(input.includeProgressBarrier && input.currentRunId ? { blockedByOpenPeer: sql<boolean>`not (${peerAllows})` } : {}),
       supersededByFreshContinuation: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
@@ -716,6 +823,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         nativeExecutionInput: unknown;
         sessionCheckpoint: unknown;
         nativeControllerRecovery: unknown;
+        driverKind?: string;
+        failedBeforeProviderTurn?: unknown;
         nativeProviderStateUnsaved?: unknown;
         nativeDeliveredAssignmentDigest?: unknown;
       }>`jsonb_build_object(
@@ -725,12 +834,15 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         'nativeControllerRecovery', ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery',
         '${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}'
       ) || jsonb_strip_nulls(jsonb_build_object(
+        'driverKind', ${heartbeatRuns.driverKind},
+        'failedBeforeProviderTurn', ${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn',
         'nativeDeliveredAssignmentDigest', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentDigest'
       ))`,
       // The wake, the canonical brief, and a session control run's markers only when present (it submitted no brief).
       contextSnapshot: sql<{
         paperclipWake: unknown;
         paperclipIssue: unknown;
+        leavesWaitingMessages?: boolean;
         contextCompactionRequestId?: unknown;
         goalControlRequestId?: unknown;
         resumeSessionGoalHeartbeat?: unknown;
@@ -741,6 +853,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
             from jsonb_each(${heartbeatRuns.contextSnapshot}->'paperclipIssue') as brief
             where brief.key in ('id', 'title', 'description')) else ${heartbeatRuns.contextSnapshot}->'paperclipIssue' end
       ) || jsonb_strip_nulls(jsonb_build_object(
+        'leavesWaitingMessages', ${heartbeatRuns.contextSnapshot}->'leavesWaitingMessages',
         'contextCompactionRequestId', ${heartbeatRuns.contextSnapshot}->'contextCompactionRequestId',
         'goalControlRequestId', ${heartbeatRuns.contextSnapshot}->'goalControlRequestId',
         'resumeSessionGoalHeartbeat', ${heartbeatRuns.contextSnapshot}->'resumeSessionGoalHeartbeat'
@@ -753,7 +866,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
         eq(barrier.hasCheckpoint, true),
-        sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
+        peerAllows,
+        or(madeInTime, startsNow && and(isNotNull(barrier.workedAt), startsNow)),
       ]),
       sql`${heartbeatRuns.companyId}::text = ${input.companyId}`,
       sql`${heartbeatRuns.agentId}::text = ${input.agentId}`,
@@ -801,7 +915,7 @@ export async function prepareNativeSessionBootstrapPersistence(
   },
 ) {
   const hasProviderEvents = (
-    await nativeSessionProviderEvidence(db, [input.run.id])
+    await nativeSessionProviderEvidence(db, [input.run.id], input.execution.binding.companyId)
   ).has(input.run.id);
   const profile = record(input.run.runnerProfileJson);
   if (
@@ -901,6 +1015,25 @@ export function matchesNativeSessionProviderLevelVariant(
     PI_SESSION_THINKING_LEVELS.some(level => level !== provider.piRpcThinkingLevel && matches({ ...withoutLevel, piRpcThinkingLevel: level }));
 }
 
+/**
+ * Whether a digest made from a whole provider names one that the resume accepts from an earlier run. A digest cannot be read back, so the
+ * models that this conversation's runs recorded are tried in the current provider's place. A match proves that all the rest is the same.
+ * Another route is another account (conversation-keep-rule.fork.ts, reason 3). It never opens such a save, also when that rule is off.
+ */
+export function matchesSavedNativeSessionProvider(
+  provider: SessionProvider,
+  earlierModels: readonly string[],
+  matches: (saved: SessionProvider) => boolean,
+): boolean {
+  if (matches(provider) || matchesNativeSessionProviderLevelVariant(provider, matches)) return true;
+  if (provider.kind !== "pi_rpc") return false;
+  return earlierModels.some(model => {
+    const saved: SessionProvider = { ...provider, model };
+    return sameModelRoute(model, provider.model ?? null) && nativeSessionProvidersMatchAcrossPiSelections(saved, provider) &&
+      (matches(saved) || matchesNativeSessionProviderLevelVariant(saved, matches));
+  });
+}
+
 function nativeCheckpointWorkspaceScope(
   execution: NativeExecutionInput,
   owningRunId: string,
@@ -921,6 +1054,17 @@ function nativeCheckpointWorkspaceScope(
         kind: "managed" as const,
         id: execution.binding.executionWorkspaceId,
       };
+}
+
+/** Fork: whether a saved run worked in another folder than this one, for the reason the person reads. Decides nothing. */
+export function nativeWorkspaceDiffers(previousRun: { id: string; runnerProfileJson: unknown }, currentExecution: NativeExecutionInput,
+  assignedRemoteRoot: string | null): boolean {
+  const profile = record(previousRun.runnerProfileJson);
+  try {
+    const savedRoot = record(profile.sessionCheckpoint).workingDirectory;
+    return !sameWorkspaceScope({ previousExecution: parseNativeExecutionInput(profile.nativeExecutionInput), previousRunId: previousRun.id, currentExecution })
+      || (typeof savedRoot === "string" && savedRoot.startsWith("/") && assignedRemoteRoot?.startsWith("/") === true && savedRoot !== assignedRemoteRoot);
+  } catch { return false; }
 }
 
 function sameWorkspaceScope(input: {
@@ -958,15 +1102,19 @@ export function buildNativeExecutionWithCheckpoint(input: {
   allowPiSkillVersionChange?: boolean;
   /** The fingerprint kept this exact saved task session across an instructions edit. */
   allowPiInstructionChange?: boolean;
-  /** The fingerprint kept this exact saved task session under its previous connection-instruction composition: this run's omissions. */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  /** Fork: the keep rule kept this exact saved task session (conversation-keep-rule.fork.ts): any change of settings. */
+  allowPiSettingsChange?: boolean;
+  /** The fingerprint verified the prior guidance and app selection of this task session. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
   /** null = the requested crash resume has no matching watchdog delivery. */
   keptPiCrash?: KeptPiCrash | null;
   vetoPiPromptComposition?: boolean;
+  piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -991,6 +1139,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        piLegacyMcpDigest: input.piLegacyMcpDigest,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -998,10 +1147,12 @@ export function buildNativeExecutionWithCheckpoint(input: {
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
         allowPiInstructionChange: input.allowPiInstructionChange,
+        allowPiSettingsChange: input.allowPiSettingsChange,
         allowPiConnectionNotice: input.allowPiConnectionNotice,
         requireSameSession: input.requireSameSession,
         keptPiCrash: input.keptPiCrash,
         codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -1010,6 +1161,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        piLegacyMcpDigest: input.piLegacyMcpDigest,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1017,10 +1169,12 @@ export function buildNativeExecutionWithCheckpoint(input: {
         refreshTools: input.refreshTools,
         allowPiSkillVersionChange: input.allowPiSkillVersionChange,
         allowPiInstructionChange: input.allowPiInstructionChange,
+        allowPiSettingsChange: input.allowPiSettingsChange,
         allowPiConnectionNotice: input.allowPiConnectionNotice,
         requireSameSession: input.requireSameSession,
         keptPiCrash: input.keptPiCrash,
         codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       })
     : null;
   if (checkpoint)
@@ -1154,58 +1308,119 @@ function piReplayMatches(saved: NativeRuntimeContextSnapshot, current: NativeRun
       piSkillVersionsAndInstructionsChanged(saved, current, toolRefreshOnResume));
 }
 
+/**
+ * Fork: the one authority for a change of settings, given by the keep rule for this exact saved session. Instructions, app
+ * notes and skills are what a new Pi launch reads afresh, so they may differ, together with a release's prompt. The rest of
+ * the context must match, as must everything the callers compare: the tool contract, the binding, the folder, the work and
+ * home modes, the driver. Only a cold resume may use it: a live process has the settings it was started with.
+ */
+export function piSettingsOnlyChanged(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot,
+  toolRefreshOnResume?: boolean): boolean {
+  if (!isDeepStrictEqual(previous.prompt, current.prompt) && previous.prompt.revision === current.prompt.revision) return false;
+  const { aggregateDigest: _digest, connectionInstructions: _notes, ...rest } = previous;
+  return canonicalNativeRuntimeContextDigest({
+    ...rest, prompt: current.prompt, instructions: current.instructions, skills: current.skills,
+    ...(current.connectionInstructions ? { connectionInstructions: current.connectionInstructions } : {}),
+    ...(toolRefreshOnResume === true ? { mcp: current.mcp } : {}),
+  }) === current.aggregateDigest;
+}
+
 /** Pi reads the release prompt at launch. Substitute only that part, then apply the same
  * independent replay checks as a same-release turn. This never authorizes live process reuse. */
 export function piRuntimePromptRefreshMatches(previous: NativeExecutionInput, current: NativeExecutionInput,
   authority?: PiReplayAuthority): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return false;
-  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || JSON.stringify(previous.provider) !== JSON.stringify(current.provider)) return false;
+  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc") return false;
   const saved = previous.runtimeContext, next = current.runtimeContext;
   if (isDeepStrictEqual(saved.prompt, next.prompt)) return false;
   const refreshed = { ...saved, prompt: next.prompt };
   refreshed.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshed);
-  // Preserve the existing prompt-only match. Composing other changes requires a different
-  // release and run of this exact session, never a model or connection-text change.
-  if (refreshed.aggregateDigest === next.aggregateDigest) return true;
+  // Fork: keep the prompt-only exception exact. A new Pi launch can also
+  // apply an admitted model or thinking level, but only on another release
+  // and run of this same conversation with all other replay gates intact.
+  if (refreshed.aggregateDigest === next.aggregateDigest && nativeSessionProvidersMatch(previous.provider, current.provider)) return true;
   return authority !== undefined && saved.prompt.revision !== next.prompt.revision &&
     previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
     previous.binding.agentId === current.binding.agentId && previous.binding.companyId === current.binding.companyId &&
-    previous.session.normalizedSessionId === current.session.normalizedSessionId &&
+    !!previous.session.normalizedSessionId && previous.session.normalizedSessionId === current.session.normalizedSessionId &&
+    nativeSessionProvidersMatch(previous.provider, current.provider, true) &&
     isDeepStrictEqual(saved.connectionInstructions, next.connectionInstructions) &&
     piReplayMatches(refreshed, next, authority);
 }
 
 /**
- * Fork (pi_rpc): a session saved while connection-availability notices were part of the standing connection instructions.
- * Its saved block is exactly this run's standing block with this run's notice appended (the previous composition,
- * connection-instructions.ts). The previous context with the current block in its place, or null when it is not exactly
- * that. `omissions` is the fingerprint's own authorization for this saved task session: this run's omissions, verified by
- * connection id (verifiedLegacyNoticeOmissions); without them nothing is accepted, and no text is recognized. A Pi launch, a resumed
- * session included, carries the connection instructions in its system text, so the session takes the standing text at its
- * next turn, and this turn's notice reaches it in the wake.
+ * Compare the previous Pi context with this turn's connection selection substituted. Require either the exact
+ * availability change verified at preparation, or a saved block with the verified legacy notice appended.
+ * The result is for comparison only: the next launch takes the current instructions and skill lease.
  */
 export function piConnectionNoticeMoved(
   previous: NativeRuntimeContextSnapshot,
   current: NativeRuntimeContextSnapshot,
-  omissions: ReadonlyArray<ConnectionInstructionOmission> | undefined,
+  omissions: ReadonlyArray<ConnectionReplay> | undefined,
 ): NativeRuntimeContextSnapshot | null {
   const saved = previous.connectionInstructions, standing = current.connectionInstructions ?? null;
-  if (!saved || isDeepStrictEqual(saved, standing) || !omissions?.length) return null;
-  // Exactly the previous composition of this run's standing block and this run's verified omissions, byte for byte.
-  if (!isDeepStrictEqual(connectionInstructionsWithUnavailableNotice(standing, omissions), saved)) return null;
+  if (!omissions?.length || isDeepStrictEqual(saved ?? null, standing)) return null;
+  if (omissions.length === 1 && "availability" in omissions[0]!) {
+    const { from, to, removed, added } = omissions[0].availability;
+    const digest = (block: typeof saved | null) => block ? createHash("sha256").update(block.text).digest("hex") : null;
+    if (digest(saved) !== from || digest(standing) !== to || (saved?.digest ?? null) !== from || (standing?.digest ?? null) !== to) return null;
+    // Only whole approved app skills from the sources that changed availability can move. The usual matcher below
+    // still checks every other skill (including version replay), the prompt, instructions and tool contract.
+    const skills = [...previous.skills];
+    for (const [key, name, bundle] of removed) {
+      const index = skills.findIndex(s => s.key === key && s.runtimeName === name && s.bundle.digest === bundle && s.versionId === null);
+      if (index < 0 || current.skills.some(s => s.key === key)) return null;
+      skills.splice(index, 1);
+    }
+    for (const [key, name, bundle] of added) {
+      const skill = current.skills.find(s => s.key === key && s.runtimeName === name && s.bundle.digest === bundle && s.versionId === null);
+      if (!skill || skills.some(s => s.key === key)) return null;
+      skills.push(skill);
+    }
+    previous = { ...previous, skills };
+  } else {
+    const notices = omissions.filter(o => "id" in o);
+    if (!saved || notices.length !== omissions.length || !isDeepStrictEqual(connectionInstructionsWithUnavailableNotice(standing, notices), saved)) return null;
+  }
   const { aggregateDigest: _digest, connectionInstructions: _saved, ...parts } = previous;
   const moved = { ...parts, ...(standing ? { connectionInstructions: standing } : {}) };
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
+/** Fork: the prompt revisions that were in use while the saved context still held the agent's assigned tools. The change
+ * to live discovery came without a prompt change, so a session with v9 can hold either form. */
+export const ASSIGNED_TOOL_PROMPT_REVISIONS: ReadonlySet<string> = new Set(["paperclip-execution.v8", "paperclip-execution.v9"]);
+
+// Fork: verify the selected legacy assignment and its owner. Only the comparison
+// copy gets the live contract; no old tool declarations are carried forward.
+export function piLiveAppComparison(previous: NativeExecutionInput, current: NativeExecutionInput,
+  options: { toolRefreshOnResume?: boolean; piLegacyMcpDigest?: string }): NativeExecutionInput {
+  const digest = options.piLegacyMcpDigest;
+  if (!digest || !options.toolRefreshOnResume || !/^[a-f0-9]{64}$/.test(digest) ||
+      previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" ||
+      previous.binding.runId === current.binding.runId || previous.binding.companyId !== current.binding.companyId ||
+      previous.binding.agentId !== current.binding.agentId || previous.binding.issueId !== current.binding.issueId ||
+      previous.session.normalizedSessionId !== current.session.normalizedSessionId ||
+      !("runtimeContext" in previous && "runtimeContext" in current)) return previous;
+  const saved = previous.runtimeContext, next = current.runtimeContext;
+  if (!ASSIGNED_TOOL_PROMPT_REVISIONS.has(saved.prompt.revision) || saved.mcp.assignmentSetId !== `sha256:${digest}` ||
+      saved.mcp.digest !== digest || (saved.mcp.bindingId !== null && saved.mcp.bindingId !== `native-mcp:${previous.binding.runId}`) ||
+      !liveAppContext(next) || next.mcp.bindingId !== null || next.mcp.digest !== createHash("sha256").update(LIVE_APP_CONTRACT).digest("hex")) return previous;
+  const projected = { ...saved, mcp: next.mcp };
+  return { ...previous, runtimeContext: { ...projected, aggregateDigest: canonicalNativeRuntimeContextDigest(projected) } } as NativeExecutionInput;
+}
+
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput,
-  options: PiReplayAuthority & { allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>; vetoPiPromptComposition?: boolean }): boolean {
+  options: PiReplayAuthority & { allowPiSettingsChange?: boolean; allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>; vetoPiPromptComposition?: boolean; piLegacyMcpDigest?: string }): boolean {
   const { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange, allowPiConnectionNotice } = options;
+  if (!options.vetoPiPromptComposition) previous = piLiveAppComparison(previous, current, options);
   // A Pi prompt, skill or notice exception cannot authorize stale app declarations.
   if (usesLiveApps(previous) !== usesLiveApps(current) || (usesLiveApps(current) && !toolRefreshOnResume)) return false;
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
   if (!pi) return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume);
+  if (options.allowPiSettingsChange === true && !options.vetoPiPromptComposition && previous.binding.runId !== current.binding.runId
+    && piSettingsOnlyChanged(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume)) return true;
   const authority = { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange };
   const matches = (saved: NativeExecutionInput & { runtimeContext: NativeRuntimeContextSnapshot }) =>
     piReplayMatches(saved.runtimeContext, current.runtimeContext, authority) ||
@@ -1215,6 +1430,21 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
   const moved = pi && allowPiConnectionNotice?.length
     ? piConnectionNoticeMoved(previous.runtimeContext, current.runtimeContext, allowPiConnectionNotice) : null;
   return moved !== null && matches({ ...previous, runtimeContext: moved } as typeof previous);
+}
+
+const PLAN_AND_WORK: ReadonlySet<string> = new Set(["standard", "planning"]);
+
+/**
+ * Fork: a Pi task keeps its conversation when it enters or leaves Plan mode. For Pi the mode is only the tools it is
+ * launched with (`pi-plan-environment.ts`), and Pi records tools taken away and given back in the conversation itself.
+ * Returns the saved input as if it had been written in the current mode. This permits a new launch to resume the
+ * saved conversation, never the reuse of a running Pi: that gate compares the exact inputs.
+ */
+export function savedPiInputInCurrentMode<T extends NativeExecutionInput>(saved: T, current: NativeExecutionInput): T {
+  if (saved.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || saved.binding.runId === current.binding.runId
+    || saved.binding.issueId !== current.binding.issueId || !("executionMode" in saved) || !("executionMode" in current)
+    || !PLAN_AND_WORK.has(saved.task.workMode) || !PLAN_AND_WORK.has(current.task.workMode)) return saved;
+  return { ...saved, task: { ...saved.task, workMode: current.task.workMode }, executionMode: current.executionMode };
 }
 
 /**
@@ -1230,6 +1460,7 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeSessionId: string | null;
     errorCode?: string | null;
     supersededByFreshContinuation?: boolean;
+    [keptForSuccessor]?: string;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1242,14 +1473,18 @@ export function rebindNativeSessionCheckpoint(input: {
   allowPiSkillVersionChange?: boolean;
   /** The fingerprint kept this exact saved task session across an instructions edit. */
   allowPiInstructionChange?: boolean;
-  /** The fingerprint kept this exact saved task session under its previous connection-instruction composition: this run's omissions. */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  /** Fork: the keep rule kept this exact saved task session (conversation-keep-rule.fork.ts): any change of settings. */
+  allowPiSettingsChange?: boolean;
+  /** The fingerprint verified the prior guidance and app selection of this task session. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
   keptPiCrash?: KeptPiCrash | null;
   vetoPiPromptComposition?: boolean;
+  piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
@@ -1279,19 +1514,23 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("provider_side_effect_pending", false, true); } catch { /* measuring only */ }
     return null;
   }
-  // A failed provider terminal remains the progress barrier, but its session
-  // is unusable. The builder starts fresh in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) {
+  // Fork: only the successor with the rechecked, stopped transport pin
+  // can read a failed terminal. This is never permission to replace it.
+  const acceptedTransport = input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED &&
+    input.previousRun[keptForSuccessor] === input.currentExecution.binding.runId &&
+    input.previousRun.supersededByFreshContinuation === true && input.currentExecution.provider.kind === "pi_rpc";
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !acceptedTransport) {
     try { warnRefusal("provider_terminal_failed", false, true); } catch { /* measuring only */ }
     return null;
   }
   if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
   if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
-  // Preserve the superseded writer fence. Only the exact successor named by the system's
-  // kept Pi crash decision may read that failed start's checkpoint; all ordinary checks still apply.
+  // Fork: keep the revoked writer fenced, except for its checked successor.
+  // A Pi crash still needs the complete, separate crash proof below.
   const crash = input.keptPiCrash;
-  if (input.previousRun.supersededByFreshContinuation === true || crash !== undefined) {
+  const kept = input.previousRun[keptForSuccessor];
+  if ((input.previousRun.supersededByFreshContinuation === true && (!kept || kept !== input.currentExecution.binding.runId)) || crash !== undefined) {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
     if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true
@@ -1317,9 +1556,18 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeToolContractFingerprintForTarget(
       executionTargetKind,
       input.currentExecution.provider.kind,
-      { codeModeEnabled: input.codeModeEnabled === true, liveApps: usesLiveApps(input.currentExecution) },
+      {
+        codeModeEnabled: input.codeModeEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
+        liveApps: usesLiveApps(input.currentExecution),
+      },
     );
-  if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
+  // Fork: code mode switched on or off is a change of settings. Pi takes its tools from each launch, not from the thread, so under
+  // the keep rule the same contract with that one switch the other way continues. Any other contract is refused as before.
+  const codeModeSwitched = () => input.allowPiSettingsChange === true && input.currentExecution.provider.kind === "pi_rpc"
+    && previousProfile.nativeToolContractFingerprint === nativeToolContractFingerprintForTarget(executionTargetKind, "pi_rpc",
+      { codeModeEnabled: input.codeModeEnabled !== true, liveApps: usesLiveApps(input.currentExecution) });
+  if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint && !codeModeSwitched()) {
     // TEST build only (smarty-dev#4605).
     try {
       warnRefusal("tool_contract_fingerprint", expectedToolContractFingerprint, previousProfile.nativeToolContractFingerprint);
@@ -1368,6 +1616,7 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
+  previousExecution = savedPiInputInCurrentMode(previousExecution, current);
   const providerMatches = nativeSessionProvidersMatch(previousExecution.provider, current.provider,
     input.previousRun.id !== current.binding.runId);
   if (
@@ -1447,15 +1696,18 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
     return null;
   }
-  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true
+  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true || acceptedTransport
     ? ("same_session_only" as const)
     : !input.refreshTools && priorSemanticResult.reportedWorkDisposition === "yielded" &&
         priorContinuation.kind === "response_wake"
       ? ("allow_replacement_after_governed_wait" as const)
       : ("allow_replacement_after_resume_failure" as const);
 
+  // A different run inherits the conversation, never the prior provider's process.
+  const checkpoint = structuredClone(rawCheckpoint);
+  if (input.previousRun.id !== current.binding.runId) delete checkpoint.process;
   return {
-    ...(structuredClone(rawCheckpoint) as unknown as PersistedNativeSession),
+    ...(checkpoint as unknown as PersistedNativeSession),
     identity: {
       runId: current.binding.runId,
       sessionId: normalizedSessionId,

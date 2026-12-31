@@ -1,5 +1,6 @@
 import { notifyMuseContactVerification } from "./modules/external-agents/index.js";
 import { randomBytes } from "node:crypto";
+import { onPrimaryAgentLinkMembershipChanged } from "./services/primary-agent-links.js";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companies, companyMemberships, instanceUserRoles } from "@paperclipai/db";
@@ -146,6 +147,8 @@ export async function claimBoardOwnership(
           .update(companyMemberships)
           .set({ status: "active", membershipRole: "owner", updatedAt: new Date() })
           .where(eq(companyMemberships.id, existing.id));
+        // Reactivation advances the person's link history; it never clears a stored end.
+        await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, company.id, opts.userId, "active");
       }
     }
   });

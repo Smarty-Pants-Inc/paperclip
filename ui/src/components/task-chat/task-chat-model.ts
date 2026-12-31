@@ -17,6 +17,8 @@ import type { RunWorkMark } from "@/api/activity";
 import type { NativeRunReasoningSource } from "@/components/transcript/useNativeRunReasoning";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
+import type { TaskChatRoutineEditItem } from "./routine-edit-items";
+export type { TaskChatRoutineEditItem };
 import type {
   Issue,
   TaskBrowser,
@@ -147,10 +149,14 @@ export interface TaskChatMessageItem {
   authorUserId?: string | null;
   authorAvatarUrl?: string | null;
   isCurrentUser?: boolean;
+  /** Looks only: in a chat with an owner, the owner wrote it, whoever looks. Unset: isCurrentUser decides. Rights stay with isCurrentUser. */
+  ownSide?: boolean;
   actorProfileAttribution?: import("../CommentStructuredMeta").ResolvedActorProfileAttribution | null;
   kvLabels?: Record<string, string> | null;
   schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
   text: string;
+  /** "plain": a person's text from the plain chat composer, shown exactly as typed. Unset: Markdown. */
+  bodyFormat?: "plain";
   /** Runner-authored output channel. Legacy adapters leave this unset. */
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */
@@ -288,6 +294,13 @@ export interface TaskChatToolItem {
    * next to the tool name — the v7 toolrow "target".
    */
   target?: string;
+  /** Ours: `target` lists the call's raw arguments, because none of them names its subject. */
+  targetIsArguments?: true;
+  /**
+   * What identifies the call for retry matching when its shown target does not: a Paperclip API call's raw
+   * operation, whose plain-words target can be shared by different operations. Never rendered.
+   */
+  retryIdentity?: string;
   /**
    * Task the call is about, when its input named one by UUID. Rows show the
    * task's identifier for it; the UUID itself is never rendered.
@@ -506,6 +519,9 @@ export interface TaskChatProviderActivityItem {
   startedAt?: string;
   /** Automatic approval review that let this tool execution run. */
   autoReview?: TaskChatAutoReview;
+  /** Ours: the app tool a wrapper call runs, and whether "Subject" lists its raw arguments (see TaskChatToolItem). */
+  appToolName?: string;
+  subjectIsArguments?: true;
   /** A failed tool execution the agent repeated on the same target and the repeat succeeded. */
   retried?: boolean;
 }
@@ -786,6 +802,7 @@ export type TaskChatItem =
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
   | TaskChatRecordActivityItem
+  | TaskChatRoutineEditItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

@@ -54,7 +54,7 @@ const companyReservedSql = (deletionReservations: SQL) =>
 
 /**
  * What counts against the limit, from the instance-owned row kept_storage_usage: the kept queue rows' recorded bytes and
- * the bytes reserved by claimed company deletions. Database triggers (migration 0597) keep that row in step with every
+ * the bytes reserved by claimed company deletions. Database triggers (migration 0648) keep that row in step with every
  * write to the queue and to companies.deletion_reservations, when the writing transaction commits; so an admission
  * compares this one row without summing other companies' records. A teardown queues a company's rows and deletes
  * its reservation in one commit, moving its bytes from reserved to kept: never missed, never counted twice.

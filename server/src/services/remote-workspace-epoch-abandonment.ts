@@ -4,6 +4,7 @@ import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@pa
 import { persistActivity } from "./activity-log.js";
 import { initialRecipe, recipeOwnsSource } from "./remote-workspace-initial-recipe.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspace-abandoned-epoch.v1";
@@ -55,6 +56,7 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
     remoteWorkspaceAbandonedEpochs: kept.filter(receipt => held(receipt) || releasedHistory.includes(receipt)) };
   // The migration receipt names the old root as the next preparation's root.
   delete metadata.nativeWorkspaceMigration;
+  await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
   const [saved] = await tx.update(executionWorkspaces).set({ providerRef: null, cwd: `/workspaces/${workspace.id}`, metadata,
     updatedAt: new Date() }).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, input.companyId))).returning();
   await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "remote-workspaces",

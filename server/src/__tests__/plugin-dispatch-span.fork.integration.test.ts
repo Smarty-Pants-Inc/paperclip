@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { describe, expect, it } from "vitest";
+import type { PluginEnvironmentSyncInParams } from "@paperclipai/plugin-sdk";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { createRunPreparationTiming, drainRunPreparationPhases, withRunExecutionTiming } from "../services/execution-preparation-timing.js";
 import { createNativeRunTrace } from "../services/native-runtime/native-run-trace.js";
@@ -53,13 +54,21 @@ describe("execution.plugin_dispatch span details", () => {
           cwd: "/workspace",
           delayMs: 70,
         } as never);
-        await expect(manager.call(PLUGIN_ID, "environmentSyncIn", {
+        // A real, typed sync request with operations: the dispatch span must still carry the method only, never a
+        // count or size derived from the request.
+        const syncInParams: PluginEnvironmentSyncInParams = {
           driverKey: "test-driver",
           companyId: "company-1",
           environmentId: "environment-1",
           config: {},
           lease: { providerLeaseId: "lease-1", expiresAt: null },
-        } as never)).rejects.toThrow("Unhandled method");
+          operations: [
+            { operationId: "op-1", files: [] },
+            { operationId: "op-2", files: [] },
+            { operationId: "op-3", files: [] },
+          ],
+        };
+        await expect(manager.call(PLUGIN_ID, "environmentSyncIn", syncInParams as never)).rejects.toThrow("Unhandled method");
 
         await provider.forceFlush();
         const dispatchSpans = exporter.getFinishedSpans().filter(span => span.name === "execution.plugin_dispatch");

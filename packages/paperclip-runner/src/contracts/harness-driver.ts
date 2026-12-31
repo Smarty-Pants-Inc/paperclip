@@ -483,6 +483,16 @@ export interface AcpxSessionIdentity {
 
 export type PersistedHarnessProviderIdentity = AcpxSessionIdentity;
 
+/** Process identities observed for a native provider lifetime and retained
+ * in its durable checkpoint so recovery can prove whether the provider still
+ * runs after its Runner is gone. */
+export interface PersistedHarnessProcessIdentity {
+  runnerPid: number;
+  runnerProcessGroupId: number | null;
+  providerPid: number;
+  providerProcessStartedAt: string | null;
+}
+
 export interface PersistedHarnessSession {
   driverKind: string;
   /** Execution-host startup root, revalidated before a cold provider launch. */
@@ -522,6 +532,8 @@ export interface PersistedHarnessSession {
     | "same_session_only"
     | "allow_replacement_after_governed_wait"
     | "allow_replacement_after_resume_failure";
+  /** Provider and Runner process identities observed for this session lifetime. */
+  process?: PersistedHarnessProcessIdentity;
   awaitingProviderTurn?: boolean;
 }
 
@@ -611,6 +623,24 @@ function runnerProviderStartFailure(error: unknown, depth = 0): ProviderStartFai
     return { kind: match[2]?.startsWith("process exited") ? "exit" : "timeout", signal: null, failedStage };
   }
   return runnerProviderStartFailure(value.cause, depth + 1);
+}
+
+/** Fork: a saved Pi conversation got no answer while it was reopened, where providerStartFailure says nothing: the
+ * Runner's own class for a start that outlasted the controller's wait, and its fixed phrase for a silent read of the
+ * reopened thread. Read from the Runner's authenticated result of run.attach, never from other text. */
+const RUNNER_REOPEN_NO_ANSWER = /^(?:failed to start Codex provider: |failed to resume Pi provider: )?failed to start pi_rpc provider: (?:Codex (initialize|thread\/resume|thread\/read) response timed out(?= stderrTail=|$)|Provider (initialize|thread\/resume|thread\/read) exceeded its bounded response deadline$)/;
+export function savedSessionReopenNoAnswer(error: unknown, depth = 0): ProviderStartFailure | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  const command = value.runnerCommandResult as Record<string, unknown> | undefined;
+  const detail = command?.result as Record<string, unknown> | undefined;
+  if (command?.commandType === "run.attach" && command.status === "failed" && detail) {
+    if (detail.code !== "command_execution_failed" || detail.providerFailure !== undefined || typeof detail.message !== "string"
+      || (detail.classification !== undefined && detail.classification !== "provider_start_no_answer")) return null;
+    const match = RUNNER_REOPEN_NO_ANSWER.exec(detail.message);
+    return match && { kind: "timeout", signal: null, failedStage: (match[1] ?? match[2]) === "initialize" ? "initialize" : "thread_open" };
+  }
+  return savedSessionReopenNoAnswer(value.cause, depth + 1);
 }
 
 export type RunnerRecoveryFailureClass =

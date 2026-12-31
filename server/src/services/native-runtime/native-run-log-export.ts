@@ -6,6 +6,7 @@ import { nativeSha256 } from "./canonical.js";
 import type { RunLogHandle, RunLogStore } from "../run-log-store.js";
 import { compactRunLogChunk } from "../heartbeat/run-log.js";
 import { MAX_RUN_LOG_RECORD_BYTES } from "../run-log-record-limits.js";
+import { logger } from "../../middleware/logger.js";
 
 export function formatNativeRunLogEvent(event: PrpEvent) {
   return `${JSON.stringify({ type: "paperclip.prp.event", event })}\n`;
@@ -115,6 +116,13 @@ function matchesPublishedEvent(source: unknown, published: unknown) {
   return nativeSha256(published) === nativeSha256(matchPublishedImageOmissions(source, published));
 }
 
+/** Fork: JSON text can hold a number that reads as Infinity, and the canonical form writes that like null. Such a record is no proof. */
+function isComparableObject(value: unknown): value is Record<string, unknown> {
+  const finite = (part: unknown): boolean => typeof part === "number" ? Number.isFinite(part)
+    : !part || typeof part !== "object" || Object.values(part).every(finite);
+  return !!value && typeof value === "object" && !Array.isArray(value) && finite(value);
+}
+
 /** Recover a compactor omission contained within one source-backed JSON string.
  * Retained properties may have any order: JSONB does not retain writer ordering.
  * Reconstruct the complete envelope, prove the exact compactor output, and then
@@ -217,13 +225,16 @@ export function createNativeRunLogCoverageVerifier(
       envelope = restored;
     }
     if (envelope?.type !== "paperclip.prp.event") return;
-    let event: PrpEvent;
+    let event: PrpEvent | Record<string, unknown> | undefined;
     try {
       const parsed = validatePrpEvent(envelope.event);
-      if (!parsed.ok) throw unproven();
-      event = parsed.event;
-    } catch {
-      throw unproven();
+      if (parsed.ok) event = parsed.event;
+    } catch { /* Decided below. */ }
+    if (!event) {
+      // Fork: redaction can lengthen a string past the event schema's limit. For such a record the comparison below, of the
+      // complete record with its redacted source event, is the proof.
+      if (!options?.redactChunks || !isComparableObject(envelope.event)) throw unproven();
+      event = envelope.event;
     }
     expected ??= await next();
     if (
@@ -272,6 +283,39 @@ export function createNativeRunLogCoverageVerifier(
   };
 }
 
+/**
+ * Record the proof that spares the next writer of the run a full re-read of its log. It is optional: the cursor stands on
+ * this writer's own check, so a proof that cannot be recorded (a refused or hung proof write, output admitted meanwhile
+ * that leaves the log unprovable) never stops the export. A writer that has really failed fails at its next record.
+ */
+async function recordOptionalSourceProof(input: {
+  runId: string;
+  store: Partial<Pick<RunLogStore, "recordVerifiedSourcePrefix">>;
+  handle: RunLogHandle;
+}, cursor: number) {
+  try {
+    await input.store.recordVerifiedSourcePrefix?.(input.handle, cursor);
+  } catch (error) {
+    logger.warn(
+      { runId: input.runId, error: proofWriteErrorDiagnostics(error) },
+      "Run log source proof was not recorded; the next writer re-reads the log",
+    );
+  }
+}
+
+/**
+ * Only the error's name and code. A storage SDK error's message, cause or stack can hold the request URL with its
+ * credentials, so none of them reaches the log.
+ */
+function proofWriteErrorDiagnostics(error: unknown): { name?: string; code?: string | number } {
+  if (!error || typeof error !== "object") return {};
+  const { name, code } = error as { name?: unknown; code?: unknown };
+  return {
+    ...(typeof name === "string" ? { name } : {}),
+    ...(typeof code === "string" || typeof code === "number" ? { code } : {}),
+  };
+}
+
 /** Validate committed provenance, or prove an older unwatermarked source prefix. */
 export async function nativeRunLogPrefixCursor(input: {
   db: Db;
@@ -288,7 +332,7 @@ export async function nativeRunLogPrefixCursor(input: {
   if (!Number.isSafeInteger(bytes) || bytes < 0 || !Number.isSafeInteger(watermark) || watermark < 0)
     throw unproven();
   if (!bytes && !watermark) {
-    await input.store.recordVerifiedSourcePrefix?.(input.handle, 0);
+    await recordOptionalSourceProof(input, 0);
     return 0;
   }
   if (input.handle.initialSourcePrefixVerified) {
@@ -326,7 +370,7 @@ export async function nativeRunLogPrefixCursor(input: {
   }
   const cursor = await verifier.finish();
   if (watermark > cursor) throw unproven();
-  await input.store.recordVerifiedSourcePrefix?.(input.handle, cursor);
+  await recordOptionalSourceProof(input, cursor);
   return cursor;
 }
 

@@ -1301,6 +1301,15 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     const earlier = new Date(Date.now() - 120_000);
     await h.db.update(issues).set({ status: "done", completedAt: earlier }).where(eq(issues.id, blockerId));
     await h.db.update(issueRelations).set({ createdAt: earlier }).where(eq(issueRelations.relatedIssueId, issueId));
+    // The fixture's REST block PATCH records issue.blockers_updated on the DB
+    // clock. Backdate it with the completed blocker so no change sits between
+    // the old blocker state and the failed run's process-clock finishedAt.
+    await h.db.update(activityLog).set({ createdAt: earlier }).where(and(
+      eq(activityLog.companyId, companyId),
+      eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, issueId),
+      eq(activityLog.action, "issue.blockers_updated"),
+    ));
     await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "failed", finishedAt: new Date(),
       contextSnapshot: { issueId, wakeReason: reason } });
     const result = await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });

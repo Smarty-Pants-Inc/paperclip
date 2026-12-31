@@ -13,7 +13,7 @@ import { slackRuntimeConfig } from "./slack/setup.js";
 import { createTelegramSetup, resolveTelegramTransportMode } from "./telegram/setup.js";
 import { createGitHubSetup } from "./github/setup.js";
 import { createSpekoSetup } from "./speko/setup.js";
-import { createGitHubAppSetup } from "./github/app-setup.js";
+import { clearGitHubSetupPing, type createGitHubAppSetup } from "./github/app-setup.js";
 
 import type { VerifiedProviderIdentity } from "./runtime-types.js";
 
@@ -566,6 +566,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             updatedAt: new Date(),
           })
           .where(eq(chatEndpoints.id, endpoint.id));
+        if (endpoint.provider === "github") await clearGitHubSetupPing(tx, endpoint);
         await tx
           .update(chatConversations)
           .set({ state: "endpoint_removed", updatedAt: new Date() })

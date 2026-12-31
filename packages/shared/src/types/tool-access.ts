@@ -1355,10 +1355,14 @@ export interface ToolAppConnectionActionSummary {
 export type ToolOAuthClientRegistrationSource =
   "preconfigured" | "cimd" | "dcr" | "manual";
 
-/** Opaque managed-Cloud exchange; clients never treat the session as a URL. */
+/** Opaque managed-Cloud or plugin same-origin OAuth handoff; clients never treat the session as a URL. */
 export interface ToolOAuthHandoff {
-  kind: "paperclip_cloud";
+  kind: "paperclip_cloud" | "tenant_background";
   session: string;
+  /** Optional server-provided same-origin POST path for exchanging the handoff session. */
+  handoffPath?: string;
+  /** Optional server-provided same-origin path for reauthentication redirects. */
+  reauthPath?: string;
 }
 
 /**
@@ -1676,6 +1680,7 @@ export type ToolAccessReasonCode =
   | "requires_review_changed_tool"
   | "requires_approval_policy"
   | "deny_default"
+  | "low_trust_default_deny"
   | "deny_company_boundary"
   | "deny_disabled_connection"
   | "deny_connection_not_installed"

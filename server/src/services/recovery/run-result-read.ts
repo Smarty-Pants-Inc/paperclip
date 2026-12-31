@@ -5,7 +5,7 @@ import { runStopPresentationJson } from "../run-cancellation.js";
 const recoveryResultKeys = [
   "errorFamily", "workspaceValidation", "configurationIncomplete",
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
-  "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure",
+  "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure", "providerAccountRefusal",
   "workspaceProviderFailure", "connectionFailure",
   "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
   "personStop", // Seam 0260: the turn-only Stop's mark (0233), read by isOperatorCancelledRun.

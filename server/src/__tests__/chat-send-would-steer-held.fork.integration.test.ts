@@ -1,7 +1,7 @@
 // Ours (fork-only): the chat queue says whether a text-only Send with Steer chosen now would be steered
 // into the live reply (sendWouldSteer), and the steering selection must agree with it. While an earlier
-// steer is still unanswered in this reply, the next Send is held for its own turn, so the prediction
-// must be false all the same.
+// steer is still unanswered in this reply, the next Send is not held for it: it goes into the same reply, so the
+// prediction is true and the selection steers it.
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
@@ -63,20 +63,20 @@ describeEmbeddedPostgres("whether a chat Send would steer when an earlier steer 
     return earlierId;
   }
 
-  it("an earlier acknowledged steer with no reply receipt: false, and the Send is not steered", async () => {
+  it("an earlier acknowledged steer with no reply receipt: true, and the Send is steered", async () => {
     const f = await seed();
     const earlierId = await saveEarlierMessage(f);
     await ctx.db.update(heartbeatRuns).set({ resultJson: {
       queuedSteeringAcknowledgements: { [earlierId]: { status: "acknowledged" } },
     } }).where(eq(heartbeatRuns.id, f.runId));
     const observed = await readThenSend(f);
-    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: true, sendStatus: 201, steered: true });
   }, 60_000);
 
   it.each([
     ["an automatic send still pending", "pendingAuto"],
     ["a routed steer still pending", "pendingRouted"],
-  ])("an earlier steer still being sent (%s): false, and the Send is not steered", async (_label, shape) => {
+  ])("an earlier steer still being sent (%s): true, and the Send is steered", async (_label, shape) => {
     const f = await seed();
     const earlierId = await saveEarlierMessage(f);
     const earlierQueueId = randomUUID();
@@ -89,7 +89,7 @@ describeEmbeddedPostgres("whether a chat Send would steer when an earlier steer 
           authority: { userId: f.userId } }] };
     await ctx.db.update(heartbeatRuns).set({ resultJson }).where(eq(heartbeatRuns.id, f.runId));
     const observed = await readThenSend(f);
-    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: true, sendStatus: 201, steered: true });
   }, 60_000);
 
   it("an earlier steer answered by a reply receipt: true, and the Send is steered", async () => {

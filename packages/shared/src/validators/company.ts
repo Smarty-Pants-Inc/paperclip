@@ -21,6 +21,7 @@ export const interactionResolverGovernanceSchema = z.object({
   request_checkbox_confirmation: interactionResolverKindGovernanceSchema.optional(),
   request_item_verdicts: interactionResolverKindGovernanceSchema.optional(),
   request_decision_view: interactionResolverKindGovernanceSchema.optional(),
+  connection_intent: interactionResolverKindGovernanceSchema.optional(),
 }).strict().default({});
 
 export const createCompanySchema = z.object({
@@ -45,6 +46,7 @@ export const updateCompanySchema = objectWithoutDefaults(
       // PAP-749 task 1d: the budget owner (a user). `null` leaves budget hard
       // stops in the Company view only.
       budgetOwnerUserId: z.string().min(1).nullable().optional(),
+      serviceAccountUserIds: z.array(z.string().min(1)).max(100).optional(),
       requireBoardApprovalForNewAgents: z.boolean().optional(),
       // Board-only (agents may PATCH branding only). `null` or "" turns it off.
       instructionsPrefix: z.string().max(65536).nullable().optional(),
@@ -75,6 +77,11 @@ export const updateCompanyBrandingSchema = z
   );
 
 export type UpdateCompanyBranding = z.infer<typeof updateCompanyBrandingSchema>;
+
+/** Its own route: only a signed-in owner of the company or a signed-in instance admin may send it. */
+export const updateCompanyPrimaryAgentsCrossCompanySchema = z.object({ enabled: z.boolean() }).strict();
+
+export type UpdateCompanyPrimaryAgentsCrossCompany = z.infer<typeof updateCompanyPrimaryAgentsCrossCompanySchema>;
 
 export const emergencyStopCompanySchema = z.object({
   reason: z.string().trim().max(500).optional().nullable(),

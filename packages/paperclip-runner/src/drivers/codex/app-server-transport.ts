@@ -3,7 +3,7 @@ import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.j
 import type { NativeTurnControlCapabilities } from "../../contracts/types.js";
 import type { NativeRunRuntimeGrant } from "../../contracts/runtime-context.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { HarnessRuntimeRequestResolution, HarnessSession } from "../../contracts/harness-driver.js";
+import type { HarnessRuntimeRequestResolution, HarnessSession, PersistedHarnessProcessIdentity } from "../../contracts/harness-driver.js";
 import { githubCredentialEnvironment } from "../../github-credential-environment.js";
 import { redactCodexDiagnostic } from "./diagnostic-redaction.js";
 
@@ -99,6 +99,12 @@ export interface CodexAppServerTransport {
    * transcript and have what it lacks written again.
    */
   redeliversAcknowledgedEvents?(): boolean;
+  /**
+   * Fork: a transport that may still have a Runner keep an event asks how far the run's transcript is: `oldestUnkept` names the
+   * Runner event of the oldest canonical event that is queued or in the hands of its consumer, who asks for the next one when it
+   * has kept the last. Call the returned function when the consumer moves on.
+   */
+  followTranscript?(oldestUnkept: () => number | undefined): () => void;
   /** One-shot requests authenticated by an adopted live provider, never a saved checkpoint alone. */
   takeRestoredRuntimeRequests?(): CodexRpcServerRequest[];
   /**
@@ -125,6 +131,10 @@ export interface CodexAppServerTransport {
    * diagnostic context; transports must not forward it to the provider.
    */
   close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean }): Promise<void>;
+  /** Fork: resolves once a provider start under way can be ended without harm: its Runner hears the word, or the start is over. */
+  startCanBeEnded?(): Promise<void>;
+  /** Fork: after close: the next Runner can open the conversation from what this one left. */
+  leftConversationSettled?(): boolean;
   /** After close: the runner settled and its process exit was observed. */
   runnerExitConfirmed?(): boolean;
   /** Return the confirmed released source, or false when active use was not released. */
@@ -135,6 +145,8 @@ export interface CodexAppServerTransport {
   /** True when this transport recovers a session only to stop it. */
   recoversForStop?(): boolean;
   processInfo?(): CodexTransportProcessInfo;
+  /** Provider process identity to retain in the durable session checkpoint. */
+  processEvidence?(): PersistedHarnessProcessIdentity | undefined;
   beginRunAttachment?(input: { runId: string }): boolean;
   attachRun?(input: {
     runId: string;

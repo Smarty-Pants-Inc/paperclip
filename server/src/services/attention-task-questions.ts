@@ -45,6 +45,7 @@ export type TaskQuestionAttentionDeps = {
   loadCompanyAttentionConfig: (db: Db, companyId: string) => Promise<{
     prefix: string;
     defaultDecisionOwnerUserId: string | null;
+    defaultDecisionOwnerIsServiceAccount?: boolean;
     budgetOwnerUserId: string | null;
   }>;
   dismissalByKey: (db: Db, companyId: string, userId: string | null | undefined) => Promise<Map<string, DismissalState>>;
@@ -218,6 +219,7 @@ export async function loadTaskQuestions(
 
   const audienceConfig = {
     defaultDecisionOwnerUserId: companyConfig.defaultDecisionOwnerUserId,
+    defaultDecisionOwnerIsServiceAccount: companyConfig.defaultDecisionOwnerIsServiceAccount,
     budgetOwnerUserId: companyConfig.budgetOwnerUserId,
   };
   const contextIssueIdByDedupKey = new Map<string, string>();
@@ -241,7 +243,7 @@ export async function loadTaskQuestions(
     const ctx = audienceContext.get(interaction.issueId) ?? null;
     const keepForViewer = resolveAttentionItemAudienceState({
       item,
-      input: { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId },
+      input: { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId, skipsServiceAccounts: true },
       ctx,
       change: { since: interaction.createdAt, required: interaction.required },
       audienceConfig,

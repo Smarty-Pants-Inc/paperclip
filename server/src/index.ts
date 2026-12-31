@@ -1,5 +1,8 @@
+// First: the 1Password provider's token leaves the environment before the server starts any process.
+import "./secrets/onepassword-token-startup.js";
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
+import { takeOnePasswordProviderToken } from "./secrets/onepassword-token.js";
 import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
@@ -26,6 +29,7 @@ import { registerDecisionPrioritizationWork } from "./services/decision-prioriti
 import { registerRoutineExecutionStatusWork } from "./services/routine-execution-status-work.js";
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
 import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation-work.js";
+import { registerSavedConversationReading } from "./services/native-runtime/saved-conversation-reading.fork.js";
 import { registerNativeHarnessBackupExpirationWork } from "./services/native-runtime/native-harness-backup-expiration-work.js";
 import { registerGitHubConnectionEventWork, registerGitHubConnectionContinuityWork } from "./services/github-connection-work.js";
 import { registerProviderTraceRetentionWork } from "./services/provider-trace-retention-work.js";
@@ -33,7 +37,6 @@ import { registerToolConnectionContentDeletionWork } from "./services/tool-conne
 import { registerGooglePendingRevocationWork } from "./services/google-pending-revocation-work.js";
 import { registerGoogleTechnicalInformationWork } from "./services/google-technical-information-work.js";
 import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migration-work.js";
-import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
 import { registerToolConnectionHealthWork } from "./services/tool-connection-health-work.js";
 import { approvalQueueSeedingService, registerApprovalQueueSeedingWork } from "./services/approval-queue-seeding-work.js";
@@ -53,7 +56,7 @@ import { registerToolReviewExpiryWork } from "./services/tool-review-expiry-work
 import { registerGatewayCredentialExpiryWork } from "./services/gateway-credential-expiry-work.js";
 import { registerMcpTaskWork } from "./services/mcp-task-work.js";
 import { registerSecretProposalExpiryWork } from "./services/secret-proposal-expiry-work.js";
-import { registerCloudPluginNotifications } from "./services/cloud-plugin-notifications.js";
+import { registerPluginAvailabilityDelivery } from "./services/plugin-availability-delivery.js";
 import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-work.js";
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
@@ -63,9 +66,7 @@ import { timeStartupRecovery } from "./startup-recovery-timing.js";
 import { runtimeAssetRetention } from "./services/native-runtime/runtime-asset-retention.js";
 import { skillPackageWork } from "./services/skill-package-work.js";
 import { skillSourceSyncService } from "./services/skill-source-sync.js";
-import {
-  skillVersionRetentionService,
-} from "./services/skill-version-retention.js";
+import { registerLocalSkillWork } from "./services/local-skill-work.js";
 import {
   nativeHarnessBackupExpirationService,
 } from "./services/native-runtime/native-harness-backup-expiration.js";
@@ -98,7 +99,7 @@ import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
-import { createCloudWarmStandby } from "./services/cloud-warm-standby.js";
+import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld } from "./services/cloud-warm-standby.js";
 import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
@@ -109,7 +110,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
   registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
-import { createInstanceScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
+import { createInstanceScanLease, createRecoverableScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
 import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
 import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
@@ -162,6 +163,8 @@ import {
   closeLivenessDb,
   closeCheckpointDb,
   closeFileStorageDb,
+  closeRunEventsDb,
+  closeAccountingDb,
   closeDedicatedDbConnections,
   provisionProcessWorkClaims,
 } from "@paperclipai/db";
@@ -201,6 +204,7 @@ import {
   recordExistingCredentialDestinations,
   tagConnectionOAuthTokenSecrets,
   bootstrapExecutionPolicyFromEnv,
+  companySkillService,
   environmentCustomImageService,
   decisionService,
   decisionRetentionService,
@@ -252,7 +256,13 @@ import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-
 import { maybePersistWorktreeRuntimePorts } from "./worktree-config.js";
 import { shutdownSkillPackageCacheTrims } from "./services/skill-package-store.js";
 import { shutdownGitHubCatalogRevalidations } from "./services/tool-access.js";
-import { initTelemetry, getTelemetryClient, shutdownTelemetry } from "./telemetry.js";
+import {
+  createPluginWorkerTelemetrySink,
+  getTelemetryClient,
+  initTelemetry,
+  setServerTelemetryPluginSink,
+  shutdownTelemetry,
+} from "./telemetry.js";
 import { conflict } from "./errors.js";
 import { ensureDecisionSigningSecret } from "./services/decision-signing.js";
 import { createDecisionRetentionNotifyOriginAgent, createDecisionWakeOriginAgent } from "./services/decision-wakeup.js";
@@ -428,6 +438,8 @@ async function startServerWithDatabaseTeardown(
   startupDatabase: StartupDatabaseTeardown,
 ): Promise<StartedServer> {
   setStartupRecoveryPhase("starting");
+  // Again, for a setting put into the environment after the first import.
+  takeOnePasswordProviderToken();
   markServerEnvironment();
   setRemoteCommandEnvironmentReporter((entry) => logger.warn(entry, "Removed inherited settings from a remote command"));
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => logger.warn(message));
@@ -831,7 +843,7 @@ async function startServerWithDatabaseTeardown(
     setSentryRunLinkResolver(null);
     stopRunIntakeStallWatch();
     const clients = pluginMigrationDb === db ? [db] : [db, pluginMigrationDb];
-    await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5), closeCheckpointDb(db, 5), closeFileStorageDb(db, 5), closeDedicatedDbConnections(db, 5)]);
+    await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5), closeCheckpointDb(db, 5), closeFileStorageDb(db, 5), closeRunEventsDb(db, 5), closeAccountingDb(db, 5), closeDedicatedDbConnections(db, 5)]);
   };
   startupDatabase.close = closeDatabaseClients;
   installRunIntakeStallWatch(db);
@@ -877,7 +889,10 @@ async function startServerWithDatabaseTeardown(
   if (deploymentListenUrl !== null) await assertEphemeralServerData(db as any);
   startupTimeline.mark("volume_free_data_gate");
 
-  const isWarmStandby = await createCloudWarmStandby(db as any);
+  const isHttpWarmStandby = await createCloudWarmStandby(db as any);
+  // HTTP/WebSocket admission opens as soon as identity commits, while
+  // background pollers stay held until the signed bootstrap response finishes.
+  const isWarmStandby = () => isHttpWarmStandby() || isCloudBootstrapBackgroundHeld();
 
   if (config.deploymentMode === "local_trusted" && !isLoopbackHost(config.host)) {
     throw new Error(
@@ -1093,7 +1108,7 @@ async function startServerWithDatabaseTeardown(
     prepareIdleDatabaseBackup: idleDatabaseBackupEnabled
       ? async () => (await runServerDatabaseBackup("idle")) !== null
       : undefined,
-    cloudWarmStandby: isWarmStandby,
+    cloudWarmStandby: isHttpWarmStandby,
     uiMode,
     serverPort: listenPort,
     storageService,
@@ -1134,7 +1149,17 @@ async function startServerWithDatabaseTeardown(
     managedPluginAutoInstall,
     managedPluginUninstall: managedConfig?.plugins.uninstall ?? [],
   });
-  
+
+  const telemetryAppLocals = (app as {
+    locals?: { managedBundledPluginKeys?: readonly string[] };
+  }).locals;
+  setServerTelemetryPluginSink(
+    createPluginWorkerTelemetrySink(pluginWorkerManager, {
+      db: db as any,
+      managedPluginKeys: () => telemetryAppLocals?.managedBundledPluginKeys ?? [],
+    }),
+  );
+
   startupTimeline.mark("app_created");
   if (listenPort !== requestedListenPort) {
     logger.warn(`Requested port is busy; using next free port (requestedPort=${requestedListenPort}, selectedPort=${listenPort})`);
@@ -1151,7 +1176,7 @@ async function startServerWithDatabaseTeardown(
   // Upgrade admission runs before every WebSocket listener, outside Express.
   const server = createPaperclipHttpServer(app as unknown as RequestListener, {
     apiUrl: configuredApiUrl,
-    httpOptions: cloudWarmStandbyServerOptions(() => isWarmStandby() || isIdleTaskDrainActive()),
+    httpOptions: cloudWarmStandbyServerOptions(() => isHttpWarmStandby() || isIdleTaskDrainActive()),
   });
   // During a shutdown drain a live run's calls are admitted only while this controller still holds its lease.
   setLiveRunDurableOwnership((run, lease) => lease
@@ -1201,8 +1226,9 @@ async function startServerWithDatabaseTeardown(
       directDatabaseUrl: deploymentListenUrl, isWarmStandby,
     }) : null;
   const ownsNativeCommands = mayOwnRuns && (deploymentListenUrl !== null || crossProcessWork);
-  const cancellationDelivery = ownsNativeCommands ? registerNativeCancellationDelivery(db as any, deliveryWork,
-    { personStopRunCancellation: accountingHeartbeat }) : null;
+  // Fork: every server that owns runs takes over the held Stops of the one before it. On a plain server that is all this pass does.
+  const cancellationDelivery = mayOwnRuns ? registerNativeCancellationDelivery(db as any, deliveryWork,
+    { personStopRunCancellation: accountingHeartbeat, onlyHeldStops: !ownsNativeCommands }) : null;
   const runtimeResponseDelivery = ownsNativeCommands ? registerNativeRuntimeResponseDelivery(db as any, deliveryWork) : null;
   const steeringDelivery = mayOwnRuns && crossProcessWork ? registerBoardQueuedCommentSteering(db as any, deliveryWork) : null;
   await deploymentHints?.ready();
@@ -1609,6 +1635,10 @@ async function startServerWithDatabaseTeardown(
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), { storageProvider: config.storageProvider });
   if (runEvidenceMigrationWork) trackHeartbeatSchedulerWork(runEvidenceMigrationWork.ready);
+  const savedConversationReading = registerSavedConversationReading(db as any, deliveryWork,
+    () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
+  trackHeartbeatSchedulerWork(savedConversationReading.ready);
+  server.on("close", savedConversationReading.stop);
   const providerTraceRetentionWork = registerProviderTraceRetentionWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby());
   trackHeartbeatSchedulerWork(providerTraceRetentionWork.ready);
@@ -1636,14 +1666,6 @@ async function startServerWithDatabaseTeardown(
     }, () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby())
     : null;
   if (nativeRunnerEvidenceRetentionWorker) trackHeartbeatSchedulerWork(nativeRunnerEvidenceRetentionWorker.ready);
-  const skillVersionRetentionWorker = config.skillVersionRetentionEnabled
-    ? registerSkillVersionRetentionWork(deliveryWork, skillVersionRetentionService(db as any, {
-      dryRun: config.skillVersionRetentionDryRun,
-      keepNewest: config.skillVersionRetentionKeepNewest,
-      graceMs: config.skillVersionRetentionGraceMinutes * 60 * 1000,
-    }), () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby())
-    : null;
-  if (skillVersionRetentionWorker) trackHeartbeatSchedulerWork(skillVersionRetentionWorker.ready);
   const workspaceRecoveryWork = registerWorkspaceRecoveryWork(db, deliveryWork, workspaceRecoveryRuntime,
     accountingHeartbeat.resumeRemoteStopComments, () => !heartbeatSchedulerStopped);
   // Each native cleanup quarantine is logged with its cause when created. The
@@ -1706,6 +1728,7 @@ async function startServerWithDatabaseTeardown(
   const personCommentWaitWorker = registerPersonCommentWaitWork(db, deliveryWork);
   server.on("close", personCommentWaitWorker.stop);
   skillSourceSync.start(deliveryWork);
+  trackHeartbeatSchedulerWork(registerLocalSkillWork(deliveryWork, companySkillService(db)).ready);
   idleDeadlineOwners.skills = bindIdleDeadlineOwner(skillSourceSync.reconciliationSnapshot, readIdleSkillSourceSchedule,
     () => ({ coverage: { kind: "skill_sources" } }));
   skillPackageWork(db).start(deliveryWork);
@@ -1915,6 +1938,8 @@ async function startServerWithDatabaseTeardown(
     let lastTerminalWorkspaceSkipLogAt = 0;
     const terminalWorkspaceWorker = registerTerminalWorkspaceWork(deliveryWork, {
       ...terminalWorkspaces,
+      localFolderWork: config.taskDirectoryRetentionEnabled,
+      scanLease: crossProcessWork ? createRecoverableScanLease(db, "terminal_workspaces") : undefined,
       terminalWorkspaceWorkSettled: (hints, options) => {
         terminalWorkspaces.terminalWorkspaceWorkSettled?.(hints, options);
         gitRestorePointWorker.issuesChanged();
@@ -2067,8 +2092,8 @@ async function startServerWithDatabaseTeardown(
     // The first passes of the periodic recovery queues below (residual
     // recovery, the full queued-run dispatch, watchdogs, native settlement)
     // scale with saved work: minutes on a busy workspace. They need not finish
-    // before the server serves requests correctly, so they run after readiness,
-    // in this order, as tracked scheduler work:
+    // before the server serves requests correctly, so they run as tracked
+    // scheduler work without delaying readiness:
     // - Every gate that can refuse a start (the volume-free data gate, native
     //   recovery failing closed) and the adoption of old runs (native recovery,
     //   hot-restart adoption) still complete before ready.
@@ -2084,30 +2109,31 @@ async function startServerWithDatabaseTeardown(
       // Each pass is isolated: one that throws is logged and the passes after
       // it still run. A pass's queue stays registered and retries on its own
       // schedule (retry interval, deadlines, commit wakes).
-      const pass = async (name: string, work: () => unknown) => {
+      const pass = async <T>(name: string, work: () => Promise<T>) => {
         if (heartbeatSchedulerStopped) return;
-        try { await work(); }
+        try { return await work(); }
         catch (err) { logger.error({ err, startupRecoveryPass: name }, "startup recovery pass failed; its queue retries on its own schedule"); }
       };
-      // An API peer can enqueue after the one-shot fresh run scan. Subscribe before
-      // unrelated recovery passes can hold up those commits. Adoption is complete;
-      // the same worker still checks the dispatch lease and all admission gates.
-      const canDispatch = () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped;
-      let earlyQueue: ReturnType<typeof heartbeat.registerQueuedRunDispatchWork> | undefined;
-      if (crossProcessRunStarts) {
-        trackHeartbeatSchedulerWork(pass("QueuedRunDispatch", async () => {
-          earlyQueue = heartbeat.registerQueuedRunDispatchWork(deliveryWork, canDispatch);
-          try { await earlyQueue.ready; }
-          finally { setStartupQueuedRunPassPending(false); }
-        }));
-      }
+      const queuedRunPass = pass("RunDispatch", async () => {
+        try {
+          const work = heartbeat.registerQueuedRunDispatchWork(deliveryWork,
+            () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+          await work.ready;
+          startupTimeline.mark("queued_run_pass");
+          logger.info({ processUptimeMs: Math.round(process.uptime() * 1000) }, "startup queued-run dispatch pass complete");
+          return work;
+        } finally {
+          setStartupQueuedRunPassPending(false);
+        }
+      });
       await pass("ResidualRecovery", () => heartbeat.registerResidualRecoveryWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
     // Report-only ownership reconciliation (durable ownership plan, Phase 1).
     // Its first pass runs in the background so it never delays readiness.
       void registerOwnershipReconciliationWork(db as any, deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-      { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed }).ready
+      { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed,
+        scanLease: crossProcessWork ? createRecoverableScanLease(db, "ownership_report") : undefined }).ready
       .catch(err => logger.warn({ err }, "ownership reconciliation report pass failed"));
       await pass("ActiveRunSilence", () => heartbeat.registerActiveRunSilenceWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
@@ -2124,24 +2150,22 @@ async function startServerWithDatabaseTeardown(
       await pass("ProviderLimitResume", () => heartbeat.registerProviderLimitResumeWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
       () => budgetResumeDelivery.prepareChatRetry).ready);
-      await pass("RunDispatch", async () => {
-        // Keep scheduled retry promotion here, after deferred receipts and provider limits.
-        const work = heartbeat.registerRunDispatchWork(deliveryWork, canDispatch, earlyQueue);
-        idleDeadlineOwners.retries = bindIdleDeadlineOwner(work.retries.reconciliationSnapshot, readIdleRetrySchedule,
+      const retryDispatch = await pass("ScheduledRetryDispatch", async () => {
+        const retries = heartbeat.registerScheduledRetryDispatchWork(deliveryWork,
+          () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+        idleDeadlineOwners.retries = bindIdleDeadlineOwner(retries.reconciliationSnapshot, readIdleRetrySchedule,
           snapshot => ({ coverage: { kind: "scheduled_retries", runIds: snapshot.runIds, wakeIds: snapshot.wakeIds }, issueWaits: snapshot.issueWaits }));
-        try { await work.ready; }
-        // A failed first pass still ends the "waiting for server restart"
-        // status: the dispatch queue now owns those turns and retries them.
-        finally { setStartupQueuedRunPassPending(false); }
-        startupTimeline.mark("queued_run_pass");
-        // Queued-run dispatch is running here now: take new run starts over from
-        // an older server, then sweep the queue so runs it left start at once.
-        if (runStartHandover && !crossProcessRunStarts && !heartbeatSchedulerStopped) {
-          await runStartHandover.begin()
-            .catch(err => logger.warn({ err }, "could not record that this server starts runs; an older server keeps starting them"));
-          if (runStartHandover.isHandingOver()) work.wake();
+        await retries.ready;
+        return retries;
+      });
+      const runDispatchWork = await queuedRunPass;
+      if (runDispatchWork && retryDispatch && runStartHandover && !crossProcessRunStarts && !heartbeatSchedulerStopped) await pass("RunStartHandover", async () => {
+        await runStartHandover.begin()
+          .catch(err => logger.warn({ err }, "could not record that this server starts runs; an older server keeps starting them"));
+        if (runStartHandover.isHandingOver()) {
+          retryDispatch.wake();
+          runDispatchWork.wake();
         }
-        logger.info({ processUptimeMs: Math.round(process.uptime() * 1000) }, "startup queued-run dispatch pass complete");
       });
       await pass("ScheduledRetryCancellation", () => heartbeat.registerScheduledRetryCancellationWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
@@ -2220,13 +2244,13 @@ async function startServerWithDatabaseTeardown(
         work().catch((err: unknown) => {
           logger.error({ err, startupStep: name }, "startup housekeeping step failed");
         });
-      await step("plugin_availability_notifications", async () => registerCloudPluginNotifications(
+      await step("plugin_availability_notifications", async () => registerPluginAvailabilityDelivery(
         db,
         deliveryWork,
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby(),
-        process.env,
-        fetch,
-        { pluginWorkerManager },
+        {
+          pluginWorkerManager,
+        },
       )?.ready);
       await step("secret_proposal_expiry", () => registerSecretProposalExpiryWork(deliveryWork, secretProposals,
         () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby()).ready);
@@ -2342,8 +2366,8 @@ async function startServerWithDatabaseTeardown(
         ...(scheduled.coordination ? [scheduled.coordination.ready] : []),
       ]));
     };
-    // Same order as before: recovery passes, then housekeeping, then the
-    // scheduler. A pass that fails is logged and the passes after it, the
+    // Wait for recovery passes before housekeeping and the scheduler.
+    // A pass that fails is logged and the passes after it, the
     // housekeeping and the scheduler still run, as after a failed housekeeping
     // step. A queue whose first pass failed stays registered and retries.
     setStartupQueuedRunPassPending(true);
@@ -2535,7 +2559,6 @@ async function startServerWithDatabaseTeardown(
     await preDrain.stops.run("systemd_notify", () =>
       systemdNotify(["--stopping", `--status=Stopping after ${signal}`]));
     heartbeatSchedulerStopped = true;
-    skillVersionRetentionWorker?.unsubscribe();
     await preDrain.stops.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
     await preDrain.stops.run("skill_source_sync_stop", () => skillSourceSync.stop());
@@ -2563,9 +2586,7 @@ async function startServerWithDatabaseTeardown(
     }
     await preDrain.stops.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
     await preDrain.stops.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
-    await preDrain.stops.run("skill_version_retention_dispose", async () => {
-      await skillVersionRetentionWorker?.dispose();
-    });
+
     const workspaceRecoveryStop = workspaceRecoveryWork.stop();
     await afterStalledShutdownStep(await preDrain.stops.run("workspace_recovery_stop", () => workspaceRecoveryStop),
       async () => { await preDrain.stops.run("multipart_abort_after_workspace_recovery_stop", () => abortStuckMultipartUploads(signal)); });
@@ -2664,6 +2685,7 @@ async function startServerWithDatabaseTeardown(
         log: logger,
       });
     }
+    setServerTelemetryPluginSink(null);
 
     // One deadline covers every stop from here through the application
     // teardown, and each step is logged by name. A stalled stop must not keep

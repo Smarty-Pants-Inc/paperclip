@@ -592,6 +592,80 @@ fn send_runtime_elicitation(state: &FakeState) -> io::Result<()> {
     }))
 }
 
+/// The run-event coalescing twin (synthetic): a reasoning item, a progress
+/// message of 600 fragments, a command with two empty updates, and
+/// a message whose credential-shaped token is split across two deltas. The same
+/// stream runs with the runner's coalescing off and on.
+fn send_twin_stream(state: &FakeState, turn_id: &str) -> io::Result<()> {
+    let item = |method: &str, item: Value| {
+        send(json!({"method": method, "params": {
+            "threadId": state.thread_id, "turnId": turn_id, "item": item}}))
+    };
+    let delta = |method: &str, item_id: &str, text: &str| {
+        send(json!({"method": method, "params": {
+            "threadId": state.thread_id, "turnId": turn_id, "itemId": item_id,
+            "delta": text, "summaryIndex": 0}}))
+    };
+    item(
+        "item/started",
+        json!({"id": "twin-reasoning", "type": "reasoning", "summary": [], "content": []}),
+    )?;
+    let mut reasoning = String::new();
+    for index in 0..600 {
+        let text = format!("reasoning part {index:04} / ");
+        delta("item/reasoning/summaryTextDelta", "twin-reasoning", &text)?;
+        reasoning.push_str(&text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-reasoning", "type": "reasoning", "summary": [reasoning], "content": []}),
+    )?;
+    item(
+        "item/started",
+        json!({"id": "twin-progress", "type": "agentMessage", "phase": "commentary", "text": ""}),
+    )?;
+    let mut progress = String::new();
+    for index in 0..600 {
+        let text = format!("w{index} 再開\n");
+        delta("item/agentMessage/delta", "twin-progress", &text)?;
+        progress.push_str(&text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-progress", "type": "agentMessage", "phase": "commentary", "text": progress}),
+    )?;
+    let command = |status: &str, output: &str| {
+        json!({"id": "twin-command", "type": "commandExecution",
+        "command": "make check", "status": status, "aggregatedOutput": output})
+    };
+    item("item/started", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", "checked\n"))?;
+    let mut completed = command("completed", "checked\n");
+    completed["exitCode"] = json!(0);
+    item("item/completed", completed)?;
+    item(
+        "item/started",
+        json!({"id": "twin-secret", "type": "agentMessage", "phase": "commentary", "text": ""}),
+    )?;
+    let mut secret = String::new();
+    // The first text is handed alone; the split credential then falls inside one merged delta in twin B.
+    for text in [
+        "note: ",
+        "using key sk-abcdef",
+        "ghijklmnopqrstu0123 for the check, ",
+        "then token sk-zyxwvutsrqponmlk9876 once. ",
+    ] {
+        delta("item/agentMessage/delta", "twin-secret", text)?;
+        secret.push_str(text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-secret", "type": "agentMessage", "phase": "commentary", "text": secret}),
+    )
+}
+
 fn send_structured_activity(state: &FakeState) -> io::Result<()> {
     let turn_id = state.active_turn_id.as_deref().unwrap_or("provider-turn-1");
     send(json!({
@@ -667,6 +741,14 @@ fn send_runtime_request_flood(
         }))?;
     }
     Ok(())
+}
+
+fn send_terminal_result(thread_id: &str, turn_id: &str, result: &Value) -> io::Result<()> {
+    send(json!({
+        "id": "terminal-result-request", "method": "item/tool/call",
+        "params": { "threadId": thread_id, "turnId": turn_id,
+            "callId": "terminal-result-call", "tool": "paperclip_finish", "arguments": result }
+    }))
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -767,6 +849,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
         })
         .transpose()?;
+    let resume_chat_result = argument(&args, "--resume-chat-result-file");
+    let mut wake_comment_pages = 1;
     let replay_completed_tool_call = args
         .iter()
         .any(|value| value == "--replay-completed-tool-call");
@@ -1160,6 +1244,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
+        if let Some(path) = resume_chat_result.as_ref().filter(|_| {
+            message.get("method").is_none()
+                && message.get("id") == Some(&json!("wake-comments-request"))
+        }) {
+            let text = message
+                .pointer("/result/contentItems/0/text")
+                .and_then(Value::as_str)
+                .ok_or("wake comments response omitted content")?;
+            let page: Value = serde_json::from_str(text)?;
+            if message.pointer("/result/success") != Some(&json!(true)) {
+                return Err("expected a page of wake comments".into());
+            }
+            // Two long messages can need more than one page; read on as the tool's description asks.
+            if page.get("complete") != Some(&json!(true)) {
+                let cursor = page
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .ok_or("an incomplete page of wake comments omitted its cursor")?;
+                wake_comment_pages += 1;
+                send(json!({
+                    "id": "wake-comments-request", "method": "item/tool/call",
+                    "params": { "threadId": state.thread_id, "turnId": state.active_turn_id,
+                        "callId": format!("wake-comments-call-{wake_comment_pages}"), "tool": "read_current_wake_comments",
+                        "arguments": { "cursor": cursor } }
+                }))?;
+                continue;
+            }
+            log_call(call_log.as_deref(), "wake-comments:complete")?;
+            let turn_id = state
+                .active_turn_id
+                .as_deref()
+                .ok_or("no active chat turn")?;
+            let result = serde_json::from_slice(&fs::read(path)?)?;
+            send_terminal_result(&state.thread_id, turn_id, &result)?;
+            continue;
+        }
         if message.get("method").is_none()
             && message.get("id") == Some(&json!("terminal-result-request"))
         {
@@ -1519,6 +1639,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     send(json!({"method": "turn/completed", "params": {
                         "threadId": "descendant-299", "turnId": "child-turn", "status": "completed"
                     }}))?;
+                }
+                // Finish the previous process's active chat turn only after reading its wake.
+                if resume_chat_result.is_some() {
+                    send(json!({
+                        "id": "wake-comments-request", "method": "item/tool/call",
+                        "params": { "threadId": state.thread_id, "turnId": state.active_turn_id,
+                            "callId": "wake-comments-call", "tool": "read_current_wake_comments", "arguments": {} }
+                    }))?;
                 }
                 if emit_tool_call_on_resume {
                     if let Some(turn_id) = state.active_turn_id.as_deref() {
@@ -2116,6 +2244,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     continue;
                 }
+                if args.iter().any(|value| value == "--stream-twin") {
+                    send_twin_stream(&state, &provider_turn_id)?;
+                }
                 if args.iter().any(|value| value == "--quiet-helper-turn") {
                     send(json!({"method":"item/completed","params":{
                         "threadId":state.thread_id,"turnId":provider_turn_id,
@@ -2305,11 +2436,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else if let Some(result) =
                     terminal_result.as_ref().filter(|_| tool_burst_count == 0)
                 {
-                    send(json!({
-                        "id": "terminal-result-request", "method": "item/tool/call",
-                        "params": { "threadId": state.thread_id, "turnId": provider_turn_id,
-                            "callId": "terminal-result-call", "tool": "paperclip_finish", "arguments": result }
-                    }))?;
+                    send_terminal_result(&state.thread_id, &provider_turn_id, result)?;
                 } else if emit_tool_call {
                     send(json!({
                         "id": "tool-request-1",

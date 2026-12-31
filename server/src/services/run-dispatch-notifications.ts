@@ -37,13 +37,13 @@ export async function notifyRunDispatch(transaction: object, scope?: RunDispatch
   await notifyDispatchQueues(transaction, scope);
 }
 
-export async function notifyAgentConfigurationDispatch(transaction: object, scope: { companyId: string }) {
-  await notifyCompanyRecovery(transaction, scope.companyId);
-  await notifyDispatchQueues(transaction, scope);
+export async function notifyAgentConfigurationDispatch(transaction: object, scope: QueuedRunAgentScope) {
+  await notifyCompanyRecovery(transaction, scope.companyId, scope.agentId ? { agentId: scope.agentId } : undefined);
+  await notifyDispatchQueues(transaction, { companyId: scope.companyId });
 }
 
 /** An agent status change re-checks that agent's tasks, not the whole company. */
-export async function notifyAgentStatusDispatch(transaction: object, scope: { companyId: string; agentId: string }) {
+export async function notifyAgentStatusDispatch(transaction: object, scope: { companyId: string; agentId: string; becameInvokable?: boolean }) {
   await notifyAgentRecovery(transaction, scope);
   await notifyDispatchQueues(transaction, scope);
 }

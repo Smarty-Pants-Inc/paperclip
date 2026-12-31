@@ -4,12 +4,14 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Check, ChevronDown, ChevronRight, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
 import { aiConnectionBindingSchema, aiRoutingHarness, aiRuntimeConnectionBindingSchema, agentHarnessType, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 import { useConnectionModels } from "@/components/ai-connections/useConnectionModels";
+import { agentDisplayAdapterType, getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentsApi, type AdapterModel } from "@/api/agents";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { cn } from "@/lib/utils";
+import { modelAnswer, modelSettingLabel, useModelAnswers, withAnswerNames } from "@/lib/model-answers";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
 import { getCompanyRecentAssigneeSelectionIds, trackRecentAssigneeSelection } from "@/lib/recent-assignees";
@@ -59,13 +61,11 @@ interface Props {
   showDeliveryDefault?: boolean;
 }
 
-const HARNESS_LABELS: Record<string, string> = {
-  claude_local: "Claude Code", codex_local: "Codex", opencode_local: "OpenCode",
-  pi_local: "Pi", kimi_local: "Kimi Code", gemini_local: "Gemini CLI",
-  cursor: "Cursor", cursor_cloud: "Cursor Cloud", grok_local: "Grok CLI",
-  hermes_local: "Hermes CLI", paperclip_runner: "Paperclip Runner",
-  process: "Process", http: "HTTP", openclaw_gateway: "OpenClaw Gateway",
-  hermes_gateway: "Hermes Gateway",
+const PICKER_HARNESS_LABEL_OVERRIDES: Record<string, string> = {
+  antigravity_runtime: "Antigravity",
+  muse: "Muse",
+  claude_managed: "Claude Managed",
+  aws_agentcore: "AWS AgentCore",
 };
 
 const NO_ASSIGNEE_OPTION: InlineEntityOption = { id: "", label: "No assignee", searchText: "Unassigned" };
@@ -73,10 +73,12 @@ const RECENT_ASSIGNEE_LIMIT = 5;
 
 function harnessLabel(agent: Agent | undefined): string {
   if (!agent) return "Choose an agent";
-  const harness = HARNESS_LABELS[agentHarnessType(agent.adapterType, agent.adapterConfig)] ?? agent.adapterType;
+  const displayType = agentDisplayAdapterType(agent);
+  const providerKey = displayType === "paperclip_runner" && typeof agent.adapterConfig?.provider === "string"
+    ? agent.adapterConfig.provider
+    : displayType;
+  const harness = PICKER_HARNESS_LABEL_OVERRIDES[providerKey] ?? getAdapterLabel(displayType);
   const provider = composerCatalogProvider(agent);
-  const binding = aiRuntimeConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data;
-  const poolId = binding?.mode === "router" ? binding.connectionId : undefined;
   return provider === "openrouter" ? `${harness} · OpenRouter` : harness;
 }
 
@@ -126,7 +128,7 @@ export function ComposerRunSettingsPicker({
   const mobileViewportStyle = useMobileEntityPickerViewportStyle(open);
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
-  const reasoning = useReasoningDisplay(agent?.adapterType, agentId || null);
+  const reasoning = useReasoningDisplay(agent?.adapterType, agentId || null, companyId);
   const toolDisplay = useContext(ToolDisplayContext);
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
@@ -176,8 +178,10 @@ export function ComposerRunSettingsPicker({
   }, [open, piLevelsFailed, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
-  const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
-    ?? connectionModels?.models ?? fetchedModels;
+  // Fork: the choices name the model that answers and, beside it, the saved name.
+  const modelAnswers = useModelAnswers();
+  const models: readonly (AdapterModel & { detail?: string })[] = withAnswerNames(modelAnswers, modelOptionsOverride
+    ?? connectionModels?.models ?? fetchedModels);
   const catalogPending = (connectionModels ? connectionModels.isLoading : modelsPending) && !modelOptionsOverride;
   // undefined: not known yet (discovery pending or failed); null: the server lists no pinned catalog.
   const piLevels = useMemo(() => {
@@ -216,7 +220,9 @@ export function ComposerRunSettingsPicker({
   const nextEffortLabel = unsupportedLabel ?? (nextEffort ? levelName(nextEffort) : "Default");
   // Catalog labels are preferred. Until discovery returns, omit provider prefixes
   // without guessing a friendlier name for a custom model ID.
-  const shortModelName = modelName && modelName !== model ? modelName : (modelName || "Default").split("/").pop() || "Default";
+  // Fork: the closed composer has room for the answering model only.
+  const answer = modelAnswer(modelAnswers, model);
+  const shortModelName = answer?.shown ?? (modelName && modelName !== model ? modelName : (modelName || "Default").split("/").pop() || "Default");
   const stacked = triggerLayout === "stacked";
   const fastAvailable = composerFastAvailable(agent, model);
   const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
@@ -381,7 +387,7 @@ export function ComposerRunSettingsPicker({
     {modelSupported ? <div className="mt-2">
       <button type="button" aria-label="Choose exact model" onClick={() => setView("models")} className={cn("composer-run-setting-row", rowFocus)}>
         <span className="shrink-0 text-muted-foreground">Model</span>
-        <span className="min-w-0 flex-1 truncate text-right font-medium">{modelName || "Default"}</span>
+        <span className="min-w-0 flex-1 truncate text-right font-medium">{modelSettingLabel(modelAnswers, model) ?? (modelName || "Default")}</span>
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </button>
       {choices.length ? <div className="px-2 pt-1">
@@ -421,6 +427,7 @@ export function ComposerRunSettingsPicker({
     {showDelivery || reasoning.supported || toolDisplay ? <div className="mt-2 border-t border-border pt-2" data-testid="composer-run-preferences">
       {showDelivery && agent ? <AgentChatDeliverySetting agent={agent} companyId={companyId} steerUnavailable={steerUnavailable} /> : null}
       {reasoning.supported ? selectRow("Show reasoning", reasoning.display, [["inline", "Inline"], ["folded", "Folded"]], value => reasoning.setDisplay(value as ReasoningDisplay), !reasoning.canSave) : null}
+      {reasoning.supported && reasoning.error ? <p role="alert" className="px-2 pb-1 text-xs text-destructive">Couldn’t save Show reasoning. Check your connection and try again.</p> : null}
       {toolDisplay ? selectRow("Show tools", toolDisplay.full ? "full" : "condensed", [["condensed", "Condensed"], ["full", "Full"]], value => toolDisplay.setFull(value === "full")) : null}
     </div> : null}
   </div> : view === "agents" ? <div className="composer-run-settings-list-view p-2">
@@ -437,7 +444,7 @@ export function ComposerRunSettingsPicker({
     <div className="flex items-center gap-2 px-1 py-1.5"><button type="button" aria-label="Back to selection" onClick={() => setView("settings")} className="grid size-7 place-items-center rounded-md hover:bg-accent"><ArrowLeft className="size-4" /></button><span className="min-w-0 flex-1"><span className="block text-xs font-semibold">Choose model</span><span className="block truncate text-xs text-muted-foreground">{harnessLabel(agent)}</span></span>{closeButton}</div>
     <div className="relative mt-2"><Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" aria-hidden /><input autoFocus type="search" aria-label="Search or paste a model ID" placeholder="Search or paste a model ID" value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && manualValid && !exactMatch) chooseModel(query); }} className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background pl-8 pr-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring", "field-outline bg-background pl-8 pr-2 text-sm")}`} /></div>
     <div className="mt-2 min-h-0 max-h-60 overflow-y-auto overscroll-contain touch-pan-y" role="listbox" aria-label="Models">
-      {!query ? <button type="button" role="option" aria-selected={selected.model === null} onClick={() => chooseModel(null)} className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-accent"><span className="min-w-0 flex-1"><span className="block text-sm font-medium">Use agent default</span><span className="block truncate text-xs text-muted-foreground">{models.find((item) => item.id === configuredModel)?.label || configuredModel || "Default"}</span></span>{selected.model === null ? <Check className="composer-run-settings-accent size-4" /> : null}</button> : null}
+      {!query ? <button type="button" role="option" aria-selected={selected.model === null} onClick={() => chooseModel(null)} className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-accent"><span className="min-w-0 flex-1"><span className="block text-sm font-medium">Use agent default</span><span className="block truncate text-xs text-muted-foreground">{models.find((item) => item.id === configuredModel)?.label || modelSettingLabel(modelAnswers, configuredModel) || configuredModel || "Default"}</span></span>{selected.model === null ? <Check className="composer-run-settings-accent size-4" /> : null}</button> : null}
       {filteredModels.map((item) => <button type="button" role="option" aria-selected={selected.model === item.id} key={item.id} onClick={() => chooseModel(item.id)} className="flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left text-sm transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"><span className="min-w-0 flex-1"><span className="block truncate font-medium">{item.label}</span><span className="block truncate font-mono text-xs text-muted-foreground">{item.id}</span></span>{item.detail || item.id === configuredModel ? <span className="shrink-0 text-xs text-muted-foreground">{item.detail ?? "Agent default"}</span> : null}{selected.model === item.id ? <Check className="composer-run-settings-accent size-4 shrink-0" /> : null}</button>)}
       {catalogPending ? <p className="px-2.5 py-2 text-xs text-muted-foreground">Loading models…</p> : null}
       {!catalogPending && !filteredModels.length && query ? <p className="px-2.5 py-2 text-xs text-muted-foreground">No catalog match.</p> : null}

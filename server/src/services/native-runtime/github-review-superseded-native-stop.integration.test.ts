@@ -261,6 +261,17 @@ for await (const line of createInterface({input:process.stdin})) {
     return { ...f, run: run!, issueId, first: first!, wake: wake!, session, runs, incidents, task, startedTurns, before };
   }
 
+  /** Fork: a release no longer blocks the task of a superseded review. These cases are about tasks that an earlier release
+   * left Blocked, so put the task back in that state: Blocked by the stopped run, with that run's hold open. */
+  async function blockedByEarlierRelease(f: Awaited<ReturnType<typeof runningReviewWithNewerHead>>, runId = f.run.id) {
+    const blocked = await issueService(db).update(f.issueId, { status: "blocked" });
+    const reopened = await db.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null, resolutionNote: null,
+      evidence: { runId, originalFailureCode: "github_review_superseded",
+        nativeFailureBlock: { runId, statusVersion: blocked!.statusVersion } } })
+      .where(eq(issueRecoveryActions.fingerprint, `native-continuation:${runId}`)).returning({ id: issueRecoveryActions.id });
+    expect(reopened).toHaveLength(1);
+  }
+
   it("starts the newest push's review after a person moves a blocked review task back to todo", async () => {
     const f = await runningReviewWithNewerHead();
     // The task is left blocked with the pushes' saved wakes not admitted, as
@@ -271,6 +282,7 @@ for await (const line of createInterface({input:process.stdin})) {
     await expect(review.execute(f.session, "read_pull_request", { section: "metadata" }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
     await heartbeat.drainActiveRunExecutions();
+    await blockedByEarlierRelease(f);
     expect((await f.task()).status).toBe("blocked");
     h.createService(new FakeChatSdkRuntime(), f.providerFetch, { wakeup: heartbeat.wakeup });
     // A person moves the task back to todo. The run that starts carries the
@@ -294,6 +306,7 @@ for await (const line of createInterface({input:process.stdin})) {
     await expect(review.execute(f.session, "read_pull_request", { section: "metadata" }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
     await heartbeat.drainActiveRunExecutions();
+    await blockedByEarlierRelease(f);
     const owner = h.createService(new FakeChatSdkRuntime(), f.providerFetch, { wakeup: heartbeat.wakeup });
     const board = express(); board.use(express.json());
     board.use((req, _res, next) => { req.actor = boardActor(f.companyId); next(); });
@@ -332,9 +345,15 @@ for await (const line of createInterface({input:process.stdin})) {
     else expect(receipt.id).toBe(f.first.id);
     // The status-change run finds the newer head and is stopped as superseded.
     const statusRun = (await f.runs()).find(run => run.status === "running" && run.contextSnapshot?.source === "issue.status_change")!;
+    // Fork: once the stop is proven, a comment from before it starts by itself. This case is about admission behind a held
+    // run, so its receipt is out of the queue while the run stops, and returns with the hold.
+    const receiptStatus = (status: string) => db.update(agentWakeupRequests).set({ status }).where(eq(agentWakeupRequests.id, receipt.id));
+    await receiptStatus("cancelled");
     await expect(review.execute({ ...f.session, runId: statusRun.id }, "read_pull_request", { section: "metadata" }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
     await heartbeat.drainActiveRunExecutions();
+    await blockedByEarlierRelease(f, statusRun.id);
+    await receiptStatus("deferred_issue_execution");
     // Without a saved GitHub receipt, the comment keeps a person's rule.
     const refusals: string[] = [];
     const admit = (queued: boolean) => db.transaction(async tx => {

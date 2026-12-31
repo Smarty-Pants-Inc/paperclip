@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { toolSurelyReads } from "./plan-mode-tools.js";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import {
@@ -234,7 +235,7 @@ export function hasAssignedMcpGateway(db: Db): boolean {
 /** The run's standing connection instructions; connections its identity cannot use are added to `unavailable`. */
 export async function resolveAssignedConnectionInstructionsForRun(
   db: Db,
-  binding: { companyId: string; agentId: string; runId: string },
+  binding: { companyId: string; agentId: string; runId: string; prewarmContext?: { responsibleUserId: string | null } },
   unavailable?: Array<{ id: string; name: string; reason: string }>,
 ) {
   const gateway = assignedMcpGateways.get(db);
@@ -242,7 +243,10 @@ export async function resolveAssignedConnectionInstructionsForRun(
 }
 
 /** MCP Skills: approved skills of the agent's usable connections; none without a configured gateway. */
-export async function resolveMcpConnectionSkillsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
+export async function resolveMcpConnectionSkillsForRun(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId: string; prewarmContext?: { responsibleUserId: string | null } },
+) {
   const gateway = assignedMcpGateways.get(db);
   return gateway ? gateway.resolveConnectionSkillsForRun(binding) : null;
 }
@@ -376,12 +380,28 @@ export function formatAssignedToolGatewayError(error: unknown): unknown {
     return error;
   }
   const code = /[_.-]/.test(error.reasonCode) ? error.reasonCode : `gateway_${error.reasonCode}`;
-  if (error.message === code || error.message.startsWith(`${code}:`)) {
+  const instructions =
+    error.reasonCode === "approval_required" &&
+    error.details &&
+    typeof error.details === "object" &&
+    typeof (error.details as Record<string, unknown>).instructions === "string"
+      ? ((error.details as Record<string, unknown>).instructions as string).trim()
+      : "";
+  const baseMessage =
+    error.message === code || error.message.startsWith(`${code}:`)
+      ? error.message
+      : `${code}: ${error.message}`;
+  const trimmedBase = baseMessage.trimEnd();
+  const nextMessage =
+    instructions.length > 0 && !trimmedBase.includes(instructions)
+      ? `${/[.!?]$/.test(trimmedBase) ? trimmedBase : `${trimmedBase}.`} ${instructions}`
+      : baseMessage;
+  if (nextMessage === error.message) {
     return error;
   }
   const formatted = new ToolGatewayHttpError(
     error.status,
-    `${code}: ${error.message}`,
+    nextMessage,
     error.reasonCode,
     error.details,
   );
@@ -615,6 +635,7 @@ export interface AssignedMcpTools {
   readonly catalogDigest?: string;
   readonly reservedDefinitions?: readonly ToolDefinition[];
   deferDirectTools?(): void;
+  discoverDirectTools?(): Promise<void>;
   prepareDirectTools?(reserved: readonly ToolDefinition[]): Promise<void>;
   isReadOnlyCall?(call: { tool: string; arguments: unknown }): Promise<boolean>;
   readonly cacheMeta?: {
@@ -719,12 +740,20 @@ export async function createAssignedMcpTools(input: {
       const limit = args.limit ?? 5;
       const schemaOffset = args.schemaOffset ?? 0;
       const hasSchemaTool = typeof args.schemaTool === "string" && args.schemaTool.trim().length > 0;
-      if (typeof args.query !== "string" || args.query.length > 200 ||
-        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
-        typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
-        (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
-        typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
-        throw new Error("assigned_mcp_tool_invalid_arguments");
+      if (typeof args.query !== "string" || args.query.length > 200) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: query must be a string of at most 200 characters.");
+      }
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: offset must be a nonnegative safe integer.");
+      }
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: limit must be an integer from 1 to 20.");
+      }
+      if (args.schemaTool !== undefined && typeof args.schemaTool !== "string") {
+        throw new Error("assigned_mcp_tool_invalid_arguments: schemaTool must be a string.");
+      }
+      if (typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: schemaOffset must be a nonnegative safe integer.");
       }
       if (schemaOffset > 0 && !hasSchemaTool) {
         throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
@@ -845,6 +874,10 @@ export async function createAssignedMcpTools(input: {
         const descriptor = tools.get(name)?.tool;
         if (!descriptor) throw new Error("assigned_mcp_tool_unknown");
         if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
+        // Fork: a guessed "read" is not enough in Plan mode.
+        if ((input.workMode === "planning" || currentWorkMode === "planning") && !toolSurelyReads(descriptor)) {
+          throw new Error("paperclip_runner_tool_mode_denied: this task is in Plan mode, and nothing says that this connected app's tool only reads. Write the step into the plan; it can be done after the plan is approved.");
+        }
         // Reauthorize through the existing gateway on every call. Discovery is
         // not a grant: revocation, policy, approval, and audit remain server-owned.
         return executeAssignedAction(() => input.gateway.executeTool({
@@ -853,7 +886,7 @@ export async function createAssignedMcpTools(input: {
             tool: descriptor.name,
             parameters,
           }),
-          input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name));
+          input.delivery === "on_demand", () => reviewPublicationTools.has(descriptor.name), () => isPullRequestRead(descriptor));
       },
       async rebindForRun(next: {
         gatewayPublicId: string;
@@ -898,11 +931,20 @@ export async function createAssignedMcpTools(input: {
   return assigned;
 }
 
+/**
+ * Fork: a Runner's agent reads `data`, so what the GitHub App's read_file and read_pull_request return there is not sent
+ * a second time as the JSON text in `content`. Clients of the gateway's own MCP route may read only that text: theirs is unchanged.
+ */
+export function isPullRequestRead(tool: { name: string }): boolean {
+  return /^github-bot\.[0-9a-f-]{36}:read_(file|pull_request)$/.test(tool.name); // the name githubBotToolsForSession gives it
+}
+
 /** Both discovery contracts use the same refusal handling and trusted receipt marker. */
 export async function executeAssignedAction(
   execute: () => ReturnType<ToolGatewayService["executeTool"]>,
   onDemand: boolean,
   retainReceipt: () => boolean,
+  pullRequestRead: () => boolean = () => false,
 ) {
   let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
   try {
@@ -924,6 +966,12 @@ export async function executeAssignedAction(
   // provider response from being reported as successful through PRP.
   if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
     throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+  }
+  if (pullRequestRead()) {
+    const read = result.result as { data?: unknown } | null;
+    if (read?.data && typeof read.data === "object") {
+      return { ...read, content: "content" in read.data ? "The file is in data.content." : "The answer is in data." };
+    }
   }
   if (onDemand && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
     const response = result.result as Record<string, unknown>;

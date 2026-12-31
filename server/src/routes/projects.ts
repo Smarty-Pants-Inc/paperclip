@@ -1,8 +1,11 @@
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertAgentActorHoldsAddedEnvSecretRefs } from "../services/agent-held-secrets.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -200,7 +203,10 @@ export function projectRoutes(db: Db) {
     if (actor.type === "board" && actor.userId) {
       if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
       if (actor.userId === project.privacyOwnerUserId || actor.userId === project.personalOwnerUserId) return true;
-      const instanceAdmin = actor.source !== "cloud_tenant" && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
+      const instanceAdmin = actor.source !== "cloud_tenant"
+        && !actor.ignoreInstanceAdmin
+        && actor.isInstanceAdmin !== false
+        && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
         .where(and(eq(instanceUserRoles.userId, actor.userId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
       if (instanceAdmin) return true;
       const membership = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
@@ -378,7 +384,7 @@ export function projectRoutes(db: Db) {
         limit: req.query.limit, cursor: req.query.cursor,
       });
       const candidateIds = await access.projectDiscoveryCandidateIds(req.actor, companyId);
-      const visible: ProjectDiscoveryPage["projects"] = [];
+      const visible: Array<Omit<ProjectDiscoveryPage["projects"][number], "taskCount">> = [];
       let cursor = page.cursor;
       // Scan bounded projections; authorization runs before selecting the public
       // page/cursor so denied projects neither fill pages nor leak their IDs.
@@ -390,12 +396,19 @@ export function projectRoutes(db: Db) {
         cursor = batch.at(-1)!.id;
       }
       const selected = visible.slice(0, page.limit);
-      res.json({ projects: selected, nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null } satisfies ProjectDiscoveryPage);
+      // One count for the page's own ids, after authorization. It counts only the
+      // tasks this caller may read, the same predicate as the task list.
+      const taskCounts = await svc.taskCountsByProjectId(companyId, selected.map(project => project.id),
+        await issueReadSqlCondition(db, req.actor));
+      res.json({
+        projects: selected.map(project => ({ ...project, taskCount: taskCounts.get(project.id) ?? 0 })),
+        nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null,
+      } satisfies ProjectDiscoveryPage);
       return;
     }
     if (req.actor.type === "board") {
       const [listedProjects, boardReadDecision] = await Promise.all([
-        svc.list(companyId, { includeArchived }),
+        issueReadSqlCondition(db, req.actor).then((readCondition) => svc.list(companyId, { includeArchived, readCondition })),
         access.decide({
           actor: req.actor,
           action: "project:read",
@@ -430,7 +443,7 @@ export function projectRoutes(db: Db) {
       res.json(await filterProjectsForActor(req, listedProjects));
       return;
     }
-    const result = await svc.list(companyId, { includeArchived });
+    const result = await svc.list(companyId, { includeArchived, readCondition: await issueReadSqlCondition(db, req.actor) });
     res.json(await filterProjectsForActor(req, result));
   });
 
@@ -463,7 +476,8 @@ export function projectRoutes(db: Db) {
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    // Check before creation, principal grants, or idempotent receipt replay.
+    // Only keyed requests can recover an earlier successful write.
+    if (req.body.visibility === "private" && !req.body.idempotencyKey) assertNewPrivateRootAllowed("project");
     const privacyActor = req.body.visibility === "private"
       ? await privateRequestActor(db, req.actor, companyId, "project") : null;
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
@@ -498,6 +512,9 @@ export function projectRoutes(db: Db) {
         projectData.env,
         { strictMode: strictSecretsMode, fieldPath: "env" },
       );
+      await assertAgentActorHoldsAddedEnvSecretRefs(db, req.actor, {
+        companyId, nextEnv: projectData.env, previousEnv: null, target: "project",
+      });
     }
     const configurationWarnings = projectData.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), projectData.env, "env") : [];
@@ -548,6 +565,7 @@ export function projectRoutes(db: Db) {
         }
       }
       if (receiptOnly) return null;
+      if (receiptKey && projectData.visibility === "private") assertNewPrivateRootAllowed("project");
       if (runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
       const service = projectService(tx as unknown as Db);
       const environment = {
@@ -608,6 +626,7 @@ export function projectRoutes(db: Db) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     const body = { ...req.body };
+    if (body.visibility === "private" && existing.visibility !== "private") assertNewPrivateRootAllowed("project");
     if (body.visibility !== undefined) {
       // Publishing still requires the existing privacy-owner/admin authority.
       const privacyActor = body.visibility === "private"
@@ -615,7 +634,7 @@ export function projectRoutes(db: Db) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing, privacyActor))) return;
       if (body.visibility === "private" && !existing.privacyOwnerUserId) body.privacyOwnerUserId = privacyActor.userId ?? null;
     }
-    if (body.visibility === "private") await addActorAsPrivateProjectPrincipal(req, { ...existing, privacyOwnerUserId: body.privacyOwnerUserId ?? existing.privacyOwnerUserId });
+    if (body.visibility === "private" && !newPrivateRootsDisabled()) await addActorAsPrivateProjectPrincipal(req, { ...existing, privacyOwnerUserId: body.privacyOwnerUserId ?? existing.privacyOwnerUserId });
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       collectProjectExecutionWorkspaceCommandPaths(body.executionWorkspacePolicy),
@@ -629,14 +648,17 @@ export function projectRoutes(db: Db) {
         strictMode: strictSecretsMode,
         fieldPath: "env",
       });
+      await assertAgentActorHoldsAddedEnvSecretRefs(db, req.actor, {
+        companyId: existing.companyId, nextEnv: body.env, previousEnv: existing.env, target: "project",
+      });
     }
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const project = body.env === undefined
-      ? await svc.update(id, body)
+      ? await projectService(db, { companyId: existing.companyId }).update(id, body)
       : await db.transaction(async (tx) => {
         const targetDb = tx as unknown as Db;
-        const updated = await projectService(targetDb).update(id, body);
+        const updated = await projectService(targetDb, { companyId: existing.companyId }).update(id, body);
         if (!updated) return null;
         await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },

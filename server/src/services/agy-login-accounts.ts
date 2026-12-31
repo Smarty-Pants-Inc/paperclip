@@ -3,7 +3,7 @@ import { posix } from "node:path";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
-import { agents, connectionGrants, toolConnectionInstalls, toolConnections, type Db } from "@paperclipai/db";
+import { agents, connectionGrantMembers, connectionGrants, toolConnectionInstalls, toolConnections, type Db } from "@paperclipai/db";
 import { aiConnectionMetadataSchema } from "@paperclipai/shared";
 import { forbidden, unprocessable } from "../errors.js";
 import { logActivity, logActivitiesBatch, type LogActivityInput } from "./activity-log.js";
@@ -30,9 +30,14 @@ export async function agyGrantLookup(db: Pick<Db, "select">, companyId: string, 
     .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.connectionPurpose, "ai"),
       osUser ? sql`${toolConnections.config}->'ai'->>'agyOsUser' = ${osUser}` : sql`${toolConnections.config}->'ai'->>'agyOsUser' IS NOT NULL`,
       ne(connectionGrants.status, "revoked")));
+  const grantIds = grants.map(row => row.grant.id);
   const installs = grants.length ? await db.select({ connectionId: toolConnectionInstalls.connectionId,
     type: toolConnectionInstalls.targetType, id: toolConnectionInstalls.targetId }).from(toolConnectionInstalls)
     .where(and(eq(toolConnectionInstalls.companyId, companyId), inArray(toolConnectionInstalls.connectionId, grants.map(r => r.connection.id)))) : [];
+  const members = grantIds.length ? await db.select({ grantId: connectionGrantMembers.grantId,
+    subjectType: connectionGrantMembers.subjectType, subjectId: connectionGrantMembers.subjectId })
+    .from(connectionGrantMembers)
+    .where(and(eq(connectionGrantMembers.companyId, companyId), inArray(connectionGrantMembers.grantId, grantIds))) : [];
   return (assignment: AgySignIn & { agentId: string }) => {
     const existing = grants.filter(({ connection }) => (connection.config.ai as { agyOsUser?: string })?.agyOsUser === assignment.agyOsUser);
     if (!existing.length) return { kind: "available" } as const;
@@ -40,6 +45,8 @@ export async function agyGrantLookup(db: Pick<Db, "select">, companyId: string, 
     const { connection, grant } = existing[0]!;
     if (!connection.enabled || connection.status !== "active" || connection.createdByUserId !== userId ||
         grant.createdByUserId !== userId || grant.kind !== "organization" || grant.status !== "active" || grant.credentialSecretRefs.length) return null;
+    const audience = members.filter(member => member.grantId === grant.id && member.subjectType === "user");
+    if (audience.length > 0 && !audience.some(member => member.subjectId === userId)) return null;
     const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai).data;
     if (!metadata || metadata.agyAgentId !== assignment.agentId || metadata.agyEnvironmentId !== assignment.agyEnvironmentId || metadata.agyPath !== assignment.agyPath) return null;
     const targets = installs.filter(target => target.connectionId === connection.id);
@@ -91,7 +98,11 @@ export async function assignedAgyAccount(db: Db, companyId: string, userId: stri
   return resolveAgySignIn(companyId, account.metadata, account.summary.agentId);
 }
 
-const status = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
+// `reason` says why `signedIn` is null: the host user's session bus, a status check without a definite answer, or
+// credits not off, so agy was not launched to check. An older provider pack sends no reason; it gave null only for
+// the session bus.
+const status = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean(),
+  reason: z.enum(["session_bus", "status_unanswered", "credits_on", "credits_unconfirmed"]).optional() }).strict();
 
 async function runAccountCommand(db: Db, companyId: string, account: AgySignIn, action: "status" | "credits-off") {
   const { runner, root, command } = await prepareAgySsh(db, companyId, account);

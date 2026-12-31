@@ -123,7 +123,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await chat({ beforeReply: true });
     expect(await attempt(f.scope)).toBe("steering_temporarily_unavailable");
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toContain("Answer it too, in the same reply");
+    expect(sent[0]).toContain("answer it too.]");
     expect(sent[0]).not.toContain(SECRET);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
     expect(run!.resultJson?.queuedSteeringAcknowledgements).toBeUndefined();

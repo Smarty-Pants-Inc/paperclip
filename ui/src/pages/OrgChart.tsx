@@ -4,6 +4,7 @@ import { models as codexModels } from "@paperclipai/adapter-codex-local";
 import { composerDefaultModel, EFFORT_LABELS, readComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { OrgChartControls, type OrgChartActions } from "@/components/OrgChartControls";
 import { agentDisplayStatus } from "@/lib/agent-status-presentation";
+import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { StarToggle } from "@/components/StarToggle";
 import { useResourceMemberships, useResourceMembershipMutation } from "@/hooks/useResourceMemberships";
@@ -137,6 +138,7 @@ export interface OrgChartProps {
 }
 
 export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, matchingAgentIds, embedded = false, controlsContainer, actionsRef, enableTaskLayer = false }: OrgChartProps = {}) {
+  const modelAnswers = useModelAnswers();
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const navigate = useNavigate();
@@ -601,7 +603,9 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
             const agent = agentMap.get(node.id);
             const adapterType = agent ? agentDisplayAdapterType(agent) : undefined;
             const model = composerDefaultModel(agent);
-            const modelLabel = (modelLabels.get(model) ?? model.split("/").pop() ?? model)
+            // Fork: print the model that answers; the saved name stays on hover.
+            const answer = modelAnswer(modelAnswers, model);
+            const modelLabel = answer?.shown ?? (modelLabels.get(model) ?? model.split("/").pop() ?? model)
               .replace(/^(?:Claude|Codex)\s+/i, "");
             const effort = agent ? readComposerRunSettings({ adapterConfig: agent.adapterConfig }, agent.adapterType, agent.adapterConfig, true).effort : null;
             const status = (agent ? agentDisplayStatus(agent) : node.status).replace(/_/g, " ");
@@ -667,7 +671,7 @@ export function OrgChart({ orgTree: providedOrgTree, agents: providedAgents, mat
                 {adapterType && (modelLabel || effort) && (
                   <div className="org-card-model min-w-0">
                     {modelLabel && (
-                      <span className="org-card-model-label" title={model}>
+                      <span className="org-card-model-label" title={answer ? savedNameNote(answer) : model}>
                         <span className="org-card-model-mark">
                           <AdapterMark type={adapterType} className="size-4 shrink-0" />
                         </span>

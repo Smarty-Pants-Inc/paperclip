@@ -25,6 +25,7 @@ import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { PlainMessageBody } from "@/components/PlainMessageBody";
 import { chatReplayContent } from "@/lib/analytics/privacy";
 import {
   ImageGalleryModal,
@@ -47,6 +48,7 @@ import {
   formatFileSize,
   hydrateAttachmentRefs,
   isImageAttachment,
+  splitPlainMessage,
   stripStandaloneImageEmbeds,
   type AttachmentRef,
 } from "./task-chat-attachments";
@@ -57,6 +59,7 @@ import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMe
 import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";
+import { TaskChatSeenCard } from "./TaskChatSeenCard";
 
 interface TaskChatBubbleProps {
   item: TaskChatMessageItem;
@@ -96,17 +99,15 @@ interface TaskChatBubbleProps {
   unheard?: boolean;
 }
 
-function initialsForName(name: string) {
-  const parts = name.trim().split(/\s+/);
-  if (parts.length >= 2) {
-    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-  }
-  return name.slice(0, 2).toUpperCase();
-}
-
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+// A saved answer can be portalled above a later input. DOM order is not message order.
+export const TaskChatNewestMessage = createContext<string | undefined>(undefined);
 /** The words under a person's queued or sending message, when the thread knows more (e.g. it goes into the live reply). */
 export const TaskChatQueuedLabel = createContext<((item: TaskChatMessageItem) => string | undefined) | null>(null);
+/** Fork: what the person can still do with their own message while it waits for delivery: `always` is on screen without
+ * pointing at the message (it waits for the person), `onHover` stands beside Copy. */
+export const TaskChatOwnMessageActions = createContext<((item: TaskChatMessageItem) =>
+  { always?: ReactNode; onHover?: ReactNode } | null) | null>(null);
 /** Live, saved and relocated answers use the same header box. */
 export function TaskChatAnswerIdentity({ children }: { children: ReactNode }) {
   return <div className="flex min-h-8 min-w-0 items-center gap-2 pb-1 pt-2" data-testid="task-chat-runner-identity-row">{children}</div>;
@@ -145,9 +146,11 @@ export function TaskChatAgentIdentity({
   );
 }
 
+const isOwnSide = (item: TaskChatMessageItem) => item.ownSide ?? item.isCurrentUser === true;
+
 /**
- * Viewer-relative message row — the primary legibility signal. Own messages sit
- * right in a solid accent bubble; agents and other humans sit on the left
+ * Message row — the primary legibility signal. Own messages (in a chat, its
+ * owner's) sit right in a solid accent bubble; agents and other humans sit on the left
  * directly on the page surface with their own avatar and name;
  * system notices are centered and recede.
  */
@@ -185,14 +188,16 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   onImageClick?: (src: string) => void;
   children?: ReactNode;
 }) {
+  const newest = useContext(TaskChatNewestMessage);
   const receipt = item.questionReceipt;
   const questions = useMemo(() => receipt && questionSetForInteraction(receipt), [receipt]);
   const response = useMemo(() => receipt && questions && questionResponseForInteraction(receipt, questions), [receipt, questions]);
   const human = item.author === "human";
-  const ownMessage = human && item.isCurrentUser === true;
+  const ownMessage = human && isOwnSide(item);
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
   return (
     <div
+      data-newest={newest === item.id || undefined}
       data-conversation-text={ownMessage ? "human" : progress ? "progress" : "final"}
       data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
         && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
@@ -210,7 +215,11 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
       {questions && response ? <div data-testid="question-answer-receipt" className="grid gap-2">
         <p>Answered questions</p>
         <QuestionResponseSummary onAccent={ownMessage && !unheard} questionSet={questions} response={response} />
-      </div> : <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
+      </div> : item.bodyFormat === "plain" ? (
+        <PlainMessageBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined} onImageClick={onImageClick}>
+          {text}
+        </PlainMessageBody>
+      ) : <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
         softBreaks invisibleConstructs={!human} linkIssueReferences onImageClick={onImageClick}
         replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
         {text}
@@ -259,6 +268,7 @@ function TaskChatBubbleContent({
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
   const openText = useContext(TextAttachmentContext);
   const queuedLabelFor = useContext(TaskChatQueuedLabel);
+  const ownMessageActions = useContext(TaskChatOwnMessageActions)?.(item);
   const runFileCards = useContext(RunFileCardsContext);
   // Task attachments share the page gallery; standalone images retain the bubble viewer.
   const openIssueGallery = useContext(IssueGalleryContext);
@@ -289,7 +299,9 @@ function TaskChatBubbleContent({
   }
 
   const isHuman = item.author === "human";
-  const isOwnMessage = isHuman && item.isCurrentUser === true;
+  // Ours: the message's Seen card, if the chat tied one to it, hangs above its footer line.
+  const seenCard = isHuman ? null : <TaskChatSeenCard messageId={item.id} />;
+  const isOwnMessage = isHuman && isOwnSide(item);
   const sentFromIMessage = isHuman && item.sourceChannel === "imessage-photon";
   // Short notes before the timestamp: the message ran as a swarm, or came from iMessage.
   const footerNotes = [
@@ -309,10 +321,15 @@ function TaskChatBubbleContent({
   );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
-  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    item.questionReceipt ? { refs: [], text: item.text } : extractAttachmentRefs(item.text);
-  const embeddedImageRefs = item.questionReceipt ? [] : extractImageRefs(bodyWithoutAttachmentLinks);
-  const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
+  // A plain message is drawn from its stored text untouched; its trailing file
+  // block and any references woven into its prose both show as files/chips.
+  const plainParts = item.bodyFormat === "plain" ? splitPlainMessage(item.text) : null;
+  const plainInlineRefs = plainParts ? extractAttachmentRefs(plainParts.text).refs : [];
+  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } = plainParts
+    ? { refs: [...plainParts.files, ...plainInlineRefs], text: plainParts.text }
+    : item.questionReceipt ? { refs: [], text: item.text } : extractAttachmentRefs(item.text);
+  const embeddedImageRefs = plainParts ? plainParts.images : item.questionReceipt ? [] : extractImageRefs(bodyWithoutAttachmentLinks);
+  const bodyText = plainParts ? plainParts.text : stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
     embeddedImageRefs,
@@ -358,9 +375,12 @@ function TaskChatBubbleContent({
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
+      // Ours: where focus goes when a Seen card under this message is answered (a ring for the keyboard only).
+      {...(isHuman ? {} : { tabIndex: -1, "data-seen-focus-target": "" })}
       ref={readRef}
       className={cn(
         "flex w-full min-w-0 flex-col gap-1",
+        !isHuman && "rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring",
         animateEntry && "tc-enter-bubble",
         isOwnMessage ? "items-end" : "items-start",
       )}
@@ -370,11 +390,11 @@ function TaskChatBubbleContent({
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
       </Link>}
-      {isHuman && !item.isCurrentUser && item.actorProfileAttribution ? (
+      {isHuman && !isOwnMessage && item.actorProfileAttribution ? (
         <span className="px-1" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <ActorProfileIdentity attribution={item.actorProfileAttribution} />
         </span>
-      ) : isHuman && !item.isCurrentUser && item.authorName ? (
+      ) : isHuman && !isOwnMessage && item.authorName ? (
         <span className={uiStyle("px-1 text-sm font-semibold text-foreground", "px-1 text-label font-label text-foreground")} data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
@@ -388,7 +408,7 @@ function TaskChatBubbleContent({
             <CommentKvLabelsBar kvLabels={item.kvLabels} />
           </TaskChatMessageBody>
           {/* Only relocated prose takes its footer; retained files stay at source. */}
-          {!isHuman && answerTarget ? footer : null}
+          {!isHuman && answerTarget ? <>{seenCard}{footer}</> : null}
         </TaskChatPlacedAnswer>
       ) : item.schemaBlocks?.length || (item.kvLabels && Object.keys(item.kvLabels).length > 0) ? (
         <div className="w-full px-1 py-1">
@@ -516,6 +536,7 @@ function TaskChatBubbleContent({
         </div>
       ) : null}
       {afterBody && <div className="self-stretch">{afterBody}</div>}
+      {footer === undefined ? seenCard : null}
       {!item.hasContinuation && footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined || (item.hasContinuation && !attachedTurn) ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
@@ -534,11 +555,13 @@ function TaskChatBubbleContent({
         >
           {attachedTurn}
         </div>
-      ) : isOwnMessage ? (
+      ) : isOwnMessage && item.isCurrentUser ? (
         <div className="group/message-toolbar flex items-center gap-1">
           <div className="transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
-            <TaskChatBubbleActions copyText={item.text} />
+            {ownMessageActions?.onHover ? <div className="flex items-center gap-0.5">{ownMessageActions.onHover}<TaskChatBubbleActions copyText={item.text} /></div>
+              : <TaskChatBubbleActions copyText={item.text} />}
           </div>
+          {ownMessageActions?.always}
           <span className="px-1 text-(length:--text-micro) text-muted-foreground">
             {footerLine}
           </span>
@@ -587,7 +610,7 @@ function TaskChatBubbleContent({
         </div>
       ) : null}
       {/* Unmoved answers finish after every image, file and verification caveat. */}
-      {footer !== undefined && (isHuman || !bodyText.length || !answerTarget) ? footer : null}
+      {footer !== undefined && (isHuman || !bodyText.length || !answerTarget) ? <>{seenCard}{footer}</> : null}
       {lightboxSrc !== null && lightboxIndex >= 0 ? (
         <ImageGalleryModal
           items={galleryItems}

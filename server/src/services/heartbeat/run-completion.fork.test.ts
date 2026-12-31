@@ -4,7 +4,7 @@ import { runFailureMessage } from "@paperclipai/shared";
 import { NativeTurnPromptExceedsCommandBoundError, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { nativeSessionFailureSourceCode, nativeSessionFailureDisposition } from "../native-runtime/native-session-executor.js";
 import type { Db } from "@paperclipai/db";
-import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -111,6 +111,31 @@ describe.skipIf(!support.supported)("heartbeat run completion boundary (fork gua
     return { run, agent, wake, deps, controller, input, completion, failure, setup };
   }
   const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
+
+  it.each(["matching", "absent", "mismatched"] as const)("scopes failRun coordinator classification to the run company (%s)", async scope => {
+    // A late failure reaches classification, but cannot overwrite a cancelled run.
+    const f = await fixture({ status: "cancelled" });
+    const { companyId, id: runId } = f.run;
+    const [issue] = await db.insert(issues).values({ companyId, title: "Coordinator scope" }).returning();
+    const [run] = await db.update(heartbeatRuns).set({
+      runtimeMode: "native", nativeIssueId: issue.id, nativePhase: "terminal_failure",
+    }).where(eq(heartbeatRuns.id, runId)).returning();
+    if (scope !== "absent") {
+      await db.insert(nativeRunFinalizations).values({
+        companyId, issueId: issue.id, runId, phase: "terminal_failure", failureCode: "native_session_interrupted",
+      });
+    }
+    // Keep the composite FK valid. Only the in-memory input has a different company.
+    if (scope === "mismatched") {
+      const [other] = await db.insert(companies).values({ name: "Other", issuePrefix: "OTH" }).returning();
+      run.companyId = other.id;
+    }
+    await f.completion.failRun({ ...f.failure(new Error("adapter failed")), run, issueId: issue.id });
+    expect(f.deps.setRunStatusIfRunning.mock.calls[0]?.[2]).toMatchObject({
+      errorCode: scope === "matching" ? "native_session_interrupted" : "adapter_failed",
+    });
+    expect((await read(runId)).status).toBe("cancelled");
+  });
 
   it.each(["execution", "setup"] as const)("keeps the named prompt refusal and way out on the %s failed-run page", async phase => {
     const cause: NativePromptRefusalCause = { kind: "newest_message", bytes: 600000, remedies: ["edit_message", "delete_own_message", "new_followup_task"] };

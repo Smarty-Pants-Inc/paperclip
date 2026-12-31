@@ -239,6 +239,47 @@ export function stripStandaloneImageEmbeds(body: string): string {
     .trim();
 }
 
+/** One composer-written file line: `[name](url)` or `![name](url)` for attachment content. */
+const FILE_LINE_RE = /^(!?)\[((?:\\.|[^\]\\])+)\]\((\/api\/(?:attachments|assets)\/[^()\s]+\/content(?:\?[^()\s]*)?)\)$/;
+
+export interface PlainMessageParts {
+  /** The person's text, byte for byte as stored, without the file lines. */
+  text: string;
+  /** Files the composer listed after the text (`[name](url)`). */
+  files: AttachmentRef[];
+  /** Images the composer listed after the text (`![name](url)`). */
+  images: AttachmentRef[];
+}
+
+/**
+ * A plain message as sent: the person's text, then (after one blank line) one
+ * line per attached file, which the composer writes on send. Only that file
+ * block is taken off, so the files show once, as files; the text is not
+ * changed in any other way.
+ */
+export function splitPlainMessage(body: string, options: { keepFileLinks?: boolean } = {}): PlainMessageParts {
+  const lines = body.split("\n");
+  let start = lines.length;
+  const tail: RegExpExecArray[] = [];
+  for (let match = FILE_LINE_RE.exec(lines[start - 1] ?? ""); start > 0 && match; match = FILE_LINE_RE.exec(lines[start - 1] ?? "")) {
+    tail.unshift(match);
+    start--;
+  }
+  if (tail.length === 0) return { text: body, files: [], images: [] };
+  // The block follows the text after exactly one blank line, or is the whole message.
+  if (start > 0 && (start < 2 || lines[start - 1] !== "")) return { text: body, files: [], images: [] };
+  const ref = ([, , name, url]: RegExpExecArray): AttachmentRef => ({ name: name.replace(/\\([[\]])/g, "$1"), url });
+  const text = start > 0 ? lines.slice(0, start - 1).join("\n") : "";
+  const files = tail.filter((match) => match[1] !== "!");
+  // The queue has a thumbnail strip but no file chips. Keep non-image file lines exactly as sent.
+  const links = options.keepFileLinks ? files.map(match => match[0]).join("\n") : "";
+  return {
+    text: links ? [text, links].filter(Boolean).join("\n\n") : text,
+    files: options.keepFileLinks ? [] : files.map(ref),
+    images: tail.filter((match) => match[1] === "!").map(ref),
+  };
+}
+
 export interface ExtractedAttachmentRefs {
   refs: AttachmentRef[];
   /** Body with lines that were nothing but extracted links removed. */

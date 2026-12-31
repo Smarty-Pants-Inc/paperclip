@@ -127,8 +127,16 @@ function createIssueLinkNode(value: string, href: string, childType: "text" | "i
   };
 }
 
-function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>): MarkdownNode[] | null {
-  const nodes: MarkdownNode[] = [];
+export type IssueReferenceTextPart =
+  | { kind: "text"; value: string }
+  | { kind: "issue"; value: string; issuePathId: string; href: string };
+
+/** Split plain text into literal text and prefix-aware issue references. */
+export function splitIssueReferencesInText(
+  value: string,
+  knownPrefixes?: Set<string>,
+): IssueReferenceTextPart[] | null {
+  const parts: IssueReferenceTextPart[] = [];
   let cursor = 0;
   let matched = false;
 
@@ -144,20 +152,28 @@ function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>
 
     matched = true;
     if (start > cursor) {
-      nodes.push({ type: "text", value: value.slice(cursor, start) });
+      parts.push({ kind: "text", value: value.slice(cursor, start) });
     }
-    nodes.push(createIssueLinkNode(core, issueRef.href));
+    parts.push({ kind: "issue", value: core, issuePathId: issueRef.issuePathId, href: issueRef.href });
     if (trailing) {
-      nodes.push({ type: "text", value: trailing });
+      parts.push({ kind: "text", value: trailing });
     }
     cursor = end;
   }
 
   if (!matched) return null;
   if (cursor < value.length) {
-    nodes.push({ type: "text", value: value.slice(cursor) });
+    parts.push({ kind: "text", value: value.slice(cursor) });
   }
-  return nodes;
+  return parts;
+}
+
+function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>): MarkdownNode[] | null {
+  const parts = splitIssueReferencesInText(value, knownPrefixes);
+  if (!parts) return null;
+  return parts.map((part) => part.kind === "text"
+    ? { type: "text", value: part.value }
+    : createIssueLinkNode(part.value, part.href));
 }
 
 function rewriteMarkdownTree(node: MarkdownNode, knownPrefixes?: Set<string>) {

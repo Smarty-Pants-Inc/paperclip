@@ -158,6 +158,16 @@ export function runnerdStateHasNoProviderTurn(state: Record<string, unknown>): b
   });
 }
 
+/** Fork: the same for a run that attached to its task's saved session. The attach was answered: the session is open again and
+ * no turn is under way in it. After it the Runner got no order but to end. */
+export function runnerdStateAttachedWithoutTurn(state: Record<string, unknown>): boolean {
+  const [attach, ...later] = Array.isArray(state.commands) ? state.commands.map(record) : [];
+  const opened = record(record(attach?.result).result);
+  return attach?.type === "run.attach" && attach.status === "completed" && opened.status === "resumed" && opened.activeProviderTurnId === null
+    && later.every(command => ["runner.drain", "runner.suspend", "runner.shutdown"].includes(String(command.type)))
+    && controlPlaneMatchesPreTurnShape(state, { commandAllowed: () => true, allowedEventTypes: new Set([...SESSION_OPEN_EVENT_TYPES, "run.attached"]) });
+}
+
 /**
  * A provider turn can start only after session.open completes and the
  * controller issues a turn command. A root whose controller journal stops

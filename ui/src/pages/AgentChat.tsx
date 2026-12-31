@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
 import { accountSessionQueryOptions } from "@/api/companies-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { DOCUMENT_TITLE_SEPARATOR, useBreadcrumbs, useOptionalBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
+import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 import {
   awaitEarlyAgentChatBootstrap,
@@ -18,6 +20,7 @@ import {
 } from "@/lib/issue-chat-bootstrap";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -29,6 +32,13 @@ import { Button } from "@/components/ui/button";
 
 const AGENT_CHAT_STALE_TIME_MS = 30_000;
 const AGENT_CHAT_BY_REF_GC_TIME_MS = 60_000;
+
+/** A chat page that shows a message instead of a conversation: it names itself, not the page left before it. */
+function ChatMessagePage({ children }: { children: ReactNode }) {
+  const { setBreadcrumbs } = useBreadcrumbs();
+  useEffect(() => { setBreadcrumbs([{ label: "Chat" }]); }, [setBreadcrumbs]);
+  return <>{children}</>;
+}
 
 export function AgentChat() {
   const { agentRef = "", companyPrefix } = useParams<{ agentRef: string; companyPrefix?: string }>();
@@ -86,6 +96,7 @@ export function AgentChat() {
     refetchOnWindowFocus: false,
   });
   const session = useQuery(accountSessionQueryOptions);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(client, earlyRouteKey);
   const userId =
     session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const rawEarlyPayload =
@@ -116,6 +127,19 @@ export function AgentChat() {
   const effectiveCompanyId = resolvedCompanyId ?? validEarlyPayload?.companyId ?? null;
   const effectiveUserId = session.isFetched ? userId : (validEarlyPayload?.userId ?? userId);
   const effectiveAgent = agent ?? validEarlyPayload?.agent;
+  const breadcrumbs = useOptionalBreadcrumbs();
+  const setBreadcrumbs = breadcrumbs?.setBreadcrumbs;
+  const effectiveAgentName = effectiveAgent?.name?.trim();
+  useEffect(() => {
+    setBreadcrumbs?.([
+      {
+        label: "Chat",
+        documentTitle: effectiveAgentName
+          ? `${effectiveAgentName}${DOCUMENT_TITLE_SEPARATOR}Chat`
+          : undefined,
+      },
+    ]);
+  }, [effectiveAgentName, setBreadcrumbs]);
   // Start resolving the chat by route ref immediately in parallel with the
   // agent roster and session reads so cold opens avoid a serial waterfall.
   // Keep the in-flight response alive if agent + session settle mid-flight so
@@ -348,6 +372,34 @@ export function AgentChat() {
     });
     return () => { cancelled = true; cancelPaint(); };
   }, [enabled, agent?.id, selectedCompanyId, userId, session.isSuccess, readyIssueId, chat.data?.id, chat.data?.originKind, greetingAttempt, client]);
+  const chatTargetKey = effectiveAgent?.id
+    ? `${effectiveCompanyId ?? ""}:${effectiveUserId ?? ""}:${effectiveAgent.id}`
+    : null;
+  const [engagedChatKey, setEngagedChatKey] = useState<string | null>(null);
+  useEffect(() => {
+    setEngagedChatKey((current) => (current === chatTargetKey ? current : null));
+  }, [chatTargetKey]);
+  const composerEngaged = chatTargetKey !== null && engagedChatKey === chatTargetKey;
+  const handleComposerEngage = useCallback((event: SyntheticEvent) => {
+    if (!chatTargetKey || engagedChatKey === chatTargetKey) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (
+      target.matches("textarea, [contenteditable='true'], [role='textbox']") ||
+      Boolean(target.closest("[contenteditable='true'], [role='textbox']"))
+    ) {
+      setEngagedChatKey(chatTargetKey);
+    }
+  }, [chatTargetKey, engagedChatKey]);
+  useAgentPrewarm({
+    agentId: effectiveAgent?.id,
+    companyId: effectiveCompanyId,
+    projectId: effectiveChat?.projectId ?? null,
+    issueId: effectiveChat?.id ?? null,
+    source: "composer",
+    mode: composerEngaged ? "full" : "memory_only",
+    enabled: enabled && Boolean(effectiveAgent?.id),
+  });
   useEffect(() => {
     creating.current = null;
   }, [effectiveCompanyId, effectiveUserId, effectiveAgent?.id]);
@@ -378,31 +430,37 @@ export function AgentChat() {
   const canRenderEarly = Boolean(enabled && validEarlyPayload && effectiveAgent && effectiveCompanyId);
   const reconnecting = agentsView.kind === "reconnecting" || sessionView.kind === "reconnecting"
     || chatView.kind === "reconnecting" || (!rosterAgent && historyView.kind === "reconnecting");
+  if (holdSavedPaint)
+    return (
+      <div data-testid="task-chat-history-loading" role="status" className="flex h-full min-h-0 w-full flex-1 flex-col items-center justify-center">
+        <p className="text-sm text-muted-foreground">Loading conversation…</p>
+      </div>
+    );
   if (!canRenderEarly && (!loaded || agents.isPending || session.isPending || (historyAgent.isFetching && !agent) || reconnecting))
     return (
       <p className="text-sm text-muted-foreground">Loading conversation…</p>
     );
   if (!enabled && !effectiveChat)
     return (
-      <p className="text-sm text-muted-foreground">
+      <ChatMessagePage><p className="text-sm text-muted-foreground">
         Agent Chat is disabled for this instance. An administrator can enable it in{" "}
         <Link className="underline underline-offset-4" to="/company/settings/instance/experimental#experimental-enableAgentChat">Experimental settings</Link>.
         {" "}Your workspace preference does not change Chat availability. Existing history remains available through task links.
-      </p>
+      </p></ChatMessagePage>
     );
   const failed = [agentsView, chatView, ...(rosterAgent ? [] : [historyView])].find((view) => view.kind === "error");
   if (failed)
     return (
-      <QueryErrorState
+      <ChatMessagePage><QueryErrorState
         size="page"
         error={failed.error}
         action="load this conversation"
         onRetry={failed.retry}
         retrying={failed.isFetching}
-      />
+      /></ChatMessagePage>
     );
   if (!effectiveAgent)
-    return <p className="text-sm text-destructive">Agent not found.</p>;
+    return <ChatMessagePage><p className="text-sm text-destructive">Agent not found.</p></ChatMessagePage>;
   if (!canRenderEarly && chat.isPending)
     return (
       <p className="text-sm text-muted-foreground">Loading conversation…</p>
@@ -421,16 +479,22 @@ export function AgentChat() {
         revealingChoices: revealingChoicesFor === welcomeIssueId,
         completeChoices,
       } : null}>
-        <TaskDetailSurface
-          key={`${effectiveAgent.id}:${effectiveUserId}`}
-          conversation={{
-            agent: effectiveAgent,
-            issue: effectiveChat ?? null,
-            userId: effectiveUserId,
-            ensureIssue,
-            onReady,
-          }}
-        />
+        <div
+          className="contents"
+          onFocusCapture={handleComposerEngage}
+          onKeyDownCapture={handleComposerEngage}
+        >
+          <TaskDetailSurface
+            key={`${effectiveAgent.id}:${effectiveUserId}`}
+            conversation={{
+              agent: effectiveAgent,
+              issue: effectiveChat ?? null,
+              userId: effectiveUserId,
+              ensureIssue,
+              onReady,
+            }}
+          />
+        </div>
       </OnboardingWelcomeContext.Provider>
     </>
   );

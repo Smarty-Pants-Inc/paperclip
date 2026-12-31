@@ -11,7 +11,7 @@ import pino from "pino";
 import request from "supertest";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { buildSshEnvLabFixtureConfig, stopSshEnvLabFixture } from "@paperclipai/adapter-utils/ssh";
-import { activityLog, agents, companies, companyMemberships, connectionGrants, createDb, environments, instanceUserRoles,
+import { activityLog, agents, companies, companyMemberships, connectionGrantMembers, connectionGrants, createDb, environments, instanceUserRoles,
   startEmbeddedPostgresTestDatabase, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
 import type { Config } from "../config.js";
@@ -42,6 +42,8 @@ const replies: string[] = [];
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
 let connectionId: string;
+let grantId: string;
+let ownerUserId: string;
 let host: Awaited<ReturnType<typeof startAgyHost>> | undefined;
 let stored: Record<string, unknown>;
 let keyFragment: string;
@@ -67,14 +69,15 @@ beforeAll(async () => {
   app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: req => resolveBetterAuthSession(auth, req) }));
   app.use("/api", boardMutationGuard(), aiConnectionRoutes(db));
   app.use(errorHandler);
-  const userId = await member(owner, "creator"), otherUser = await member(second, "manager");
+  ownerUserId = await member(owner, "creator");
+  const otherUser = await member(second, "manager");
   expect(await db.select({ role: instanceUserRoles.role }).from(instanceUserRoles)).toEqual([]);
   await db.insert(companies).values([
-    { id: companyId, name: "Test", issuePrefix: "AGY", defaultResponsibleUserId: userId },
-    { id: otherCompany, name: "Other", issuePrefix: "OTH", defaultResponsibleUserId: userId },
+    { id: companyId, name: "Test", issuePrefix: "AGY", defaultResponsibleUserId: ownerUserId },
+    { id: otherCompany, name: "Other", issuePrefix: "OTH", defaultResponsibleUserId: ownerUserId },
   ]);
-  await db.insert(companyMemberships).values([{ companyId, principalId: userId }, { companyId, principalId: otherUser },
-    { companyId: otherCompany, principalId: userId }].map(row => ({ ...row, principalType: "user", membershipRole: "owner", status: "active" })));
+  await db.insert(companyMemberships).values([{ companyId, principalId: ownerUserId }, { companyId, principalId: otherUser },
+    { companyId: otherCompany, principalId: ownerUserId }].map(row => ({ ...row, principalType: "user", membershipRole: "owner", status: "active" })));
   await db.insert(agents).values([agentId, otherAgent].map((id, i) => ({ id, companyId, name: `Agent ${i}`, adapterType: "paperclip_runner" })));
   if (supportsSsh) {
     host = await startAgyHost(root);
@@ -97,7 +100,10 @@ beforeAll(async () => {
     ownership: "shared", agentIds: [id], agyOsUser: assignment.agyOsUser, agyEnvironmentId: assignment.agyEnvironmentId,
     agyPath: assignment.agyPath, agyAccountEmail: "account@example.test" });
   await create(otherAgent).expect(403);
-  connectionId = (await create(agentId).expect(201)).body.connectionId;
+  const created = await create(agentId).expect(201);
+  connectionId = created.body.connectionId;
+  grantId = created.body.grantId;
+  await db.insert(connectionGrantMembers).values({ companyId, grantId, subjectType: "user", subjectId: ownerUserId });
 }, 90_000);
 
 afterAll(async () => {
@@ -126,6 +132,7 @@ it("keeps one visible, owner-only grant when two forms submit the same assignmen
       agentIds: [otherAgent], agyOsUser: pending.agyOsUser, agyEnvironmentId: pending.agyEnvironmentId, agyAccountEmail: "new@example.test" };
     const [created, repeated] = await Promise.all([owner.post(base).send(input).expect(201), owner.post(base).send(input).expect(201)]);
     expect(repeated.body).toEqual(created.body);
+    await db.insert(connectionGrantMembers).values({ companyId, grantId: created.body.grantId, subjectType: "user", subjectId: ownerUserId });
     await second.post(base).send(input).expect(403);
     const grants = await db.select({ grantId: connectionGrants.id, connectionId: connectionGrants.connectionId })
       .from(connectionGrants).innerJoin(toolConnectionInstalls, eq(toolConnectionInstalls.connectionId, connectionGrants.connectionId))
@@ -208,21 +215,23 @@ if (process.argv[2] === 'usage') {
 if (process.argv[2] !== 'login' || process.argv[3] !== '--status') process.exit(22);
 fs.appendFileSync('status-checks', '.');
 console.log('${canary}'); console.error('${canary}');
+if (fs.existsSync('status-unknown')) process.exit(7);
 process.exit(fs.existsSync('signed-in') ? 0 : 1);
 `, { mode: 0o500 });
   await writeFile(cli, JSON.stringify({ useG1Credits: false, other: 3 }));
   await writeFile(shared, JSON.stringify({ userSettings: { useAiCredits: true, theme: "dark" }, unrelated: true }));
-  const usage = await owner.get(`${base}/${connectionId}/usage`).expect(200);
-  expect(usage.body).toMatchObject({ status: "ok", source: "agy_usage", limits: [{ remainingPercent: 75 }] });
+  expect((await owner.get(`${base}/${connectionId}/usage`).expect(200)).body).toMatchObject({ status: "error", source: null, limits: [] });
   const denied = await second.post(`${base}/${connectionId}/agy/credits-off`).send({});
   const initial = await status();
   expect(JSON.parse(await readFile(shared, "utf8")).userSettings.useAiCredits).toBe(true);
   const written = await turnOff();
   expect({ otherManager: denied.status, status: initial.status, write: written.status }).toEqual({ otherManager: 403, status: 200, write: 200 });
-  expect(initial.body).toEqual({ signedIn: false, creditsOff: false });
+  expect(initial.body).toEqual({ signedIn: null, creditsOff: false, reason: "credits_on" });
   expect(written.body).toEqual({ signedIn: false, creditsOff: true });
   expect(JSON.parse(await readFile(cli, "utf8"))).toEqual({ useG1Credits: false, other: 3 });
   expect(JSON.parse(await readFile(shared, "utf8"))).toEqual({ userSettings: { useAiCredits: false, theme: "dark" }, unrelated: true });
+  const usage = await owner.get(`${base}/${connectionId}/usage`).expect(200);
+  expect(usage.body).toMatchObject({ status: "ok", source: "agy_usage", limits: [{ remainingPercent: 75 }] });
   const creditActivity = async () => (await db.select().from(activityLog).where(eq(activityLog.entityId, connectionId)))
     .filter(row => row.action.startsWith("ai_connection.agy_credits_off"));
   const success = await creditActivity();
@@ -248,20 +257,30 @@ process.exit(fs.existsSync('signed-in') ? 0 : 1);
   expect(partial.filter(row => row.action === "ai_connection.agy_credits_off_unconfirmed"))
     .toMatchObject([{ details: { attemptId: attempt.id } }]);
   await writeFile(cli, "{}");
-  await status().expect(200, { signedIn: false, creditsOff: false });
+  await status().expect(200, { signedIn: null, creditsOff: false, reason: "credits_on" });
   await writeFile(shared, "invalid");
   await turnOff().expect(422);
   expect(await readFile(shared, "utf8")).toBe("invalid");
   expect(await readFile(cli, "utf8")).toBe("{}");
+  // An unreadable setting is not credits on: the board says credits are not confirmed off, and nothing launches.
+  await status().expect(200, { signedIn: null, creditsOff: false, reason: "credits_unconfirmed" });
   await writeFile(shared, "{}");
   await turnOff().expect(200, { signedIn: false, creditsOff: true });
+  // agy drops useG1Credits at startup, because off is Google's default. That account still checks sign-in.
+  await writeFile(cli, JSON.stringify({ other: 3 }));
+  await status().expect(200, { signedIn: false, creditsOff: true });
   await writeFile(join(home, "signed-in"), "fixture only");
   await status().expect(200, { signedIn: true, creditsOff: true });
+  // Google documents only exit 0 (signed in) and 1 (not signed in); any other
+  // ending of the status check leaves the sign-in unknown, not signed out.
+  await writeFile(join(home, "status-unknown"), "fixture only");
+  try { await status().expect(200, { signedIn: null, creditsOff: true, reason: "status_unanswered" }); }
+  finally { await rm(join(home, "status-unknown"), { force: true }); }
   const checks = await readFile(join(home, "status-checks"), "utf8");
   expect(checks.length).toBeGreaterThan(0);
   const socket = createServer();
   await new Promise<void>((resolve, reject) => socket.on("error", reject).listen(host!.bus, resolve));
-  try { await status().expect(200, { signedIn: null, creditsOff: true }); }
+  try { await status().expect(200, { signedIn: null, creditsOff: true, reason: "session_bus" }); }
   finally { await new Promise<void>(resolve => socket.close(() => resolve())); }
   const update = (config: Record<string, unknown>) => db.update(environments).set({ config }).where(eq(environments.id, assignment.agyEnvironmentId));
   await update({ ...stored, privateKeySecretRef: { type: "secret_ref", secretId: randomUUID(), version: "latest" } });

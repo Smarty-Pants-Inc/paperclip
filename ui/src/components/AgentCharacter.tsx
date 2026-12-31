@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { resolveAgentAppearance, type CharacterState } from "@paperclipai/shared";
+import { resolveAgentAppearance, shownCharacterVersion, type CharacterState } from "@paperclipai/shared";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { cn } from "@/lib/utils";
 import { characterSlot, orgChartCharacterSlots } from "@/lib/agent-character-slot";
@@ -14,6 +14,10 @@ function loadCharacterModules() {
     throw error;
   });
 }
+// A set other than cap-v1 draws with the pack's live module (the fork's stub has none, so its still shows).
+let packModules: Promise<[typeof import("@/lib/character-pack").runtime, typeof import("@/lib/character-pack").library]> | undefined;
+const loadModules = (version: string): NonNullable<typeof packModules> => version === "cap-v1" ? loadCharacterModules()
+  : packModules ??= import("@/lib/character-pack").then(pack => Promise.all([pack.runtime, pack.library])).catch(error => { packModules = undefined; throw error; });
 export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   state?: CharacterState;
   motion?: "auto" | "still";
@@ -26,7 +30,7 @@ export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   animationGroup?: "hero" | "org-chart";
 }
 export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", transitionStates = false, trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, animationGroup = "hero", className, label, name }: AgentCharacterProps) {
-  const identity = useMemo(() => resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id), [appearance, agent?.appearance, agent?.id]);
+  const identity = useMemo(() => { const stored = resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id); return { ...stored, characterVersion: shownCharacterVersion(stored.characterVersion) }; }, [appearance, agent?.appearance, agent?.id]);
   const root = useRef<HTMLSpanElement>(null), host = useRef<HTMLSpanElement>(null), player = useRef<Player | null>(null);
   const slotId = useRef(Symbol("agent-character"));
   const slots = animationGroup === "org-chart" ? orgChartCharacterSlots : characterSlot;
@@ -51,7 +55,7 @@ export function AgentCharacter({ agent, appearance, size = 256, state = "idle", 
     if (!active || !ownsSlot) return;
     let disposed = false;
     setReady(false);
-    void loadCharacterModules().then(([runtime, library]) => {
+    void loadModules(identity.characterVersion).then(([runtime, library]) => {
       if (disposed || !host.current) return;
       player.current = runtime.createCharacter(host.current, library.characterDefinition(identity, muted), {
         animation: library.animationId(state), trackingRegion: trackingRegion?.current ?? root.current ?? undefined,
@@ -63,7 +67,7 @@ export function AgentCharacter({ agent, appearance, size = 256, state = "idle", 
   }, [active, ownsSlot, trackingRegion, trackingScope, size, followCursor, followRotation]);
   useEffect(() => {
     if (!player.current) return;
-    void loadCharacterModules().then(([, library]) => {
+    void loadModules(identity.characterVersion).then(([, library]) => {
       player.current?.setDefinition(library.characterDefinition(identity, muted));
       const duration = transitionStates && root.current
         ? parseCssTimeMs(getComputedStyle(root.current).getPropertyValue("--motion-duration-fast")) / 1000

@@ -1,11 +1,15 @@
+import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { mergeFreshSession } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
 import { currentBlockerStall } from "../recovery/blocker-stall-wakeups.js";
+import { inUuidArray } from "../../database-id-filter.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import type { StrandedWorkspaceRetry } from "../recovery/service.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
+import { keepAdmittedReviewOpening } from "../../lib/queued-comment-context.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
@@ -34,6 +38,9 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES,
+  PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   CHAT_PROVIDERS,
   CONNECTION_INTENT_AGENT_GUIDANCE,
   CONNECTION_RUNTIME_TOOL_NAMES,
@@ -70,6 +77,7 @@ import {
   toolConnections,
   toolProfileEntries,
   toolProfiles,
+  userCompanyPreferences,
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
@@ -92,6 +100,8 @@ import {
   resolveExternalChatQuestionResponse,
 } from "../native-runtime/external-chat-question-response.js";
 import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
+import { previousRunnerLoss } from "../native-runtime/native-runner-lost.js";
+import { finishedCallsOfRefusedTurns } from "../native-runtime/native-provider-failure-evidence.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -240,6 +250,9 @@ const LOW_TRUST_SENSITIVE_ENV_KEY_RE =
 //    the run env like any non-prefixed binding.
 const FORBIDDEN_ENV_BINDING_KEYS = new Set([
   "BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR",
+  "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+  "PYTHONPATH", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT", "ENV", "CDPATH",
   CONFIGURED_ENVIRONMENT_KEYS,
   "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
   "PAPERCLIP_RUNNER_NETWORK_ACCESS",
@@ -264,7 +277,7 @@ export const MANAGED_GITHUB_TOKEN_KEYS = new Set([
   "PAPERCLIP_GIT_TOKEN",
 ]);
 
-function stripForbiddenEnvBindings(
+export function stripForbiddenEnvBindings(
   envValue: unknown,
   managedGitHubCredentials = false,
 ): Record<string, unknown> | null {
@@ -353,12 +366,15 @@ export async function resolveExecutionRunAdapterConfig(input: {
     input.environmentEnv,
     input.managedGitHubCredentials,
   );
+  // Fork: AGENT_HOME names one agent's own directory, so a project or a routine, which many people change, can't set it.
+  const { AGENT_HOME: _projectAgentHome, ...projectValues } = parseObject(input.projectEnv);
+  const { AGENT_HOME: _routineAgentHome, ...routineValues } = parseObject(input.routineEnv);
   const projectEnv = stripForbiddenEnvBindings(
-    input.projectEnv,
+    projectValues,
     input.managedGitHubCredentials,
   );
   const routineEnv = stripForbiddenEnvBindings(
-    input.routineEnv,
+    routineValues,
     input.managedGitHubCredentials,
   );
   const agentEnv = parseObject(executionRunConfig.env);
@@ -700,14 +716,14 @@ export function applyRunScopedMentionedSkillKeys(
   ]);
 }
 
-export async function resolveRunScopedMentionedSkillKeys(input: {
+export async function resolveRunScopedMentionedSkills(input: {
   db: Db;
   companyId: string;
   issueId: string | null;
   commentIds?: string[];
   actor?: AuthorizationActor;
-}): Promise<string[]> {
-  if (!input.issueId) return [];
+}): Promise<{ skillKeys: string[]; userAuthorizedSkillIds: string[] }> {
+  if (!input.issueId) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
   const issue = await input.db
     .select({
@@ -719,9 +735,21 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
       and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)),
     )
     .then((rows) => rows[0] ?? null);
-  if (!issue) return [];
+  if (!issue) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
   let sources: string[];
+  const invokingUserIdsBySkillId = new Map<string, Set<string>>();
+  const recordUserInvocations = (userId: string | null | undefined, texts: string[]) => {
+    if (!userId) return;
+    for (const skillId of extractMentionedSkillIdsFromSources(texts)) {
+      let set = invokingUserIdsBySkillId.get(skillId);
+      if (!set) {
+        set = new Set<string>();
+        invokingUserIdsBySkillId.set(skillId, set);
+      }
+      set.add(userId);
+    }
+  };
   const githubConversations = await input.db.select({ id: chatConversations.id })
     .from(chatConversations)
     .innerJoin(chatEndpoints, and(
@@ -757,41 +785,100 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
       .orderBy(desc(chatDeliveries.createdAt), desc(chatDeliveries.id)).limit(1);
     sources = rows.flatMap((row) => githubConfiguredInstructionSources(row.event));
   } else {
-    const comments = await input.db.select({ body: issueComments.body }).from(issueComments)
+    const comments = await input.db.select({
+      body: issueComments.body,
+      authorUserId: issueComments.authorUserId,
+      authorAgentId: issueComments.authorAgentId,
+      authorType: issueComments.authorType,
+    }).from(issueComments)
       .where(and(
         eq(issueComments.issueId, input.issueId),
         eq(issueComments.companyId, input.companyId),
         isNull(issueComments.deletedAt),
       ));
     sources = [issue.title, issue.description ?? "", ...comments.map((comment) => comment.body)];
+    // Only attribute skill invocations from immutable user-authored comments; mutable issue
+    // title/description fields can be edited by other actors without changing createdByUserId.
+    for (const comment of comments) {
+      if (comment.authorUserId && !comment.authorAgentId && comment.authorType === "user") {
+        recordUserInvocations(comment.authorUserId, [comment.body]);
+      }
+    }
   }
   const mentionedSkillIds = extractMentionedSkillIdsFromSources(sources);
-  if (mentionedSkillIds.length === 0) return [];
+  if (mentionedSkillIds.length === 0) return { skillKeys: [], userAuthorizedSkillIds: [] };
 
-  const skillRows = await input.db
-    .select({
-      id: companySkillsTable.id,
-      key: companySkillsTable.key,
-    })
-    .from(companySkillsTable)
-    .where(
-      and(
-        eq(companySkillsTable.companyId, input.companyId),
-        inArray(companySkillsTable.id, mentionedSkillIds),
+  // Evaluate the agent's standing skill access without any saved grant on the current run so
+  // restart recovery re-verifies human comment invocations instead of mistaking the saved grant
+  // for ordinary agent access and clearing it, while still keeping input.actor.runId so run-scoped
+  // execution policies (such as a low-trust run policy on a standard agent) remain enforced.
+  const [skillRows, agentReadableRows] = await Promise.all([
+    input.db
+      .select({
+        id: companySkillsTable.id,
+        key: companySkillsTable.key,
+      })
+      .from(companySkillsTable)
+      .where(
+        and(
+          eq(companySkillsTable.companyId, input.companyId),
+          inUuidArray(companySkillsTable.id, mentionedSkillIds),
+        ),
       ),
-    );
+    input.db
+      .select({ id: companySkillsTable.id })
+      .from(companySkillsTable)
+      .where(
+        and(
+          eq(companySkillsTable.companyId, input.companyId),
+          inUuidArray(companySkillsTable.id, mentionedSkillIds),
+          await skillAccessService(input.db, input.actor).condition(input.companyId, { includeRunGrants: false }),
+        ),
+      ),
+  ]);
+  const agentReadableIds = new Set(agentReadableRows.map((row) => row.id));
+  const missingInvokingUsersBySkillId = new Map<string, Set<string>>();
   for (const skillId of mentionedSkillIds) {
-    try { await skillAccessService(input.db, input.actor).assertSkill(input.companyId, skillId); }
-    catch {
+    if (agentReadableIds.has(skillId)) continue;
+    const invokers = invokingUserIdsBySkillId.get(skillId);
+    if (invokers && invokers.size > 0) {
+      missingInvokingUsersBySkillId.set(skillId, invokers);
+    }
+  }
+  const userAuthorizedIds = new Set(
+    missingInvokingUsersBySkillId.size > 0
+      ? await skillAccessService(input.db, input.actor).filterUserReadableSkillIds(
+          input.companyId,
+          missingInvokingUsersBySkillId,
+        )
+      : [],
+  );
+
+  for (const skillId of mentionedSkillIds) {
+    if (!agentReadableIds.has(skillId) && !userAuthorizedIds.has(skillId)) {
       throw new ConfigurationIncompleteFailure("A referenced skill is unavailable or you do not have project access. Update the task's skill reference or project access.", {
         configurationIncomplete: { reason: "skill_unavailable", companyId: input.companyId, actionUrl: "/skills" },
       });
     }
   }
   const skillKeyById = new Map(skillRows.map((row) => [row.id, row.key]));
-  return mentionedSkillIds
-    .map((skillId) => skillKeyById.get(skillId) ?? null)
-    .filter((skillKey): skillKey is string => Boolean(skillKey));
+  return {
+    skillKeys: mentionedSkillIds
+      .map((skillId) => skillKeyById.get(skillId) ?? null)
+      .filter((skillKey): skillKey is string => Boolean(skillKey)),
+    userAuthorizedSkillIds: mentionedSkillIds.filter((skillId) => userAuthorizedIds.has(skillId)),
+  };
+}
+
+export async function resolveRunScopedMentionedSkillKeys(input: {
+  db: Db;
+  companyId: string;
+  issueId: string | null;
+  commentIds?: string[];
+  actor?: AuthorizationActor;
+}): Promise<string[]> {
+  const { skillKeys } = await resolveRunScopedMentionedSkills(input);
+  return skillKeys;
 }
 
 
@@ -824,6 +911,22 @@ export interface WakeupOptions {
     idempotencyKey: string;
     requestedAt: Date;
   };
+  /**
+   * Server-owned receipt of the one wake a delivered primary agent link message owes its primary agent; never
+   * accepted from API payloads. Its id is derived from the link and the message, so asking again makes no second wake.
+   */
+  durablePrimaryAgentLinkRequest?: {
+    id: string;
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    linkId: string;
+    messageId: string;
+    /** Server-set from the receiving half's local user; never taken from the message or a caller's actor. */
+    responsibleUserId: string;
+    idempotencyKey: string;
+    requestedAt: Date;
+  };
   /** Server-owned Muse admission receipt; never accepted from API payloads. */
   durableMuseRequest?: NonNullable<WakeupOptions["durableDotRequest"]> & {
     bindingId: string;
@@ -839,6 +942,11 @@ export interface WakeupOptions {
   requestedByActorId?: string | null;
   requestedByActorCompanyId?: string;
   contextSnapshot?: Record<string, unknown>;
+  /** Asked again under the task's lock, before a saved request changes. If it
+   * no longer holds, nothing is written and the request stays saved. */
+  stillAdmissible?: (tx: Db) => Promise<boolean>;
+  /** Recheck a saved message under the task lock. After a confirmed Stop there may be no recovery hold to find it by. */
+  savedMessage?: { at: Date; afterStopRunId?: string };
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string | null;
@@ -2018,6 +2126,7 @@ export function mergeCoalescedContextSnapshot(
     incoming.forceFreshSession === true
   ) {
     merged.forceFreshSession = true;
+    mergeFreshSession(merged, existing, incoming); // Fork: a new conversation that was asked for wins.
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
@@ -2031,6 +2140,7 @@ export function mergeCoalescedContextSnapshot(
     // The merged context should carry canonical comment ids; the next wake will
     // regenerate any structured payload from those ids.
     delete merged[PAPERCLIP_WAKE_PAYLOAD_KEY];
+    keepAdmittedReviewOpening(merged, existing);
   }
   const existingWake = parseObject(existing[PAPERCLIP_WAKE_PAYLOAD_KEY]);
   const existingCommentIds = extractWakeCommentIds(existing);
@@ -2384,7 +2494,21 @@ export async function attestReviewedExternalChatRun(input: {
   throw new ReviewedChatBindingNotReadyError();
 }
 
-export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
+/**
+ * Fork: a wake can name any comment of the company, with or without its task. A comment of a person's primary agent link
+ * thread goes only to the agent that thread is assigned to and that is still this person's primary agent, and only into a
+ * run of that thread: the saved context of a run without a task is open to everyone in the company.
+ */
+function linkThreadCommentCondition(issueId: string | null, agentId: string | null) {
+  const reader = issueId && agentId ? sql`t.assignee_agent_id = ${agentId} and exists (
+      select 1 from ${userCompanyPreferences} p join ${companyMemberships} m on m.company_id = p.company_id
+        and m.principal_type = 'user' and m.principal_id = p.user_id and m.status = 'active'
+      where p.company_id = t.company_id and p.user_id = t.responsible_user_id and p.primary_agent_id = ${agentId})` : sql`false`;
+  return sql`not exists (select 1 from ${issues} t where t.id = ${issueComments.issueId} and t.company_id = ${issueComments.companyId}
+    and t.origin_kind = ${PRIMARY_AGENT_LINK_ORIGIN_KIND} and not coalesce(${reader}, false))`;
+}
+
+export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[], agentId: string | null = null) {
   if (commentIds.length === 0) return [];
   return db
     .select({
@@ -2412,6 +2536,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         eq(issueComments.companyId, companyId),
         issueId ? eq(issueComments.issueId, issueId) : undefined,
         inArray(issueComments.id, commentIds),
+        linkThreadCommentCondition(issueId, agentId),
       ),
     );
 }
@@ -2644,7 +2769,7 @@ export async function buildPaperclipWakePayload(input: {
 
   const commentRows = input.wakeCommentRows
     ? input.wakeCommentRows.filter(row => row.companyId === input.companyId && (!issueId || row.issueId === issueId) && commentIds.includes(row.id))
-    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds);
+    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds, input.agentId ?? null);
 
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),
@@ -2860,6 +2985,21 @@ export async function buildPaperclipWakePayload(input: {
           )
       : Promise.resolve([]),
   ]);
+  // Fork: an interrupted opening can have been taken without an explicit
+  // history read. Only count the source's own input, never an edit since.
+  const previous = readNonEmptyString(input.contextSnapshot.previousRunId);
+  if (comments.length > 1 && previous && isUuidLike(previous) && issueId && input.agentId &&
+      input.contextSnapshot.source === "execution.reconciled") {
+    const taken = await input.db.select({ id: issueComments.id }).from(heartbeatRuns)
+      .innerJoin(issueComments, and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId),
+        inArray(issueComments.id, commentIds), sql`${issueComments.updatedAt} <= ${heartbeatRuns.startedAt}`,
+        sql`(${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${issueComments.id}::text
+          or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${issueComments.id}::text)`))
+      .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+        eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, previous),
+        sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb`));
+    for (const row of taken) readByEarlierTurn.add(row.id);
+  }
   for (const comment of comments) {
     if (typeof comment.id === "string" && readByEarlierTurn.has(comment.id)) {
       comment.readByEarlierTurn = true;
@@ -3104,6 +3244,11 @@ export async function buildPaperclipWakePayload(input: {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
+    runnerLost: issueId && input.agentId
+      ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
+    // Fork: after refused turns, the calls they had finished.
+    finishedCalls: issueId && input.agentId
+      ? await finishedCallsOfRefusedTurns(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,
@@ -3184,7 +3329,9 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        // Fork: the turn before was stopped, and this run has taken the place of its continuation.
+        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+          freshSession: input.contextSnapshot.forceFreshSession === true }),
     interactionKind,
     interactionStatus,
     interactionId,
@@ -3330,9 +3477,11 @@ export function createHeartbeatRunPreparation(db: Db) {
         workMode: issues.workMode,
         reviewPolicy: issues.reviewPolicy,
         priority: issues.priority,
+        visibility: issues.visibility,
         projectId: issues.projectId,
         projectWorkspaceId: issues.projectWorkspaceId,
         executionWorkspaceId: issues.executionWorkspaceId,
+        sourceTrust: issues.sourceTrust,
         executionWorkspacePreference: issues.executionWorkspacePreference,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
@@ -3384,6 +3533,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       workMode: checkedOut.workMode,
       reviewPolicy: checkedOut.reviewPolicy,
       priority: checkedOut.priority,
+      visibility: checkedOut.visibility,
       projectId: checkedOut.projectId,
       projectWorkspaceId: checkedOut.projectWorkspaceId,
       executionWorkspaceId: checkedOut.executionWorkspaceId,
@@ -3531,9 +3681,9 @@ export function createHeartbeatRunPreparation(db: Db) {
   }
 
   async function resolveParentIssueResponsibleUserId(
+    reader: Pick<Db, "select">,
     companyId: string,
     parentId: string | null | undefined,
-    reader: Pick<Db, "select"> = db,
   ) {
     if (!parentId) return null;
     const parent = await reader
@@ -3570,6 +3720,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       source?: WakeupOptions["source"] | null;
       triggerDetail?: WakeupOptions["triggerDetail"] | null;
       existingRunResponsibleUserId?: string | null;
+      durablePrimaryAgentLinkRequest?: WakeupOptions["durablePrimaryAgentLinkRequest"] | null;
       reader?: Pick<Db, "select">;
     } & (
       | {
@@ -3583,7 +3734,23 @@ export function createHeartbeatRunPreparation(db: Db) {
           >;
         }
     ),
+    reader: Pick<Db, "select"> = input.reader ?? db,
   ) {
+    // A link-message wake belongs to the receiving link's own local person, set by the server. It comes before
+    // every other source (comment author, retry origin, context, existing run, routine, actor, issue, default).
+    if (input.contextSnapshot.wakeReason === PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON) {
+      const serverLinkPerson = readNonEmptyString(input.contextSnapshot.primaryAgentLinkResponsibleUserId);
+      if (serverLinkPerson) return serverLinkPerson;
+    }
+    if (input.durablePrimaryAgentLinkRequest) {
+      const linkResponsibleUserId = readNonEmptyString(input.durablePrimaryAgentLinkRequest.responsibleUserId);
+      if (!linkResponsibleUserId) {
+        throw new HttpError(409, "Primary agent link wake has no responsible person.", {
+          code: PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES.responsiblePersonMissing,
+        });
+      }
+      return linkResponsibleUserId;
+    }
     const contextResponsibleUserId = readNonEmptyString(
       input.contextSnapshot.responsibleUserId,
     );
@@ -3603,7 +3770,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       messageIds.length &&
       !input.contextSnapshot.retryOfRunId
     ) {
-      const messages = await (input.reader ?? db)
+      const messages = await reader
         .select({
           id: issueComments.id,
           authorUserId: issueComments.authorUserId,
@@ -3628,7 +3795,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     }
     const retryOfRunId = readNonEmptyString(input.contextSnapshot.retryOfRunId);
     if (retryOfRunId) {
-      const [origin] = await (input.reader ?? db)
+      const [origin] = await reader
         .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
         .from(heartbeatRuns)
         .where(
@@ -3651,14 +3818,14 @@ export function createHeartbeatRunPreparation(db: Db) {
     if (input.issueContext?.responsibleUserId)
       return input.issueContext.responsibleUserId;
     const parentResponsibleUserId = await resolveParentIssueResponsibleUserId(
+      reader,
       input.companyId,
       input.issueContext?.parentId,
-      input.reader,
     );
     if (parentResponsibleUserId) return parentResponsibleUserId;
     if (!input.issueContext && requestedUserId) return requestedUserId;
     input.contextSnapshot.executionIdentityCause = "company_default";
-    return resolveCompanyDefaultResponsibleUserId(input.companyId, input.reader);
+    return resolveCompanyDefaultResponsibleUserId(input.companyId, reader);
   }
 
   async function resolveResponsibleUserIdForRun(input: {

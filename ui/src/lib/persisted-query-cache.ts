@@ -247,8 +247,8 @@ export function failClosedPersistedSession(client: QueryClient) {
     controller.failClosed();
     return;
   }
-  verifyCachedSession(client);
   clearAccountData(client);
+  verifyCachedSession(client);
   client.setQueryData(queryKeys.auth.session, null);
 }
 
@@ -406,8 +406,8 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     cancelTimer();
     owner = null;
     ownerRevision = null;
-    verifyCachedSession(client);
     clearAccountData(client);
+    verifyCachedSession(client);
     client.setQueryData(queryKeys.auth.session, null);
     void client.refetchQueries({ queryKey: queryKeys.auth.session, type: "active" });
   };

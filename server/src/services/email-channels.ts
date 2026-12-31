@@ -13,6 +13,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { fastResponseService, enqueueFastResponse, fastResponseSourceCurrent, fastResponseTurnQueued } from "./fast-responses.js";
 import { fastResponseRequests } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
+import { isOperatorRefusal } from "./new-private-root.js";
 import { createHash, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { and, asc, eq, getTableColumns, inArray, isNull, ne, sql } from "drizzle-orm";
@@ -87,7 +88,10 @@ export type EmailActor = {
   userId?: string;
   agentId?: string;
   runId?: string;
+  /** Fork: for a read, the link thread the caller's run works on (AuthorizationActor). A send leaves it out: its digest holds the actor. */
+  linkThreadId?: string | null;
   localImplicit?: boolean;
+  ignoreInstanceAdmin?: boolean;
 };
 export type EmailCredentialActor = EmailActor & {
   requester: SupportSessionActor | null;
@@ -442,6 +446,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         agentId: actor.agentId,
         companyId,
         runId: actor.runId,
+        linkThreadId: actor.linkThreadId, // Fork: the caller's own, so a run that is over counts for nothing.
       },
       action: "issue:read",
       resource: { type: "issue", companyId, issueId },
@@ -532,15 +537,17 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
             eq(companyMemberships.status, "active"),
           ),
         );
-      const [admin] = await db
-        .select()
-        .from(instanceUserRoles)
-        .where(
-          and(
-            eq(instanceUserRoles.userId, actor.userId),
-            eq(instanceUserRoles.role, "instance_admin"),
-          ),
-        );
+      const [admin] = actor.ignoreInstanceAdmin
+        ? []
+        : await db
+            .select()
+            .from(instanceUserRoles)
+            .where(
+              and(
+                eq(instanceUserRoles.userId, actor.userId),
+                eq(instanceUserRoles.role, "instance_admin"),
+              ),
+            );
       if (!membership || (membership.membershipRole === "viewer" && !admin))
         throw forbidden("User no longer has company write access");
     }
@@ -1609,7 +1616,8 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
       throw notFound("Email conversation not found");
     const sourceIssueId = conversation?.issueId ?? input.parentIssueId!;
     const sourceTask = await authorize(endpoint, sourceIssueId, actor, true);
-    const digest = hash({ input, actor });
+    // Fork: the digest is compared with one that an earlier version stored. A field that a later version adds to the actor stays out.
+    const digest = hash({ input, actor: { ...actor, ignoreInstanceAdmin: undefined } });
     const [previous] = await db
       .select()
       .from(emailSends)
@@ -2230,13 +2238,15 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     delivery: typeof chatDeliveries.$inferSelect,
     error: unknown,
   ) {
+    // The operator's refusal does not pass by waiting: a default project that is closed takes no new task.
+    const refused = isOperatorRefusal(error);
     await db
       .update(chatDeliveries)
       .set({
-        state: "retry",
+        state: refused ? "failed" : "retry",
         attempts: delivery.attempts + 1,
         redactedError: diagnostic(error),
-        nextAttemptAt: new Date(
+        nextAttemptAt: refused ? null : new Date(
           Date.now() +
             Math.min(300_000, 1000 * 2 ** Math.min(delivery.attempts, 8)),
         ),

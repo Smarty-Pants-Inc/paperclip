@@ -136,13 +136,15 @@ function trackRunCall(request: IncomingMessage, response: ServerResponse, run: R
   const fence: DatabaseRequestFence | undefined = native ? {
     signal: call.signal,
     active: call.active,
-    async lockOwner(tx) {
+    async checkOwner(tx, hold) {
       // Match the exact execution (not a later finalizer on the same boot). Like Stop, lock the coordinator
       // before the handler can lock the run. Release and takeover cannot change it until this commit.
+      // Fork: a statement that only reads doesn't hold it. The renewal of this lease needs the same row, so a slow
+      // read of the run's own call would cost the run its lease.
       const [owner] = await tx`select 1 from native_run_finalizations
         where company_id = ${run.companyId} and run_id = ${run.runId} and controller_boot_id = ${currentControllerBootId()}
           and controller_generation = ${native.controllerGeneration} and lease_owner = ${native.leaseOwner}
-          and lease_expires_at > clock_timestamp() for share`;
+          and lease_expires_at > clock_timestamp() ${hold ? tx`for share` : tx``}`;
       if (!owner) throw new Error("native_run_call_lease_lost");
     },
   } : undefined;

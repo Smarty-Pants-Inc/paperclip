@@ -4,14 +4,18 @@ import { dirname, join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { agentTaskSessions, completionContracts, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
-import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import type { NativeExecutionInputV1, NativeRuntimeContextSnapshot } from "@paperclipai/paperclip-runner";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { nativeProviderPackAdmissionPending, recordNativeProviderPackAdmission, rememberAdmittedNativeProviderPack } from "./native-provider-pack-admission.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { PI_PACK_ADMISSION_SCHEMA } from "./remote-provider-pack.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
-import { sha256DirectoryTree, verifyRemoteProviderPackManifest } from "./native-session-executor.js";
+import { piPackPredecessorMatches, sha256DirectoryTree, verifyRemoteProviderPackManifest } from "./native-session-executor.js";
+import { nativeSha256 } from "./canonical.js";
+import { buildNativeExecutionInput } from "./native-execution-input.js";
+import savedContext from "../../__tests__/fixtures/pi-v8-context.fork.json" with { type: "json" };
+import liveContext from "../../__tests__/fixtures/pi-live-app-context.fork.json" with { type: "json" };
 
 const sha = (s: string) => `sha256:${createHash("sha256").update(s).digest("hex")}`;
 async function pack(root: string, resources: string, runtime: string, predecessors?: unknown) {
@@ -165,6 +169,49 @@ describeEmbeddedPostgres("cold resume of a kept Pi conversation onto a declared 
       expect(successorTrace[0]).toMatchObject({ seq: 1, eventType: "native.provider_pack_selected", message: "successor trace" });
     } finally { await session.close({ reason: "finished" }); }
   }, 30_000);
+
+  it("requires the exact v8 assignment and writer when a new Pi model takes a declared pack successor", async () => {
+    const { runId, issueId, native } = await fixture.seedRun(randomUUID());
+    const { companyId, agentId, runtimeRoot } = fixture.current;
+    const root = join(runtimeRoot, runId);
+    await mkdir(root);
+    const x = await pack(join(root, "x"), "old", "same");
+    const y = await pack(join(root, "y"), "updated", "same",
+      [{ digest: x.digest, piRuntimeSha256: x.payload.pi_rpc!.runtime.sha256 }]);
+    const execution = (id: string, model: string, context: typeof savedContext) => {
+      const value = buildNativeExecutionInput({ companyId, agentId, runId: id, normalizedSessionId: native.normalizedSessionId,
+        provider: "pi_rpc", model, runtimeContext: context as NativeRuntimeContextSnapshot,
+        issue: { id: issueId, identifier: "PACK-1", title: "Continue", description: null, workMode: "standard" }, taskPrompt: "Continue",
+        workspace: { id, cwd: root, repoUrl: null, repoRef: null, branchName: null },
+        completionContract: { id: randomUUID(), sha256: sha("test"), schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Test", criteria: [{ id: "resume", requirement: "Resume" }] } } });
+      return value;
+    };
+    const old = execution(runId, "fixture/first", savedContext);
+    const nextId = randomUUID();
+    const current = execution(nextId, "fixture/second", liveContext);
+    const binding = { companyId, agentId, sessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId,
+      environmentLeaseId: native.environmentLeaseId, remoteCwd: root, providerDigest: nativeSha256(old.provider), workspaceId: native.environmentLeaseId };
+    const launch = { stateDirectory: root, binding, reattach: false, current: () => x,
+      runnerArtifact: () => ({ version: "test", digest: sha("runner") }) };
+    resolveRemoteProviderPackAuthority(launch).verified();
+    const receipt = { providerPackDigest: x.digest, sourceRevision: x.payload.runnerSourceRevision,
+      piProxySha256: x.payload.artifacts.piProxy!.sha256 };
+    const select = (writer: string, digest: string) => resolveRemoteProviderPackAuthority({ ...launch,
+      binding: { ...binding, providerDigest: nativeSha256(current.provider) }, retainProviderPack: true, current: () => y,
+      coldPi: { runId: nextId, sourceRunId: runId, receipt, candidate: y },
+      matchesSavedProviderDigest: hash => hash === nativeSha256(old.provider) &&
+        piPackPredecessorMatches(old, current, writer, true, undefined, false, false, { piLegacyMcpDigest: digest }),
+    });
+    expect(() => select(randomUUID(), savedContext.mcp.digest)).toThrow(/authority/);
+    expect(() => select(runId, "0".repeat(64))).toThrow(/authority/);
+    const selected = select(runId, savedContext.mcp.digest);
+    expect(selected.predecessor).toEqual({ runId, providerPackDigest: x.digest, successorDigest: y.digest });
+    expect(selected.manifest.digest).toBe(y.digest);
+    expect(await savedDigest(root)).toBe(x.digest);
+    selected.verified();
+    expect(await savedDigest(root)).toBe(y.digest);
+  });
 
   it("WARM resume keeps pack X even when a declared verified successor Y is available", async () => {
     const first = await fixture.seedRun(randomUUID());

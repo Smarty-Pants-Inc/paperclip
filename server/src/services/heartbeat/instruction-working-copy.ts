@@ -11,6 +11,8 @@ import { claimWarmNativeInstructionCopy, nativeSessionWorkspaceScope, reserveWar
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { supportsNativeWarmFiles } from "../native-runtime/native-warm-capability.js";
 import { captureRunAttemptScope } from "../run-attempt-owner.js";
+import { homeLeftOutTurnNotice, keepHomeNoticeFor } from "../home-left-out.fork.js";
+import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import type { HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import type { EffectiveRunSessionConfigMetadata } from "./workspaces.js";
@@ -66,6 +68,8 @@ interface InstructionWorkingCopyInput {
   session: {
     taskSession: { lastRunId: string | null } | null;
     taskSessionForRun: { lastRunId: string | null } | null;
+    /** Fork: the saved session that this run may go on in, or null. */
+    taskResumeSessionId?: string | null;
     sessionConfigMetadata: EffectiveRunSessionConfigMetadata;
   };
   workspace: Pick<Selection["workspace"], "executionTarget" | "executionWorkspace" | "persistedExecutionWorkspace">;
@@ -142,20 +146,35 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
   }) {
     if (hasInstructionFilesystem && !task) {
       try {
-        // Missing contract fields on a restored session mean the deployed
-        // legacy format. New sessions opt into whole-directory persistence.
+        // Only an untagged copy with both paths is legacy. A prior run alone
+        // does not mean it ever materialized an instruction file.
         const warmFiles = nativeRuntimeResolution.kind === "native" && (supportsNativeWarmFiles({ ...nativeRuntimeResolution.profile, acpxAgent: parseObject(agent.adapterConfig).acpxAgent }) ||
           (nativeRuntimeResolution.profile.backend === "acpx_runtime" && parseObject(agent.adapterConfig).acpxAgent === "cursor")) &&
           nativeLifecyclePolicy?.mode === "warm";
         const savedFileInput = parseObject(parseObject(readRun().runnerProfileJson).nativeExecutionInput);
         const hasSavedFileInput = Object.keys(savedFileInput).length > 0;
+        const needFullPriorProfile = !warmFiles;
+        const copy = sql`${heartbeatRuns.runnerProfileJson}#>'{nativeExecutionInput,runtimeContext,instructions,workingCopy}'`;
+        // Match readNonEmptyString's trim even for a whitespace-only path.
+        const trimChars = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
         const [priorFileRunResult, reservationResult] = await Promise.allSettled([
           !hasSavedFileInput && taskSession?.lastRunId
-            ? db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
-                eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
+            ? needFullPriorProfile
+              ? db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+                  eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
+              : db.select({
+                  hasNativeExecutionInput: sql<boolean>`jsonb_typeof(${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput') = 'object' and ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput' <> '{}'::jsonb`,
+                  workingCopyKind: sql<string | null>`case
+                    when ${copy}->>'kind' = 'agent_files' then 'agent_files'
+                    when ${copy}->'kind' is null
+                      and jsonb_typeof(${copy}->'rootPath') = 'string' and btrim(${copy}->>'rootPath', ${trimChars}) <> ''
+                      and jsonb_typeof(${copy}->'entryPath') = 'string' and btrim(${copy}->>'entryPath', ${trimChars}) <> ''
+                    then 'legacy' end`,
+                }).from(heartbeatRuns).where(and(
+                  eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
             : Promise.resolve(null),
           warmFiles && taskSessionForRun?.lastRunId
-            ? reserveWarmNativeInstructionDirectory({ companyId: agent.companyId, agentId: agent.id,
+            ? reserveWarmNativeInstructionDirectory({ db, companyId: agent.companyId, agentId: agent.id,
                 previousRunId: taskSessionForRun.lastRunId, runId: readRun().id, target: executionTarget,
                 observabilityCompatibilityKey: input.observabilityCompatibilityKey,
                 canReuse: () => instructionCopies.canReuseWarm(agent.companyId, agent.id, taskSessionForRun!.lastRunId!),
@@ -168,13 +187,19 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         if (priorFileRunResult.status === "rejected") throw priorFileRunResult.reason;
         if (reservationResult.status === "rejected") throw reservationResult.reason;
         const priorFileRun = priorFileRunResult.value;
-        const priorFileInput = hasSavedFileInput ? savedFileInput : parseObject(parseObject(priorFileRun?.profile).nativeExecutionInput);
+        const priorFileInput = hasSavedFileInput
+          ? savedFileInput
+          : priorFileRun && "profile" in priorFileRun
+            ? parseObject(parseObject(priorFileRun.profile).nativeExecutionInput)
+            : {};
         const priorWorkingCopy = parseObject(parseObject(parseObject(priorFileInput.runtimeContext).instructions).workingCopy);
-        const hasLegacyWorkingCopy = priorWorkingCopy.kind === undefined
-          && readNonEmptyString(priorWorkingCopy.rootPath) !== null
-          && readNonEmptyString(priorWorkingCopy.entryPath) !== null;
+        const hasLegacyWorkingCopy = priorFileRun && "workingCopyKind" in priorFileRun
+          ? priorFileRun.hasNativeExecutionInput === true && priorFileRun.workingCopyKind === "legacy"
+          : priorWorkingCopy.kind === undefined
+            && readNonEmptyString(priorWorkingCopy.rootPath) !== null
+            && readNonEmptyString(priorWorkingCopy.entryPath) !== null;
         if (!warmFiles && nativeRuntimeResolution.kind === "native" && priorWorkingCopy.kind === "agent_files" && taskSession) {
-          releaseWarmInstructionPreparation = await claimWarmNativeInstructionCopy({
+          releaseWarmInstructionPreparation = await claimWarmNativeInstructionCopy({ db,
             observabilityCompatibilityKey: input.observabilityCompatibilityKey,
             priorExecution: parseNativeExecutionInput(priorFileInput), companyId: agent.companyId, agentId: agent.id,
             executionWorkspaceId: persistedExecutionWorkspace?.id ?? readRun().id, workspace: executionWorkspace,
@@ -251,6 +276,14 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           context.paperclipWake = { ...parseObject(context.paperclipWake), agentFilesNotice: REFUSED_AGENT_FILES_NOTICE };
         }
       }
+    }
+    // Fork: what of this session's home its save doesn't hold. It never stops a turn.
+    const issueId = readNonEmptyString(context.issueId), session = readRun().nativeSessionId ?? input.session.taskResumeSessionId;
+    const providerLeaseId = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" ? executionTarget.sandboxLeaseAcquisition?.providerLeaseId : null;
+    if (issueId && providerLeaseId && isNativeSessionId(session)) {
+      const notice = await homeLeftOutTurnNotice(db, { companyId: agent.companyId, issueId, session, providerLeaseId })
+        .catch(err => { logger.warn({ err, runId: readRun().id }, "could not tell an agent what its saved home doesn't hold"); return null; });
+      keepHomeNoticeFor(context, session, notice);
     }
     return runtimeConfig;
   }

@@ -152,8 +152,8 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     }
     const other = execution(currentRunId, sealed(parts));
     other.provider = { kind: "pi_rpc", model: "fixture/other-model" };
-    expect(select(prior, other, allow).checkpoint).toBeNull();
-    expect(matchesRemoteWarmExecution(prior, other, warm)).toBe(false);
+    expect(select(prior, other, allow).checkpoint?.sessionId).toBe(thread);
+    expect(matchesRemoteWarmExecution(prior, other, warm)).toBe(true);
     const sameRun = execution(previousRunId, sealed(parts));
     expect(select(prior, sameRun, allow).checkpoint).toBeNull();
     expect(matchesRemoteWarmExecution(prior, sameRun, warm)).toBe(false);
@@ -164,10 +164,10 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     expect(matchesRemoteWarmExecution(prior, next, warm)).toBe(true);
   });
 
-  it("refuses a prompt change together with a Pi model change (each alone is accepted)", () => {
+  it("keeps the conversation when the prompt and the Pi model change together", () => {
     const withModel = (value: ReturnType<typeof execution>, model: string) => { value.provider = { kind: "pi_rpc", model }; return value; };
     expect(select(execution(previousRunId, current), withModel(execution(currentRunId, current), "fixture/other-model")).checkpoint?.sessionId).toBe(thread);
-    expect(select(execution(previousRunId, before), withModel(execution(currentRunId, current), "fixture/other-model")).checkpoint).toBeNull();
+    expect(select(execution(previousRunId, before), withModel(execution(currentRunId, current), "fixture/other-model")).checkpoint?.sessionId).toBe(thread);
   });
 
   it("still refuses a connection whose change adds tools (its tool set changes with its text), and a connection removed", () => {

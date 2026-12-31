@@ -1,5 +1,5 @@
 import { S3VectorsClient } from "@aws-sdk/client-s3vectors";
-import { assumeRoleCredentials } from "./credentials.js";
+import { assumeRoleCredentials, type RoleCredentials } from "./credentials.js";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import type { VectorsClient } from "./ingest.js";
 import { credentialMatches } from "./credential-check.js";
@@ -9,13 +9,23 @@ import { LIMITS, TRACE_SEARCH_REGION, traceSearchBucket } from "./spec.js";
 
 export const SEARCH_TRACES = "search_traces";
 
+/** What the agent is told when its query is over a budget: it was refused whole, never shortened. */
+export const QUERY_TOO_LONG_NOTE = "The query is over 1,024 characters, so it was not searched. Shorten it.";
+export const QUERY_TOO_MANY_TOKENS_NOTE = "The query is over 512 tokens, more than hybrid search can embed, so it was not searched. "
+  + "Shorten it, or search with mode bm25, which has no token limit.";
+export const QUERY_WORD_TOO_LONG_NOTE = "The query has a word over 255 bytes, which full-text search skips, so it was not searched. "
+  + "Search for part of it, or filter by run_id.";
+
 /** Agent-facing definition, in the native tool authority's {name, description, inputSchema} shape. */
 export const SEARCH_TRACES_DEFINITION = {
   name: SEARCH_TRACES,
   description: "Search this company's past agent session traces. mode 'hybrid' (default) matches both meaning (a "
     + "paraphrase) and exact words; 'bm25' matches only whole words and identifiers (error strings, box ids, file "
     + "names, full commit hashes); a prefix of an identifier does not match. Each result is a passage with its run_id "
-    + "and a link to the run. Passages that carry a credential or a registered secret value are never shown, and an "
+    + "and a link to the run. Passages that carry a credential, or a secret value of 8 or more characters registered "
+    + "in this company, are not shown; a shorter registered value is masked only in its own run's passages. A query "
+    + "over 1,024 characters is refused in either mode; in hybrid mode a query over 512 tokens is refused too "
+    + "(bm25 has no token limit), and a query with a word over 255 bytes is refused. A query is never shortened. An "
     + "empty or short result is not proof that nothing matching exists.",
   inputSchema: {
     type: "object",
@@ -107,6 +117,15 @@ export async function executeSearchTraces(binding: { companyId: string }, input:
     if (error instanceof Error && error.message === "trace_search_query_refused") {
       return { mode: args.mode, results: [], note: "The query looks like it contains a credential, so it was not searched." };
     }
+    if (error instanceof Error && error.message === "trace_search_query_too_long") {
+      return { mode: args.mode, results: [], note: QUERY_TOO_LONG_NOTE };
+    }
+    if (error instanceof Error && error.message === "trace_search_query_too_many_tokens") {
+      return { mode: args.mode, results: [], note: QUERY_TOO_MANY_TOKENS_NOTE };
+    }
+    if (error instanceof Error && error.message === "trace_search_query_word_too_long") {
+      return { mode: args.mode, results: [], note: QUERY_WORD_TOO_LONG_NOTE };
+    }
     throw error;
   }
   // Fail closed: a hit is shown only when it passed the output check, the server resolves its run's link, and the
@@ -137,20 +156,45 @@ let defaultDeps: Omit<SearchTracesDeps, "resolveLink"> | null = null;
 /** The STS session name under which the server assumes the query role. */
 export const QUERY_SESSION_NAME = "pi-trace-query-server";
 
+export type TraceSearchQueryIdentity = {
+  region: string;
+  /** The assumed query-role provider, or undefined to use the default AWS chain. */
+  credentials?: () => Promise<RoleCredentials>;
+};
+
+let sharedQueryIdentity: { roleArn: string; region: string; identity: TraceSearchQueryIdentity } | null = null;
+
+/**
+ * The query identity shared by every AWS request trace search makes (S3 Vectors queries and the
+ * deny-list S3 GetObject). The query role is assumed from the host's own role (the role trusts it);
+ * without one, the default chain is used. The session name starts with "pi-trace-query-": the role's
+ * trust policy admits the host role only under that prefix (sts:RoleSessionName), so another name is
+ * denied. One provider instance is reused so both clients share its cached credentials.
+ */
+export function traceSearchQueryIdentity(env: NodeJS.ProcessEnv = process.env): TraceSearchQueryIdentity {
+  const region = env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
+  const roleArn = env.PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN?.trim();
+  if (!roleArn) return { region };
+  if (!sharedQueryIdentity || sharedQueryIdentity.roleArn !== roleArn || sharedQueryIdentity.region !== region) {
+    sharedQueryIdentity = {
+      roleArn,
+      region,
+      identity: { region, credentials: assumeRoleCredentials(roleArn, QUERY_SESSION_NAME, region) },
+    };
+  }
+  return sharedQueryIdentity.identity;
+}
+
 /**
  * The server's search dependencies: the query role's credentials come from the
  * default AWS chain (the host role); the embedder loads on the first vector or
  * hybrid call, never for bm25.
  */
 export function defaultSearchTracesDeps(): Omit<SearchTracesDeps, "resolveLink"> {
-  const region = process.env.PAPERCLIP_TRACE_SEARCH_REGION || TRACE_SEARCH_REGION;
-  // The query role is assumed from the host's own role (the role trusts it); without one, the default chain is used.
-  // The session name starts with "pi-trace-query-": the role's trust policy admits the host role only under that
-  // prefix (sts:RoleSessionName), so another name is denied.
-  const roleArn = process.env.PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN;
+  const identity = traceSearchQueryIdentity();
   return defaultDeps ??= {
-    client: new S3VectorsClient({ region,
-      ...(roleArn ? { credentials: assumeRoleCredentials(roleArn, QUERY_SESSION_NAME, region) } : {}) }),
+    client: new S3VectorsClient({ region: identity.region,
+      ...(identity.credentials ? { credentials: identity.credentials } : {}) }),
     embedder: createLocalEmbedder({ threads: 1, cacheDir: process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined }),
     bucket: traceSearchBucket(),
   };

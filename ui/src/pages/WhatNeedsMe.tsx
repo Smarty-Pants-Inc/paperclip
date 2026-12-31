@@ -1,6 +1,7 @@
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiStyle } from "@/lib/ui-refresh";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAttentionPrioritization } from "../hooks/useAttentionPrioritization";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "../hooks/usePageContentReady";
@@ -37,6 +38,7 @@ import {
   loadAttentionGroupBy,
   loadCollapsedAttentionGroupKeys,
   buildDeskShelves,
+  attentionDeepLinkable,
   buildPriorityShelves,
   planAttentionRenderRows,
   resolveAttentionDateRange,
@@ -94,6 +96,13 @@ function findScrollContainer(element: HTMLElement | null): HTMLElement | null {
 }
 
 export function WhatNeedsMe() {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "what-needs-me");
+  if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
+  return <WhatNeedsMeContent />;
+}
+
+function WhatNeedsMeContent() {
   const { enabled } = useCoordinatorWorkspaceEnabled();
   return enabled ? <CoordinatorNeedsYou /> : <ClassicWhatNeedsMe />;
 }
@@ -428,7 +437,7 @@ function ClassicWhatNeedsMe() {
   useEffect(() => {
     if (deepLinkConsumed || !deepLinkDecisionId || isLoading) return;
     const target = allItems.find(
-      (item) => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId,
+      (item) => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId,
     );
     if (!target) {
       if (everyone && view !== "all") setView("all");
