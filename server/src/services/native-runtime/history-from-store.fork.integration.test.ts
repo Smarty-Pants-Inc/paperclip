@@ -181,7 +181,7 @@ describe("a verified save after a cut", () => {
     const s = await scene(0, undefined, kind === "tool only" ? undefined : body);
     const { issueId } = s.identity;
     const [request, later] = await db.insert(issueComments).values((kind === "late steering" ? [body, steer] : [body]).map((text, i) => ({
-      companyId, issueId, authorType: "user", authorUserId: "reader", body: text, createdAt: new Date(Date.UTC(2026, 0, 1, 1, i)),
+      companyId, issueId, authorType: "user" as const, authorUserId: "reader", body: text, createdAt: new Date(Date.UTC(2026, 0, 1, 1, i)),
     }))).returning();
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, wakeCommentId: request!.id },
       resultJson: later ? { queuedSteeringAcknowledgements: { [later.id]: { status: "acknowledged", turnId: "turn", afterEventSeq: 1 } } } : {},
