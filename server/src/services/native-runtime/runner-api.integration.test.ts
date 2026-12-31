@@ -37,6 +37,7 @@ describe("runner API against real HTTP routes", () => {
   beforeEach(() => {
     vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", undefined);
     vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS", undefined);
+    vi.stubEnv("PAPERCLIP_RUNNER_API_CAPTURE_EVICTION", "on");
   });
   afterEach(() => vi.unstubAllEnvs());
   beforeAll(async () => {

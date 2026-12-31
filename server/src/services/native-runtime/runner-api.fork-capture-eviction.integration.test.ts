@@ -31,7 +31,7 @@ it("can refuse new captures without evicting old ones, but still completes pendi
   } });
 
   vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
-  vi.stubEnv("PAPERCLIP_RUNNER_API_CAPTURE_EVICTION", "off");
+  vi.stubEnv("PAPERCLIP_RUNNER_API_CAPTURE_EVICTION", undefined);
   expect(await call()).toMatchObject({ ok: false, error: "api_response_company_storage_limit" });
   expect((await server.storage.headObject(companyId, pending.objectKey)).exists).toBe(false);
   expect((await server.storage.headObject(companyId, old.objectKey)).exists).toBe(true);
@@ -39,7 +39,7 @@ it("can refuse new captures without evicting old ones, but still completes pendi
   expect(await server.db.select().from(runnerApiResponseReservations)
     .where(eq(runnerApiResponseReservations.companyId, companyId))).toEqual([]);
 
-  vi.stubEnv("PAPERCLIP_RUNNER_API_CAPTURE_EVICTION", undefined);
+  vi.stubEnv("PAPERCLIP_RUNNER_API_CAPTURE_EVICTION", "on");
   expect(await call()).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String) } });
   expect((await server.storage.headObject(companyId, old.objectKey)).exists).toBe(false);
 });
