@@ -7,7 +7,7 @@ import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { logActivityAfterCommit } from "./activity-log.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "./issue-monitors.js";
-import { settleProgram } from "./sandbox-program-stop.fork.js";
+import { EXIT_UNCONFIRMED, settleProgram } from "./sandbox-program-stop.fork.js";
 import { programDeadline, exceedsTrialHours } from "./sandbox-program-budget.fork.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { CHECK_MS, guestProgram, programLimits, programName, PROGRAM_DISABLED, PROGRAM_TAKEN, PROGRAM_LIMIT_MS, PROGRAM_SERVICE, ProgramRefusal, type Program } from "./sandbox-program.fork.js";
@@ -170,7 +170,7 @@ export async function yieldProgramsToWriter(db: Db, input: {
   const jobs = await db.select({ program: sandboxPrograms, writer: environmentLeases.issueId }).from(sandboxPrograms)
     .innerJoin(environmentLeases, boundProgramLease("folder"))
     .where(and(eq(sandboxPrograms.companyId, input.companyId), eq(sandboxPrograms.workspaceId, input.workspaceId),
-      sql`(${sandboxPrograms.outcome} is null or ${sandboxPrograms.outcome} = 'Your program ' || ${sandboxPrograms.name} || ' ' || ${PROGRAM_TAKEN})
+      sql`(${sandboxPrograms.outcome} is null or ${sandboxPrograms.outcome} = ${EXIT_UNCONFIRMED} or ${sandboxPrograms.outcome} = 'Your program ' || ${sandboxPrograms.name} || ' ' || ${PROGRAM_TAKEN})
         and ${sandboxPrograms.deadline} + interval '1 minute' > now()`,
       eq(environmentLeases.id, input.leaseId), eq(environmentLeases.status, "active"),
       eq(environmentLeases.heartbeatRunId, input.runId)));

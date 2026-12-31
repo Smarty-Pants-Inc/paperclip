@@ -46,8 +46,8 @@ function claimCondition(job: Claimed) {
 
 // The lease changes on every turn. Never follow the issue to a replacement
 // allocation, another plugin, another workspace, or a different assignee.
-function sameBox(job: Program) {
-  return and(eq(environmentLeases.companyId, job.companyId), eq(environmentLeases.issueId, job.issueId),
+function sameBox(job: Program, anyTask = false) {
+  return and(eq(environmentLeases.companyId, job.companyId), anyTask ? undefined : eq(environmentLeases.issueId, job.issueId),
     eq(environmentLeases.environmentId, job.environmentId), eq(environmentLeases.executionWorkspaceId, job.workspaceId),
     eq(environmentLeases.provider, job.provider), eq(environmentLeases.providerLeaseId, job.providerLeaseId),
     eq(environmentLeases.leasePolicy, "reuse_by_environment"), sql`${environmentLeases.metadata}->>'agentId' = ${job.agentId}`,
@@ -71,17 +71,22 @@ function stopping(job: Program) {
 async function stop(db: Db, job: Claimed, lease: Lease | undefined, access: Access) {
   // Stop the wrapper even during a turn. Never take that turn's computer
   // away: only the retained lease can pass the separate sleep CAS below.
-  const proof = lease && provedStop(job, lease);
-  const timing: StopTiming | undefined = lease && (proof ?? { ...stopOwner(lease), programId: job.id,
+  // Another task of this agent can hold the computer by now. End only this
+  // wrapper in it; its computer is never put to sleep from here.
+  const [holder] = lease?.status === "expired" ? await db.select().from(environmentLeases).where(and(sameBox(job, true),
+    ne(environmentLeases.issueId, job.issueId), sql`${environmentLeases.status} in ('active','retained')`)).limit(1) : [];
+  const box = holder ?? lease;
+  const proof = box && provedStop(job, box);
+  const timing: StopTiming | undefined = box && (proof ?? { ...stopOwner(box), programId: job.id,
     press: job.releasedAt?.getTime() ?? job.claimedAt, claimed: job.claimedAt, guestCall: null, exitProved: null });
-  const ended = !!proof || lease && ["active", "retained", "pending_cleanup"].includes(lease.status) && await endProgram(job, async input => {
-    const [bound] = await db.select({ id: jobs.id }).from(jobs).innerJoin(environmentLeases, sameBox(job))
-      .where(and(claimCondition(job), eq(environmentLeases.id, lease.id), eq(environmentLeases.status, lease.status),
-        sql`not exists (select 1 from environment_leases l where l.id <> ${lease.id} and l.provider = ${job.provider}
+  const ended = !!proof || box && ["active", "retained", "pending_cleanup"].includes(box.status) && await endProgram(job, async input => {
+    const [bound] = await db.select({ id: jobs.id }).from(jobs).innerJoin(environmentLeases, sameBox(job, !!holder))
+      .where(and(claimCondition(job), eq(environmentLeases.id, box.id), eq(environmentLeases.status, box.status),
+        sql`not exists (select 1 from environment_leases l where l.id <> ${box.id} and l.provider = ${job.provider}
           and l.provider_lease_id = ${job.providerLeaseId} and l.status in ('active','retained','pending_cleanup'))`));
     if (!bound) throw new Error("Sandbox program handed off");
-    const target = await access.target(lease);
-    if (!target?.runner || target.leaseId !== lease.id || target.environmentId !== job.environmentId) throw new Error("No program target");
+    const target = await access.target(box);
+    if (!target?.runner || target.leaseId !== box.id || target.environmentId !== job.environmentId) throw new Error("No program target");
     timing!.guestCall = Date.now();
     return target.runner.execute(input);
   }) === "ended";
@@ -106,7 +111,11 @@ async function stop(db: Db, job: Claimed, lease: Lease | undefined, access: Acce
       const notice = notifyPause ? setTaskMonitorSchema.parse({ idempotencyKey: job.id, monitor: {
         serviceName: "still-running:paused", nextCheckAt: new Date(Math.max(Date.now(), job.createdAt.getTime() + 1)).toISOString(),
         notes: pauseNotice(group) } }).monitor : null;
-      await tx.update(issues).set(prepareIssueMonitorUpdate(task, notice, { type: "agent", agentId: job.agentId }, job.createdAt))
+      const [next] = notifyPause ? [] : await tx.select().from(jobs).where(and(eq(jobs.companyId, job.companyId), eq(jobs.issueId, job.issueId),
+        eq(jobs.agentId, job.agentId), isNotNull(jobs.checkAt), sql`${cancelledProgram} is not true`)).orderBy(asc(jobs.createdAt)).limit(1);
+      const monitor = next && await programTask(tx as unknown as Db, next)
+        ? setTaskMonitorSchema.parse({ idempotencyKey: next.id, monitor: programMonitor(next) }).monitor : notice;
+      await tx.update(issues).set(prepareIssueMonitorUpdate(task, monitor, { type: "agent", agentId: job.agentId }, (next ?? job).createdAt))
         .where(eq(issues.id, job.issueId));
     }
     // Active turns belong to the normal Stop path; keep the cancellation
