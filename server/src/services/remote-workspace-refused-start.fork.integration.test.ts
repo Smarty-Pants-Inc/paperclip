@@ -17,6 +17,7 @@ import type { EnvironmentLease } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
+import { executionWorkspaceService, mergeExecutionWorkspaceConfig } from "./execution-workspaces.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { initialSaveDispatch } from "./remote-workspace-initial-save.js";
 import { initialRecipe } from "./remote-workspace-initial-recipe.js";
@@ -171,6 +172,38 @@ describe("a new task whose first starts get no sandbox", () => {
     expect(workspace).toMatchObject({ providerRef: null, cwd: `/workspaces/${workspace.id}` });
     expect(readRemoteWorkspaceAuthority(workspace.metadata)).toEqual(second.authority);
   }, 120_000);
+
+  it("starts early although somebody saves the folder's settings from a page that was read before the checkout", async () => {
+    const task = await newTask();
+    await task.refused();
+    const { runId, workspace } = await task.start(), lease = await task.lease(runId), folders = executionWorkspaceService(db);
+    // What the settings route does: it reads the folder, merges the new setting into what it read, and writes that.
+    const page = (await folders.getById(workspace.id))!;
+    let saves = 0;
+    const ready = await prepareRemoteWorkspace({ db, storage: task.storage, runId, workspace, lease, deferInitialSave: true,
+      target: sandbox(await fs.mkdtemp(path.join(directory, "settings-")), lease),
+      assertOwned: async () => {
+        const recipe = initialRecipe(await task.read(workspace.id));
+        if (!recipe || recipe.sealedAt || saves) return;
+        saves += 1;
+        await folders.update(workspace.id, { metadata: mergeExecutionWorkspaceConfig(page.metadata, { teardownCommand: "echo done" }) });
+      } });
+    expect(saves).toBe(1);
+    expect(initialRecipe(ready.workspace)).toMatchObject({ epoch: 1, runId, sealedAt: expect.any(String) });
+    expect(await initialSaveDispatch(db, ready.workspace, runId, "native", async () => {
+      throw new Error("unexpected save before the turn");
+    })).toBe("overlap");
+    expect((await folders.getById(workspace.id))!.config).toMatchObject({ teardownCommand: "echo done" });
+  }, 120_000);
+
+  it("keeps the receipts for files that ended runs left in their sandboxes when the folder's settings are saved from an older page", async () => {
+    const task = await newTask(), { workspace } = await task.refused(), folders = executionWorkspaceService(db);
+    const page = (await folders.getById(workspace.id))!, receipts = [{ epoch: 1, runId: randomUUID() }];
+    await db.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspaceAbandonedEpochs: receipts } })
+      .where(eq(executionWorkspaces.id, workspace.id));
+    await folders.update(workspace.id, { metadata: mergeExecutionWorkspaceConfig(page.metadata, { teardownCommand: "echo done" }) });
+    expect((await folders.getById(workspace.id))!).toMatchObject({ metadata: { remoteWorkspaceAbandonedEpochs: receipts }, config: { teardownCommand: "echo done" } });
+  });
 
   it("counts a row for the provider's stopped sandbox, which names the refused run only in its metadata, for nothing", async () => {
     const task = await newTask(), first = await task.refused();
