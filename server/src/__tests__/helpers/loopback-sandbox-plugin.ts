@@ -9,23 +9,26 @@ const sdk = fileURLToPath(new URL("../../../../packages/plugins/sdk", import.met
  * Writes a sandbox provider plugin that a test server installs through its own route. A sandbox is a directory of this
  * machine, and its commands are real processes. The server reaches a sandbox's Runner as it reaches a hosted one: over a
  * wss endpoint that the plugin gives it, which leads to the port of this machine that the Runner really has. Returns the endpoint's certificate, for the server's NODE_EXTRA_CA_CERTS.
+ * Without a port the provider has no such endpoint, and each Runner calls the server. The certificate is then for the server's own address.
  */
-export async function writeLoopbackSandboxPlugin(directory: string, boxes: string, runnerPort: number): Promise<string> {
+export async function writeLoopbackSandboxPlugin(directory: string, boxes: string, runnerPort?: number): Promise<string> {
   const key = join(directory, "ingress.key"), certificate = join(directory, "ingress.crt");
   await mkdir(join(directory, "node_modules", "@paperclipai"), { recursive: true });
   await mkdir(boxes, { recursive: true });
   await symlink(sdk, join(directory, "node_modules", "@paperclipai", "plugin-sdk"));
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", certificate, "-days", "1",
-    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], { stdio: "ignore" });
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+    // A Runner takes no authority's certificate for a server's.
+    ...(runnerPort ? [] : ["-addext", "basicConstraints=CA:FALSE"])], { stdio: "ignore" });
   await writeFile(join(directory, "package.json"), JSON.stringify({ name: "paperclip-plugin-loopback-sandbox", version: "1.0.0", type: "module",
     private: true, paperclipPlugin: { manifest: "./manifest.js", worker: "./worker.js" } }));
   await writeFile(join(directory, "manifest.js"), `export default ${JSON.stringify({ id: "paperclip.loopback-sandbox", apiVersion: 1, version: "1.0.0",
     displayName: "Loopback sandbox", description: "Sandboxes that are directories of this machine.", author: "Test", categories: ["automation"],
     capabilities: ["environment.drivers.register"], entrypoints: { worker: "./worker.js" },
     environmentDrivers: [{ driverKey: "loopback", kind: "sandbox_provider", displayName: "Loopback sandbox", description: "A directory of this machine.",
-      supportsReusableLeases: true, sandboxCapabilities: { runnerWebSocketIngress: true }, configSchema: { type: "object", properties: {} } }] })};\n`);
+      supportsReusableLeases: true, ...(runnerPort ? { sandboxCapabilities: { runnerWebSocketIngress: true } } : {}), configSchema: { type: "object", properties: {} } }] })};\n`);
   await writeFile(join(directory, "worker.js"), `
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname } from "node:path";
@@ -41,6 +44,10 @@ function remove(id) {
   // Some of the Runner's directories are read-only.
   execFileSync("chmod", ["-R", "u+w", box(id)]);
   rmSync(box(id), { recursive: true, force: true });
+}
+function stop(id) {
+  if (there(id)) spawnSync("pkill", ["-KILL", "-f", box(id)]);
+  return { providerLeaseId: id, state: "stopped" };
 }
 // The provider's edge: it ends TLS and passes the bytes on to the Runner's port.
 let edge;
@@ -94,16 +101,24 @@ const plugin = definePlugin({
     return lease(providerLeaseId);
   },
   async onEnvironmentInspectLease({ providerLeaseId }) { return { providerLeaseId, state: there(providerLeaseId) ? "active" : "destroyed" }; },
-  async onEnvironmentReleaseLease({ providerLeaseId }) { if (there(providerLeaseId)) remove(providerLeaseId); },
-  async onEnvironmentDestroyLease({ providerLeaseId }) { if (there(providerLeaseId)) remove(providerLeaseId); },
+  // An environment that uses its sandboxes again stops one: its processes end and its files stay.
+  async onEnvironmentReleaseLease({ providerLeaseId, config }) {
+    if (config?.reuseLease) return stop(providerLeaseId);
+    if (there(providerLeaseId)) remove(providerLeaseId);
+  },
+  async onEnvironmentStopLease({ providerLeaseId }) { return stop(providerLeaseId); },
+  async onEnvironmentDestroyLease({ providerLeaseId }) {
+    if (there(providerLeaseId)) remove(providerLeaseId);
+    return { providerLeaseId, state: "destroyed" };
+  },
   async onEnvironmentRealizeWorkspace({ lease }) { return { cwd: lease.metadata.remoteCwd, metadata: { remoteCwd: lease.metadata.remoteCwd } }; },
-  async onEnvironmentRunnerIngressEndpoint({ lease, path }) {
+${runnerPort ? `  async onEnvironmentRunnerIngressEndpoint({ lease, path }) {
     return { kind: "authenticated_websocket", websocketUrl: "wss://127.0.0.1:" + await endpoint() + path,
       secretHeaders: [{ name: "X-Loopback-Token", value: "fixture" }], generation: lease.providerLeaseId };
   },
-  onEnvironmentExecute: ({ lease, command, args, cwd, env, stdin, timeoutMs }) => new Promise((resolve, reject) => {
+` : ""}  onEnvironmentExecute: ({ lease, command, args, cwd, env, stdin, timeoutMs }) => new Promise((resolve, reject) => {
     const child = spawn(command, args ?? [], { cwd: cwd || lease.metadata?.remoteCwd, stdio: ["pipe", "pipe", "pipe"],
-      env: { PATH: ${JSON.stringify(process.env.PATH)}, HOME: box(lease.providerLeaseId) + "/home", ...env } });
+      env: { PATH: ${JSON.stringify(process.env.PATH)}, HOME: box(lease.providerLeaseId) + "/home", ${runnerPort ? "" : `SSL_CERT_FILE: ${JSON.stringify(certificate)}, `}...env } });
     const output = { stdout: "", stderr: "" };
     let timedOut = false;
     const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs) : undefined;
