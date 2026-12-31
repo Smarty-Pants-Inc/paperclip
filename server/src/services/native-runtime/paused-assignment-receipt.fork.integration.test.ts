@@ -233,6 +233,25 @@ describe("assignment receipts through the runner and heartbeat queue", { timeout
     expect(await f.wakes()).toHaveLength(1);
   });
 
+  it("returns the saved handoff for a task ID in capital letters, and still refuses the caller's own task", async () => {
+    const f = await fixture();
+    const base = await f.assign();
+    const call = { ...base, arguments: { ...base.arguments, taskId: f.target.toUpperCase() } };
+    const receipt = await f.execute(call);
+    expect(receipt).toMatchObject({ task: { id: f.target, assigneeActorId: f.paused }, wake: pausedWake, scheduledWakeIds: [] });
+    const saved = await f.wakes();
+    expect(await f.execute({ ...call, callId: randomUUID() })).toEqual(receipt);
+    expect(await f.wakes()).toEqual(saved);
+    expect(await f.runs()).toHaveLength(0);
+    expect(await f.task(f.target)).toMatchObject({ assigneeAgentId: f.paused, statusVersion: 1 });
+
+    const own = await f.assign(f.issueId);
+    const before = await f.task(f.issueId);
+    await expect(f.execute({ ...own, arguments: { ...own.arguments, taskId: f.issueId.toUpperCase() } }))
+      .rejects.toThrow("paperclip_runner_reassignment_current_task");
+    expect(await f.task(f.issueId)).toEqual(before);
+  });
+
   it("admits the reassigned task once after Resume, without a second handoff", async () => {
     const f = await fixture();
     const call = await f.assign();

@@ -4060,7 +4060,8 @@ export class PaperclipRunnerToolAuthority {
 
   async #reassignTask(input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
     const key = requiredString(input.idempotencyKey);
-    const taskId = requiredUuid(input.taskId);
+    // The queue and the database write IDs in lower case. Compare and record that form.
+    const taskId = requiredUuid(input.taskId).toLowerCase();
     const assigneeUserId = input.assigneeUserId == null ? null : requiredString(input.assigneeUserId);
     if (assigneeUserId && input.assigneeActorId != null) throw badRequest("Choose one agent or person assignee");
     const assigneeAgentId = assigneeUserId ? null : requiredUuid(input.assigneeActorId);
