@@ -198,7 +198,8 @@ export async function confirmSandboxRecoveryRestart(db: Db, lease: typeof enviro
 
 export async function restoreSandboxStopAfterFailedRestart(db: Db, lease: typeof environmentLeases.$inferSelect, options: { attemptId: string }) {
   const prior = suspendedSandboxStop(lease);
-  if (!prior) return null;
+  // A reusable sandbox may have woken even if its reply was lost. Keep the stop pending until the provider confirms it again.
+  if (!prior || lease.leasePolicy === "reuse_by_environment") return null;
   const restored = { remoteExecutionTermination: prior.remoteExecutionTermination,
     ...(prior.sandboxStopAndRetainReceipt === undefined ? {} : { sandboxStopAndRetainReceipt: prior.sandboxStopAndRetainReceipt }) };
   if ((restored.remoteExecutionTermination as { state?: unknown } | undefined)?.state !== "stopped"

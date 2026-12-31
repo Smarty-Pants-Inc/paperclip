@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { prepareSupersededWarmSandboxStop, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
+import { prepareStoppedSandboxForRecovery, prepareSupersededWarmSandboxStop, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { stopWarmSandboxesPastWindow, warmSandboxWindowMetadata } from "../warm-sandbox-expiry.js";
 import { nativeHarnessBackupManifestSha256, retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 
@@ -164,6 +164,25 @@ suite("retiredSourceAuthorizesNativeBackupRestore (embedded postgres)", () => {
       targetProviderLeaseId: seeded.targetProviderLeaseId,
     });
   }
+
+  it("requires a fresh stop after a reusable sandbox loses its recovery wake reply", async () => {
+    const seeded = await seedWarmRetainedLease();
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+    const [pending] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, seeded.leaseId));
+    const receipt = { providerLeaseId: seeded.sourceProviderLeaseId, state: "stopped" };
+    const stopped = await settleStopOnlyCleanup(db, pending!, {
+      attemptId: pending!.metadata!.pendingCleanupAttemptId as string, receipt,
+    });
+    const waking = await prepareStoppedSandboxForRecovery(db, stopped!);
+    const attemptId = waking!.metadata!.pendingCleanupAttemptId as string;
+    const restored = await restoreSandboxStopAfterFailedRestart(db, waking!, { attemptId });
+    expect(restored).toBeNull();
+    const failed = await settleStopOnlyCleanup(db, waking!, { attemptId });
+    expect(failed?.status).toBe("pending_cleanup");
+    await expect(authorize(seeded)).resolves.toBe(false);
+    await settleStopOnlyCleanup(db, failed!, { attemptId, receipt });
+    await expect(authorize(seeded)).resolves.toBe(true);
+  });
 
   it("authorizes restoring a backup from a warm-window-expired lease in pending_cleanup (idle retry backoff)", async () => {
     const seeded = await seedWarmRetainedLease();

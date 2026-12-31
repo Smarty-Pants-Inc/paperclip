@@ -208,7 +208,9 @@ async function idleWarmSourceRetiresBackup(
   lease: typeof environmentLeases.$inferSelect,
   input: { currentRunId: string; targetProviderLeaseId?: string | null; currentLaunchRequestSeq?: number },
 ) {
-  if (await priorRestoreClaimStillHolds(db, lease, input)) return false;
+  // A suspended pre-recovery stop is not an idle stop: the wake may have reached the sandbox.
+  if ((lease.metadata?.sandboxStopAndRetain as { priorStop?: unknown } | undefined)?.priorStop
+    || await priorRestoreClaimStillHolds(db, lease, input)) return false;
   const idleRetainedOrReleased = ["released", "retained"].includes(lease.status)
     && lease.metadata?.pendingCleanupInFlight !== true;
   const stopOnlyPending = lease.status === "pending_cleanup"
