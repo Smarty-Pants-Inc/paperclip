@@ -1384,12 +1384,11 @@ impl CodexProvider {
                 );
             }
         }
-        // Pi's checked startup (including thinking policy) gets 25s, below
-        // the outer 30s request bound, not OpenCode's 10s health deadline.
+        // Preserve the deployed Pi startup allowance (including thinking policy).
         // Fork: the controller's own wait, when it said one, replaces that limit.
         let startup_deadline = start_deadline.or_else(|| {
             (config.provider == "pi_rpc")
-                .then(|| std::time::Instant::now() + Duration::from_secs(25))
+                .then(|| std::time::Instant::now() + Duration::from_secs(48))
         });
         if config.provider == "codex" {
             validate_codex_launch_arg_bytes(&launch_args)?;
@@ -4084,7 +4083,11 @@ impl CodexProvider {
             self.pending_tool_request_bytes = self
                 .pending_tool_request_bytes
                 .saturating_sub(completed.retained_bytes);
-            self.completed_tool_call_ids.insert(result.call_id.clone());
+            // Durable Pi checks every retry against ProviderToolBridge, including
+            // retired IDs. A second, process-local set would still cap the turn.
+            if !self.durable_tool_call_replays || self.config.provider != "pi_rpc" {
+                self.completed_tool_call_ids.insert(result.call_id.clone());
+            }
         }
         if !courtesy_rejection && !self.deferred_tool_requests.is_empty() {
             self.deferred_tool_wake = true;

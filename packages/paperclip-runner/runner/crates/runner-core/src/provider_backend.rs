@@ -2225,9 +2225,17 @@ impl CodexProviderState {
             .tool_bridge
             .pending_calls()
             .any(|pending| pending.call_id == call_id);
-        let call =
-            self.tool_bridge
-                .begin_call(call_id.to_owned(), operation_id.to_owned(), input.clone());
+        let begin = if self.config.provider == "pi_rpc" {
+            ProviderToolBridge::begin_pi_call
+        } else {
+            ProviderToolBridge::begin_call
+        };
+        let call = begin(
+            &mut self.tool_bridge,
+            call_id.to_owned(),
+            operation_id.to_owned(),
+            input.clone(),
+        );
         let call = call.map_err(|error| {
             if !error.is_retryable() {
                 self.record_terminal_tool_rejection(operation_id, false);
