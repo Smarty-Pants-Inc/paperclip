@@ -476,6 +476,30 @@ require("node:module").syncBuiltinESMExports();
     await expect(exec(process.execPath, [helper, "capture", root, `${archive}.left`])).rejects.toMatchObject({ stderr: expect.stringMatching(/^remote_workspace_archive_git_[a-z_]+: repo=\.$/u) });
   }, 120_000);
 
+  it("save a healthy repository with a sparse index that was fetched without its folder lists and then took newer work", async () => {
+    const [source, root, restored] = Array.from({ length: 3 }, () => path.join(directory, randomUUID())) as [string, string, string];
+    const helper = path.join(directory, `${randomUUID()}.cjs`), archive = path.join(directory, `${randomUUID()}.pcws`), address = "https://github.com/example/example.git";
+    await fs.mkdir(source); await repository(source);
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    const folders = async (text: string) => {
+      for (const folder of ["kept", "left"]) { await fs.mkdir(path.join(source, folder), { recursive: true }); await fs.writeFile(path.join(source, folder, text), `${text} ${folder}`); }
+      await git(source, "add", "."); await git(source, "commit", "--quiet", "-m", text);
+    };
+    await folders("old"); await git(source, "config", "uploadpack.allowFilter", "true"); await git(source, "config", "uploadpack.allowAnySHA1InWant", "true");
+    await git(directory, "clone", "--quiet", "--filter=tree:1", "--sparse", `file://${source}`, root);
+    await git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "kept");
+    await folders("new"); await git(root, "pull", "--quiet", "--ff-only");
+    await git(root, "remote", "set-url", "origin", address);
+    const answers = async (repo: string) => Promise.all([["status", "--porcelain=v2"], ["ls-files", "--stage", "--sparse"], ["log", "--format=%H %T"]]
+      .map(command => git(repo, "-c", `url.file://${source}.insteadOf=${address}`, ...command)));
+
+    // The save program alone, twice: Git makes a folder list from what was fetched, reports it as missing and then finds it.
+    const { manifestDigest } = JSON.parse((await exec(process.execPath, [helper, "capture", root, archive])).stdout) as { manifestDigest: string };
+    await exec(process.execPath, [helper, "restore", archive, restored, manifestDigest]);
+    expect(await answers(restored)).toEqual(await answers(root));
+    await exec(process.execPath, [helper, "capture", restored, `${archive}.again`]);
+  }, 120_000);
+
   it("name the damaged repository, although the capture was reading another one when they failed", async () => {
     const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
     const first = path.join(root, "first"), second = path.join(root, "second"), failed = path.join(directory, randomUUID());
