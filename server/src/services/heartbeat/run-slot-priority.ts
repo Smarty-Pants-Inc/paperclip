@@ -87,6 +87,10 @@ export const holdsManySql = (companyId: SQLWrapper, issueId: SQLWrapper) => sql<
     join ${issues} held on held.id = edge.related_issue_id and held.status = 'blocked')
   select count(*) >= ${HOLDS_MANY} from (select 1 from waits_for_it limit ${HOLDS_MANY}) counted)`;
 
+// Start retries copy the original context, but can have a different wake reason.
+export const checkEndedSql = (context: SQLWrapper) =>
+  sql<boolean>`coalesce(${context}->'monitorCheckEnded' = 'true'::jsonb, false)`;
+
 /** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
  * back, and only with `reserved`. */
 export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff }: { reserved?: boolean; cutoff: Date | null }) {
@@ -110,6 +114,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       - coalesce(${work.runs}, 0) else 0 end)::int`,
     agentIdle: sql<boolean>`coalesce(${work.runs}, 0) = 0`,
     cutOff: cutOffSql(),
+    checkEnded: checkEndedSql(r.contextSnapshot),
     holdsMany: holdsManySql(r.companyId, i.id),
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
@@ -128,14 +133,17 @@ type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[numb
 const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
 
 /** The line at a free place: what a person asked for, then by the task's priority; a task that three or more blocked ones wait
- * for comes right behind the critical ones. Within one priority, first what a lost
- * machine or this server cut off, as it had its place already; then what a reader of finished work has to read; then one
+ * for and a return from a finished check come right behind the critical ones. Within one priority, first such a return
+ * or what a lost machine or this server cut off: both had their place already. Then what a reader of finished work has to read; then one
  * run of each agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the
  * longest wait. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
  * `waiting` comes longest wait first. */
 export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlySet<string>) {
-  const line = waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : run.holdsMany ? Math.min(priorityRank(run.priority), 1.5) : priorityRank(run.priority),
-    lift: run.person || run.agentRoom <= 0 ? 0 : run.cutOff ? 3 : run.readsFinishedWork ? 2 : 0 }))
+  const line = waiting.map((run, age) => ({
+    ...run, age, checked: false,
+    rank: run.person ? 0 : run.holdsMany || run.checkEnded ? Math.min(priorityRank(run.priority), 1.5) : priorityRank(run.priority),
+    lift: run.person || run.agentRoom <= 0 ? 0 : run.cutOff || run.checkEnded ? 3 : run.readsFinishedWork ? 2 : 0,
+  }))
     .sort((a, b) => a.rank - b.rank || (a.person ? Number(agentIds.has(b.agentId)) - Number(agentIds.has(a.agentId)) : 0) || b.lift - a.lift || a.age - b.age);
   // Only its best run, whatever the rest of its queue: with that one it is at work.
   const served = new Set<string>();
