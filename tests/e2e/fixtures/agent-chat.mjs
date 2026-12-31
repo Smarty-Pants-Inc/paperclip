@@ -198,6 +198,11 @@ if (command.action === "hold") {
     },
   });
   await comment("Please choose an audience.");
+} else if (command.action === "cards") {
+  // Fork: the turn ends on its cards alone, without a reply. The turn that a closed card starts has one.
+  if (ctx.interactionKind) await comment("Noted.");
+  else for (const [index, card] of command.cards.entries())
+    await api(`/issues/${task.id}/interactions`, "POST", { continuationPolicy: "wake_assignee", idempotencyKey: `${current.id}-${index}`, ...card });
 } else if (command.action === "digest-followup") {
   const digest = comments.find(c => c.metadata?.chatMessage && c.body.includes("Morning PR digest"));
   if (!digest) throw new Error("Proactive digest is missing from the next human turn's history");
