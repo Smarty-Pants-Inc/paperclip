@@ -2,6 +2,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -13,6 +14,7 @@ import { baseListPath, sandboxedTasks } from "../__tests__/helpers/sandboxed-wor
 import { loadConfig } from "../config.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, DELTA_WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { restoreRemoteWorkspaceArchive, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { compareLater } from "./remote-workspace-delta-compare.fork.js";
 import { chooseDeltaBase, deltaRule } from "./remote-workspace-delta-save.fork.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
@@ -45,6 +47,7 @@ describe("a save that keeps only what has changed", () => {
   let db: typeof boxes.db;
   beforeAll(() => { ({ db } = boxes); });
   beforeEach(() => { for (const key of ["", "_COMPANIES", "_REPOSITORIES", "_MAX_SAVES", "_MAX_HOURS"]) vi.stubEnv(SETTING + key, undefined);
+    vi.stubEnv(`${SETTING}_COMPARE`, "off");
     // The suite has the server's own cleanup on. A server that writes such saves has it off.
     vi.stubEnv("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION", "off"); });
 
@@ -474,7 +477,7 @@ describe("a save that keeps only what has changed", () => {
   }, 120_000);
 
   describe("beside the whole save", () => {
-    type Beside = { id: string; objectKey: string; byteSize: number; manifestDigest: string; base: { snapshotId: string } };
+    type Beside = { id: string; objectKey: string; byteSize: number; manifestDigest: string; base: { snapshotId: string }; compared?: Record<string, unknown> };
     const beside = (row: { metadata: Record<string, unknown> | null }) => row.metadata?.beside as Beside | undefined;
 
     it("lies the delta of the same moment, which makes the same folder and which nothing else ever asks for", async () => {
@@ -520,5 +523,91 @@ describe("a save that keeps only what has changed", () => {
       const began = Date.now(), row = await turn(work, undefined, who === "sandbox" ? { onStep: step => step === "half fetched" && ++fetched === 2 ? hang : undefined } : {});
       expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeUndefined(); expect(Date.now() - began).toBeLessThan(75_000);
     }, 120_000);
+
+    describe("and is compared with it by the server itself", () => {
+      /** The server's own settings for its database and store, which the comparing process reads too. */
+      const compares = () => { for (const [key, value] of Object.entries({ PROVIDER: "s3", S3_BUCKET: "maintenance-test", S3_REGION: "us-east-1", S3_ENDPOINT: boxes.endpoint, S3_FORCE_PATH_STYLE: "true", S3_PREFIX: "" }))
+        vi.stubEnv(`PAPERCLIP_STORAGE_${key}`, value); vi.stubEnv(`${SETTING}_COMPARE`, "on"); };
+      const compared = async (id: string) => (await expect.poll(async () => beside(await save(id))?.compared, { timeout: 90_000 }).toBeDefined(), beside(await save(id))!.compared!);
+      const pairOf = async (work: Work, row: Awaited<ReturnType<typeof turn>>) => ({ companyId: work.companyId, workspaceId: (await work.workspace()).id, saveId: row.id, besideId: beside(row)!.id });
+      /** The processes that work for these saves just now. */
+      const processes = async (...ids: string[]) => {
+        const found: number[] = [];
+        for (const pid of (await fs.readdir("/proc")).filter(name => /^\d+$/.test(name))) {
+          const line = await fs.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
+          if (line.includes("delta-compare-process") && ids.some(id => line.includes(id))) found.push(Number(pid));
+        }
+        return found;
+      };
+
+      it("after the turn, which doesn't wait for it, and one question to the database counts the results", async () => {
+        const work = await wholeSaved("beside"); compares(); let go!: () => void; const held = new Promise<void>(resolve => { go = resolve; });
+        // Of the whole saves only the comparison reads any but the base.
+        store.onRequest = ({ method, key }) => method === "GET" && !key.startsWith(keysBeside(work)) && key !== work.base.objectKey ? held : undefined;
+        const first = await turn(work), second = await turn(work);
+        for (const row of [first, second]) { expect(beside(row)).toBeDefined(); expect(beside(row)!.compared).toBeUndefined(); }
+        go();
+        for (const row of [first, second]) expect(await compared(row.id)).toEqual({ result: "equal", at: expect.any(String), seconds: expect.any(Number), entries: expect.any(Number),
+          bytes: { whole: row.byteSize, delta: beside(row)!.byteSize, base: work.base.byteSize } });
+        expect(await db.execute(sql`select coalesce(metadata->'beside'->'compared'->>'result', 'not yet') as result, count(*)::int as pairs
+          from execution_workspace_snapshots where company_id = ${work.companyId} and metadata ? 'beside' group by 1`)).toEqual([{ result: "equal", pairs: 2 }]);
+        // Nothing of it stays on the server's disk, and the rest of the row is as it was.
+        const { compared: _, ...left } = beside(await save(first.id))!; expect(left).toEqual(beside(first));
+        await opens(work);
+      }, 240_000);
+
+      it.each<[string, object, (work: Work, row: Awaited<ReturnType<typeof turn>>) => Promise<unknown>]>([
+        ["the delta is damaged", { result: "different", reason: "delta" }, async (work, row) => flipped(work, beside(row)!.objectKey, -40)],
+        ["the whole save is damaged", { result: "different", reason: "whole" }, async (work, row) => flipped(work, row.objectKey!, -40)],
+        ["the base is damaged", { result: "different", reason: "base" }, async work => flipped(work, work.base.objectKey!, -40)],
+        ["the two sums aren't the same", { result: "different", reason: "sum" }, async (_, row) => db.update(snapshots).set({ metadata: sql`jsonb_set(${snapshots.metadata}, '{beside,manifestDigest}', ${JSON.stringify("0".repeat(64))}::jsonb)` }).where(eq(snapshots.id, row.id))],
+        ["the base is gone", { result: "not_compared", reason: "base_gone" }, async work => (await object(work.base.id)).remove()],
+        ["the delta is gone", { result: "not_compared", reason: "delta_gone" }, async (work, row) => boxes.storage.deleteObject(work.companyId, beside(row)!.objectKey)],
+        ["the comparing process is killed", { result: "not_compared", reason: "process_ended" }, async (work, row) => { store.onRequest = async ({ key }) => { if (key === beside(row)!.objectKey) { for (const pid of await processes(row.id)) process.kill(pid, "SIGKILL"); refuse(); } }; }],
+      ])("never calls it equal when %s", async (_, expected, breaks) => {
+        const work = await wholeSaved("beside"), row = await turn(work); expect(beside(row)).toBeDefined();
+        await breaks(work, row); compares(); compareLater(db, await pairOf(work, row));
+        expect(await compared(row.id)).toMatchObject(expected);
+      }, 180_000);
+      async function flipped(work: Work, key: string, at: number) {
+        const parts: Buffer[] = []; for await (const part of (await boxes.storage.getObject(work.companyId, key)).stream) parts.push(Buffer.from(part));
+        const bytes = Buffer.concat(parts); bytes[bytes.length + at]! ^= 1;
+        await boxes.storage.putFile({ companyId: work.companyId, namespace: "workspace-snapshots", objectKey: key, originalFilename: null, contentType: "application/octet-stream", body: bytes });
+      }
+
+      it("finds a whole save whose bytes don't fit its own list, though both sums are the same", async () => {
+        const work = await wholeSaved("beside"); compares();
+        // The box is the agent's: it hands over a whole archive with one other byte in a file, in good order in itself. No upload looks at that.
+        const row = await turn(work, undefined, { handsOver: async archivePath => {
+          const made = await workspaceArchive({ kind: "capture", cwd: work.root, archivePath }), bytes = await fs.readFile(archivePath); bytes[bytes.length - 1]! ^= 1; await fs.writeFile(archivePath, bytes);
+          return { ...made, sha256: createHash("sha256").update(bytes).digest("hex") };
+        } });
+        expect(beside(row)!.manifestDigest).toBe(row.manifestDigest);
+        expect(await compared(row.id)).toMatchObject({ result: "different", reason: "whole" });
+      }, 180_000);
+
+      it("one at a time, and of too many it leaves some out by lot and says so", async () => {
+        const work = await wholeSaved("beside"), rows = []; for (let i = 0; i < 9; i++) rows.push(await turn(work));
+        compares(); let most = 0, done = false;
+        for (const row of rows) compareLater(db, await pairOf(work, row));
+        const watch = (async () => { while (!done) { most = Math.max(most, (await processes(...rows.map(row => row.id))).length); await new Promise(resolve => setTimeout(resolve, 50)); } })();
+        const results = []; for (const row of rows) results.push((await compared(row.id)).result);
+        done = true; await watch;
+        // One was being compared, five waited, and three of the nine had no room.
+        expect(results.filter(result => result === "left_out")).toHaveLength(3); expect(results.filter(result => result === "equal")).toHaveLength(6); expect(most).toBe(1);
+      }, 400_000);
+
+      it("in a process that ends with its server and leaves nothing on the disk", async () => {
+        const work = await wholeSaved("beside"); compares(); const run = await work.start(work.box); await fs.writeFile(path.join(run.root, "turn.txt"), "one");
+        const scratch = async () => (await fs.readdir(os.tmpdir())).filter(name => name.startsWith("pc-workspace-compare-")), before = await scratch();
+        const { child, gone } = await ownProcess(work, run, "saved"); let reached!: () => void; const asked = new Promise<void>(resolve => { reached = resolve; });
+        store.onRequest = ({ method, key }) => { if (method !== "GET" || !key.startsWith(keysBeside(work))) return undefined; reached(); return gone; };
+        await asked; const { snapshotId } = await current(work); expect(await processes(snapshotId!)).toHaveLength(1); expect(await scratch()).toHaveLength(before.length + 1);
+        child.kill("SIGKILL"); await gone;
+        await expect.poll(async () => [(await processes(snapshotId!)).length, (await scratch()).length], { timeout: 30_000 }).toEqual([0, before.length]);
+        const row = await save(snapshotId!); expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeDefined(); expect(beside(row)!.compared).toBeUndefined();
+        store.onRequest = undefined; await opens(work);
+      }, 240_000);
+    });
   });
 });
