@@ -7,6 +7,7 @@ export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
   /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted";
   /** Those of missingRunIds that were made after the saved run but ran before it. The conversation knows them: they are only passed over. */ rememberedRunIds?: string[];
+  /** The start before this one went back to the same turn and fell while it opened the conversation. The save of that start holds it untouched. */ retry?: { failedRunId: string };
   /** Somebody ended the newest turn, and this server stopped its sandbox (ended-turn-unsaved.fork.ts). `tools`: one had run to its end in it. */ ended?: { person: boolean; tools: boolean; /** Nobody ended it: it failed. */ failed?: boolean } };
 
 type Run = { companyId: string; runId: string };

@@ -4093,7 +4093,7 @@ export function heartbeatService(
       // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
       // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
       const cutSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
-      const lastSaved = acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig && !context.requireSameSession
+      const lastSaved = acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig
         ? await import("./native-runtime/last-saved-turn.fork.js") : null;
       if (lastSaved && acquired && issueId && cutSessionId && selectedEnvironmentForConfig && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId
           || await lastSaved.turnBeforeWantsALook(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, providerLeaseId: acquired.providerLeaseId }))) {
@@ -4106,7 +4106,10 @@ export function heartbeatService(
           logger.warn({ ...boundedErrorFields(err), runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
           return null;
         });
-        if (back) {
+        if (context.requireSameSession) {
+          // The server's own start after a crash keeps its exact session. When the start that fell had gone back, this one goes back to the same place.
+          if (back && typeof back !== "string" && preparedSession.taskResumeSessionId === cutSessionId && !context.preTurnRetrySession) await goOnFromCrashedTurn(db, session, back);
+        } else if (back) {
           delete context.preTurnRetrySession;
           delete context.forceFreshSession;
           const { unsavedOwnerHandoffRunId } = context;

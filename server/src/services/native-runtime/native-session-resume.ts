@@ -448,6 +448,7 @@ export async function nativeSessionProviderEvidence(
 
 // Fork: transient selection authority, not a field a stored run can supply.
 const keptForSuccessor = Symbol("keptForSuccessor");
+const retriedOpening = Symbol("retriedOpening");
 
 type NativeSessionResumeSelection = {
   companyId: string;
@@ -479,7 +480,8 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   const back = input.currentRunId ? await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId }) : null;
   if (back) {
     const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
-    return saved?.id === back.savedRunId ? saved : null;
+    if (saved?.id !== back.savedRunId) return null;
+    return back.retry ? { ...saved, [retriedOpening]: back.retry.failedRunId } : saved;
   }
   const barrier = await selectNativeSessionResumeBarrier(db, input, input.passOver ?? []);
   // Fork: only this decision's successor may use the pin. An upload
@@ -1461,6 +1463,7 @@ export function rebindNativeSessionCheckpoint(input: {
     errorCode?: string | null;
     supersededByFreshContinuation?: boolean;
     [keptForSuccessor]?: string;
+    [retriedOpening]?: string;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1533,8 +1536,10 @@ export function rebindNativeSessionCheckpoint(input: {
   if ((input.previousRun.supersededByFreshContinuation === true && (!kept || kept !== input.currentExecution.binding.runId)) || crash !== undefined) {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
-    if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true
-      || input.previousRun.errorCode !== NATIVE_PROVIDER_PROCESS_CRASHED || input.previousRun.id !== crash.sourceRunId
+    // A start that goes back once more follows the saved turn. The crash names the start that fell in between.
+    const source = input.previousRun.supersededByFreshContinuation === true
+      ? input.previousRun.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.previousRun.id : input.previousRun[retriedOpening];
+    if (!crash || !input.requireSameSession || !source || source !== crash.sourceRunId
       || binding.companyId !== crash.companyId || binding.issueId !== crash.issueId || binding.agentId !== crash.agentId
       || binding.runId !== crash.runId || provider.kind !== "pi_rpc" || session.normalizedSessionId !== crash.nativeSessionId
       || saved.sessionId !== crash.sessionId || saved.providerSessionId !== crash.providerSessionId) return null;
