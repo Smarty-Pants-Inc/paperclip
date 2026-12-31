@@ -89,19 +89,21 @@ function taskSearchLowercase(text: SQL, search: TaskSearch): SQL {
  * lowercasings of each body. Lowercase once in a subquery that ends in
  * `EVALUATE_ONCE`, then test every term on the result.
  */
-function taskSearchLoweredTermMatch(lowered: SQL, search: TaskSearch, index: number): SQL<boolean> {
+function taskSearchLoweredTermMatch(lowered: SQL, original: SQL, search: TaskSearch, index: number): SQL<boolean> {
   const term = search.tokens[index]!;
   const literal = sql<boolean>`strpos(${lowered}, lower(${term}::text)) > 0`;
-  // A short term must start a word. After a space it does, which spares many
-  // texts the slower regex.
+  // ILIKE folds the input, but ~* tests the original characters. They disagree
+  // on e.g. İ and K in some locales. Only skip the regex for an exact word start.
   return /^[\p{L}]{1,3}$/u.test(term)
-    ? sql`(${literal} AND (strpos(${lowered}, ' ' || lower(${term}::text)) > 0
-      OR ${lowered} ~ ('(^|[^[:alnum:]])' || lower(${term}::text))))`
+    ? sql`(${literal} AND (strpos(${original}, ${" " + term}) > 0
+      OR ${original} ~* ${`(^|[^[:alnum:]])${term}`}))`
     : literal;
 }
-function taskSearchLoweredBitmask(fields: SQL[], search: TaskSearch): SQL<number> {
+function taskSearchLoweredBitmask(fields: string[], search: TaskSearch): SQL<number> {
   return taskSearchBitmaskOf(search.tokens.map((_, index) => sql`(${sql.join(
-    fields.map((field) => taskSearchLoweredTermMatch(field, search, index)), sql` OR `)})`));
+    fields.map((field) => taskSearchLoweredTermMatch(
+      sql`lowered.${sql.identifier(field)}`, sql`lowered.${sql.identifier("original_" + field)}`, search, index,
+    )), sql` OR `)})`));
 }
 /**
  * An indexable regex that holds for every text where `field ILIKE '%literal%'`
@@ -384,10 +386,10 @@ export async function sampleSelectiveTaskSearchTerms(
   if (search.tokens.length < 2) return undefined;
   const sample = (text: SQL, from: SQL) => sql`
     SELECT count(*)::int AS sampled, ARRAY[${sql.join(
-      search.tokens.map((_, index) => sql`count(*) FILTER (WHERE ${taskSearchLoweredTermMatch(sql`s.body`, search, index)})::int`),
+      search.tokens.map((_, index) => sql`count(*) FILTER (WHERE ${taskSearchLoweredTermMatch(sql`s.body`, sql`s.original_body`, search, index)})::int`),
       sql`, `,
     )}] AS hits
-    FROM (SELECT lower(r.body) AS body FROM (SELECT ${text} AS body ${from} LIMIT ${sql.raw(String(TERM_SAMPLE_LIMIT))}) r ${EVALUATE_ONCE}) s
+    FROM (SELECT lower(r.body) AS body, r.body AS original_body FROM (SELECT ${text} AS body ${from} LIMIT ${sql.raw(String(TERM_SAMPLE_LIMIT))}) r ${EVALUATE_ONCE}) s
   `;
   const samples = await db.execute(sql`
     ${sample(sql`c.body`, sql`FROM issue_comments c WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL ORDER BY c.id`)}
@@ -463,6 +465,12 @@ const PARALLEL_TEXT_SCAN = sql`
       ELSE current_setting('max_parallel_workers_per_gather') END, true)
 `;
 
+// A nested Drizzle transaction is a savepoint. It cannot upgrade a caller's
+// READ COMMITTED isolation; use one statement without candidate IDs instead.
+export function canOpenTaskSearchSnapshot(db: Db): boolean {
+  return typeof db.transaction === "function" && !("rollback" in db);
+}
+
 /**
  * Runs a task search and the probes that steer it in one read-only snapshot.
  * A single term gets the broad-term probe, several terms get the candidate probe.
@@ -477,6 +485,7 @@ export async function runWithTaskSearchContextProbe<T>(
   runQuery: (execDb: Pick<Db, "execute">, contextProbe: TaskSearchContextProbe | undefined) => Promise<T>,
 ): Promise<T> {
   if (search.tokens.length > 1) {
+    if (!canOpenTaskSearchSnapshot(db)) return runQuery(db, undefined);
     const sampledTerms = await sampleSelectiveTaskSearchTerms(db, companyId, search);
     if (!sampledTerms) return runQuery(db, undefined);
     return runInTaskSearchSnapshot(db, async (execDb) => runQuery(execDb, {
@@ -489,8 +498,8 @@ export async function runWithTaskSearchContextProbe<T>(
 }
 
 /** One read-only snapshot for the statements of a multi-term search, with parallel text scans. */
-export function runInParallelTaskSearchSnapshot<T>(db: Db, run: (execDb: Pick<Db, "execute">) => Promise<T>): Promise<T> {
-  return runInTaskSearchSnapshot(db, run, PARALLEL_TEXT_SCAN);
+export function runInParallelTaskSearchSnapshot<T>(db: Db, run: (execDb: Db) => Promise<T>): Promise<T> {
+  return runInTaskSearchSnapshot(db, tx => run(tx as Db), PARALLEL_TEXT_SCAN);
 }
 
 async function runInTaskSearchSnapshot<T>(
@@ -522,9 +531,9 @@ export function taskSearchIssueBitmask(search: TaskSearch): SQL<number> {
 /** One row per comment in scope: which terms it holds. */
 function taskSearchCommentMasks(companyId: string, search: TaskSearch, issueGuard: SQL): SQL {
   return sql`
-    SELECT lowered.id, (${taskSearchLoweredBitmask([sql`lowered.body`], search)})::int AS mask
+    SELECT lowered.id, (${taskSearchLoweredBitmask(["body"], search)})::int AS mask
     FROM (
-      SELECT plain.id, ${taskSearchLowercase(sql`plain.body`, search)} AS body
+      SELECT plain.id, ${taskSearchLowercase(sql`plain.body`, search)} AS body, plain.body AS original_body
       FROM (
         SELECT c.issue_id AS id, c.body || '' AS body
         FROM issue_comments c
@@ -540,9 +549,10 @@ function taskSearchCommentMasks(companyId: string, search: TaskSearch, issueGuar
 /** One row per document in scope: which terms it holds. */
 function taskSearchDocumentMasks(companyId: string, search: TaskSearch, issueGuard: SQL): SQL {
   return sql`
-    SELECT lowered.id, (${taskSearchLoweredBitmask([sql`lowered.title`, sql`lowered.body`], search)})::int AS mask
+    SELECT lowered.id, (${taskSearchLoweredBitmask(["title", "body"], search)})::int AS mask
     FROM (
-      SELECT plain.id, lower(plain.title) AS title, ${taskSearchLowercase(sql`plain.body`, search)} AS body
+      SELECT plain.id, lower(plain.title) AS title, ${taskSearchLowercase(sql`plain.body`, search)} AS body,
+        plain.title AS original_title, plain.body AS original_body
       FROM (
         SELECT d.issue_id AS id, body.title, body.latest_body || '' AS body
         FROM issue_documents d
@@ -561,12 +571,13 @@ export function taskSearchIssueMasks(search: TaskSearch, condition: SQL): SQL {
   const identBit = 1 << search.tokens.length;
   return sql`
     SELECT lowered.id, (
-      ${taskSearchLoweredBitmask([sql`lowered.title`, sql`lowered.identifier`, sql`lowered.description`], search)}
+      ${taskSearchLoweredBitmask(["title", "identifier", "description"], search)}
       | CASE WHEN lowered.ident THEN ${identBit} ELSE 0 END
     )::int AS mask
     FROM (
       SELECT plain.id, lower(plain.title) AS title, lower(plain.identifier) AS identifier,
-        ${taskSearchLowercase(sql`plain.description`, search)} AS description, plain.ident
+        ${taskSearchLowercase(sql`plain.description`, search)} AS description, plain.ident,
+        plain.title AS original_title, plain.identifier AS original_identifier, plain.description AS original_description
       FROM (
         SELECT issues.id, issues.title, issues.identifier, issues.description || '' AS description,
           (${taskSearchIdentExact(search)} OR ${taskSearchIdentStarts(search)}) AS ident

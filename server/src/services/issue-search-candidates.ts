@@ -11,7 +11,6 @@ import {
   taskSearchAny,
   taskSearchBitmaskOf,
   probeSelectiveTaskSearchCandidates,
-  runInParallelTaskSearchSnapshot,
   sampleSelectiveTaskSearchTerms,
   taskSearchContextMaskQueries,
   taskSearchCtes,
@@ -901,11 +900,9 @@ export async function selectSearchCandidatePage(
     requireFullWindow: true,
   });
 
-  // Tiers 2 and 3 read descriptions, then comments and documents. With several
-  // tokens they share one snapshot and one sample of how common each token is.
-  // A company with little text gives no sample, and needs no snapshot.
+  // The list owns the snapshot for all tiers through the final page read.
+  // Tiers 2 and 3 also share a sample of how common each token is.
   const runTextTiers = async (
-    execDb: Pick<Db, "execute">,
     selectiveTerms?: TaskSearchSelectiveTerm[],
   ): Promise<SearchPageRow[]> => {
     const n = taskSearch.tokens.length;
@@ -920,7 +917,7 @@ export async function selectSearchCandidatePage(
       : sql`(${identStarts} OR (${sql.join(issueTerms, sql` AND `)}))`;
 
     // Tier 2: include description (still zero issue_comments/documents scans).
-    const issueRows = await executeSearchTierPage(execDb, {
+    const issueRows = await executeSearchTierPage(db, {
       companyId,
       leadingWithClause: sql`WITH`,
       scoredBody: sql`
@@ -946,8 +943,8 @@ export async function selectSearchCandidatePage(
     // in scope when those are few.
     let literalCandidateIds: string[] | undefined;
     if (selectiveTerms) {
-      literalCandidateIds = await probeSelectiveTaskSearchCandidates(execDb, companyId, taskSearch, { sampledTerms: selectiveTerms });
-      const scoped = toArray<{ id: string }>(await execDb.execute(sql`
+      literalCandidateIds = await probeSelectiveTaskSearchCandidates(db, companyId, taskSearch, { sampledTerms: selectiveTerms });
+      const scoped = toArray<{ id: string }>(await db.execute(sql`
         SELECT ${issues.id} AS id FROM ${issues}
         WHERE ${whereClause}
           ${literalCandidateIds ? sql`AND ${issues.id} = ANY(${sql.param(literalCandidateIds)}::uuid[])` : sql``}
@@ -963,7 +960,7 @@ export async function selectSearchCandidatePage(
       // Score only: nothing here reads the context flags of a fuzzy row.
       literalCandidateIds,
     });
-    return executeSearchTierPage(execDb, {
+    return executeSearchTierPage(db, {
       companyId,
       leadingWithClause: sql`${searchCtes},`,
       scoredBody: sql`
@@ -983,9 +980,7 @@ export async function selectSearchCandidatePage(
   };
   if (pageRows.length < limit) {
     const selectiveTerms = await sampleSelectiveTaskSearchTerms(db, companyId, taskSearch);
-    pageRows = selectiveTerms
-      ? await runInParallelTaskSearchSnapshot(db, (execDb) => runTextTiers(execDb, selectiveTerms))
-      : await runTextTiers(db);
+    pageRows = await runTextTiers(selectiveTerms);
   }
 
   const lastActivityByIssueId = new Map<string, SearchCandidateLastActivity>();

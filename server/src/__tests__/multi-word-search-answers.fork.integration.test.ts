@@ -5,9 +5,13 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
-import { agents, documents, issueComments, issueDocuments, issues } from "@paperclipai/db";
+import { agents, applyPendingMigrations, createDb, documents, issueComments, issueDocuments, issues, type Db } from "@paperclipai/db";
+import { companySearchQuerySchema } from "@paperclipai/shared";
+import { companySearchService } from "../services/company-search.js";
+import { issueService } from "../services/issues.js";
+import { runInParallelTaskSearchSnapshot } from "../services/task-search.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { companyRoutes } from "../routes/companies.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -37,6 +41,7 @@ describeEmbeddedPostgres("a search with several words in a company with much tex
       await ctx.db.insert(documents).values({ id: documentId, companyId, title: text.document.title, latestBody: text.document.body, format: "markdown", createdByAgentId: text.document.agentId ?? null });
       await ctx.db.insert(issueDocuments).values({ companyId, issueId: task!.id, documentId, key: "plan" });
     }
+    return id;
   }
 
   beforeAll(async () => {
@@ -164,6 +169,151 @@ describeEmbeddedPostgres("a search with several words in a company with much tex
       expect([found.results.length, found.countsByType.document, found.countsByType.artifact], scope).toEqual([0, 0, 0]);
     }
   });
+
+  // Wait for the statement which uses the candidates, not for a guessed delay.
+  // The candidate probe reads neither chat conversations nor label facets.
+  async function moveDuringSearch(table: "chat_conversations" | "issue_labels", word: string, read: () => Promise<string[]>) {
+    const first = await addTask("First holder", { description: "agent", comments: [word] });
+    const second = await addTask("Second holder", { description: "agent" });
+    expect(await read()).toEqual(["First holder"]);
+    let pending!: Promise<string[]>;
+    await ctx.db.transaction(async (tx) => {
+      await tx.execute(sql`LOCK TABLE ${sql.identifier(table)} IN ACCESS EXCLUSIVE MODE`);
+      pending = read();
+      pending.catch(() => {});
+      await vi.waitFor(async () => {
+        const waiting = await tx.execute(sql`
+          SELECT 1 FROM pg_locks WHERE relation = ${table}::regclass AND NOT granted
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+        `);
+        expect(waiting).not.toHaveLength(0);
+      }, { timeout: 10_000 });
+      await tx.update(issueComments).set({ issueId: second }).where(eq(issueComments.issueId, first));
+    });
+    const during = await pending;
+    expect(await read()).toEqual(["Second holder"]);
+    expect([["First holder"], ["Second holder"]]).toContainEqual(during);
+  }
+
+  it("keeps a moving comment in the unbounded list", async () => {
+    await moveDuringSearch("chat_conversations", "lemur", async () =>
+      (await issueService(ctx.db).list(company.companyId, { q: "agent lemur", listProjection: "index" })).map(row => row.title));
+  });
+
+  it("keeps a moving comment inside a caller's read committed transaction", async () => {
+    await moveDuringSearch("issue_labels", "echidna", () => ctx.db.transaction(async (tx) => {
+      const query = companySearchQuerySchema.parse({ q: "agent echidna" });
+      const page = await companySearchService(tx as unknown as Db).search(company.companyId, query, { issueResultsOnly: true });
+      return page.results.map(row => row.issue!.title);
+    }));
+  });
+
+  it.each(["created", "id"] as const)("keeps the fuzzy match when its spelling is corrected during the %s sort", async (sortField) => {
+    const noun = sortField === "created" ? "tracker" : "notebook";
+    const before = `Pangolinn ${noun}`;
+    const after = `Pangollinn ${noun}`;
+    const id = await addTask(before);
+    const filters = { q: after, sortField, limit: 50 };
+    const read = async (db: Db) => (await issueService(db).list(company.companyId, filters)).map(row => row.title);
+    expect(await read(ctx.db)).toEqual([before]);
+    // Observe the real query on both pool and transaction handles. Commit on
+    // another connection exactly between the empty ID probe and fuzzy fallback.
+    let saved = false;
+    const observe = (db: Db): Db => new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction") {
+          return (run: (tx: Db) => Promise<unknown>, config: Parameters<Db["transaction"]>[1]) =>
+            target.transaction(tx => run(observe(tx as unknown as Db)), config);
+        }
+        if (key === "execute") {
+          return async (query: SQL) => {
+            const rows = await target.execute(query);
+            if (!saved && rows.length === 0 && rows.columns?.length === 1 && rows.columns[0]?.name === "id") {
+              saved = true;
+              await ctx.db.update(issues).set({ title: after }).where(eq(issues.id, id));
+            }
+            return rows;
+          };
+        }
+        return Reflect.get(target, key);
+      },
+    });
+    const during = await read(observe(ctx.db));
+    expect(saved).toBe(true);
+    expect(await read(ctx.db)).toEqual([after]);
+    expect(during).toEqual([before]);
+  });
+
+  it("fetches the selected page in the same snapshot when visibility changes", async () => {
+    const first = await addTask("First heron bird");
+    const second = await addTask("Second heron bird");
+    await ctx.db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, second));
+    const rows = await issueService(ctx.db).list(company.companyId, { q: "heron bird", limit: 50 }, {
+      timePhase: async (phase, read) => {
+        const result = await read();
+        if (phase === "candidates") {
+          await ctx.db.transaction(async tx => {
+            await tx.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, first));
+            await tx.update(issues).set({ hiddenAt: null }).where(eq(issues.id, second));
+          });
+        }
+        return result;
+      },
+    });
+    expect(rows.map(row => row.title)).toEqual(["First heron bird"]);
+  });
+
+  it("keeps an operator's zero and restores all settings on the same connection after an error", async () => {
+    const db = createDb(ctx.connectionString, { maxConnections: 1 });
+    const settings = async (connection: Pick<Db, "execute">) => (await connection.execute(sql`
+      SELECT pg_backend_pid() AS pid, current_setting('max_parallel_workers_per_gather') AS workers,
+        current_setting('parallel_setup_cost') AS setup, current_setting('parallel_tuple_cost') AS tuple,
+        current_setting('min_parallel_table_scan_size') AS minimum, current_setting('random_page_cost') AS cost,
+        current_setting('transaction_read_only') AS readonly, current_setting('transaction_isolation') AS isolation
+    `))[0];
+    try {
+      await db.execute(sql`SET max_parallel_workers_per_gather = 0`);
+      const before = await settings(db);
+      const during = await runInParallelTaskSearchSnapshot(db, settings);
+      expect(during).toMatchObject({ workers: "0", readonly: "on", isolation: "repeatable read", setup: "0" });
+      expect(await settings(db)).toEqual(before);
+      await expect(runInParallelTaskSearchSnapshot(db, async tx => tx.execute(sql`SELECT 1 / 0`))).rejects.toThrow();
+      expect(await settings(db)).toEqual(before);
+    } finally {
+      await db.$client.end();
+    }
+  });
+
+  it("uses the original word boundary in en_US.utf8 with and without a selective sample", async () => {
+    const name = `locale_${randomUUID().slice(0, 8)}`;
+    await ctx.db.execute(sql`CREATE DATABASE ${sql.identifier(name)} ENCODING 'UTF8' LOCALE 'en_US.utf8' TEMPLATE template0`);
+    const url = new URL(ctx.connectionString);
+    url.pathname = "/" + name;
+    await applyPendingMigrations(url.href);
+    const db = createDb(url.href);
+    try {
+      const { companyId } = await seedCompanyWithBoardAccess(db, "Locale");
+      await db.insert(issues).values([
+        { companyId, title: "Dotted", description: "İstanbul quokka" },
+        { companyId, title: "Temperature", description: "300 K quokka" },
+        { companyId, title: "Plain", description: "Istanbul K quokka" },
+      ]);
+      for (const size of ["small", "large"]) {
+        if (size === "large") {
+          await db.insert(issues).values(Array.from({ length: 320 }, (_, i) => ({ companyId, title: `Filler ${i}` })));
+        }
+        for (const q of ["ist quokka", "k quokka"]) {
+          const page = await companySearchService(db).search(companyId, companySearchQuerySchema.parse({ q }));
+          expect.soft(page.countsByType.issue, size + q).toBe(1);
+          expect.soft(page.results.map(row => row.issue?.title), size + q).toEqual(["Plain"]);
+          const rows = await issueService(db).list(companyId, { q, limit: 50 });
+          expect.soft(rows.map(row => row.title), size + q).toEqual(["Plain"]);
+        }
+      }
+    } finally {
+      await db.$client.end();
+    }
+  }, 120_000);
 
   it("keeps a file whose phrase moves from the title to the body while the search runs", async () => {
     const phrase = "ibex launch";
