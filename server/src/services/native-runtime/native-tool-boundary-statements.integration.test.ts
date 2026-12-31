@@ -120,16 +120,27 @@ describe("database statements at a live turn's tool boundary", () => {
     expect(statements).toBeLessThanOrEqual(2 * TOOL_CALLS);
   }, 120_000);
 
-  it("still parks the turn at a tool boundary on this run's pending card", async () => {
+  it("still parks the turn at a tool boundary on this run's pending card that asks for a permission", async () => {
     const task = await runningTaskIn();
     const card = await issueThreadInteractionService(db).create({ id: task.issueId, companyId: task.companyId }, {
+      kind: "request_confirmation", title: "Publish the text", continuationPolicy: "wake_assignee",
+      sourceRunId: task.runId, payload: { version: 1, prompt: "May I publish the text?" },
+    }, { agentId: task.agentId, runId: task.runId });
+    const { governedWait } = await driveToolCalls(task, 1);
+    expect(governedWait).toMatchObject({ reportedWorkDisposition: "yielded" });
+    expect(JSON.stringify(governedWait)).toContain(card.id);
+  }, 120_000);
+
+  // Fork: a card that only asks doesn't stop its turn (answer-first-cards.fork.ts). The turn waits on it when it ends.
+  it("lets the turn go on past a tool boundary while this run's question is pending", async () => {
+    const task = await runningTaskIn();
+    await issueThreadInteractionService(db).create({ id: task.issueId, companyId: task.companyId }, {
       kind: "ask_user_questions", title: "Choose the format", continuationPolicy: "none",
       sourceRunId: task.runId, payload: { version: 1, title: "Choose the format", questions: [{ id: "format",
         prompt: "Which format?", required: true, selectionMode: "single", options: [{ id: "onsite", label: "On site" }] }] },
     }, { agentId: task.agentId, runId: task.runId });
     const { governedWait } = await driveToolCalls(task, 1);
-    expect(governedWait).toMatchObject({ reportedWorkDisposition: "yielded" });
-    expect(JSON.stringify(governedWait)).toContain(card.id);
+    expect(governedWait).toBeNull();
   }, 120_000);
 
   it.each(["tools refresh", "tool loop"] as const)("still yields at a tool boundary to this run's %s wake", async kind => {

@@ -67,6 +67,7 @@ import { bookWakeWhen } from "../issue-monitor-wake-when.fork.js";
 import { attachGitHubWatches, bookGitHubWatches, reserveBookingLook } from "../github-wake.fork.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor, validateMonitorDates } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
+import { ownCardInstruction } from "../answer-first-cards.fork.js";
 import { maskedProjection } from "../withheld-answers.js";
 import { isConversation } from "../agent-conversations.js";
 import { isPersonalDashboardConversation } from "../responsibility-privacy.js";
@@ -5348,7 +5349,8 @@ export class PaperclipRunnerToolAuthority {
           },
         });
         publication = activity.publication;
-        return { interaction, disposition: "applied" };
+        const instruction = await ownCardInstruction(tx, interaction, this.binding.runId, context.issue);
+        return { interaction, disposition: "applied", ...(instruction ? { instruction } : {}) };
       };
     // Fork: an agent reads a refused call as its message alone, so the addressee refusals carry their code there.
     const result = await this.#withMutationReceipt(
