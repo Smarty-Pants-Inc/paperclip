@@ -631,7 +631,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(turns).toMatchObject(person === "different" ? [
       { id: plan.id, status: "succeeded", responsibleUserId: userId, contextSnapshot: { executionContinuation: { objective: "Ship the release notes" } } }, heard,
     ] : [{ id: plan.id, ...heard }]);
-    expect(turns.filter(turn => JSON.stringify(turn.contextSnapshot?.executionContinuation)?.includes(comment.id))).toHaveLength(1);
+    expect(turns.filter(turn => JSON.stringify(turn.contextSnapshot?.executionContinuation)?.includes(body))).toHaveLength(1);
     expect(await receipt()).toMatchObject([{ status: person === "same" ? "coalesced" : person === "unnamed" ? "cancelled" : "completed" }]);
   }, 60_000);
 
