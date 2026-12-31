@@ -273,8 +273,10 @@ test("another computer is allowed while a turn of the agent runs and reports", a
         const [{ me }] = await tx`select pg_backend_pid() as me`;
         await tx`select id from ${tx(table)} where id = ${row} for no key update`;
         approval = approve(anna, other, shown).finally(() => { answered = true; });
-        const approvalWaits = async () => (await sql`select 1 from pg_stat_activity a where ${me} = any(pg_blocking_pids(a.pid))
-          and exists (select 1 from pg_locks l where l.pid = a.pid and l.relation = 'cli_auth_challenges'::regclass)`).length > 0;
+        // The turn itself may wait for this row first. Then the approval waits behind it, and only in the end for this test.
+        const approvalWaits = async () => (await sql`with recursive waiting(pid) as (select ${me}::int
+            union select a.pid from pg_stat_activity a join waiting w on w.pid = any(pg_blocking_pids(a.pid)))
+          select 1 from waiting join pg_locks l on l.pid = waiting.pid where l.relation = 'cli_auth_challenges'::regclass`).length > 0;
         await expect.poll(async () => answered || await approvalWaits(), { timeout: 60_000, intervals: [50] }).toBe(true);
         await tx`select id from agents where id = ${agentId} for key share`;
       });
