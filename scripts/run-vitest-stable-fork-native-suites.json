@@ -107,6 +107,7 @@
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/half-fetched-repository-turn.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
+  "server/src/services/native-runtime/retry-after-workspace-loss.fork.integration.test.ts",
   "server/src/services/native-runtime/new-pack-in-kept-sandbox.fork.integration.test.ts",
   "server/src/__tests__/comment-wake-after-deadlock.fork.integration.test.ts",
   "server/src/services/native-runtime/cut-turn-with-booked-check.fork.integration.test.ts",
