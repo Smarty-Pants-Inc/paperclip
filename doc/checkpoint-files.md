@@ -45,7 +45,17 @@ per row using JavaScript `JSON.stringify`, then LF:
 All six entries are strings. Use lowercase UUIDs, UTC time in
 `YYYY-MM-DDTHH:mm:ss.ffffff` (six digits, no suffix), and PostgreSQL
 `material::text` exactly, not parsed JSON. No other envelope, BOM or spaces.
-A later save invalidates the old comparison.
+A later save invalidates the old comparison. The digest describes the
+**source** ciphertext, not a stable identifier for a restored journal.
+
+After a key change, enable reads of the previous key and writes with the
+new key before moving anything. Keep the write key stable throughout the
+batch. `move` reseals each non-header record and wraps the file key with
+the current writer. Read-back compares the original and archived bytes
+after decryption, plus each part name, timestamp and source revision.
+The header stays in the database and requires normal key rotation.
+Existing files are not rewritten by this command. Do not retire a key
+while any retained header, file key or enclosed record still requires it.
 
 ## Recovery
 

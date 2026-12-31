@@ -55,7 +55,7 @@ export function checkpointListing(run: SavedRun, id: string, pieces: Piece[]) {
 
 export function wrapCheckpointKey(run: SavedRun, index: Listing, key: Buffer) {
   const plain = Buffer.concat([binding(run, index), key]);
-  try { return createLocalEncryptedCipher("read").encryptBytes(plain); }
+  try { return createLocalEncryptedCipher("write").encryptBytes(plain); }
   finally { plain.fill(0); }
 }
 

@@ -2,6 +2,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { getStorageService } from "../../storage/index.js";
 import { readNativeControllerRecovery } from "./controller-recovery-metadata.fork.js";
 import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointRevisionSql } from "./native-runner-checkpoint.js";
@@ -164,26 +165,50 @@ async function inspect(db: Db, run: Candidate, expected?: string) {
   return { versions, rows: rows.filter(r => r.part !== "header") };
 }
 
+type Cipher = ReturnType<typeof createLocalEncryptedCipher>;
+
+// Checkpoint envelopes can be compressed binary. Keep their exact bytes,
+// including the part binding, and never carry plaintext across a store call.
+function opened<T>(reader: Cipher, row: SavedRecord, use: (bytes: Buffer) => T) {
+  const bytes = reader.decryptBytes(JSON.parse(row.material));
+  try { return use(bytes); } finally { bytes.fill(0); }
+}
+
+function reseal(rows: SavedRecord[], reader: Cipher) {
+  const writer = createLocalEncryptedCipher("write");
+  return rows.map(row => ({
+    part: row.part, at: row.at,
+    material: opened(reader, row, bytes => JSON.stringify(writer.encryptBytes(bytes))),
+  }));
+}
+
 export async function moveCheckpoint(db: Db, run: Candidate, days: number, expected?: string, apply = false) {
   if (apply && !expected) refuse("independent comparison required");
   const { versions, rows } = await inspect(db, run, expected);
   if (!apply) return rows.length;
+  const source = createLocalEncryptedCipher("read");
   const seed = randomBytes(32), id = randomUUID(), pieces: Listing["pieces"] = [];
   const header = versions.get("header")!;
   try {
     for (const group of pieceGroups(rows)) {
-      const file = await bounded(db, tx => local(tx, run, header, seed, key => sealPiece(run, id, pieces.length, key, group)));
+      const file = await bounded(db, tx => local(tx, run, header, seed, key =>
+        sealPiece(run, id, pieces.length, key, reseal(group, source))));
       await getStorageService().putFile({ companyId: run.companyId, namespace: "runner-checkpoints", objectKey: file.piece.name,
         originalFilename: null, contentType: "application/octet-stream", body: file.bytes, signal: AbortSignal.timeout(30_000) })
         .catch(() => refuse("upload failed"));
       pieces.push(file.piece);
       const sealed = await fetchPiece(run, file.piece);
       const index = checkpointListing(run, id, pieces);
-      const copy = await bounded(db, tx => local(tx, run, header, seed, key =>
-        openCheckpointPiece(run, index, file.piece, wrapCheckpointKey(run, index, key), sealed)));
       const fresh = await bounded(db, tx => records(tx, run, sql`c.part in ${group.map(row => row.part)}`));
-      if (fresh.length !== copy.length || fresh.some((row, n) => row.revision !== versions.get(row.part)
-        || row.part !== copy[n]!.part || row.at !== copy[n]!.at || row.material !== copy[n]!.material)) refuse("piece changed");
+      await bounded(db, tx => local(tx, run, header, seed, key => {
+        const copy = openCheckpointPiece(run, index, file.piece, wrapCheckpointKey(run, index, key), sealed);
+        const archived = createLocalEncryptedCipher("read");
+        if (fresh.length !== copy.length || fresh.some((row, n) => row.revision !== versions.get(row.part)
+          || row.part !== copy[n]!.part || row.at !== copy[n]!.at
+          || !opened(source, row, original => opened(archived, copy[n]!, value => value.equals(original))))) {
+          refuse("piece changed");
+        }
+      }));
     }
     await bounded(db, tx => commit(tx, run, days, versions, checkpointListing(run, id, pieces), seed));
     return rows.length;
