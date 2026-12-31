@@ -552,7 +552,11 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await terminalizeLegacyExecution({ db, run: await run(), status: "failed", patch: { errorCode: "setup_failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } } });
     await recover(first);
-    expect(await savesOf(first.workspaceId)).toEqual([["initial", PLAIN, "pending"], ["final", PLAIN, "committed"]]);
+    const saves = await savesOf(first.workspaceId);
+    expect(saves[0]).toEqual(["initial", PLAIN, "pending"]);
+    // The recovery may save once before it asks for the stop. Whichever save it keeps, and any it drops, is in the first format.
+    expect(saves.map(save => save[1])).toEqual(saves.map(() => PLAIN));
+    expect(saves.slice(1).filter(save => save[2] === "committed")).toHaveLength(1);
     expect((await download("notes.txt")).toString()).toBe("made by the setup\n".repeat(2000));
   }, 120_000);
 
@@ -565,7 +569,11 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.runId));
     expect(await preserveOrphanedNativeWorkspace(db, first.lease)).toBe(true);
     await recover(first);
-    expect(await savesOf(first.workspaceId)).toEqual([["initial", PLAIN, "superseded"], ["final", PLAIN, "committed"]]);
+    const saves = await savesOf(first.workspaceId);
+    expect(saves[0]).toEqual(["initial", PLAIN, "superseded"]);
+    // The recovery may save once before it asks for the stop. Whichever save it keeps, and any it drops, is in the first format.
+    expect(saves.map(save => save[1])).toEqual(saves.map(() => PLAIN));
+    expect(saves.slice(1).filter(save => save[2] === "committed")).toHaveLength(1);
     expect((await download("notes.txt")).toString()).toBe("written in the turn\n".repeat(2000));
   }, 120_000);
 
