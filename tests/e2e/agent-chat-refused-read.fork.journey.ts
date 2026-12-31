@@ -53,7 +53,8 @@ const test = base.extend<{ site: { origin: string; config: string } }>({
         }
       }
     } finally {
-      await rm(home, { recursive: true, force: true });
+      // The server's materialized skill files are read-only, so some can stay behind.
+      await rm(home, { recursive: true, force: true }).catch(() => undefined);
     }
   }, { timeout: 270_000 }],
 });
