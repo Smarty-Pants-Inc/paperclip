@@ -2438,21 +2438,22 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
   };
   const embeds = (task: Issue) => task.blockedBy?.some(matches) || task.blocks?.some(matches)
     || task.relatedWork?.outbound?.some(item => matches(item.issue)) || task.relatedWork?.inbound?.some(item => matches(item.issue));
+  const detailDrawsSign = (task: Issue | undefined) => {
+    // Issue events already refresh their own detail, including any deferral for the visible task.
+    if (!task || (task.companyId && task.companyId !== companyId)) return false;
+    if (source !== "approval" && changed?.has(task.id)) return false;
+    return matches(task) || !!embeds(task);
+  };
   queryClient.invalidateQueries({
     queryKey: ["issues", "detail"],
-    predicate: ({ state }) => {
-      const task = state.data as Issue | undefined;
-      // Issue events already refresh their own detail, including any deferral for the visible task.
-      if (!task || (task.companyId && task.companyId !== companyId)) return false;
-      if (source !== "approval" && changed?.has(task.id)) return false;
-      return matches(task) || !!embeds(task);
-    },
+    predicate: ({ state }) => detailDrawsSign(state.data as Issue | undefined),
   });
 
   const search = (data: CompanySearchResponse) => data.results?.some(item => item.issue && matches(item.issue));
   const drawsSign = (queryKey: readonly unknown[], data: unknown) => {
     if (!data) return false;
     const [root, scope, kind, tab] = queryKey;
+    if (root === "issues" && scope === "detail") return detailDrawsSign(data as Issue);
     if (root === "run-issues") return Array.isArray(data) && data.some(matches);
     if (root === "status-cards" && scope === "detail" && tab === "dry-run") {
       const watched = data as StatusCardDryRun;
@@ -2484,8 +2485,16 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
     return cachedIssueCollections(data).some(rows => (rows as Issue[]).some(task => task?.status && (matches(task) || embeds(task))));
   };
   // Exact keys let repeated events coalesce without refreshing sibling pages, history or revisions.
-  for (const { queryKey, state } of queryClient.getQueryCache().findAll()) {
-    if (drawsSign(queryKey, state.data)) queryClient.invalidateQueries({ queryKey, exact: true });
+  for (const query of queryClient.getQueryCache().findAll()) {
+    const { queryKey, state } = query;
+    const refresh = () => {
+      if (drawsSign(queryKey, query.state.data)) void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
+    };
+    // A read on its way may still carry the old sign, and a new one could join it. Look again once it has answered.
+    if (state.fetchStatus === "fetching" && query.promise) void query.promise.catch(() => undefined).then(refresh);
+    else if (queryKey[0] !== "issues" || queryKey[1] !== "detail") {
+      if (drawsSign(queryKey, state.data)) queryClient.invalidateQueries({ queryKey, exact: true });
+    }
   }
 }
 
