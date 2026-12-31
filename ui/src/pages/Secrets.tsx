@@ -44,6 +44,7 @@ import {
 import { Link, useSearchParams } from "react-router-dom";
 import type {
   Agent,
+  AgentSecretSortChoice,
   CompanySecret,
   CompanySecretUsageBinding,
   CompanySecretProviderConfig,
@@ -826,6 +827,17 @@ export function Secrets() {
   const [createValueVisible, setCreateValueVisible] = useState(false);
   const [createMoreOpen, setCreateMoreOpen] = useState(false);
   const [createAttempted, setCreateAttempted] = useState(false);
+  // How a company admin sorts the new secret for agents; "" leaves it unsorted.
+  const [createAgentSort, setCreateAgentSort] = useState<AgentSecretSortChoice | "">("");
+  // The agent secret binding policy answers only company admins, so an admin
+  // can sort a new secret for agents as it is made; anyone else sees no choice.
+  const agentBindingPolicyQuery = useQuery({
+    queryKey: queryKeys.secrets.agentBindingPolicy(selectedCompanyId ?? ""),
+    queryFn: () => secretsApi.getAgentSecretBindingPolicy(selectedCompanyId!),
+    enabled: Boolean(selectedCompanyId) && createOpen,
+    retry: (count, error) => !(error instanceof ApiError && (error.status === 401 || error.status === 403)) && count < 2,
+  });
+  const canSortForAgents = agentBindingPolicyQuery.isSuccess;
   // Whether the person chose the vault themselves. The form's fallback never replaces that choice, even when the vault
   // cannot be used: the form keeps it, says why and blocks submit until another vault is chosen.
   const [createVaultChosen, setCreateVaultChosen] = useState(false);
@@ -1275,6 +1287,8 @@ export function Secrets() {
   function invalidateAll(extraIds: string[] = []) {
     if (!selectedCompanyId) return;
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(selectedCompanyId) });
+    // A new company secret joins the list an admin sorts for agents.
+    queryClient.invalidateQueries({ queryKey: queryKeys.secrets.agentBindingPolicy(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.userDefinitions(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.myUserSecrets(selectedCompanyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.secrets.providerConfigs(selectedCompanyId) });
@@ -1287,6 +1301,7 @@ export function Secrets() {
 
   function resetCreateExtras() {
     setCreateAgentIds(new Set());
+    setCreateAgentSort("");
     setCreateValueVisible(false);
     setCreateMoreOpen(false);
     setCreateAttempted(false);
@@ -1382,6 +1397,7 @@ export function Secrets() {
         description: createForm.description.trim() || null,
       };
       if (createForm.key.trim() && !createIdentityFromIds) input.key = createForm.key.trim();
+      if (canSortForAgents && createAgentSort) input.agentSort = createAgentSort;
       if (createMode === "managed") {
         input.value = createForm.value;
       } else {
@@ -3248,6 +3264,29 @@ export function Secrets() {
               <p className="text-xs text-destructive" role="alert">
                 {createProviderBlockReason}
               </p>
+            ) : null}
+
+            {!editingDefinition && secretValueProvider === "company" && canSortForAgents ? (
+              <div className="flex flex-col gap-1.5">
+                <label className="text-sm font-medium" htmlFor="new-secret-agent-sort">
+                  Sort for agents <span className="font-normal text-muted-foreground">(optional)</span>
+                </label>
+                <select
+                  id="new-secret-agent-sort"
+                  className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background px-2 text-sm outline-none", "field-outline bg-background px-2 text-sm")}`}
+                  value={createAgentSort}
+                  aria-describedby="new-secret-agent-sort-hint"
+                  onChange={(event) => setCreateAgentSort(event.target.value as AgentSecretSortChoice | "")}
+                >
+                  <option value="">Sort later</option>
+                  <option value="fine_for_agents">Fine for agents</option>
+                  <option value="client_data">Holds a client’s or another party’s data</option>
+                </select>
+                <p id="new-secret-agent-sort-hint" className="text-xs text-muted-foreground">
+                  Until a secret is sorted, every agent request to use it waits for a person. A secret that holds a
+                  client’s or another party’s data always asks a person first.
+                </p>
+              </div>
             ) : null}
 
             {!editingDefinition ? (

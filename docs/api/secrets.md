@@ -100,11 +100,255 @@ Omit `targetAgentId` to target the proposing agent; under the default policy a
 manager may instead target one of its reports. `configPath` accepts
 `env.<KEY>` for environment injection or `access.<ALIAS>` for API-only access.
 
-For a run with a checked-out origin issue, a successful proposal automatically
-creates a human-only **Confirm secret binding** card in that issue. API clients
-must not create a second interaction. The card contains only non-secret
-metadata: the source label, target agent, new config path, justification, and
-expiry.
+### Agent secret binding policy
+
+Each company has a policy for these binding requests. It is `automatic` unless
+a company admin changed it, for every company, current and new.
+
+Under `automatic`, the policy may apply a binding request by itself when all of
+these hold:
+
+- the company is active and the run may propose secrets under the current
+  agent, task and project policies. A run that holds more than one task needs
+  each of them to allow it. The person the run acted for when it made the
+  request must still be an active member, not a viewer;
+- the proposer, target and any managers between them are active and have
+  standard trust;
+- it names an active company-scope secret, by `secretId` or by the proposing
+  agent's own binding (`sourceConfigPath`); the proposing agent need not hold
+  the secret itself (a `secretProposalId` and a person's own user secret still
+  wait for a person);
+- the target is the proposing agent or one of its reports, and not a person's
+  own main agent (their primary agent), whose bindings always go to a person;
+- no company admin marked the secret as needing a person;
+- a company admin has sorted the secret as fine for agents (below): every
+  company-scope secret starts unsorted, one made later too, unless the admin
+  who makes it sorts it in the same request;
+- no connection, grant or app registration uses the secret as its own
+  credential. This includes Slack app and manager credentials, webhooks,
+  managed profiles, bots, network and observability integrations. Access to a
+  connection does not grant access to its raw key. The check covers these uses
+  only: a key that an execution environment, a sandbox provider or a plug-in
+  keeps as a company secret is sorted like any other company secret, so mark it
+  if a person should decide each time;
+- for a 1Password secret, the read check below passes for the proposing agent
+  and for the target.
+
+#### 1Password pointers: the read check
+
+A binding request for a linked item on the server's refused list fails with
+`403 access_denied`. It does not create a proposal or an approval card. If the
+item joins that list while the binding waits, the server rejects the waiting
+proposal instead of asking a person. An approval card that was already open
+when the item joined the list stays open. Approving it fails with
+`403 access_denied`, so a person can only reject it.
+
+For other 1Password pointers, automatic approval requires a matching connection
+for both the proposing agent in its run and the target without a run. A request
+to bind to oneself needs only the first check. A waiting request checks both
+agents again without a run. Failure sends the request to a person. A pointer
+that nobody has sorted still needs a card. Sorting it can allow a **new**
+request; it does not approve the original one.
+
+A matching connection is enabled and active, and so is its application. Its
+default shared grant must use the provider's account token, and the grant's
+audience must admit the person the gateway would count for the run:
+
+- In a run that a person asked for, that person counts. A scheduled routine's
+  run counts the routine's responsible user.
+- A run that nobody asked for, such as a scheduled heartbeat, carries the
+  company's default responsible user, but nobody counts. If such a run gives
+  another agent a task, the receiving run also counts nobody while it inherits
+  that default identity. A grant that is limited to some people does not admit
+  these runs, even if the default user is one of them. A check without a run
+  counts nobody either.
+- The person a run carries, the default user included, must be an active
+  company member and not a viewer. Otherwise the check fails, whatever the
+  audience, because the server also refuses that run's own request to open a
+  tool session.
+
+The tool access policy must allow a current field or item action
+(`onepassword_resolve_secret` or `onepassword_get_item`). Ask first is not an
+allow. A preview does not consume a rate limit. A delivery check does.
+
+This checks policy, not service availability. It does not check connection
+health or the size of an item result. The caller does not yet supply the size
+information needed to exclude oversized item reads. An allow does not prove
+that the provider will return a value.
+
+The server records each binding the policy applies (agent, path, secret and
+request). Removing it, changing its secret or approving that path in person
+removes the record. A person can take over the same binding at `latest`. A
+pinned version conflicts with an approval for `latest` (`409`). The policy
+never overwrites an occupied path. A person's binding is outside this check.
+An agent can hold one secret at two paths. An on-demand read takes an `access.`
+path before an `env.` path. If the policy bound that path and the agent also has
+one from a person, the read prefers the person's path and its version, unless
+the policy's version comes first. `latest` comes before every pinned version,
+even if both are the same version, and a higher pin comes before a lower one.
+When the policy's version comes first, the person's is the fallback: the read
+uses it only if the policy's value is withheld, and the access record then shows
+both reads. The agent's list shows the version of the preferred path, not of the
+fallback.
+
+At run preparation and on-demand reads, a recorded binding must still pass
+the check. A new secret-level mark for a person also stops delivery, including
+on the next prepared turn of the same task. These checks do not retract a
+value already delivered to an open run. Item-level marks are not covered.
+
+On refusal, the resolver omits that binding's value. The run continues. The
+wake and access record identify the omission (`connection_withholds` or
+`secret_marked_for_person`). This does not clear a variable inherited from
+the host. An on-demand refusal returns `403` with the same code. Other errors,
+including provider unavailability after an allow, can still fail a launch.
+
+The target gets the version the proposer itself uses: that of the binding the
+request named by `sourceConfigPath`, or else the one version all of the
+proposer's own bindings of the secret select. A proposer pinned to version 3
+passes on version 3, and one on `latest` passes on `latest`. When the proposer
+holds no binding of the secret, or its bindings select different versions, the
+target gets the latest version, as a person's approval gives. A waiting binding
+applied later reads the proposer's configuration again. One that named its
+source by `sourceConfigPath` applies at the version that source selected when
+the request was raised, as long as the proposer's configuration still binds the
+same secret at that path with that version, however often it is saved
+meanwhile (an unrelated alias added, the configuration saved again); once that
+path is gone or names another secret or version, a person decides.
+
+If the target holds no kept conversation, the binding is applied in the same
+request. If it holds some (a task session, saved or still being started, on a
+task that is not done or cancelled, or a run of the target that has not
+finished, since a live first turn saves its session only when it ends),
+applying would start each of them over, so the binding stays
+`pending` with `waitsFor: "target_conversations"` and no card, and the policy
+applies it by itself once the target has none left: it checks again when a run
+of the target ends, and every ten minutes while it waits. The response's
+`waitingNote` says this in plain words, and what helps meanwhile: a person can
+attach the secret in the agent's settings, or a run can fetch the value where it
+is kept. An agent that asks for itself nearly always waits, since its own run
+and the conversation of its open task count. The target sees the same proposal on its
+own `GET /api/agents/me/secret-proposals`. A session with no task, such as
+a timer session, also counts. If it stays open, the request waits the full
+14 days and expires without applying.
+
+A request belongs to the task its run has checked out: the one the run switched
+to, if it holds another besides its own. The server keeps that task and the
+person the run acted for with the request, and checks authority again under both
+in the transaction that applies the binding. For a 1Password secret it asks the
+read check there too. It does not matter that the run has ended by then, or that
+somebody else wrote to it and it acts for them now. If the proposer or that
+person loses permission, or the linked item joins the refused list, the server
+rejects the request with a reason. After a wait it checks that task, the task
+the run was started for and that person; another task the run held is checked
+only when it asks. Completing or cancelling that task expires a request that
+waits for its target, and one with a card on the task, also when the asking
+agent itself completes it. Deleting it expires only
+a request that waits. A pending request with no card on a task, or whose task
+was deleted, can still be decided in the company's settings. If the task the run
+was started for has been deleted, a person decides. If only the policy changes
+(for example the company turned to `approval`, the secret was marked as holding
+another party's data, the secret became a connection's credential, or a
+1Password secret no longer passes the read check),
+it gets a person's card, and the card keeps the hold (`approvalWaitsFor:
+"target_conversations"`): approval from the board or a plug-in is refused with `409`
+(`secret_binding_target_busy`), and writes nothing, until the target's kept
+conversations and unfinished runs have ended, so none of them starts over. A
+card that never waited keeps today's behaviour. If the write fails, it is
+rejected with the reason. A waiting binding still
+expires 14 days after it was raised (`expiresAt`), like any pending proposal: a
+target that always holds an open conversation ends `expired`, not applied, and
+nothing errors. The agent may raise it again then.
+
+The request runs the same checks and the same write as a person's approval:
+the chain-of-command check, the agent configuration write, `agent.updated`, and
+`secret.binding.created` when the reference is new. The `201` response has
+`status: "approved"`, `resolvedByPolicy: "automatic"`, `resolvedByUserId: null`
+and `appliedBindingConfigPath`. The activity log records
+`secret.proposal.approved` with actor `system` / `agent_secret_binding_policy`.
+No card is made. If the write fails (for example the path already holds another
+value, `409`), the whole request is undone and nothing is left pending. An
+`access.*` binding can be fetched at once; an `env.*` binding reaches the agent's
+environment from its next run.
+
+Under `automatic`, a request is refused with `403`, saved nowhere and shown to nobody
+when the company, the proposer, the target or a manager between them is not active, one of
+them is not approved yet, one of them or a task or project has low trust, or the
+person the run acts for is not an active member or is a viewer. No person is asked
+in these cases. Under `approval`, a request is refused in the same way when the task
+the run was started for has low trust, or when that person is not an active member
+or is a viewer. Another task that the run holds is not checked then, since a person
+decides.
+
+Under `approval`, and for the other requests above that do not qualify (for example
+a marked secret, a secret not sorted yet, a connection's own credential, a
+1Password secret that fails the read check, or a person's own main agent as the
+target), the proposal
+stays `pending` until a person decides. A proposal of a new secret value (kind
+`secret`) always waits for a person.
+
+Only a company admin (owner or admin member, or an instance admin) reads or
+changes the policy; other members and every agent get `403`:
+
+```
+GET /api/companies/{companyId}/agent-secret-binding-policy
+PUT /api/companies/{companyId}/agent-secret-binding-policy
+{ "mode": "approval", "personApprovalSecretIds": ["<secret id>"], "expectedRevision": "<revision>" }
+{ "sort": [{ "secretId": "<secret id>", "as": "fine_for_agents" }], "expectedRevision": "<revision>" }
+```
+
+Both return `{ companyId, mode, personApprovalSecrets: [{ id, name, key }], unsortedSecrets: [{ id, name, key }], revision }`.
+Send only what changes. `personApprovalSecretIds`, when sent, replaces the set
+of marked secrets; each must be a live company secret of the company (`422`
+otherwise). Every change needs `expectedRevision`, the `revision` of the policy
+the change was based on (`422` without it). A change is
+refused with `409` if another admin changed the policy since that read, so a
+stale view never undoes their change: read the policy again and retry. The mark
+is for secrets that hold a client's or another party's data. The admin decides
+it, for the secrets the company has and each one it adds; agents never classify
+them, and an empty list does not mean none exist.
+
+`unsortedSecrets` lists the live company secrets that no company admin has
+sorted yet. Every company-scope secret starts on it: migration 0656 records
+the secrets that already exist, and a database trigger records each one
+written later, by any release and any path. The company admin who makes a
+secret can sort it in the same request (`agentSort` under Create Secret). A
+binding of one of them waits for a person, in
+`automatic` too, until an admin sorts it once with `sort`: `fine_for_agents`
+takes it off the list, so the policy treats it like any other secret;
+`client_data` takes it off the list and marks it, so its bindings always wait
+for a person. Marking a secret in `personApprovalSecretIds` sorts it as client
+data too. Each id must be on the list (`422` otherwise), and a change that
+sorts a secret differently from the marks it sends is refused (`422`). A sorted
+secret can be marked or unmarked later like any other. The revision covers
+the list, so a sort from a stale view is refused with `409`. The decision is
+made from these stored rows only, never from a secret's name or key.
+
+A sort applies to the whole company, not to a particular agent. Under
+`automatic`, sorting a secret as `fine_for_agents` makes it eligible for
+**every** agent allowed to propose a binding, for itself or its reports,
+subject to the other checks above. The sort belongs to the secret, not its
+version. Rotating the value keeps the sort, even when a member who is not
+an admin rotates it. Deleting and creating a new secret starts a new sort.
+
+Each change is logged as `company.agent_secret_binding_policy_updated` with no
+details: the company activity that every member and agent reads, and its live
+event, show only who changed the policy and when. The mode, the marks and the
+secrets not yet sorted are read only through this route. Settings, Secrets,
+Requests shows the same setting to company admins, with the two choices beside
+each secret not yet sorted.
+
+### Waiting proposals
+
+For a run with a checked-out origin issue, a waiting binding proposal
+automatically creates a human-only **Confirm secret binding** card in that
+issue. API clients must not create a second interaction. The card contains only
+non-secret metadata: the source label, target agent, new config path,
+justification, and expiry.
+
+A card whose binding waited for its target cannot be accepted while the target
+still has an open conversation or an unfinished run: accepting it is refused
+(`409`, code `secret_binding_target_busy`), and the card and its proposal stay
+pending.
 
 Selecting **Create binding** accepts the card and then triggers a separate,
 freshly authorized binding write. Card acceptance is not execution. Read
@@ -142,6 +386,21 @@ POST /api/companies/{companyId}/secrets
 ```
 
 The value is encrypted at rest. Only the secret ID and metadata are returned.
+
+A company admin can sort the new secret for the agent secret binding policy in
+the same request, with `"agentSort": "fine_for_agents"` or
+`"agentSort": "client_data"` (which marks it). Anyone else who sends
+`agentSort` is refused (`403`) and nothing is created. Without it the secret
+starts unsorted: an agent's binding of it waits for a person until a company
+admin sorts it in the policy.
+
+Linking a 1Password field that the company already links returns the secret
+that links it, so `agentSort` can then name an older secret. It only ever gives
+a first sort: it sorts that secret when no admin has sorted it yet, and changes
+nothing when it repeats the sort the secret has. A different sort is refused
+(`409`, code `secret_already_sorted`, with `sortedAs`) and changes nothing, so
+it never takes off a `client_data` mark. An admin changes a sort in Settings,
+Secrets, Requests.
 
 To link a provider-owned secret without copying the value into Paperclip, create
 an external-reference secret:
@@ -370,6 +629,10 @@ is verified with one read and linked once per field: a field already linked is
 reported as skipped with an `exact_reference` conflict, and a blank field is
 refused. Selected `name` and
 `key` values are ignored for 1Password.
+
+Import takes no `agentSort`. Every imported secret starts unsorted, so an
+agent's binding of it waits for a person until a company admin sorts it in the
+agent secret binding policy (Settings, Secrets, Requests).
 
 ### Preview Remote Import Candidates
 

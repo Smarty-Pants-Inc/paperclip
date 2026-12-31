@@ -513,11 +513,12 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   const {
     config: resolvedConfig,
     secretKeys,
     manifest,
+    withheld: agentWithheld,
   } = await input.secretsSvc.resolveAdapterConfigForRuntime(
     input.companyId,
     executionRunConfig,
@@ -561,7 +562,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   if (Object.keys(projectEnvResolution.env).length > 0) {
     for (const key of projectEnvResolution.secretKeys) {
       secretKeys.add(key);
@@ -586,7 +587,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
             }
           : undefined,
       )
-    : { env: {}, secretKeys: new Set<string>(), manifest: [] };
+    : { env: {}, secretKeys: new Set<string>(), manifest: [], withheld: [] };
   if (Object.keys(routineEnvResolution.env).length > 0) {
     for (const key of routineEnvResolution.secretKeys) {
       secretKeys.add(key);
@@ -682,6 +683,13 @@ export async function resolveExecutionRunAdapterConfig(input: {
       ...(manifest ?? []),
       ...(projectEnvResolution.manifest ?? []),
       ...(routineEnvResolution.manifest ?? []),
+    ],
+    // Tell the run which policy bindings supplied no value.
+    withheldSecrets: [
+      ...(environmentEnvResolution.withheld ?? []),
+      ...(agentWithheld ?? []),
+      ...(projectEnvResolution.withheld ?? []),
+      ...(routineEnvResolution.withheld ?? []),
     ],
   };
 }
