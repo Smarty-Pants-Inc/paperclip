@@ -362,8 +362,11 @@ describe("a comment whose wake is chosen as a deadlock victim", () => {
     await waitForCondition("the saved wake is logged", () => output.some(line => line.includes(SAVED) && line.includes(agentId)), STEP_MS);
     expect(lostLogged(issueId)).toBe(false);
     await waitForCondition("the receipt starts a run", async () => (await c.runsFor(issueId, commentId)).length > 0, STEP_MS);
-    expect(await c.wakesFor(issueId, commentId)).toHaveLength(1);
-    expect(await c.runsFor(issueId, commentId)).toHaveLength(1);
+    // The saved wake either starts the run itself or is folded into the one that its delivery starts.
+    const [run, ...more] = await c.runsFor(issueId, commentId), wakes = await c.wakesFor(issueId, commentId);
+    expect(more).toEqual([]);
+    expect(wakes.filter(wake => wake.status !== "coalesced")).toHaveLength(1);
+    expect(new Set(wakes.map(wake => wake.runId))).toEqual(new Set([run!.id]));
   }
 
   realProcessIt("4b: each admission retries the task lock three times, then the message is saved", async () => {
