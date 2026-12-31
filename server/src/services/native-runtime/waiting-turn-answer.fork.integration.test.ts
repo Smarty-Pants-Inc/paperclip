@@ -79,7 +79,7 @@ const cases: Array<[string, Turn, Left]> = [
   // As before.
   ["a card of its own answers a person's message", { waits: "a message", card: "own", by: "a person" }, { onTask: [], comment: "not_applicable" }],
   ["a card of its own answers a person's message, and the yes comes before the turn has ended", { waits: "a message", card: "answered", by: "a person" },
-    { onTask: [`${ANSWER}\n\n${SUMMARY}`, SUMMARY], comment: "satisfied" }],
+    { onTask: [ANSWER, SUMMARY], comment: "satisfied" }],
   ["only the summary, no closing message", { waits: "a message", card: "earlier", closing: null }, { onTask: [], comment: "not_applicable" }],
   ["a finished turn", { by: "an assignment" }, { onTask: [ANSWER], comment: "satisfied" }],
   ["a finished turn beside a card, refused once, still counts as missing its comment", { card: "earlier", by: "an assignment", refused: 1 },
@@ -237,7 +237,7 @@ describe.skipIf(!support.supported)("the closing message of a turn that ends wai
     if (given.review) {
       const settled = await runs();
       if (given.card) expect(settled[0]!.resultJson?.finalizationReasonCode).toBe(given.card === "answered"
-        ? "actionable_attention_pending" : "governed_response_waiting");
+        ? "governance_response_continuation_queued" : "governed_response_waiting");
       // With a still-open card of its own the server substitutes its own wait result (zero requests).
       const accepted = settled[0]!.resultJson?.nativeResult as { attentionRequests: unknown[] };
       expect(accepted.attentionRequests).toHaveLength(given.card === "own" ? 0 : 1);

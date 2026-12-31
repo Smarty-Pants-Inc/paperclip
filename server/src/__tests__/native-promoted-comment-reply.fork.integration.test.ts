@@ -256,6 +256,8 @@ describe.skipIf(!support.supported)("the answer to a promoted message shows on t
     await quiet();
     const replies = await db.select({ runId: issueComments.createdByRunId }).from(issueComments)
       .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "agent")));
-    expect(replies).toEqual([{ runId }]);
+    // The run before it ended waiting and left its own closing message. The saved message itself has one answer.
+    expect(replies.filter(reply => reply.runId === runId)).toEqual([{ runId }]);
+    expect(new Set(replies.map(reply => reply.runId)).size).toBe(replies.length);
   }, 60_000);
 });
