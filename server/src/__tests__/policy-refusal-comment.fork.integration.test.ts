@@ -182,7 +182,6 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     expect(await issue()).toMatchObject({ status: "blocked", statusVersion: held.statusVersion });
     expect((await t.drain()).filter(run => run.id !== actorRun)).toHaveLength(2);
   }, 60_000);
-
   realProcessIt.each(["assignee", "peer", "assignee resume", "peer resume", "PATCH resume", "PATCH peer", "PATCH peer resume", "person", "person resume"])(
     "keeps the note and lets only the person resume: %s", async who => {
       const { t, issue, held, person, patch, sender, actorRun, key, app, url, notes, wakes } = await heldTask(who);
@@ -258,15 +257,20 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     expect((await readFile(join(t.root, "edited"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
   }, 120_000);
 
-  realProcessIt.each(["flag after work", "untyped flag after work", "overload after work"] as const)("goes on by itself once: %s", async fault => {
+  realProcessIt.each(["flag after work", "untyped flag after work", "overload after work"] as const)("only non-refusals go on by themselves once: %s", async fault => {
     const t = await task(fault);
     const runs = await rounds(t);
+    if (fault !== "overload after work") {
+      expect(runs.map(run => run.status)).toEqual(["succeeded", "failed"]);
+      expect(await t.status()).toBe("blocked");
+      return;
+    }
     expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "failed"]);
     expect(runs[2]!.contextSnapshot).toMatchObject({ nativeStatusRetry: { cause: "native_run_failed", sourceRunId: t.crashed.id } });
     expect(await t.status()).toBe("blocked");
   }, 120_000);
 
-  realProcessIt.each([["refused", "Provider declined this request.", 0], ["flagged", "This content was flagged for possible cybersecurity risk.", 1],
+  realProcessIt.each([["refused", "Provider declined this request.", 0], ["flagged", "This content was flagged for possible cybersecurity risk.", 0],
     ["failed", null, 1], ["refused, asked again by a person and then lost", "Provider declined this request.", 1]] as const)("a review that was %s", async (end, message, asked) => {
     const t = await task("policy");
     const { db, companyId, agentId, issueId } = t;

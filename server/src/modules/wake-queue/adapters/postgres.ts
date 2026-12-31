@@ -802,14 +802,16 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return await handedBackReceiptCurrent(tx, current, agentId, decision) ? null : "not_current";
     },
 
-    async isHeldAfterRefusedReview(input) {
-      const { heldAfterRefusedReview } = await import("../../../services/native-runtime/model-after-refusal.fork.js");
-      return heldAfterRefusedReview(tx as unknown as Db, input);
+    async isHeldAfterRefusal(input) {
+      return !!task && await refusedTaskAwaitsPerson(tx, task) &&
+        !await isPersonsStart(tx, task, input.wake.requestedByActorType, input.wake.requestedByActorId, input.wake.payload,
+          input.wake.reason, input.wake.wakeReason) &&
+        !await holdsPersonsMessage(tx, input.companyId, input.wake.id);
     },
 
     async waitsForPerson(candidate) {
       if (!task || candidate.agentId !== task.assigneeAgentId || candidate.payload.mutation === EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION ||
-          isPersonsStart(candidate.requestedByActorType, candidate.reason, candidate.wakeReason)) return false;
+          await isPersonsStart(tx, task, candidate.requestedByActorType, candidate.requestedByActorId, candidate.payload, candidate.reason, candidate.wakeReason)) return false;
       return await refusedTaskAwaitsPerson(tx, task) && !await holdsPersonsMessage(tx, candidate.companyId, candidate.id);
     },
 

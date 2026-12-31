@@ -450,7 +450,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   // Fork: a refusal says what a person can do. Nothing is asked while the server goes on by itself.
   const refusal = presentation?.providerFailure ? providerRefusalSentence(presentation.providerFailure) : null;
   const goesOnByItself = presentation?.state === "retry_scheduled" || Boolean(presentation?.nextRetryAt);
-  const refusalLine = refusal && `${refusal}${savedPersonInput}${goesOnByItself ? "" : ` ${WRITE_AGAIN}`}`;
+  const howToGoOn = presentation?.afterRefusal ?? WRITE_AGAIN;
+  const refusalLine = refusal && `${refusal}${savedPersonInput}${goesOnByItself ? "" : ` ${howToGoOn}`}`;
   const refusalIsTheLine = Boolean(refusalLine) && (hourlyBackoff || !blocker?.nextAction?.trim());
   const recoveryFailure = blocker?.nextAction?.trim() && !hourlyBackoff
     ? withRecoveryWindow(blocker.nextAction)
@@ -624,7 +625,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       !isBudgetWait(presentation);
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
-    const writeAgain = refusal && !goesOnByItself ? WRITE_AGAIN : null;
+    const writeAgain = refusal && !goesOnByItself ? howToGoOn : null;
     return statusCopy(refusal ? [refusal, writeAgain].filter(Boolean).join(" ") : `${providerFailureTitle(presentation.providerFailure)}. ${localizeResetTime(presentation.providerFailure)}`, <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
       retryingAutomatically={retryingAutomatically} className={cn(!retryingAutomatically && "mt-4", className)}
       actions={<>

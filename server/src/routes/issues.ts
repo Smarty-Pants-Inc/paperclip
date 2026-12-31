@@ -18038,7 +18038,10 @@ export function issueRoutes(
       }
 
       const nextStatus = updateFields.status ?? existing.status;
-      if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus,
+      const proposed = { ...existing,
+        ...(requestedAssigneeAgentId ? { assigneeAgentId: requestedAssigneeAgentId } : {}),
+        ...("assigneeAdapterOverrides" in updateFields ? { assigneeAdapterOverrides: updateFields.assigneeAdapterOverrides } : {}) };
+      if (!(await assertAgentMayLeaveBlocked(req, res, proposed, nextStatus,
         Boolean(requestedAssigneeAgentId && requestedAssigneeAgentId !== existing.assigneeAgentId) ||
           (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length === 0)))) return;
       const completesTaskOrFinalStage =

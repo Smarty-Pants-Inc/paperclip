@@ -14,11 +14,11 @@ describeEmbeddedPostgres("another model after a refused turn, with the real Runn
   // No scheduler runs here, so the finished run itself starts what follows it (heartbeat/runtime-execution.ts).
   beforeEach(() => { vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", "false"); });
   /** One answered turn, then an agent whose model refuses every text. */
-  const refusedTask = async (how: { category?: string; answeredBy?: string; calls?: string[] }) => {
+  const refusedTask = async (how: { category?: string; answeredBy?: string; calls?: string[] }, from = OPUS, to = SOL) => {
     const t = await open();
-    await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [{ from: OPUS, to: SOL, effort: "high" }] } });
-    await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: OPUS, lifecycleMode: "per_turn" } }).where(eq(agents.id, t.agentId));
-    t.edits.refusedModel = OPUS;
+    await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [{ from, to, effort: "high" }] } });
+    await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: from, lifecycleMode: "per_turn" } }).where(eq(agents.id, t.agentId));
+    t.edits.refusedModel = from;
     await t.refusing(how);
     const runs = await t.wake();
     const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
@@ -42,6 +42,20 @@ describeEmbeddedPostgres("another model after a refused turn, with the real Runn
     expect(issue.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: SOL, piRpcThinkingLevel: "high" } });
     expect(issue.status).not.toBe("blocked");
     expect(lines).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with gpt-6.1-sol. The whole conversation goes along."]);
+  }, 180_000);
+
+  realProcessIt("after OpenAI's refusal a new conversation is a new thread of the program, and it is asked for the listed Claude model", async () => {
+    const { t, runs } = await refusedTask({ calls: ["send_the_letter"] }, SOL, OPUS);
+    expect(await t.askedModels()).toEqual(["example/model", SOL, OPUS]);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, forceFreshSession: true } });
+    const last = (await t.drain()).at(-1)!;
+    expect((await t.opens()).slice(3)).toEqual(["thread/start:-"]);
+    expect((await t.askedModels()).slice(3)).toEqual([OPUS]);
+    expect(last.status, last.error ?? "").toBe("succeeded");
+    expect(runs.map(run => run.nativeSessionId)).not.toContain(last.nativeSessionId);
+    expect((await t.inputs()).at(-1)).not.toContain("send_the_letter");
   }, 180_000);
 
   realProcessIt("the Runner passes on the category of a refusal and the model that answered as the driver gave them, beside the failure", async () => {

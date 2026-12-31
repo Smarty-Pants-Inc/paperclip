@@ -62,7 +62,7 @@ describe("native status authority", () => {
   it("asks a person after a refusal, and keeps a block that already does", () => {
     const refused = { providerPolicyRefused: true, terminalState: "failed" as const, priorIssueStatus: "blocked" as const };
     expect(arbitrate({ ...refused, blockNamesNoPerson: true })).toMatchObject({ statusAction: "blocked", reasonCode: "provider_policy_refusal",
-      unblockDescriptor: { owner: "board", action: expect.stringContaining("Write on the task what to change") } });
+      unblockDescriptor: { owner: "board", action: expect.stringContaining("Choose another model for this task") } });
     expect(arbitrate({ ...refused, blockNamesNoPerson: false })).toMatchObject({ statusAction: "preserve", toStatus: "blocked", unblockDescriptor: null });
     expect(arbitrate({ ...refused, blockNamesNoPerson: true, priorIssueStatus: "in_review" })).toMatchObject({ statusAction: "preserve", toStatus: "in_review" });
   });
