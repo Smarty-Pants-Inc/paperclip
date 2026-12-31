@@ -26,6 +26,8 @@ import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { toExecutionWorkspace } from "./execution-workspaces.js";
 import { heartbeatService } from "./heartbeat.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { dispatchInitialSaveWithEvent } from "./heartbeat/runtime-execution.js";
 import { createPluginWorkerManager } from "./plugin-worker-manager.js";
 import { assignedWorkSweep } from "./recovery/assigned-work-sweep.js";
 import { deliverReconciledExecutions } from "./execution-recovery-resolution.js";
@@ -474,6 +476,45 @@ describe("first save of a new repository workspace", () => {
     }
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
     expect(await nativeWorkspaceExportPendingForResource(db, input.lease, next)).toBe(false);
+  }, 120_000);
+
+  it.each(["succeeds", "fails"])("waits for the actual save after setup fails: save %s", async outcome => {
+    const { input, issueId, read, release } = await fresh(true);
+    release.resolve();
+    // A file in place of the staging directory prevents the real archive helper from installing.
+    const obstacle = ".paperclip-runtime/workspace-snapshots";
+    const ready = await prepareRemoteWorkspace({ ...input, provisionCommand: `touch ${obstacle}` });
+    await joinInitialSave({ ...input, workspace: ready.workspace }, readRemoteWorkspaceAuthority(ready.workspace.metadata)!);
+    const [operation] = await db.select().from(workspaceOperations)
+      .where(eq(workspaceOperations.id, initialRecipe(ready.workspace)!.operationId!));
+    expect(operation?.metadata?.inventory).toMatchObject({ state: "failed", reason: "setup_failed" });
+    const comments = () => db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    expect.soft(await comments()).toHaveLength(0);
+
+    if (outcome === "succeeds") await fs.unlink(path.join(ready.remoteRoot, obstacle));
+    const save = saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
+    if (outcome === "succeeds") {
+      const saved = await save;
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(saved.snapshotId);
+      expect(await comments()).toHaveLength(0);
+    } else {
+      await expect(save).rejects.toThrow("remote_workspace_capture_failed");
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
+      expect(await comments()).toMatchObject([{ authorType: "system", body: expect.stringContaining("The first workspace backup failed") }]);
+    }
+  }, 120_000);
+
+  it("records an already published first save in the run events without saving again", async () => {
+    const { input, companyId, agentId, read, release } = await fresh(true);
+    release.resolve();
+    const ready = await prepareRemoteWorkspace(input);
+    await saveRemoteWorkspace({ ...input, workspace: ready.workspace, boundary: "initial", assertOwned: async () => {} });
+    const { runId } = input;
+    await dispatchInitialSaveWithEvent(async event => {
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, ...event });
+    }, db, await read(), runId, "legacy", async () => { throw new Error("unexpected second save"); });
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    expect(events).toMatchObject([{ eventType: "workspace.initial_save", payload: { decision: "published", joined: false } }]);
   }, 120_000);
 
   it("warns once without waking or reassigning across two failed first saves and a successful repair", async () => {
