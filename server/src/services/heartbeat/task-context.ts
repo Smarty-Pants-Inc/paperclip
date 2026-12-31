@@ -30,6 +30,7 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
+import { withCurrentDependencyBlockers } from "./dependency-blockers.js";
 import { PROMPT_SECTIONS_BEYOND_TASK_KEY, promptSectionsBeyondTask } from "../managed-ai-session-personal-use.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
@@ -61,7 +62,7 @@ export interface HeartbeatTaskContextInput {
   /** Fork: the start's own table, when its caller opened one (keepMaskedTexts). */
   providerExcerpts?: ProviderExcerpts;
   services: {
-    issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
+    issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors" | "listDependencyReadiness">;
     getPinnedSkillTestContext: RunPreparation["getPinnedSkillTestContext"];
   };
 }
@@ -209,6 +210,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     } else {
       delete continuationContext.paperclipSkillTest;
     }
+    // The text's copy only, read before the next promise starts so that no rejection of it goes unheard meanwhile.
+    const textContext = await withCurrentDependencyBlockers(db, issuesSvc, {
+      companyId: agent.companyId, issueId: issueRef?.id ?? null, context: continuationContext });
     const executionContinuationPromise =
       issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
         ? buildExecutionContinuation({
@@ -237,7 +241,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         companyId: agent.companyId,
         agentId: agent.id,
         runId: run.id,
-        contextSnapshot: continuationContext,
+        contextSnapshot: textContext,
         executionContinuationPromise,
         wakeCommentRows: wakeCommentsRead.value,
         // Fork (c8abfb0a): a failed start's parked messages open the turn that runs.
