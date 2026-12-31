@@ -134,6 +134,8 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   let onTurn: (runId: string) => Promise<void>;
   let beforeReport: (runId: string) => Promise<void>;
   let waitsFor: "response_wake" | "monitor";
+  // How the scripted model ends its turn.
+  let ends: "yielded" | "done" | "needs_review";
   let final: string | null;
   // "unknown": this provider doesn't say which of its messages is the final one.
   let channel: "final" | "unknown";
@@ -168,6 +170,10 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
             reportedWorkDisposition: "needs_review" as const },
           result: { ...turn.result, reportedWorkDisposition: "needs_review" as const, summary: "Provider stopped",
             evidence: [], verification: [], attentionRequests: [] } };
+        if (ends !== "yielded") return { ...turn,
+          terminal: { ...turn.terminal, reportedWorkDisposition: ends },
+          result: { ...turn.result, reportedWorkDisposition: ends, summary, attentionRequests: ends === "done" ? []
+            : [{ kind: "review", ownerClass: "human" as const, summary: "Please look at the report." }] } };
         return { ...turn,
           terminal: { ...turn.terminal, reportedWorkDisposition: "yielded" as const },
           result: { ...turn.result, reportedWorkDisposition: "yielded" as const, summary, evidence, verification: [],
@@ -192,6 +198,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     onTurn = async () => {};
     beforeReport = async () => {};
     waitsFor = "response_wake";
+    ends = "yielded";
     final = summary = "Done.";
     channel = "final";
     evidence = [];
@@ -1235,6 +1242,48 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
         outcomes.push(replies);
       }
       expect(outcomes).toEqual([["Done."], [], ["Which format?"], ["Done."], []]);
+    }, 60_000);
+
+  // The agent answers in its closing message and asks only in the closing summary. The person must see both, whether
+  // the decision posts them (nothing in the way) or the run's presentation does.
+  const inTheWay = { ...holds, "a newer message": { decision: "board_response_wait_superseded", hold: async (issueId: string) => {
+    beforeReport = async () => { await write(issueId, "And the appendix?"); };
+  } } };
+  it.each(Object.entries(inTheWay).flatMap(([what, { decision, hold }]) => ["live", "recovery"].map(path => ({ what, decision, hold, path }))))(
+    "shows a question that stands only in the closing summary when $what is in the way ($path)", async ({ decision, hold, path }) => {
+      const issueId = await task();
+      await hold(issueId);
+      const commentId = await write(issueId);
+      const outcomes = [];
+      for (const turn of [["Done.", "Which format?"], ["Done.", "Shall I send it?"], ["Done.", "Shall I send it?"],
+        ["Two files.\n\nShall I zip them?", "Shall I\nzip them?"]] as const) {
+        [final, summary] = turn;
+        const run = await wake(issueId, commentId);
+        await quiet();
+        if (path === "recovery") {
+          // The server stopped right after the decision: nothing of this run is on the task yet.
+          await db.delete(issueComments).where(eq(issueComments.createdByRunId, run!.id));
+          await recoverPresentation(issueId, run!.id);
+        }
+        const { replies, ...rest } = await outcome(run!.id);
+        expect(rest).toEqual({ status: "succeeded", phase: "committed", decision });
+        const [saved] = await db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+        // The task's page pairs a comment with the run's final message by this source.
+        outcomes.push([...replies, (saved!.resultJson!.presentationDecision as { chosenSource: string }).chosenSource]);
+      }
+      expect(outcomes).toEqual([["Done.\n\nWhich format?", "final_agent_message"], ["Shall I send it?", "semantic_result_summary"],
+        ["none"], ["Two files.\n\nShall I zip them?", "final_agent_message"]]);
+    }, 60_000);
+
+  it.each((["done", "needs_review"] as const).flatMap(end => [false, true].map(held => ({ end, held }))))(
+    "shows only the closing message of a run that ends $end, as before (an approval is open: $held)", async ({ end, held }) => {
+      const issueId = await task();
+      if (held) await holds["an approval"].hold(issueId);
+      ends = end;
+      summary = "Which format?";
+      const run = await wake(issueId, await write(issueId));
+      await quiet();
+      expect(await outcome(run!.id)).toMatchObject({ status: "succeeded", phase: "committed", replies: ["Done."] });
     }, 60_000);
 
   it("shows the same words for a message that an earlier run only saw in the task's history", async () => {

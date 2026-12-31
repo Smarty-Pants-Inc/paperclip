@@ -423,10 +423,11 @@ async function readAcceptedReply(db: Db, binding: Binding, run: typeof heartbeat
   const final = accepted.result.turnId
     ? await readFinalMessage(db, binding, run.nativeSessionId, accepted.result.turnId) : null;
   const summary = result.summary.trim();
-  // The final carries the answer; a question asked only in the summary must not be lost.
-  const parts = !final ? [summary] : flat(final.text).includes(flat(summary)) ? [final.text] : [final.text, summary];
-  return { accepted, final, summary, parts };
+  return { accepted, final, summary, parts: final ? closingParts(final.text, summary) : [summary] };
 }
+
+/** The final carries the answer; a question asked only in the summary must not be lost. */
+const closingParts = (final: string, summary: string) => flat(final).includes(flat(summary)) ? [final] : [final, summary];
 
 async function readFinalMessage(db: Db, binding: Binding, sessionId: string | null, turnId: string | null) {
   const rows = await db.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })
@@ -498,6 +499,12 @@ async function isPosted(db: Db, binding: Binding, runs: RunComments[], text: str
   return false;
 }
 
+async function missingParts(db: Db, binding: Binding, replies: RunComments[], parts: string[]) {
+  const missing: string[] = [];
+  for (const part of parts) if (!await isPosted(db, binding, replies, part)) missing.push(part);
+  return missing;
+}
+
 /** What the server adds to the task for this reply, or null. It never cuts inside a text: the final and the summary are
  * each left out as a whole, or shown as written. Compare as written, after the same storage transforms, and never bind
  * unmasked prose into SQL. */
@@ -521,8 +528,7 @@ export async function unpostedBoardReply(db: Db, binding: Binding, { parts, sour
       .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId)));
     replies.push({ comments: comments.filter(comment => comment.afterMessage), resultJson: run?.resultJson ?? null });
   }
-  const missing: string[] = [];
-  for (const part of parts) if (!await isPosted(db, binding, replies, part)) missing.push(part);
+  const missing = await missingParts(db, binding, replies, parts);
   return missing.length ? redactNativeReplyText(missing.join("\n\n")) : null;
 }
 
@@ -755,19 +761,27 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
 }
 
 /** The response of a finished run, on the live path and in recovery. A Board answer without a comment of this run is not
- * always a missing one. The decision "board_response_waiting" posted all that was missing (unpostedBoardReply). When an
- * earlier card or approval held the task, an earlier run that got the same message may show this text. The run then adds
- * nothing, like any other yielded wait. */
+ * always a missing one: the decision "board_response_waiting" posted all that was missing (unpostedBoardReply). When an
+ * earlier card, an approval or a newer message was in the way, the decision posted nothing. Then the same rule holds
+ * here: the final and the summary, each left out only when an earlier run that got the same message shows it as a whole.
+ * With nothing left the run adds nothing, like any other yielded wait. */
 export async function resolveRunResponse(db: Db, binding: Binding, reasonCode: unknown,
-  input: Parameters<typeof resolveHeartbeatRunResponse>[0]) {
+  input: Parameters<typeof resolveHeartbeatRunResponse>[0]): Promise<ReturnType<typeof resolveHeartbeatRunResponse>> {
   const resolved = resolveHeartbeatRunResponse(input);
   if (!input.boardResponseTurnFinished || resolved.decision.commentAction !== "create" || !resolved.sourceText) return resolved;
-  if (reasonCode !== "board_response_waiting") {
-    const origin = await readNativeBoardResponseWaitOrigin(db, binding);
-    if (!origin || !await isPosted(db, binding, await earlierReplies(db, binding, origin.sourceCommentId), resolved.sourceText))
-      return resolved;
-  }
-  return resolveHeartbeatRunResponse({ ...input, boardResponseTurnFinished: false });
+  const nothing = () => resolveHeartbeatRunResponse({ ...input, boardResponseTurnFinished: false });
+  if (reasonCode === "board_response_waiting") return nothing();
+  // Without a final message the resolver takes the summary alone.
+  const closing = resolveHeartbeatRunResponse({ ...input, finalAgentMessage: null });
+  const parts = resolved.decision.chosenSource === "final_agent_message" && closing.decision.chosenSource === "semantic_result_summary" &&
+    closing.sourceText ? closingParts(resolved.sourceText, closing.sourceText) : [resolved.sourceText];
+  const origin = await readNativeBoardResponseWaitOrigin(db, binding);
+  const missing = origin
+    ? await missingParts(db, binding, await earlierReplies(db, binding, origin.sourceCommentId), parts) : parts;
+  if (!missing.length) return nothing();
+  const sourceText = missing.join("\n\n");
+  // The decision names the final message only when the comment holds it.
+  return { ...(missing[0] === parts[0] ? resolved : closing), sourceText, text: redactNativeReplyText(sourceText) };
 }
 
 /** Presentation only: a delivered message grants no wait, continuation or recovery authority. */
