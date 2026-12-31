@@ -1,7 +1,7 @@
 import { isMuseWireProvider, isUuidLike, OWN_COMPUTER_PROVIDER, type InstanceSettings } from "@paperclipai/shared";
-import { and, asc, desc, eq, gt, gte, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import {
-  agentApiKeys, agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns,
+  activityLog, agentApiKeys, agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns,
   museAgentBindings, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { isExecutionForcedToKubernetes } from "../../services/execution-allowlist.js";
@@ -79,22 +79,44 @@ export async function ownComputerOwner(db: Reader, agent: Pick<AgentRef, "id" | 
   return binding?.ownerId ?? null;
 }
 
+type Request = {
+  companyId: string; agentId: string; issueId: string | null; ownerId: string;
+  actorType: string | null; actorId: string | null; askedAt: Date;
+};
+
 /**
- * The last person who asked for this task to be worked on by this agent. A
- * refused request counts too: when a teammate moves the owner's waiting task,
- * the server's own safety net must not start it in the owner's name. A refused
- * comment does not count, because a comment does not move the task. An answer to
- * the agent's question arrives as a comment too, but it does move the task.
+ * A continuation inherits the last request, including a refused one. A plain
+ * comment by somebody else does not move the task. A reopen or answer does.
+ * Some edits (for example changing blockers without changing status) record
+ * a move in the activity log without sending the assignee a wake.
  */
-async function lastPersonToAsk(db: Reader, scope: { companyId: string; agentId: string; issueId: string }): Promise<string | null> {
-  const [row] = await db.select({ person: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
-    eq(agentWakeupRequests.requestedByActorType, "user"),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
-    sql`not (coalesce(${agentWakeupRequests.payload}->>'refusedReason', ${agentWakeupRequests.reason}, '') = 'issue_commented'
-      and ${agentWakeupRequests.payload}->>'interactionId' is null)`,
-  )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).limit(1);
-  return row?.person ?? null;
+async function lastRequest(db: Reader, scope: Request, before?: Date) {
+  const w = agentWakeupRequests;
+  const [wake, concurrent] = await db.select({
+    actorType: w.requestedByActorType, actorId: w.requestedByActorId, askedAt: w.requestedAt,
+  }).from(w).where(and(
+    eq(w.companyId, scope.companyId), eq(w.agentId, scope.agentId),
+    inArray(w.requestedByActorType, ["user", "agent"]),
+    before ? lt(w.requestedAt, before) : undefined,
+    sql`coalesce(${w.payload}->>'issueId', ${w.payload}->>'taskId',
+      ${w.payload} #>> '{_paperclipWakeContext,issueId}', ${w.payload} #>> '{_paperclipWakeContext,taskId}') = ${scope.issueId}`,
+    sql`(coalesce(${w.payload}->>'refusedReason', ${w.reason}, '') not in ('issue_commented', 'issue_comment_mentioned')
+      or ${w.payload}->>'interactionId' is not null
+      or (${w.requestedByActorType} = 'user' and ${w.requestedByActorId} = ${scope.ownerId}))`,
+  )).orderBy(desc(w.requestedAt)).limit(2);
+  const log = activityLog;
+  const [move, otherMove] = await db.select({
+    actorType: log.actorType, actorId: log.actorId, askedAt: log.createdAt,
+  }).from(log).where(and(
+    eq(log.companyId, scope.companyId), eq(log.entityType, "issue"), eq(log.entityId, scope.issueId!),
+    eq(log.action, "issue.updated"), inArray(log.actorType, ["user", "agent"]),
+    before ? lt(log.createdAt, before) : undefined,
+    sql`${log.details}->'changes' ?| array['status','assigneeAgentId','assigneeUserId','blockedByIssueIds','title','description']`,
+  )).orderBy(desc(log.createdAt)).limit(2);
+  const latest = !wake || (move && move.askedAt > wake.askedAt) ? move : wake;
+  if (!latest || [wake, concurrent, move, otherMove].some(row => row?.askedAt.getTime() === latest.askedAt.getTime()
+    && (row.actorType !== latest.actorType || row.actorId !== latest.actorId))) return null;
+  return latest;
 }
 
 /**
@@ -102,7 +124,7 @@ async function lastPersonToAsk(db: Reader, scope: { companyId: string; agentId: 
  * open at that moment was the owner's. The task's own origin says nothing here:
  * a teammate's agent can move a task that the owner's agent once created.
  */
-async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingAgentId: string; at: Date; ownerId: string }): Promise<OwnComputerRefusal | null> {
+async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingAgentId: string; at: Date; ownerId: string }, depth: number): Promise<OwnComputerRefusal | null> {
   const turns = await db.select({ personId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, scope.askingAgentId),
     lte(heartbeatRuns.startedAt, scope.at), or(isNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, scope.at))));
@@ -111,19 +133,33 @@ async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingA
 }
 
 /** Who asked, judged alike when a wake-up is made and when its run reaches the computer. */
-async function refusalForRequester(db: Reader, input: {
-  companyId: string; agentId: string; issueId: string | null; ownerId: string;
-  actorType: string | null; actorId: string | null;
-  askedAt: Date;
-}): Promise<OwnComputerRefusal | null> {
+async function refusalForRequester(db: Reader, input: Request, depth = 0): Promise<OwnComputerRefusal | null> {
+  if (depth > 12) return "starter_unknown";
   if (input.actorType === "user") return input.actorId === input.ownerId ? null : input.actorId ? "asked_by_other" : "starter_unknown";
   if (input.actorType === "agent") {
-    return input.actorId ? askedInOwnersTurn(db, { companyId: input.companyId, askingAgentId: input.actorId, at: input.askedAt, ownerId: input.ownerId }) : "starter_unknown";
+    return input.actorId ? askedInOwnersTurn(db, { companyId: input.companyId, askingAgentId: input.actorId, at: input.askedAt, ownerId: input.ownerId }, depth) : "starter_unknown";
   }
-  // The server itself asks for nobody. It may only carry on what the owner last started.
-  if (!input.issueId) return "starter_unknown";
-  const person = await lastPersonToAsk(db, { companyId: input.companyId, agentId: input.agentId, issueId: input.issueId });
-  return person === input.ownerId ? null : person ? "asked_by_other" : "starter_unknown";
+  if (!input.issueId || (input.actorType !== "system" && input.actorType !== null)) return "starter_unknown";
+  // Recheck the current task at every fence. For an agent's earlier turn,
+  // only a request that already existed when that turn started can explain it.
+  const request = await lastRequest(db, input, depth ? input.askedAt : undefined);
+  return request ? refusalForRequester(db, { ...input, ...request }, depth + 1) : "starter_unknown";
+}
+
+/**
+ * Whether a wake-up without a message is the owner's start, whoever the task
+ * belongs to: the owner gives a teammate's task to their own agent, or the
+ * server carries on what the owner last started there. Its run then belongs to
+ * the owner. A wake-up that carries a message always belongs to its author.
+ */
+export async function ownerStartsTask(db: Reader, input: {
+  agent: AgentRef; issueId: string | null; contextSnapshot: Record<string, unknown>; actorType: string | null; actorId: string | null;
+}): Promise<string | null> {
+  const { wakeCommentIds, wakeCommentId, commentId } = input.contextSnapshot;
+  if (!input.issueId || wakeCommentId || commentId || (Array.isArray(wakeCommentIds) && wakeCommentIds.length)) return null;
+  const ownerId = await ownComputerOwner(db, input.agent);
+  return ownerId && !await refusalForRequester(db, { ...input, askedAt: new Date(), companyId: input.agent.companyId, agentId: input.agent.id, ownerId })
+    ? ownerId : null;
 }
 
 /** First check, when a wake-up is made: refuses early and with a reason. The task or message itself stays saved. */

@@ -167,7 +167,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { countRepeatedRefusal, isMuseWireProvider, isOwnComputerAgent, refuseOwnComputerStart, refuseOwnComputerWake } from "../../modules/external-agents/own-computer.js";
+import { countRepeatedRefusal, isMuseWireProvider, isOwnComputerAgent, ownerStartsTask, refuseOwnComputerStart, refuseOwnComputerWake } from "../../modules/external-agents/own-computer.js";
 import {
   afterTransactionCommit,
   agents,
@@ -5446,6 +5446,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const [task] = issueId && isUuidLike(issueId)
         ? await db.select({ id: issues.id, parentId: issues.parentId, responsibleUserId: issues.responsibleUserId }).from(issues)
           .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))) : [];
+      operatorResponsibleUserId ??= await ownerStartsTask(db, { agent, issueId: task?.id ?? null, contextSnapshot: enrichedContextSnapshot,
+        actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null });
       const refusal = await refuseOwnComputerWake(db, { agent, issueId: task?.id ?? null,
         responsibleUserId: await resolveQueuedResponsibleUserId((task ?? null) as IssueAttributionSnapshot | null),
         identityCause: readNonEmptyString(enrichedContextSnapshot.executionIdentityCause),
