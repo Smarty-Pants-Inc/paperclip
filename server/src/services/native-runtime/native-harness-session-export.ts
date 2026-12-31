@@ -709,7 +709,7 @@ async function projectSession<T>(input: {
  * touches scratch; no restore, cache, provider artifacts or plaintext export directory. */
 export async function readSavedConversation(input: {
   backup: typeof nativeHarnessBackups.$inferSelect; runner: SessionBinding; providerSessionId: string;
-  storage: Pick<StorageService, "getObject">; cipher: { decrypt(material: never): string }; signal: AbortSignal; limit: number;
+  storage: Pick<StorageService, "getObject">; cipher: { decrypt(material: never): string }; signal: AbortSignal; headBytes: number; tailBytes: number;
 }) {
   const { backup, runner, signal } = input;
   if (backup.status !== "current" || backup.runId !== runner.runId || backup.issueId !== runner.issueId
@@ -725,13 +725,24 @@ export async function readSavedConversation(input: {
     const object = await input.storage.getObject(ref.companyId, ref.objectKey, { signal });
     await receiveObject(object, ref, encrypted, signal);
     const { found, projected } = await projectSession({ encrypted, ref, wrapped, key, signal, runner }, async body => {
-      const parts: Buffer[] = [];
-      let size = 0;
+      // Hold the prefix and a rolling suffix only. Drain the entire member so the
+      // archive guard and the second authentication still cover the omitted middle.
+      const head: Buffer[] = [], tail: Buffer[] = [];
+      let headSize = 0, tailSize = 0;
       for await (const part of body) {
-        if ((size += part.length) > input.limit) return refuse("export_session_too_large");
-        parts.push(part);
+        const take = Math.min(input.headBytes - headSize, part.length);
+        if (take) { head.push(part.subarray(0, take)); headSize += take; }
+        if (take === part.length) continue;
+        tail.push(part.subarray(take));
+        tailSize += part.length - take;
+        while (tailSize > input.tailBytes) {
+          const first = tail[0]!, drop = Math.min(first.length, tailSize - input.tailBytes);
+          if (drop === first.length) tail.shift();
+          else tail[0] = first.subarray(drop);
+          tailSize -= drop;
+        }
       }
-      return Buffer.concat(parts);
+      return Buffer.concat([...head, ...tail]);
     });
     checkSession(found, runner, input.providerSessionId);
     return projected;

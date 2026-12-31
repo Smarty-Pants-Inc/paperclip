@@ -1,4 +1,6 @@
 export const CONVERSATION_BYTE_LIMIT = 2 * 1024 * 1024;
+export const SESSION_HEAD_LIMIT = 64 * 1024;
+export const CONVERSATION_FILE_LIMIT = SESSION_HEAD_LIMIT + CONVERSATION_BYTE_LIMIT;
 
 // Run at dispatch close, and again when preparing Git exclusions in case the line broke
 // a second time. Only remove our own unmodified copy, not a replacement or a link.
@@ -13,7 +15,7 @@ export const removeEarlierConversation = String.raw`
       const receipt = /^\*\n# temporary conversation ([a-f0-9-]{36}\.jsonl) ([a-f0-9]{64})\n$/.exec(fs.readFileSync(ignore,'utf8'));
       if (receipt && (!process.argv[2] || process.argv[2] === receipt[1])) {
         const file = path.join(dir,receipt[1]), entry = fs.lstatSync(file,{throwIfNoEntry:false});
-        if (entry && entry.isFile() && entry.size <= ${CONVERSATION_BYTE_LIMIT} && crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') === receipt[2])
+        if (entry && entry.isFile() && entry.size <= ${CONVERSATION_FILE_LIMIT} && crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') === receipt[2])
           fs.unlinkSync(file);
         if (!fs.existsSync(file) && fs.readdirSync(dir).length === 1) fs.unlinkSync(ignore);
       }

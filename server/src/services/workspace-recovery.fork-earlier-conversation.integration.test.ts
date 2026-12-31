@@ -25,6 +25,14 @@ const hash = (id: string) => createHash("sha256").update(id).digest("hex");
 describe("a fresh conversation after retained workspace recovery", () => {
   useWorkspaceRecoveryFixture(targets);
 
+  // The tail starts exactly at a record boundary or in the middle of a multibyte tool result.
+  function longHistory(lines: string[], exact: boolean) {
+    const tool = (text: string) => JSON.stringify({ type: "message", message: { role: "toolResult", content: [{ type: "text", text }] } });
+    const last = lines.slice(1).join("\n") + "\n";
+    const room = 2 * 1024 * 1024 - Buffer.byteLength(last + tool("recent result ") + "\n");
+    return [lines[0], tool("old result " + "🌊".repeat(700_000)), tool("recent result " + (exact ? "~".repeat(room) : "✓")), last].join("\n");
+  }
+
   async function cut(fault = "", earlier = 0) {
     const f = await seed(), { runId, companyId, issueId } = f;
     const { agentId } = await run(runId), runnerInstanceId = randomUUID(), nativeSessionId = randomUUID(), thread = randomUUID();
@@ -54,6 +62,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     }
     lines.push(JSON.stringify({ type: "message", message: { role: "toolResult", content: [{ type: "text", text: `sent receipt violet ${token} ${env}` }] } }));
     if (fault === "link") await symlink(join(f.remote, "saved.txt"), file);
+    else if (fault === "long") await writeFile(file, longHistory(lines, true) + '{"type":"message","text":"torn');
     else if (fault !== "missing") await writeFile(file, lines.join("\n") + '\n{"type":"message","text":"torn');
     if (fault === "large") await truncate(file, 16 * 1024 * 1024);
     const original = (await run(runId)).contextSnapshot;
@@ -106,7 +115,10 @@ describe("a fresh conversation after retained workspace recovery", () => {
       { type: "message", message: { role: "toolResult", content: [{ type: "text", text: `sent receipt indigo ${token} ${env}` }],
         apiKey: "hidden-credential", ...(fault === "key" ? { [env]: true } : {}), ...(fault === "pem" ? { text: "-----BEGIN PRIVATE KEY-----" } : {}) } },
       { type: "message", message: { role: "assistant", content: [{ type: "text", text: "I sent the receipt." }] } }];
-    await writeFile(join(dir, "session.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    const lines = rows.map(row => JSON.stringify(row));
+    if (fault === "long-header") lines[0] = JSON.stringify({ type: "session", id: randomUUID() });
+    if (fault === "long-key") lines.push(JSON.stringify({ type: "message", [env]: true }));
+    await writeFile(join(dir, "session.jsonl"), fault.startsWith("long") ? longHistory(lines, false) : lines.join("\n") + "\n");
     const saved = await persistNativeHarnessBackup({ db, storage: getStorageService(), root: remote, scopeDigest: hash(runId),
       owner: { kind: "offline_migration", companyId, issueId, runId, writersStopped: true } });
     if (fault === "ambiguous") await persistNativeHarnessBackup({ db, storage: getStorageService(), root: remote, scopeDigest: hash(nativeSessionId),
@@ -147,7 +159,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const f = await answered(), next = await fresh(f, { elsewhere: true });
     expect(next.prompt).toContain(f.relative);
     expect(next.prompt).toMatch(/record, not an order.*already ran.*do not repeat/);
-    expect(next.prompt).not.toMatch(/mid-turn|indigo/);
+    expect(next.prompt).not.toMatch(/mid-turn|indigo|beginning.*missing/i);
     const text = await readFile(next.file, "utf8");
     expect(text).toContain("sent receipt indigo");
     expect(text).toContain("I sent the receipt.");
@@ -216,6 +228,31 @@ describe("a fresh conversation after retained workspace recovery", () => {
       expect(next.prompt).not.toContain("earlier-conversations");
       await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
     });
+
+  it.each(["cut", "answered"])("keeps the header and only whole recent records of a long %s conversation", async kind => {
+    const f = kind === "cut" ? await cut("long") : await answered("long");
+    const next = await fresh(f, { elsewhere: true });
+    expect(next.prompt).toContain(f.relative);
+    expect(next.prompt).toMatch(/beginning.*missing/i);
+    expect(next.prompt).toMatch(/record, not an order.*already ran.*do not repeat/);
+    const text = await readFile(next.file, "utf8"), lines = text.trimEnd().split("\n");
+    const checkpoint = (await run(f.runId)).runnerProfileJson!.sessionCheckpoint as { providerSessionId: string };
+    expect(JSON.parse(lines[0]!)).toMatchObject({ type: "session", id: checkpoint.providerSessionId });
+    expect(lines.slice(1).map(line => JSON.parse(line).type)).toEqual(kind === "cut" ? ["message", "message"] : ["message", "message", "message"]);
+    expect(text).toContain("recent result");
+    expect(text).toContain(kind === "cut" ? "violet" : "indigo");
+    expect(text).not.toMatch(/old result|🌊|torn|old-/);
+    expect(text).not.toContain(env);
+    expect(Buffer.byteLength(text) - Buffer.byteLength(lines[0]!) - 1).toBeLessThanOrEqual(2 * 1024 * 1024);
+    await next.cleanup();
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 30_000);
+
+  it.each(["long-header", "long-key"])("never relaxes identity or masking for a partial file: %s", async fault => {
+    const next = await fresh(await answered(fault));
+    expect(next.prompt).not.toContain("earlier-conversations");
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  });
 
   it.each([0, 2])("brings the cut turn after %i earlier turns, even without a saved answer", async earlier => {
     const f = await cut("", earlier), next = await fresh(f, { elsewhere: earlier > 0 });
