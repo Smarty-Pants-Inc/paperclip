@@ -326,7 +326,7 @@ export {
   type EnvironmentDriverCapabilitySupport,
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
-import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
+import { peerWarmCloseHoldEnds, WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
@@ -4890,13 +4890,15 @@ async function runStopRequested(db: Db, runId: string): Promise<boolean> {
  * a check for sessions without a newer backup still finds it.
  */
 export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
-  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">,
+  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata" | "status">,
   // Fork: also ask about the runs that held the sandbox before this lease. Only for a destroy: the expiry waits for a save.
-  options: { earlierRuns?: boolean } = {}): Promise<boolean> {
+  // closing: could the run's own server still be closing the session? A finished turn can be saved early, and the close still
+  // reads the sandbox after its own save, so then no save counts.
+  options: { earlierRuns?: boolean; closing?: boolean } = {}): Promise<boolean> {
   const window = lease.metadata?.[WARM_SANDBOX_IDLE_TIMEOUT_KEY];
   if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local" || typeof window !== "number" || window <= 0) return false;
-  const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode })
+  const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt, runtimeMode: heartbeatRuns.runtimeMode })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
   // Fork: the row says 'legacy' until the run's preparation has chosen its runtime. Before a destroy, such a run counts as
   // one that did nothing in the sandbox, and the runs before it are asked.
@@ -4911,6 +4913,9 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
     startedAt = options.earlierRuns ? await lastRunnerStartInSandbox(db, lease) : null;
     if (!startedAt) return false;
   }
+  if (options.closing) return true;
+  // Until the run's release has closed the session, a save from before the run's end can be the early one.
+  if (lease.status === "active" && !options.earlierRuns && run?.finishedAt) startedAt = run.finishedAt;
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
   return !(Number.isFinite(completedAt) && completedAt >= startedAt.getTime());
@@ -5421,6 +5426,8 @@ export function environmentRuntimeService(
               // A peer has no local session to inspect. Its empty registry is not proof the owner finished.
               if (owed?.borrowedCloseBootId && owed.borrowedCloseBootId !== currentControllerBootId()
                 && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) continue;
+              // Fork: the same for the run's own session, while its server is up and can still be closing it.
+              if (await peerWarmCloseHoldEnds(db, leaseRow) !== null) continue;
               const borrowedClose = borrowed && executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId, exceptRunId: heartbeatRunId,
               });

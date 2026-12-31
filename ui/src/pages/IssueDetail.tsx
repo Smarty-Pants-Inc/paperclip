@@ -9967,7 +9967,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               <TaskStatusBoundary>
                 <PageRetryDrawn runId={verifiedRetry.state === "waiting" && !rejectedChatModel ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
                 <LazyExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
-                  queuedMessageWait={queuedMessageWait}
+                  scheduledRetry={taskChatShellEnabled ? undefined : issue.scheduledRetry} queuedMessageWait={queuedMessageWait}
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
