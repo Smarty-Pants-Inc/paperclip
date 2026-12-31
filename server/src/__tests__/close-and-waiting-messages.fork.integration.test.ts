@@ -609,6 +609,23 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     }, 60_000);
   });
 
+  // The agent stays, but this way sets a status as well, to do if none is named. That throws an answer's start away.
+  describe("by the short way /handoff, without another agent,", () => {
+    it.each([["an answer", {}], ["an answer", { status: "backlog" }], ["a message", { status: "backlog" }]] as const)("is refused while %s waits (%j), and she is heard afterwards", async (what, body) => {
+      await workedOn();
+      const hers = await (what === "an answer" ? sheAnswers() : t.personWrites());
+      await isRefused(() => short(theRun(t.yRun), "handoff", body));
+      expect(await t.heard(hers)).toBe(true);
+      expect(await t.hearers(hers)).toEqual([t.worker]);
+    }, 60_000);
+    it("goes through while a message waits and the task stays to do, and she is heard all the same", async () => {
+      await workedOn();
+      const hers = await t.personWrites(), answer = await short(theRun(t.yRun), "handoff", {});
+      expect(answer.status, JSON.stringify(answer.body).slice(0, 300)).toBe(200);
+      expect(await t.heard(hers)).toBe(true);
+    }, 60_000);
+  });
+
   // Three more short ways write the task themselves: a question to a person or to an agent blocks it, and a dependency is a new blocker.
   describe("by the short ways that block the task,", () => {
     const ways = { ask: async () => ({ question: "Which list?" }), confirm: async () => ({ prompt: "Shall I send it?" }), dependencies: async () => ({ add: [(await t.db.insert(issues).values({ companyId: t.companyId,

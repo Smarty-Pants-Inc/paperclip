@@ -477,8 +477,8 @@ export async function handoffTask(
     if (assigneeChanging && opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId);
     }
-    // Fork: the task is locked here. Whoever has claimed the task is at work on it.
-    if (actor.principalType === "agent" && !hadActiveLease) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: nextAssigneeAgentId }, opts?.actorRunId ?? null);
+    // Fork: the task is locked here. Whoever has claimed the task is at work on it. The status is set below, also when the agent stays.
+    if (actor.principalType === "agent" && !hadActiveLease) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: nextAssigneeAgentId, status: input.status ?? "todo" }, opts?.actorRunId ?? null);
 
     let nextResultSchemaRef = issue.resultSchemaRef;
     if (input.resultSchema !== undefined) {
