@@ -1810,7 +1810,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-    slots?: { refused: "agent" | "server" | "model" | null },
+    slots?: { refused: "agent" | "server" | "model" | "fetching" | null },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
     },
@@ -2010,7 +2010,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (agent.adapterType === "paperclip_runner" && issueId && isUuidLike(issueId)) {
       const ready = await prepareQueuedConversation(db, run, issueId, async message => {
         await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message });
+      }, () => {
+        claimBackoffs.delete(run.id);
+        void startNextQueuedRunForAgent(run.agentId).catch(err =>
+          logger.warn({ err, runId: run.id }, "could not dispatch after fetching a saved conversation"));
       });
+      if (ready === "fetching" && slots) slots.refused = "fetching";
       if (ready === "exhausted") {
         const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(), errorCode: checkpointWait, error: exhausted });
         if (cancelled) {
@@ -4652,6 +4657,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         if (!claimed) {
           await start.release();
+          if (slots.refused === "fetching") {
+            slots.refused = null;
+            continue;
+          }
           if (slots.refused === "agent") {
             askAgainSoon(agentId);
             break;
