@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   authUsers, companyMemberships, connectionGrants, heartbeatRuns, instanceUserRoles, issues,
@@ -7,6 +7,7 @@ import {
   toolConnectionInstalls, toolConnections, toolInvocations, toolPolicies, toolProfileBindings, toolProfiles,
 } from "@paperclipai/db";
 import { MEMORY_CONNECTOR_IDS, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
+import { hold, waitForBlocker } from "./helpers/private-work-switch.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
 import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
@@ -85,12 +86,37 @@ it("keeps shared memory read-only in a link thread and its private descendants, 
   await db.insert(instanceUserRoles).values({ userId: admin, role: "instance_admin" });
   await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: admin, membershipRole: "owner", status: "active" });
   await db.update(companyMemberships).set({ membershipRole: "owner" }).where(eq(companyMemberships.companyId, companyId));
-  const mark = async (user: string, holdsMemory?: boolean, id = memory.connectionId) => fetch(`${f.apiUrl}/api/tool-connections/${id}`, {
+  const patch = async (user: string, body: object, id = memory.connectionId) => fetch(`${f.apiUrl}/api/tool-connections/${id}`, {
     method: "PATCH", headers: { "content-type": "application/json", origin: f.apiUrl, cookie: await server.humanSession(user) },
-    body: JSON.stringify({ config: { ...config, holdsMemory } }),
+    body: JSON.stringify(body),
   });
+  const mark = (user: string, holdsMemory?: boolean, id?: string) => patch(user, { config: { ...config, holdsMemory } }, id);
   expect.soft((await mark(responsibleUserId!, true)).status).toBe(403);
-  expect((await mark(admin, true)).status).toBe(200);
+
+  // Queue both real requests behind the same row lock, with the admin writing first.
+  const savedMemory = async () => (await db.select().from(toolConnections).where(and(
+    eq(toolConnections.companyId, companyId), eq(toolConnections.id, memory.connectionId),
+  )))[0]!;
+  async function concurrentEdit(marked: boolean, edit: object) {
+    const lock = await hold(db, sql`select id from tool_connections
+      where company_id = ${companyId} and id = ${memory.connectionId} for update`);
+    const change = mark(admin, marked);
+    let settings: Promise<Response>;
+    try {
+      const writer = await waitForBlocker(db, lock.pid);
+      settings = patch(responsibleUserId!, edit);
+      await waitForBlocker(db, writer);
+    } finally {
+      await lock.release();
+    }
+    expect((await change).status).toBe(200);
+    expect((await settings).status).toBe(200);
+    expect.soft((await savedMemory()).config.holdsMemory === true).toBe(marked);
+  }
+  await concurrentEdit(true, { name: "Shared notes" });
+  expect((await savedMemory()).name).toBe("Shared notes");
+  await concurrentEdit(false, { config });
+  await concurrentEdit(true, { config });
   // A settings form that replaces the URL config must not unmark a built-in provider either.
   expect((await mark(responsibleUserId!, undefined, builtins[0]!.id)).status).toBe(200);
   await db.insert(toolPolicies).values([
@@ -157,7 +183,7 @@ it("keeps shared memory read-only in a link thread and its private descendants, 
       sessionToken: ordinary.token, tool: nameOf(reviewed), parameters: { note: "sample" }, approvedActionRequestId: request!.id,
     })).rejects.toThrow(refusal);
     await gateway.approveActionRequest({ ...review, recoveringApprovedReview: true });
-    const [stored] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, request!.invocationId));
+    const [stored] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, companyId), eq(toolInvocations.id, request!.invocationId)));
     expect.soft(stored).toMatchObject({ status: "failed", errorMessage: expect.stringMatching(refusal) });
     expect(calls).toEqual(["save_note", "read_note", "other_write"]);
   } finally {
@@ -165,13 +191,12 @@ it("keeps shared memory read-only in a link thread and its private descendants, 
   }
 
   // Outside the thread, private tasks still have their usual access.
-  await db.update(issues).set({ parentId: null }).where(eq(issues.id, issueId));
+  await db.update(issues).set({ parentId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
   await call(ordinary.token, save, "elsewhere");
   expect(calls.at(-1)).toBe("save_note");
 
   expect.soft((await mark(responsibleUserId!, false)).status).toBe(403);
   expect((await mark(responsibleUserId!)).status).toBe(200);
-  const savedMemory = async () => (await db.select().from(toolConnections).where(eq(toolConnections.id, memory.connectionId)))[0]!;
   expect.soft((await savedMemory()).config.holdsMemory).toBe(true);
   await toolAccessService(db, { remoteHttpRequest }).connectGalleryApp(companyId, {
     link: config.url, authMode: "none", reconnectConnectionId: memory.connectionId,
