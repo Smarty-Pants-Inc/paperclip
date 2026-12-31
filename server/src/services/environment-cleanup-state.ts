@@ -100,18 +100,54 @@ export function pendingCleanupDeadlineSql(now = Date.now()) {
     else 0 end`;
 }
 
-export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_CLEANUP_RETRY_MS): Promise<number | null> {
-  const [row] = await db.select({ next: sql<string | null>`min(case when ${recoveredCleanupFirstAttemptSql()}
-    then ${pendingCleanupDeadlineSql()} else greatest(
-    extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${backoffMs},
-    ${pendingCleanupDeadlineSql()}) end)` }).from(environmentLeases).where(sql`${environmentLeases.status} = 'pending_cleanup'`);
+// Aim for +5, +10, +20 and +40 seconds. Index zero is the original stop
+// if the sweep makes it; the other indices are the gaps after each check.
+export const STOP_CHECK_DELAYS_MS = [5_000, 5_000, 10_000, 20_000] as const;
+
+/** A run's own release leaves retryAfter=0 and stamps releasedAt when the
+ * provider doesn't confirm. A prepared but unasked stop still has its request
+ * id as attempt id. After that first answer only the last sweep's claim can
+ * grant another quick check. No short schedule for exports or destruction. */
+export function pendingStopCheckSql() {
+  const m = environmentLeases.metadata;
+  const next = sql`${m}#>>'{pendingCleanupController,nextStopCheck}'`;
+  return sql<number | null>`case when ${m}#>>'{sandboxStopAndRetain,schema}' = 'paperclip.sandbox-stop-and-retain.v1'
+    and not (${m} ? 'nativeWorkspaceExportResume') and ${environmentLeases.releasedAt} is not null
+    and jsonb_typeof(${m}->'pendingCleanupAttemptId') = 'string' and ${m}->>'pendingCleanupInFlight' = 'false'
+    and ${m}->>'pendingCleanupRetryCapWarned' = 'false' and (
+      exists (select 1 from heartbeat_runs waiting where waiting.company_id = environment_leases.company_id
+        and waiting.status in ('queued', 'scheduled_retry') and (waiting.retry_of_run_id = environment_leases.heartbeat_run_id
+          or waiting.issue_id = environment_leases.issue_id or waiting.context_snapshot->>'issueId' = environment_leases.issue_id::text))
+      or exists (select 1 from agent_wakeup_requests message where message.company_id = environment_leases.company_id
+        and message.status = 'deferred_issue_execution' and message.requested_by_actor_type = 'user'
+        and message.payload->>'issueId' = environment_leases.issue_id::text))
+    then case when ${m}#>>'{pendingCleanupController,attemptId}' = ${m}->>'pendingCleanupAttemptId'
+        and ${next} in ('1','2','3','4') then (${next})::int
+      when ${m}->>'pendingCleanupRetryAfterMs' = '0' then
+        case when ${m}->>'pendingCleanupAttemptId' = ${m}#>>'{sandboxStopAndRetain,requestId}' then 0 else 1 end
+    end end`;
+}
+
+// A check can shorten the row-age and worker-spacing floors, never the
+// persisted cooldown or another controller's claim. Startup skips row age.
+export function pendingCleanupBackoffSql(backoffMs: number, earliest = 0) {
+  return sql`case when ${pendingStopCheckSql()} > 0 then
+    extract(epoch from ${environmentLeases.releasedAt}) * 1000 + ${STOP_CHECK_DELAYS_MS[0]}
+    when ${backoffMs <= 0} or (${recoveredCleanupFirstAttemptSql()}) then ${earliest}::numeric
+    else greatest(${earliest}::numeric, extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${backoffMs}) end`;
+}
+
+export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_CLEANUP_RETRY_MS, earliest = 0): Promise<number | null> {
+  const [row] = await db.select({ next: sql<string | null>`min(greatest(${pendingCleanupBackoffSql(backoffMs, earliest)},
+    ${pendingCleanupDeadlineSql()}))` }).from(environmentLeases).where(sql`${environmentLeases.status} = 'pending_cleanup'`);
   const [creation] = await db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());
   const expiry = await nextAbandonedWorkspaceFileHoldExpiryAt(db);
   const warmStop = await nextWarmSandboxStopAt(db);
   const replaced = await nextReplacedSandboxCleanupAt(db, backoffMs);
-  const deadlines = [row?.next, creation?.next, expiry, warmStop, replaced].filter((value): value is string | number => value != null).map(Number);
-  const saved = deadlines.length ? Math.min(...deadlines) : null;
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
-  return saved === null ? buffered : buffered === null ? saved : Math.min(saved, buffered);
+  const deadlines = [creation?.next, expiry, warmStop, replaced, buffered]
+    .filter((value): value is string | number => value != null).map(value => Math.max(earliest, Number(value)));
+  if (row?.next != null) deadlines.push(Number(row.next));
+  return deadlines.length ? Math.min(...deadlines) : null;
 }
