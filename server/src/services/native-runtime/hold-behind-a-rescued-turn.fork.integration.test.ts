@@ -276,7 +276,20 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     await deliver();
     await deliver();
+    const state = async (at: string) => {
+      const runs = (await t.runs()).map(r => [r.id.slice(0, 8), r.status, r.errorCode, r.scheduledRetryAt?.toISOString(), r.scheduledRetryReason]);
+      const wakes = (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId)))
+        .map(w => [w.reason, w.status, w.runId?.slice(0, 8), w.error?.slice(0, 120)]);
+      const holds = (await t.holds()).map(h => [h.cause, h.status, h.outcome]);
+      console.log("[second message] " + JSON.stringify({ at, now: new Date().toISOString(), first: await t.heard(words), second: await t.heard(more), runs, wakes, holds }));
+    };
+    await state("after two deliveries");
     expect(await t.heard(words)).toBeGreaterThan(0);
+    for (let i = 0; i < 4 && !await t.heard(more); i++) {
+      await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 5 * 60_000));
+      await deliver();
+      await state("with due retries, round " + (i + 1));
+    }
     expect(await t.heard(more)).toBeGreaterThan(0);
     expect(await missingFilesNotices()).toHaveLength(1);
   }, 360_000);
