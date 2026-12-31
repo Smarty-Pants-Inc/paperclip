@@ -738,158 +738,6 @@ test("What can't be read says so, and every other way in ends at the right home"
     await expect(page).toHaveURL(`/${garden.issuePrefix}/decisions`);
   });
 
-  await test.step("Coming back within a moment opens the main agent of now, however it was changed elsewhere", async () => {
-    const enter = async (name: string, target: string, agent: string) => {
-      await page.getByRole("button", { name: /organization switcher$/ }).click();
-      await destination(page, target, () => page.getByRole("menuitem").filter({ hasText: name }).click());
-      await expect(main.getByText(`Work with ${agent}`).first()).toBeVisible();
-    };
-    const leave = () => enter("River Workshop", otherHome, "Willow");
-    const back = (agent: string) => enter("Garden Studio", `/${garden.issuePrefix}/chats/${agent.toLowerCase()}`, agent);
-    const choose = (agentId: string) => api(page, "PUT", `${root(garden)}/primary-agent/me`, { primaryAgentId: agentId });
-    const { primaryAgentId: juniper } = await api<{ primaryAgentId: string }>(page, "GET", `${root(garden)}/primary-agent/me`);
-    await page.goto(`/${garden.issuePrefix}`);
-    await expect(page).toHaveURL(home, { timeout: 30_000 });
-    await leave();
-    // An agent this browser has never heard of.
-    const poppy = await api<{ id: string }>(page, "POST", `${root(garden)}/agents`, {
-      name: "Poppy", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
-    });
-    await choose(poppy.id);
-    await back("Poppy");
-    await leave();
-    await choose(juniper);
-    await back("Juniper");
-
-    // Holds the server's own answers back as long as `old` says so, then delivers them. None is made up.
-    const hold = async (url: string, old: (answer: any, count: number) => boolean) => {
-      let deliver = () => {};
-      const late = new Promise<void>(resolve => { deliver = resolve; });
-      const held: Promise<unknown>[] = [];
-      let delivered = false;
-      await page.route(url, async route => {
-        const response = await route.fetch();
-        if (!delivered && old(await response.json(), held.length)) {
-          const delivery = late.then(() => route.fulfill({ response }));
-          held.push(delivery);
-          return delivery;
-        }
-        await route.fulfill({ response });
-      });
-      return {
-        held: () => held.length,
-        // The route stays: taking it away while the page sends its next request can lose that request.
-        deliver: async () => {
-          delivered = true;
-          deliver();
-          await Promise.all(held);
-        },
-      };
-    };
-    const question = `**${root(garden)}/primary-agent/me`;
-    const start = () => page.getByRole("button", { name: /organization switcher$/ }).click()
-      .then(() => page.getByRole("menuitem").filter({ hasText: "Garden Studio" }).click());
-    // Nobody may land in the chat of the agent from before, and the sidebar may not go back to that agent.
-    const opened = async (agent: string) => {
-      await expect(page).toHaveURL(`/${garden.issuePrefix}/chats/${agent.toLowerCase()}`, { timeout: 30_000 });
-      await expect(main.getByText(`Work with ${agent}`).first()).toBeVisible();
-      await expect(nav(page).getByRole("link", { name: agent, exact: true })).toBeVisible();
-    };
-
-    // The answer of an earlier visit is still on its way.
-    let answers = await hold(question, (answer, count) => answer.primaryAgentId === juniper && count === 0);
-    await page.goto(`/${garden.issuePrefix}/issues`);
-    await expect.poll(answers.held).toBe(1);
-    await leave();
-    await choose(poppy.id);
-    await back("Poppy");
-    await answers.deliver();
-    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-    await opened("Poppy");
-
-    // The list of agents is slow, and the main agent changes in the meantime.
-    await leave();
-    answers = await hold(`**${root(garden)}/agents`, () => true);
-    await start();
-    await expect.poll(answers.held).toBeGreaterThan(0);
-    await choose(juniper);
-    await expect(nav(page).getByRole("link", { name: "Juniper", exact: true })).toBeVisible();
-    await expect(page).toHaveURL(`/${garden.issuePrefix}`);
-    await answers.deliver();
-    await opened("Juniper");
-
-    // The main agent changes while the answer about it is on its way.
-    await leave();
-    const seen: string[] = [];
-    page.on("websocket", socket => socket.on("framereceived", ({ payload }) => {
-      if (String(payload).includes('"primary_agent.')) seen.push("event");
-    }));
-    page.on("request", request => {
-      if (request.url().endsWith(`${root(garden)}/primary-agents`)) seen.push("list"); // The event reloads this list, too.
-    });
-    answers = await hold(question, answer => answer.primaryAgentId === juniper);
-    await start();
-    await expect.poll(answers.held).toBeGreaterThan(0);
-    seen.length = 0;
-    await expect(async () => {
-      await choose(juniper);
-      await choose(poppy.id);
-      await expect.poll(() => seen.includes("event") && seen.lastIndexOf("list") > seen.indexOf("event"), { timeout: 3_000 }).toBe(true);
-    }, "The live event has reached the page").toPass({ timeout: 20_000 });
-    await answers.deliver();
-    await opened("Poppy");
-
-    // The list is slow, and the agent gets a new name before it becomes the main agent.
-    const { id: sorrel } = await api<{ id: string }>(page, "POST", `${root(garden)}/agents`, {
-      name: "Fennel", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
-    });
-    await leave();
-    answers = await hold(`**${root(garden)}/agents`, (_, count) => count === 0);
-    await start();
-    await expect.poll(answers.held).toBe(1);
-    seen.length = 0;
-    await api(page, "PATCH", `/api/agents/${sorrel}`, { name: "Sorrel" });
-    await expect(async () => {
-      await choose(poppy.id);
-      await choose(sorrel);
-      await expect.poll(() => seen.includes("event") && seen.lastIndexOf("list") > seen.indexOf("event"), { timeout: 3_000 }).toBe(true);
-    }, "The live event has reached the page").toPass({ timeout: 20_000 });
-    await answers.deliver();
-    await opened("Sorrel");
-    await page.unrouteAll({ behavior: "wait" });
-
-    // Something changes each time the page has asked. It never opens an answer that it knows is old, and says so in the end.
-    await leave();
-    let busy = true;
-    let title = 0;
-    let chosen = sorrel;
-    await page.route(question, async route => {
-      const response = await route.fetch();
-      if (busy) {
-        chosen = chosen === sorrel ? poppy.id : sorrel;
-        seen.length = 0;
-        await expect(async () => {
-          await api(page, "PATCH", `/api/agents/${juniper}`, { title: `Gardener ${title += 1}` });
-          await choose(chosen);
-          await expect.poll(() => seen.includes("event") && seen.lastIndexOf("list") > seen.indexOf("event"), { timeout: 3_000 }).toBe(true);
-        }).toPass({ timeout: 20_000 });
-      }
-      await route.fulfill({ response });
-    });
-    await start();
-    await expect(main.getByText("Couldn't load your main agent")).toBeVisible({ timeout: 90_000 });
-    await expect(page).toHaveURL(`/${garden.issuePrefix}`);
-    busy = false;
-    await button(page, "Retry").click();
-    await opened(chosen === sorrel ? "Sorrel" : "Poppy");
-    await page.unrouteAll({ behavior: "wait" });
-    await leave();
-    await choose(juniper);
-    await back("Juniper");
-  });
-
   await test.step("Changing the organization in the list of them leads to the person's own chat there", async () => {
     await page.goto(`/${garden.issuePrefix}/companies`);
     await destination(page, otherHome, () => main.getByRole("button", { name: /River Workshop/ }).click());
@@ -913,6 +761,217 @@ test("What can't be read says so, and every other way in ends at the right home"
     await expect(button(other, "Open account menu")).toContainText("Sam Brook");
     await other.close();
   });
+});
+
+// The page's own live connection to the server. Only its opening can be held back; everything the server sends passes unchanged.
+async function watchLive(page: Page, company: Company) {
+  let mayOpen: Promise<void> = Promise.resolve();
+  await page.routeWebSocket("**/api/companies/*/events/ws", async socket => {
+    await mayOpen;
+    socket.connectToServer();
+  });
+  await page.addInitScript(() => {
+    const live = { sockets: [] as WebSocket[], heard: [] as { action: string; at: number }[] };
+    const Socket = window.WebSocket;
+    window.WebSocket = class extends Socket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols);
+        live.sockets.push(this);
+        this.addEventListener("message", ({ data }) => {
+          const action = /"action":"([^"]+)"/.exec(String(data))?.[1];
+          if (action) live.heard.push({ action, at: performance.now() });
+        });
+      }
+    };
+    performance.setResourceTimingBufferSize(10_000);
+    Object.assign(window, { live });
+  });
+  type Live = { live: { sockets: WebSocket[]; heard: { action: string; at: number }[] } };
+  const heard = (action: string) => page.evaluate(action => (window as unknown as Live).live.heard.filter(event => event.action.startsWith(action)).length, action);
+  return {
+    hold: () => {
+      let open = () => {};
+      mayOpen = new Promise<void>(resolve => { open = resolve; });
+      return open;
+    },
+    opened: () => expect.poll(() => page.evaluate(id => (window as unknown as Live).live.sockets
+      .some(socket => socket.url.includes(id) && socket.readyState === WebSocket.OPEN), company.id), "The live connection is open").toBe(true),
+    heard,
+    // The event of the change number `count` is there, and the page has asked for the list that it renews. So it has taken the event in.
+    taken: (action: string, count: number) => expect.poll(() => page.evaluate(({ action, count, list }) => {
+      const event = (window as unknown as Live).live.heard.filter(event => event.action.startsWith(action))[count];
+      return !!event && performance.getEntriesByType("resource").some(read => read.name.endsWith(list) && read.startTime >= event.at);
+    }, { action, count, list: `${root(company)}/primary-agents` }), `The page has taken in the event ${action}`).toBe(true),
+  };
+}
+
+test("Coming back opens the main agent of now, whatever changed elsewhere and however late the answers are", async ({ page }) => {
+  await page.goto("/auth");
+  const { garden, home, otherHome } = world;
+  const live = await watchLive(page, garden);
+  await signIn(page, owner);
+  const main = page.getByRole("main");
+  const enter = async (name: string, target: string, agent: string) => {
+    await page.getByRole("button", { name: /organization switcher$/ }).click();
+    await destination(page, target, () => page.getByRole("menuitem").filter({ hasText: name }).click());
+    await expect(main.getByText(`Work with ${agent}`).first()).toBeVisible();
+  };
+  const leave = () => enter("River Workshop", otherHome, "Willow");
+  const back = (agent: string) => enter("Garden Studio", `/${garden.issuePrefix}/chats/${agent.toLowerCase()}`, agent);
+  const choose = (agentId: string) => api(page, "PUT", `${root(garden)}/primary-agent/me`, { primaryAgentId: agentId });
+  const hire = async (name: string) => (await api<{ id: string }>(page, "POST", `${root(garden)}/agents`, {
+    name, adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+  })).id;
+  const question = `**${root(garden)}/primary-agent/me`;
+  const list = `**${root(garden)}/agents`;
+  // Holds the server's own answers back as long as `old` says so, then delivers them. None is made up.
+  // The route stays: taking it away while the page sends its next request can lose that request.
+  const hold = async (url: string, old: (answer: any, count: number) => boolean) => {
+    let deliver = () => {};
+    const late = new Promise<void>(resolve => { deliver = resolve; });
+    const held: Promise<unknown>[] = [];
+    let delivered = false;
+    await page.route(url, async route => {
+      const response = await route.fetch();
+      if (delivered || !old(await response.json(), held.length)) return route.fulfill({ response });
+      const delivery = late.then(() => route.fulfill({ response }));
+      held.push(delivery);
+      await delivery;
+    });
+    return {
+      held: () => held.length,
+      deliver: async () => {
+        delivered = true;
+        deliver();
+        await Promise.all(held);
+      },
+    };
+  };
+  const start = async () => {
+    await page.getByRole("button", { name: /organization switcher$/ }).click();
+    await page.getByRole("menuitem").filter({ hasText: "Garden Studio" }).click();
+  };
+  // Makes one change, once, while the page listens, and goes on when the page has taken it in.
+  const elsewhere = async (action: string, change: () => Promise<unknown>) => {
+    await live.opened();
+    const count = await live.heard(action);
+    await change();
+    await live.taken(action, count);
+  };
+  // Nobody may land in the chat of the agent from before, and the sidebar may not go back to that agent.
+  const opened = async (agent: string) => {
+    await expect(page).toHaveURL(`/${garden.issuePrefix}/chats/${agent.toLowerCase()}`, { timeout: 30_000 });
+    await expect(main.getByText(`Work with ${agent}`).first()).toBeVisible();
+    await expect(nav(page).getByRole("link", { name: agent, exact: true })).toBeVisible();
+  };
+  const { primaryAgentId: juniper } = await api<{ primaryAgentId: string }>(page, "GET", `${root(garden)}/primary-agent/me`);
+  let poppy = "";
+
+  await test.step("Changed while the person was in another organization, to an agent this browser has never heard of", async () => {
+    await page.goto(`/${garden.issuePrefix}`);
+    await expect(page).toHaveURL(home, { timeout: 30_000 });
+    await leave();
+    poppy = await hire("Poppy");
+    await choose(poppy);
+    await back("Poppy");
+    await leave();
+    await choose(juniper);
+    await back("Juniper");
+  });
+
+  await test.step("The answer of an earlier visit is still on its way", async () => {
+    const answers = await hold(question, (answer, count) => answer.primaryAgentId === juniper && count === 0);
+    await page.goto(`/${garden.issuePrefix}/issues`);
+    await expect.poll(answers.held).toBe(1);
+    await leave();
+    await choose(poppy);
+    await back("Poppy");
+    await answers.deliver();
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    await opened("Poppy");
+  });
+
+  await test.step("The list of agents is slow, and the main agent changes in the meantime", async () => {
+    await leave();
+    const answers = await hold(list, () => true);
+    await start();
+    await expect.poll(answers.held).toBeGreaterThan(0);
+    await elsewhere("primary_agent.", () => choose(juniper));
+    await expect(nav(page).getByRole("link", { name: "Juniper", exact: true })).toBeVisible();
+    await expect(page).toHaveURL(`/${garden.issuePrefix}`);
+    await answers.deliver();
+    await opened("Juniper");
+  });
+
+  await test.step("The main agent changes while the answer about it is on its way", async () => {
+    await leave();
+    const answers = await hold(question, answer => answer.primaryAgentId === juniper);
+    await start();
+    await expect.poll(answers.held).toBeGreaterThan(0);
+    await elsewhere("primary_agent.", () => choose(poppy));
+    await answers.deliver();
+    await opened("Poppy");
+  });
+
+  await test.step("It changes on the first visit, before the page's live connection is open", async () => {
+    const open = live.hold();
+    const answers = await hold(question, answer => answer.primaryAgentId === poppy);
+    await page.goto(`/${garden.issuePrefix}`);
+    await expect.poll(answers.held, "The sidebar and the way home have asked").toBe(2);
+    await choose(juniper);
+    open();
+    await live.opened();
+    await answers.deliver();
+    await opened("Juniper");
+  });
+
+  let sorrel = "";
+  await test.step("The list is slow, and an agent gets a new name before it becomes the main agent", async () => {
+    sorrel = await hire("Fennel");
+    await leave();
+    const answers = await hold(list, (_, count) => count === 0);
+    await start();
+    await expect.poll(answers.held).toBe(1);
+    await elsewhere("agent.updated", () => api(page, "PATCH", `/api/agents/${sorrel}`, { name: "Sorrel" }));
+    await elsewhere("primary_agent.", () => choose(sorrel));
+    await answers.deliver();
+    await opened("Sorrel");
+  });
+
+  await test.step("It changes with every answer: the page opens none that it knows is old, and offers Retry in the end", async () => {
+    await leave();
+    let busy = true;
+    let chosen = sorrel;
+    let changes: Promise<unknown> = Promise.resolve(); // One after the other, also when two answers are on their way.
+    await page.route(question, async route => {
+      const response = await route.fetch();
+      if (busy) {
+        await (changes = changes.then(() => {
+          chosen = chosen === sorrel ? poppy : sorrel;
+          return elsewhere("primary_agent.", () => choose(chosen));
+        }));
+      }
+      await route.fulfill({ response });
+    });
+    await start();
+    await expect(main.getByText("Couldn't load your main agent")).toBeVisible({ timeout: 90_000 });
+    await expect(page).toHaveURL(`/${garden.issuePrefix}`);
+    await expect(button(page, "Retry")).toBeVisible();
+    busy = false;
+    await changes;
+    // The event of the last change can make the page ask again by itself; otherwise Retry does.
+    await expect(async () => {
+      if (await button(page, "Retry").isVisible()) await button(page, "Retry").click({ timeout: 1_000 });
+      await expect(page).toHaveURL(/\/chats\//, { timeout: 5_000 });
+    }).toPass({ timeout: 30_000 });
+    await opened(chosen === sorrel ? "Sorrel" : "Poppy");
+  });
+
+  await leave();
+  await choose(juniper);
+  await back("Juniper");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 test("Plug-ins: the organization switcher stays, entries of the account menu go with the short menus", async ({ page, browser }) => {
