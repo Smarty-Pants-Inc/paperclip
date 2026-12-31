@@ -196,17 +196,21 @@ describe("GitHub events on native one-shot monitors", () => {
       return { w, scheduler, starts, waiting, free };
     }
 
-    it.each(["SUCCESS", "FAILURE", "CANCELLED", "MERGED", "CLOSED", "task", "absent", "clock", "manual", "older server"])(
+    it.each(["SUCCESS", "FAILURE", "CANCELLED", "critical", "MERGED", "CLOSED", "task", "absent", "clock", "manual", "older server"])(
       "orders the actual monitor wake: %s", async outcome => {
         const { w, scheduler, starts, free } = await fullServer();
-        const ended = ["SUCCESS", "FAILURE", "CANCELLED"].includes(outcome);
+        const critical = outcome === "critical";
+        if (critical) await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, w.issueId));
+        const ended = critical || ["SUCCESS", "FAILURE", "CANCELLED"].includes(outcome);
         const identifier = "T" + companyId.slice(0, 7).toUpperCase() + "-1";
         const [task] = await db.insert(issues).values({ companyId, title: "Source", identifier, status: "in_progress" }).returning();
         await w.book(["widget#4", identifier, check]);
         await w.release();
         if (outcome === "task") await issueService(db).update(task!.id, { status: "done" });
         if (outcome === "MERGED" || outcome === "CLOSED") pulls.set(4, outcome);
-        if (ended || outcome === "older server" || outcome === "manual") run = { ...completed, conclusion: ended ? outcome.toLowerCase() : "success" };
+        if (ended || outcome === "older server" || outcome === "manual") {
+          run = ended && !critical ? { ...completed, conclusion: outcome.toLowerCase() } : completed;
+        }
         await tick(outcome === "absent" ? 32 : 2);
         if (outcome === "older server") {
           // An older writer parses the booking but drops the unfamiliar field.
@@ -227,9 +231,18 @@ describe("GitHub events on native one-shot monitors", () => {
         }
         expect(starts).toEqual(line.map(r => r.id));
         expect((await w.read()).status).toBe("done");
-        expect(line.map(r => r.issueId === w.issueId ? "return" : r.priority)).toEqual(ended
-          ? ["critical", "return", "high", "medium"] : ["critical", "high", "medium", "return"]);
-        expect(line.find(r => r.issueId === w.issueId)).toMatchObject(ended ? { rank: 1.5, lift: 3 } : { rank: 3, lift: 1 });
+        const returning = line.find(r => r.issueId === w.issueId)!;
+        if (critical) {
+          // The other critical task has waited longer. This return starts first.
+          expect(starts[0]).toBe(returning.id);
+          expect(line[1]).toMatchObject({ priority: "critical", age: expect.any(Number) });
+          expect(line[1]!.age).toBeLessThan(returning.age);
+          expect(returning).toMatchObject({ rank: 1, lift: 3 });
+        } else {
+          expect(line.map(r => r.issueId === w.issueId ? "return" : r.priority)).toEqual(ended
+            ? ["critical", "return", "high", "medium"] : ["critical", "high", "medium", "return"]);
+          expect(returning).toMatchObject(ended ? { rank: 1.5, lift: 3 } : { rank: 3, lift: 1 });
+        }
       }, 60_000);
 
     it("keeps a critical return critical, but gives it no lift without agent room", async () => {
