@@ -21,7 +21,8 @@ import { reclaimInactiveNativeProviderCache } from "./native-runtime/retained-pr
 import { isReadOnlyCaptureTimeout, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { reclaimManagedSandboxCaches } from "./sandbox-cache-reclaim.js";
 import { transientDatabaseFailure } from "./environment-provider-unavailable-error.js";
-import { and, asc, eq, gt, inArray, ne, not, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, ne, not, notExists, notInArray, or, sql } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
@@ -45,7 +46,7 @@ import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery
 import { STOP_PROOF_WAIT_CODE, SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, spentProviderSave, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { saveWaitsOnEmergencyStop, stoppedForHolder } from "./own-sandbox-stop.fork.js";
-import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
+import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceRecoverySources, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
 import { bookSavedStop, checkSavedStop, recordRemoteRecovery, savedStopReceipt } from "./workspace-recovery-saved-stop.js";
 import { readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
@@ -891,12 +892,19 @@ export async function scheduleRecoveredWorkspaceCleanup(db: Db, run: typeof hear
  * waits stay with the obligation pass. */
 export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedOnly = false, obligationsOnly = false, inFlightRunIds: string[] = [],
   dueOnly = false) {
+  return retainedWorkspacePages(db, inFlightRunIds, { lane: 0, cursor, unfinishedOnly, obligationsOnly, dueOnly });
+}
+
+type RecoveryPage = { lane: number; cursor?: string; wrap?: boolean; unfinishedOnly?: boolean; obligationsOnly?: boolean; dueOnly?: boolean };
+
+export function retainedWorkspacePages(db: Db, inFlightRunIds: string[], first: RecoveryPage, second?: RecoveryPage, ...rest: RecoveryPage[]) {
   // Open the run's profile only for a lease that can still need cleanup.
+  const cleanupLease = sql`${environmentLeases.status} = 'released' and ${environmentLeases.cleanupStatus} = 'success'
+    and ${environmentLeases.metadata}->'workspaceRecoveryCleanup' is null`;
   const cleanup = sql`exists (select 1 from ${environmentLeases}
     where ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
       and ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
-      and case when ${environmentLeases.status} = 'released' and ${environmentLeases.cleanupStatus} = 'success'
-        and ${environmentLeases.metadata}->'workspaceRecoveryCleanup' is null
+      and case when ${cleanupLease}
       then ((${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,resourceDisposition}' = 'destroy'
           and ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,leaseId}' is not null)
         or (${heartbeatRuns.runnerProfileJson}->>'nativeResourceDisposition' = 'destroy'
@@ -940,28 +948,33 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
         ${issueRecoveryActions.evidence}#>>'{nativeBootstrapFailureBlock,statusVersion}' = ${issues.statusVersion}::text)))`;
   const now = Date.now();
   const dueHold = sql`(${retainedSourceFallbackDueCondition(now)} or ${stopProofRearmDueCondition(now)} or ${capturePolicyRearmDueCondition(now)})`;
-  // Order the partial index's candidates before the expensive run probes. OFFSET 0
-  // keeps this order below the join; only the fully qualified page is limited.
-  const sources = db.select().from(issueRecoveryActions).where(and(
-    sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
-    cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
-    unfinishedOnly ? sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
-      or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
-        and ${issueRecoveryActions.evidence}->>'bootstrapPreparationSettledAt' is not null
-        and coalesce(${issueRecoveryActions.evidence}->>'bootstrapPreparationContinuation', 'pending') = 'pending'))` : undefined,
-    // All three re-arm/fallback paths in dueHold require exhaustion.
-    dueOnly ? sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'` : undefined,
-  )).orderBy(sql`${issueRecoveryActions.id} offset 0`).as("issue_recovery_actions");
-  return db.select({ action: issueRecoveryActions, run: { id: heartbeatRuns.id } }).from(sources)
-    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id,
-      sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        then (${issueRecoveryActions.evidence}->>'runId')::uuid end`)))
-    .where(and(inArray(heartbeatRuns.status, terminal),
+  const state = sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`;
+  const saving = sql`${state} in ('scheduled', 'running', 'awaiting_evidence')`;
+  const unfinished = sql<boolean>`(${saving} or (${state} = 'complete'
+    and ${issueRecoveryActions.evidence}->>'bootstrapPreparationSettledAt' is not null
+    and coalesce(${issueRecoveryActions.evidence}->>'bootstrapPreparationContinuation', 'pending') = 'pending'))`;
+  const runId = sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    then (${issueRecoveryActions.evidence}->>'runId')::uuid end`;
+  // Reject settled history before probing runs and their large profiles.
+  // Keep all four exceptions to recovered status; the exact checks still
+  // apply at the join, including the lease ID in the run profile.
+  const possible = sql`(${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' is distinct from 'recovered'
+    or ${waitingInput}
+    or ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' in ('blocked', 'allowed')
+    or (${issueRecoveryActions.status} in ('active', 'escalated') and ${issueRecoveryActions.evidence} ? 'workspaceFinalizationBlock')
+    or exists (select 1 from ${environmentLeases} where ${environmentLeases.companyId} = ${issueRecoveryActions.companyId}
+      and ${environmentLeases.heartbeatRunId} = ${runId} and ${cleanupLease}))`;
+  // The three pages share one narrow candidate set, not three scans of evidence.
+  const matches = db.$with("retained").as(db.select({
+    id: issueRecoveryActions.id, runId: sql<string>`${heartbeatRuns.id}`.as("run_id"),
+    unfinished: unfinished.as("unfinished"),
+    due: sql<boolean>`case when ${state} = 'exhausted' then ${dueHold} else false end`.as("due"),
+    obligation: sql<boolean>`(${saving} or (${state} = 'complete' and (${cleanup} or ${interruptedPreparation} or ${pendingResult}))
+      or ${waitingInput})`.as("obligation"),
+  }).from(workspaceRecoverySources(db))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, runId)))
+    .where(and(possible, inArray(heartbeatRuns.status, terminal),
       workspaceRecoverySourceEligible(true), not(saveWaitsOnEmergencyStop()),
-      obligationsOnly ? sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
-        or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete' and (${cleanup} or ${interruptedPreparation} or ${pendingResult})) or ${waitingInput}
-        or ${dueHold})` : undefined,
-      dueOnly ? dueHold : undefined,
       sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence', 'complete', 'exhausted')
         and (${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}' = 'null'::jsonb
           or ${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}' <= to_jsonb(${now}::bigint)
@@ -969,7 +982,20 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
       sql`(${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' is distinct from 'recovered' or
         ${cleanup} or ${waitingInput} or ${interruptedPreparation} or ${pendingResult})`,
       inFlightRunIds.length ? notInArray(heartbeatRuns.id, inFlightRunIds) : undefined,
-    )).orderBy(asc(issueRecoveryActions.id)).limit(5);
+    )));
+  const page = ({ lane, cursor, wrap, unfinishedOnly, obligationsOnly, dueOnly }: RecoveryPage) => {
+    const eligible = and(unfinishedOnly ? matches.unfinished : undefined, dueOnly ? matches.due :
+      obligationsOnly ? or(matches.obligation, matches.due) : undefined);
+    const after = cursor && gt(matches.id, cursor);
+    // Wrap only an empty tail. Never fill a short page from the head.
+    const position = !after ? undefined : !wrap ? after : or(after,
+      notExists(db.select({ id: matches.id }).from(matches).where(and(eligible, after))));
+    return db.select({ id: matches.id, runId: matches.runId, lane: sql<number>`${lane}::int`.as("lane") })
+      .from(matches).where(and(eligible, position)).orderBy(asc(matches.id)).limit(5);
+  };
+  const pages = (second ? unionAll(page(first), page(second), ...rest.map(page)) : page(first)).as("pages");
+  return db.with(matches).select({ action: issueRecoveryActions, run: { id: pages.runId }, lane: pages.lane })
+    .from(pages).innerJoin(issueRecoveryActions, eq(issueRecoveryActions.id, pages.id)).orderBy(asc(issueRecoveryActions.id));
 }
 
 /**
@@ -1003,16 +1029,23 @@ export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRu
   // Locally running exports already own their slot. Exclude them before
   // pagination so a page containing only held work cannot prevent wrapping.
   const inFlightRunIds = [...pending, ...(overdueInFlight.get(db) ?? [])];
-  let unfinishedRows = await retainedWorkspaceCandidates(db, unfinishedCursors.get(db), true, false, inFlightRunIds);
-  if (!unfinishedRows.length) unfinishedRows = await retainedWorkspaceCandidates(db, undefined, true, false, inFlightRunIds);
-  const unfinished: CandidateLane = { rows: unfinishedRows, index: 0, advance: id => unfinishedCursors.set(db, id) };
-  let rows = await retainedWorkspaceCandidates(db, passiveSweep ? passiveSweep.cursor : cursors.get(db), false, obligationsOnly, inFlightRunIds);
-  if (passiveSweep && !rows.length && passiveSweep.restart) {
-    Object.assign(passiveSweep, { cursor: undefined, restart: false });
-    rows = await retainedWorkspaceCandidates(db, undefined, false, obligationsOnly, inFlightRunIds);
+  const cursor = passiveSweep ? passiveSweep.cursor : cursors.get(db);
+  // Consume only the restart we saw before the read. A commit during the read
+  // must still wrap the next sweep, even if this one found an empty tail.
+  const restart = passiveSweep?.restart;
+  if (passiveSweep) passiveSweep.restart = false;
+  const candidates = await retainedWorkspacePages(db, inFlightRunIds,
+    { lane: 0, cursor: unfinishedCursors.get(db), wrap: true, unfinishedOnly: true },
+    { lane: 1, cursor, wrap: !passiveSweep || restart, obligationsOnly },
+    ...(passiveSweep ? [{ lane: 2, cursor: passiveSweep.dueCursor, wrap: true, dueOnly: true }] : []),
+  ).catch(error => { if (passiveSweep && restart) passiveSweep.restart = true; throw error; });
+  const unfinished: CandidateLane = { rows: candidates.filter(row => row.lane === 0), index: 0, advance: id => unfinishedCursors.set(db, id) };
+  const rows = candidates.filter(row => row.lane === 1);
+  if (passiveSweep) {
+    if (restart && cursor && rows.length && rows[0]!.action.id > cursor) passiveSweep.restart = true;
+    else if (restart) passiveSweep.cursor = undefined;
+    passiveSweep.complete = !rows.length;
   }
-  if (passiveSweep) passiveSweep.complete = !rows.length;
-  else if (!rows.length) rows = await retainedWorkspaceCandidates(db, undefined, false, obligationsOnly, inFlightRunIds);
   const sweep: CandidateLane = { rows, index: 0,
     advance: id => { if (passiveSweep) passiveSweep.cursor = id; else cursors.set(db, id); } };
   const lanes = [unfinished];
@@ -1020,9 +1053,7 @@ export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRu
     // The due lane wraps at its tail like the unfinished lane. A hold that
     // becomes due by time alone (a lease expiry, a re-arm backoff) is reached
     // even after the obligation pass completed with no committed change.
-    let dueRows = await retainedWorkspaceCandidates(db, passiveSweep.dueCursor, false, true, inFlightRunIds, true);
-    if (!dueRows.length && passiveSweep.dueCursor)
-      dueRows = await retainedWorkspaceCandidates(db, undefined, false, true, inFlightRunIds, true);
+    const dueRows = candidates.filter(row => row.lane === 2);
     const due: CandidateLane = { rows: dueRows, index: 0, advance: id => { passiveSweep.dueCursor = id; } };
     lanes.push(due, sweep);
     // Priority rotates across all three lanes, so each lane is first in one
@@ -1064,7 +1095,9 @@ export async function reconcileRetainedWorkspaces(db: Db, runtime: EnvironmentRu
     for (const lane of lanes) if (pending.size < 2 && take(lane)) taken = true;
   }
   for (const lane of lanes) join(lane);
-  const hasUnvisited = lanes.some(lane => lane.index < lane.rows.length);
+  // A full passive page can belong to just one or two runs. In that case
+  // joining every visible action still doesn't prove we reached the end.
+  const hasUnvisited = lanes.some(lane => lane.index < lane.rows.length) || sweep.rows.length === 5;
   for (const { run, actions } of groups.values()) {
     const finish = beginIdleTrackedWork();
     const physical = actions.some(action => ["scheduled", "running", "awaiting_evidence"].includes(readSystemRecovery(action.evidence)?.state ?? ""));
