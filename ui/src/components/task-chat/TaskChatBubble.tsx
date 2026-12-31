@@ -1,4 +1,5 @@
 import { TaskChatPlacedAnswer, TaskChatRetainedContent, useTaskChatAnswerIdentity, useTaskChatAnswerTarget } from "./TaskChatAnswerPlacement";
+import { TurnTime } from "@/float/TurnTime";
 import { uiStyle } from "@/lib/ui-refresh";
 import { QuestionResponseSummary } from "./QuestionAnswerValue";
 import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
@@ -117,16 +118,18 @@ export function TaskChatAgentIdentity({
   agentName,
   agentIcon,
   agent,
+  at,
 }: {
   agentName: string;
   agentIcon?: string | null;
   agent?: AvatarAgent;
+  at?: string | number | null;
 }) {
   const taskAgents = useContext(TaskTranscriptAgents);
   const identity = (
     <>
       <span data-testid="task-chat-agent-avatar"><AgentAvatar agent={agent} name={agentName} size={24} /></span>
-      <span className={uiStyle("text-sm font-semibold text-foreground", "text-label font-label text-foreground")}>{agentName}</span>
+      <span className={uiStyle("text-sm font-semibold text-foreground", "text-label font-label text-foreground")}>{agentName}<TurnTime at={at} /></span>
     </>
   );
   const className = "flex items-center gap-2 px-1";
@@ -237,7 +240,7 @@ function TaskChatBubbleAnswerIdentity({ item }: { item: TaskChatMessageItem }) {
   const target = useTaskChatAnswerTarget(item.id);
   const visible = useTaskChatAnswerIdentity(item.id);
   return !target && visible && item.authorName ? <TaskChatAnswerIdentity><TaskChatAgentIdentity
-    agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} /></TaskChatAnswerIdentity> : null;
+    agentName={item.authorName} agentIcon={item.agentIcon} agent={item.agent} at={item.createdAtIso ?? item.atMs} /></TaskChatAnswerIdentity> : null;
 }
 
 function TaskChatBubbleContent({
@@ -393,10 +396,12 @@ function TaskChatBubbleContent({
       {isHuman && !isOwnMessage && item.actorProfileAttribution ? (
         <span className="px-1" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <ActorProfileIdentity attribution={item.actorProfileAttribution} />
+          <TurnTime at={item.createdAtIso ?? item.atMs} />
         </span>
       ) : isHuman && !isOwnMessage && item.authorName ? (
         <span className={uiStyle("px-1 text-sm font-semibold text-foreground", "px-1 text-label font-label text-foreground")} data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
+          <TurnTime at={item.createdAtIso ?? item.atMs} />
         </span>
       ) : null}
       {!isHuman && item.authorName && !hideAgentIdentity ? <TaskChatBubbleAnswerIdentity item={item} /> : null}

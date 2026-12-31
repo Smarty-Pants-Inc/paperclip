@@ -1,3 +1,5 @@
+import { isFloat } from "@/float/float";
+import { useAllDetails } from "@/float/TaskDetails";
 import { uiRefresh } from "@/lib/ui-refresh";
 import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -401,7 +403,7 @@ function TaskSidePanelForScope({
     // The coordinator panel opens empty on demand, except a chat opens on
     // the tasks from that conversation.
     let tabs = coordinatorWorkspaceEnabled
-      ? restoredRef.current?.userInteracted ? restored?.tabs ?? [] : conversationAgentId ? [taskPanelAgentTasksTab()] : []
+      ? restoredRef.current?.userInteracted ? restored?.tabs ?? [] : conversationAgentId ? [taskPanelAgentTasksTab()] : isFloat() && !issue.conversationAgentId ? [taskPanelPropertiesTab()] : []
       : restored?.tabs ?? (conversationAgentId
       ? [taskPanelAgentTasksTab()]
       : issue.conversationAgentId ? [taskPanelArtifactsTab()] : [taskPanelPropertiesTab()]);
@@ -628,6 +630,8 @@ function TaskSidePanelForScope({
     if (documentDeepLink.focusActivePlan && documentDeepLink.documentKey === "plan" && tab.id === controller.activeTabId) focusPlanPane(bodyRef.current);
     controller.openTab(tab);
   }, [controller.activeTabId, controller.openTab, documentDeepLink, documents, planDocument, location.hash, issue.id]);
+
+  useAllDetails(() => { userInteractedRef.current = true; setLauncherOpen(false); controller.openTab(taskPanelPropertiesTab()); if (viewer.state || viewer.browse) viewer.close(); });
 
   // Existing URL-backed workspace links remain the external integration API.
   useEffect(() => {
