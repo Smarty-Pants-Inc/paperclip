@@ -1,4 +1,5 @@
 import { chooseDeltaBase, deltaRule, findDeltaBase, hasBase, hasShrunk, keepBeforeShrink, layDeltaBeside } from "./remote-workspace-delta-save.fork.js";
+import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
@@ -804,6 +805,7 @@ export async function prepareRemoteWorkspace(input: {
   if (!sameAllocation) {
     if (initial.snapshotId) {
       let step: RemoteWorkspaceRestoreStep = "snapshot_lookup";
+      let base: WorkspaceSnapshotRef | undefined;
       try {
         const retiredCheckPromise = migration === null && !initial.dirty
           ? measureRunPhase("workspace.remote.retired_check", () => isRetiredOwnAllocation(input.db, input.workspace, input.lease, remoteRoot, initial.epoch))
@@ -811,6 +813,7 @@ export async function prepareRemoteWorkspace(input: {
         retiredCheckPromise.catch(() => undefined);
         const snapshot = await measureRunPhase("workspace.remote.snapshot_lookup", () => getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: initial.snapshotId! }));
         if (!snapshot) throw new Error("remote_workspace_snapshot_missing");
+        base = snapshot.base;
         step = "snapshot_download";
         const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-restore-"));
         try {
@@ -839,6 +842,10 @@ export async function prepareRemoteWorkspace(input: {
         // Storage reports a missing saved object as 404. Retrying cannot restore it.
         const objectMissing = error instanceof HttpError && step === "snapshot_download" && error.status === 404;
         if (objectMissing) throw new RemoteWorkspaceRestoreError(step, false, new Error("remote_workspace_snapshot_object_missing"));
+        // Fork: the folder's sandbox, if it still has one, is the only place left with all its files. The record keeps it there.
+        if (error instanceof Error && error.message === BASE_INVALID && base) await recordLostBase(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id,
+          runId: input.runId, epoch: initial.epoch, base })
+          .catch((failure: unknown) => logger.warn({ err: failure, runId: input.runId }, "The loss of a workspace save's base could not be recorded"));
         // Server /tmp exhaustion during snapshot download is not a storage provider outage
         // and retrying into the same full /tmp will fail again.
         if (step === "snapshot_download" && isLocalDiskFullError(error)) {
