@@ -252,7 +252,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       expect(await claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here", now: new Date(Date.now() + 11 * 60_000),
         deferIneligible: false, onError: error => { throw error; } })).toEqual([]);
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id)))[0]).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
-      expect((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]).toMatchObject({ status: "blocked", executionRunId: null });
+      expect((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]).toMatchObject({ status, executionRunId: null });
     });
     await branch(async db => {
       const [later] = await db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: "And May." }).returning();
