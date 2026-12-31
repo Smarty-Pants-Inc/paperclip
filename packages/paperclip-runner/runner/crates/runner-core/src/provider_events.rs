@@ -2042,6 +2042,13 @@ pub fn normalize_codex_notification_with_subagents(
                 notice["category"] = json!("pi_stop_returned_input");
                 notice["details"] = json!([{ "name": "returnedCommentIds", "value": bounded_text(&ids.join(","), 4000) }]);
             }
+            // Fork: the Pi driver could not save the conversation's history. The driver's code is the notice's category, so
+            // the backend can tell this notice from any other warning and keep it when it comes after a cancel. A person
+            // can do nothing about it: like the plain warning it was, it stays in the run's record and out of the chat.
+            if method == "warning" && string(params.get("code")) == "pi_history_failure" {
+                notice["category"] = json!("pi_history_failure");
+                notice["userActionable"] = json!(false);
+            }
             push(
                 &mut events,
                 "provider.notice.recorded",
