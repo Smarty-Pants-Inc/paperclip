@@ -115,6 +115,8 @@ async function checkHolder(runner: CommandManagedRuntimeRunner, holder: SandboxR
       holder.processStartFingerprint ?? "", ...(signal ? [signal] : [])],
     bypassSession: true,
     timeoutMs: 10_000,
+    // Fork: a look may be asked twice, a signal may not.
+    ...(signal ? {} : { repeatAfterMs: 10_000 }),
   }).catch(() => null);
   return !result || result.timedOut ? null : result.exitCode;
 }
@@ -160,6 +162,7 @@ async function probeHolders(runner: CommandManagedRuntimeRunner, holders: Sandbo
         holder.processStartFingerprint ?? ""])],
     bypassSession: true,
     timeoutMs: 15_000,
+    repeatAfterMs: 15_000,
   }).catch(() => null);
   const lines = result && !result.timedOut && result.exitCode === 0 ? result.stdout.split("\n") : [];
   if (lines.length !== holders.length + 2 || lines[holders.length] !== "END") return null;
@@ -172,6 +175,7 @@ async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, run
     args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-port-holders", runtimeRoot, ownSessionRoot],
     bypassSession: true,
     timeoutMs: 15_000,
+    repeatAfterMs: 15_000,
   }).catch(() => null);
   if (!listed || listed.exitCode !== 0 || listed.timedOut) return { listed, holders: null };
   const endIndex = listed.stdout.lastIndexOf("\n", listed.stdout.length - 2) + 1;
