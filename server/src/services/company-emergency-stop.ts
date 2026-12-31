@@ -429,10 +429,10 @@ export async function emergencyStopCompany(
     if (!deps.cancelRun) return;
     for (const run of runs) {
       try {
-        await deps.cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop" });
+        await retryTransientLockContention(async () => deps.cancelRun!(run.id, stopMessage, { errorCode: "company_emergency_stop" }), 3);
       } catch (error) {
         logger.warn({ err: error, companyId, runId: run.id }, "Emergency STOP run cancellation failed; falling back to direct DB cancellation");
-        await db
+        await retryStopTransaction(async () => db
           .update(heartbeatRuns)
           .set({
             status: "cancelled",
@@ -447,7 +447,7 @@ export async function emergencyStopCompany(
               eq(heartbeatRuns.companyId, companyId),
               inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
             ),
-          )
+          ))
           .catch((err: unknown) => logger.warn({ err, companyId, runId: run.id }, "Emergency STOP direct run cancellation failed"));
       }
     }

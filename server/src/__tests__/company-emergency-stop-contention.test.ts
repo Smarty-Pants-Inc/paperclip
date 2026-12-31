@@ -58,6 +58,21 @@ describe.skipIf(!support.supported)("Emergency STOP while agents write", () => {
     expect(await emergencyResumeCompany(db, companyId, { actor })).toMatchObject({ emergencyStopped: false });
   }, 30_000);
 
+  it("asks again for a turn whose cancellation the database gave up", async () => {
+    const { companyId } = await company("SCC");
+    const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent!.id, status: "running", contextSnapshot: {} });
+    let asked = 0;
+    await expect(emergencyStopCompany(db, companyId, { reason: null, actor }, { cancelRun: async id => {
+      if (++asked === 1) throw Object.assign(new Error("deadlock detected"), { code: "40P01" });
+      await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled" }).where(eq(heartbeatRuns.id, id));
+    } })).resolves.toMatchObject({ emergencyStopped: true, activeRuns: 0 });
+    expect(asked).toBe(2);
+    const [run] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run?.errorCode).toBe("cancelled");
+  }, 30_000);
+
   it("isn't held up by writes that only refer to the company, and still ends the start one of them was making", async () => {
     const { companyId } = await company("SCB");
     const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
