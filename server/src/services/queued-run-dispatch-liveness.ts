@@ -1,7 +1,7 @@
 import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
-import { modelLimitsSql } from "./heartbeat/run-slot-settings.js";
+import { modelSlotWatchSql, type ModelSlotWatch } from "./heartbeat/run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
 import type { QueuedRunAgentScope } from "./run-dispatch-notifications.js";
 
@@ -14,7 +14,7 @@ const NOT_READY_AGENT_STATUSES = ["paused", "terminated", "pending_approval"];
 const UNDISPATCHED_PAGE_SIZE = 500;
 
 export type UndispatchedQueuedRun = {
-  checkModels?: boolean;
+  modelWatch?: ModelSlotWatch | null;
   runId: string;
   companyId: string;
   agentId: string;
@@ -35,7 +35,7 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       agentId ? eq(heartbeatRuns.agentId, agentId) : undefined))
     .groupBy(heartbeatRuns.companyId, heartbeatRuns.agentId).as("agent_live_runs");
   return db.select({
-    ...(checkModels ? { checkModels: sql<boolean>`${modelLimitsSql()} is not null` } : {}),
+    ...(checkModels ? { modelWatch: modelSlotWatchSql() } : {}),
     runId: heartbeatRuns.id,
     companyId: heartbeatRuns.companyId,
     agentId: heartbeatRuns.agentId,
