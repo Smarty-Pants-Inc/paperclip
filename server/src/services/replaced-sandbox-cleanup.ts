@@ -25,7 +25,10 @@ const putAwayUntilSql = () => sql`(${environmentLeases.metadata}#>>${`{${SANDBOX
 
 function replacedSandboxCondition() {
   return and(
-    sql`${environmentLeases.status} = 'retained'`,
+    // A stop while the files were held left a released, parked disk. Pick it up once
+    // the last hold ends, including a release that raced the stop receipt.
+    sql`(${environmentLeases.status} = 'retained' or
+      (${environmentLeases.status} = 'released' and ${environmentLeases.metadata} ? ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}))`,
     reusableSandboxRetiredSql(),
     sql`${environmentLeases.provider} is not null and ${environmentLeases.provider} <> 'local'`,
     sql`${environmentLeases.providerLeaseId} is not null`,

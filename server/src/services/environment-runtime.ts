@@ -25,6 +25,7 @@ import {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
   REUSABLE_SANDBOX_RESUME_BUDGET_MS,
   keepReplacedReusableSandboxLease,
+  noteSandboxWake,
   nameReusableSandboxReplacement,
   sandboxAwaitingReplacement,
   tryRetiredSandboxOnceMore,
@@ -344,7 +345,8 @@ export {
   type EnvironmentDriverCapabilitySupport,
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
-import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
+import { SANDBOX_OPEN_IN_DOUBT_KEY } from "./sandbox-open-in-doubt.fork.js";
+import { WARM_EXPIRY_RECHECK_AT_KEY, WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
 import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
@@ -1367,8 +1369,12 @@ async function settleWait(db: Db, input: {
   companyId: string; environmentId: string; executionWorkspaceId: string | null; issueId: string | null;
   agentId: string; heartbeatRunId: string; arbitration?: PredecessorStopArbitration;
 }): Promise<{ waited: boolean }> {
-  const deadline = Date.now() + Math.min(SETTLING_REUSABLE_LEASE_WAIT_MS,
-    input.arbitration ? Math.max(0, input.arbitration.deadlineAt - performance.now()) : Infinity);
+  const began = Date.now();
+  const remaining = input.arbitration ? Math.max(0, input.arbitration.deadlineAt - performance.now()) : Infinity;
+  const deadline = began + Math.min(SETTLING_REUSABLE_LEASE_WAIT_MS, remaining);
+  // A failed wake's stop can run for a full minute. It may not be the newest lease, so it
+  // need not have gone through predecessor arbitration. Never start a new clock per row.
+  const stopDeadline = began + Math.min(60_000, remaining);
   let waited = false;
   for (;;) {
     const nowMs = Date.now();
@@ -1381,8 +1387,15 @@ async function settleWait(db: Db, input: {
         eq(environmentLeases.leasePolicy, "reuse_by_environment"),
         or(eq(environmentLeases.status, "active"), and(eq(environmentLeases.status, "pending_cleanup"),
           sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`)),
-        // The arbitrated stop is never waited for again; any other predecessor keeps the stock wait, within D.
+        // After the ordinary wait only an unresolved, in-flight stop of a woken sandbox counts.
+        nowMs >= deadline ? and(eq(environmentLeases.status, "pending_cleanup"),
+          sql`${environmentLeases.metadata} ? ${SANDBOX_OPEN_IN_DOUBT_KEY}`,
+          sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+          sql`${pendingCleanupDeadlineSql(nowMs)} > ${nowMs}`) : undefined,
+        // The arbitrated stop is never waited for again.
         input.arbitration ? ne(environmentLeases.id, input.arbitration.leaseId) : undefined,
+        // Fork: nor is that of a sandbox whose place another one has taken: no start goes back to it.
+        sql`${environmentLeases.metadata}#>>${`{${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY},replacementLeaseId}`} is null`,
         ne(environmentLeases.heartbeatRunId, input.heartbeatRunId),
         input.executionWorkspaceId
           ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
@@ -1399,7 +1412,7 @@ async function settleWait(db: Db, input: {
           ),
         ),
       )).limit(1);
-    if (!settling || Date.now() >= deadline) return { waited };
+    if (!settling || nowMs >= stopDeadline) return { waited };
     waited = true;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
@@ -2654,24 +2667,35 @@ function createSandboxEnvironmentDriver(
             && pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease");
           let lastRun: Awaited<ReturnType<typeof resumeLeaseLastRun>> | undefined;
           const reusableLeaseProviderId = reusableLease.providerLeaseId;
-          const askToResume = (timeoutMs: number): Promise<PluginEnvironmentResumeLeaseResult> => pluginWorkerManager.call(
-            pluginProvider.resolved.plugin.id,
-            "environmentResumeLease",
-            {
-              driverKey: parsed.config.provider,
-              companyId: input.companyId,
-              environmentId: input.environment.id,
-              issueId: input.issueId,
-              runId: input.heartbeatRunId ?? undefined,
-              config: workerConfig,
-              providerLeaseId: reusableLeaseProviderId,
-              // Fork: what the server owes this sandbox is no part of it. A provider can hand back all it gets.
-              leaseMetadata: withoutReplacementMarker(reusableLease.metadata) ?? undefined,
-              leaseStatus: reusableLease.status,
-              lastRun,
-            },
-            timeoutMs,
-          );
+          // Fork: no wake without a note that the sandbox can be up, whatever the answer is. The answer only ends the wait for this wake.
+          const askToResume = async (timeoutMs: number): Promise<PluginEnvironmentResumeLeaseResult> => {
+            const endWake = await noteSandboxWake(db, reusableLease, timeoutMs);
+            if (!endWake) {
+              throw new ReusableSandboxResumeError({ provider: parsed.config.provider, providerLeaseId: reusableLeaseProviderId });
+            }
+            try {
+              return await pluginWorkerManager.call(
+                pluginProvider.resolved.plugin.id,
+                "environmentResumeLease",
+                {
+                  driverKey: parsed.config.provider,
+                  companyId: input.companyId,
+                  environmentId: input.environment.id,
+                  issueId: input.issueId,
+                  runId: input.heartbeatRunId ?? undefined,
+                  config: workerConfig,
+                  providerLeaseId: reusableLeaseProviderId,
+                  // Fork: what the server owes this sandbox is no part of it. A provider can hand back all it gets.
+                  leaseMetadata: withoutReplacementMarker(reusableLease.metadata) ?? undefined,
+                  leaseStatus: reusableLease.status,
+                  lastRun,
+                },
+                timeoutMs,
+              );
+            } finally {
+              await endWake().catch(() => undefined);
+            }
+          };
           if (replacingUnretiredOwner) {
             replacementReason = "resume_failed";
             replacementPlan = unretiredOwnerPlan;
@@ -2751,7 +2775,8 @@ function createSandboxEnvironmentDriver(
           } catch (error) {
             // The provider starts no sandbox before a named time: a new one
             // would be refused too. Keep the lease untouched for the wait.
-            if (error instanceof EnvironmentProviderUnavailableError) throw error;
+            // Fork: nor for a sandbox that somebody else has taken since: it was not asked for.
+            if (error instanceof EnvironmentProviderUnavailableError || error instanceof ReusableSandboxResumeError) throw error;
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             const planFor = (providerCannotStart: boolean) => reusableSandboxReplacementPlan({
@@ -2990,6 +3015,8 @@ function createSandboxEnvironmentDriver(
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
           ...withoutReplacementMarker(sanitizedProviderMetadata),
+          // Fork: the pause of an earlier wake is over with this one.
+          [WARM_EXPIRY_RECHECK_AT_KEY]: undefined,
           // A reused allocation carries its successfully handled process-loss
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
@@ -3041,8 +3068,10 @@ function createSandboxEnvironmentDriver(
           metadata: pluginLeaseMetadata,
           markReplacedSandbox: (replacementReason === "resume_failed" || retiredFirst || !reusableLease) && replacedLease && input.heartbeatRunId
             ? (tx, replacementLeaseId) => (retiredFirst || !reusableLease ? nameReusableSandboxReplacement
-                : replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
+                // Fork: a mark alone stops nothing. One that wasn't stopped before this start owes a stop, and what it alone holds is never destroyed.
+                : replacementPlan === "keep" && replacedLease.status !== "retained" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
                 db: tx, lease: replacedLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId,
+                onlyCopy: replacementPlan === "keep",
               })
             : undefined,
           reusesReusableLeaseId:
@@ -6095,6 +6124,14 @@ export function environmentRuntimeService(
           clearInterval(renewal);
         }
       }
+    },
+
+    // An uncertain wake only permits a stop, never an ordinary release or a destroy.
+    supportsSandboxStop(lease: Pick<EnvironmentLease, "provider" | "metadata">): boolean {
+      if (!lease.provider) return false;
+      if (isBuiltinSandboxProvider(lease.provider)) return typeof getBuiltinSandboxProvider(lease.provider)?.stopLease === "function";
+      const pluginId = readString(lease.metadata?.pluginId);
+      return Boolean(pluginId && pluginWorkerManager?.getWorker(pluginId)?.supportedMethods?.includes("environmentStopLease"));
     },
 
     // Report whether the provider worker can run an orphan teardown now. The

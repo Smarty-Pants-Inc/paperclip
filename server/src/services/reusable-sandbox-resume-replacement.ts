@@ -1,10 +1,11 @@
 import { and, desc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, type PluginEnvironmentLeaseObservation, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
-import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { readNativeHarnessBackupStamp, type NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
@@ -17,9 +18,11 @@ import { verifyRecoverableNativeHarnessBackup, durableNativeHarnessStorage, veri
 import { saveIsReadByStart } from "./native-runtime/unread-saved-conversation.fork.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
+import { readSandboxOpenInDoubt, SANDBOX_OPEN_IN_DOUBT_KEY, sandboxWokenSql } from "./sandbox-open-in-doubt.fork.js";
 import { SANDBOX_PUT_AWAY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "./sandbox-stop-and-retain.js";
 import { noteRunWaitsForComputer } from "./run-startup-stage.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+import { WARM_EXPIRY_RECHECK_AT_KEY } from "./warm-sandbox-expiry.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxRetiredSql, reusableSandboxTriedBySql } from "./reusable-sandbox-kept-marker.js";
 
@@ -372,14 +375,58 @@ export async function waitForOnlyCopy<Back extends object>(db: Db, input: Parame
   } finally { noteRunWaitsForComputer(input.runId, false); }
 }
 
+/** A provider can go on with a wake whose answer nobody waits for any more. */
+const WAKE_ENDS_LATE_MS = 30_000;
+
+/**
+ * Fork: record that the sandbox may be up before asking the provider. A warm sandbox already
+ * counts as live, so only its expiry has to wait. Return null if someone else took it.
+ *
+ * Each wake reserves a distinct deadline under the row lock. Its answer may shorten only its
+ * own reservation, and never past a wake it overlapped or the old session's time to save.
+ * Losing an answer (or the server) simply leaves the longer deadline in place.
+ */
+export async function noteSandboxWake(db: Db, lease: EnvironmentLease, timeoutMs: number) {
+  return db.transaction(async tx => {
+    // Serialize with the press: either this note commits first, or the start sees the stop.
+    const [company] = await tx.select({ status: companies.status, reason: companies.pauseReason }).from(companies)
+      .where(eq(companies.id, lease.companyId)).for("key share");
+    if (!company || (company.status === "paused" && company.reason === "emergency_stop")) return null;
+    const [row] = await tx.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
+      .from(environmentLeases).where(and(predecessor(lease, lease.companyId),
+        inArray(environmentLeases.status, ["active", "released", "retained"]),
+        sql`not coalesce(${environmentLeases.metadata} ? 'reusableLeaseSuccessor', false)`)).for("update");
+    if (!row) return null;
+    if (row.status === "active") return async () => {};
+    const released = row.status === "released";
+    const path = released ? [SANDBOX_OPEN_IN_DOUBT_KEY, "notBefore"] : [WARM_EXPIRY_RECHECK_AT_KEY];
+    const prior = released ? readSandboxOpenInDoubt(row.metadata)?.notBefore : row.metadata?.[WARM_EXPIRY_RECHECK_AT_KEY];
+    const now = new Date();
+    const floor = Math.max(typeof prior === "number" ? prior : 0, warmSaveDeadline(lease)?.getTime() ?? 0);
+    const until = Math.max(now.getTime() + timeoutMs + WAKE_ENDS_LATE_MS, floor + 1);
+    const scope = and(predecessor(lease, lease.companyId), eq(environmentLeases.status, row.status));
+    if (released) await notifyDeliveryWork(tx, DELIVERY_QUEUES.environmentCleanup);
+    await tx.update(environmentLeases).set({ updatedAt: now, metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+      || ${released ? sandboxWokenSql(now, until) : sql`${JSON.stringify({ [WARM_EXPIRY_RECHECK_AT_KEY]: until })}::jsonb`}` }).where(scope);
+    return () => db.transaction(async end => {
+      if (released) await notifyDeliveryWork(end, DELIVERY_QUEUES.environmentCleanup);
+      await end.update(environmentLeases).set({ updatedAt: new Date(), metadata: sql`jsonb_set(${environmentLeases.metadata},
+        ${sql.param(path)}::text[], to_jsonb(${Math.max(floor, Date.now() + WAKE_ENDS_LATE_MS)}::bigint))` })
+        .where(and(scope, sql`${environmentLeases.metadata} #>> ${sql.param(path)}::text[] = ${String(until)}`));
+    });
+  });
+}
+
 /**
  * The receipt of an earlier stop says nothing about a sandbox that was woken since. Without it the lease is like that of any other
  * sandbox that nobody uses: the ordinary idle expiry stops it, keeps its disk and writes a new receipt, and a message before that
- * finds the sandbox as before. Nothing is written over a lease that a cleanup, a replacement or another run has taken.
+ * finds the sandbox as before. Nothing is written over a lease that a cleanup, a replacement or another run has taken. While the
+ * session's owner may still save from it, the note of the wake stands instead: it knows that time.
  */
 async function oweStopAfterWake(db: Db, lease: EnvironmentLease): Promise<void> {
+  if ((warmSaveDeadline(lease)?.getTime() ?? 0) > Date.now()) return;
   await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "retained", updatedAt: new Date(),
-    metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'` })
+    metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt' - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text` })
     .where(and(predecessor(lease, lease.companyId), eq(environmentLeases.status, "released"),
       sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped'`,
       sql`not (${environmentLeases.metadata} ?| array['reusableLeaseSuccessor', ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}])`))
@@ -490,7 +537,7 @@ export async function tryRetiredSandboxOnceMore(db: Db, lease: EnvironmentLease,
     return tx.update(environmentLeases).set({
       status: "retained", cleanupStatus: "success", failureReason: null, releasedAt: null, lastUsedAt: new Date(), updatedAt: new Date(),
       metadata: sql`(jsonb_set(${environmentLeases.metadata}, array[${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, 'triedBy']::text[], to_jsonb(${runId}::text))
-        - ${SANDBOX_STOP_AND_RETAIN_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
+        - ${SANDBOX_STOP_AND_RETAIN_KEY}::text - ${SANDBOX_PUT_AWAY_KEY}::text - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text - 'sandboxStopAndRetainReceipt' - 'remoteExecutionTermination' - 'pendingCleanupAttemptId'
         - 'pendingCleanupInFlight' - 'pendingCleanupLeaseExpiresAtMs' - 'pendingCleanupRetryAfterMs' - 'pendingCleanupRetryAttempts'
         - 'pendingCleanupRetryCapWarned')`,
     }).where(and(predecessor(lease, lease.companyId), inArray(environmentLeases.status, ["pending_cleanup", "released", "retained"]),
@@ -561,6 +608,10 @@ export async function retireReplacedReusableSandboxLease(input: {
     updatedAt: now,
     metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb
       || case when ${held} then ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_PARKED_KEY]: { parkedAt: now.toISOString() } })}::jsonb
+        || case when ${environmentLeases.status} = 'retained' then jsonb_build_object(${SANDBOX_OPEN_IN_DOUBT_KEY}::text,
+          jsonb_build_object('since', ${now.toISOString()}::text, 'stops', 0, 'notBefore',
+            coalesce(${environmentLeases.metadata}->${WARM_EXPIRY_RECHECK_AT_KEY}, to_jsonb(${now.getTime()}::bigint))))
+          else '{}'::jsonb end
       else '{}'::jsonb end`,
   }).where(and(
     predecessor(lease, input.companyId),

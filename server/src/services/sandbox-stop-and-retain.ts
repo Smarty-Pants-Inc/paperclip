@@ -149,14 +149,16 @@ export async function confirmSandboxRecoveryRestart(db: Db, lease: typeof enviro
 }
 
 /** Fork: the open was never confirmed, or it was only for a look at the files, and now the stop failed. The earlier receipt comes back, for nobody's work may wait for this sandbox. But
- * it can be up all the same, so the lease says so, and the cleanup stops it later (stopSandboxesOpenedInDoubt). */
+ * it can be up all the same, so the lease says so, and the cleanup stops it later (stopSandboxOpenedInDoubt). */
 export async function restoreSandboxStopAfterFailedRestart(db: Db, lease: typeof environmentLeases.$inferSelect, options: { attemptId: string }) {
   const prior = suspendedSandboxStop(lease);
-  if (!prior) return null;
-  const restored = { remoteExecutionTermination: prior.remoteExecutionTermination,
-    ...(prior.sandboxStopAndRetainReceipt === undefined ? {} : { sandboxStopAndRetainReceipt: prior.sandboxStopAndRetainReceipt }) };
-  if ((restored.remoteExecutionTermination as { state?: unknown } | undefined)?.state !== "stopped"
-    || !hasRemoteTerminationReceipt({ ...lease, status: "released", cleanupStatus: "success", metadata: { ...lease.metadata, ...restored } })) return null;
+  // A failed wake can also have come from a release with no receipt. Give back that same
+  // unverified state, not a made-up receipt and not an indefinite cleanup claim.
+  if (!prior && (!readSandboxOpenInDoubt(lease.metadata) || !readStopOnlyCleanup(lease) || hasNativeWorkspaceExportResume(lease))) return null;
+  const restored: Record<string, unknown> = prior ? { remoteExecutionTermination: prior.remoteExecutionTermination,
+    ...(prior.sandboxStopAndRetainReceipt === undefined ? {} : { sandboxStopAndRetainReceipt: prior.sandboxStopAndRetainReceipt }) } : {};
+  if (prior && ((restored.remoteExecutionTermination as { state?: unknown } | undefined)?.state !== "stopped"
+    || !hasRemoteTerminationReceipt({ ...lease, status: "released", cleanupStatus: "success", metadata: { ...lease.metadata, ...restored } }))) return null;
   const now = new Date();
   const [updated] = await writeEnvironmentCleanup(db, async tx => {
     await notifyRetainedNativeSessionCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId! });
@@ -202,11 +204,11 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
  * the stop and retries it until the provider confirms. A destroyed sandbox, a
  * stop already in progress and a sandbox another lease holds are left alone;
  * the caller verifies that the run has ended. */
-export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect) {
+export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect, claim?: Record<string, unknown>) {
   if (!lease.heartbeatRunId || !lease.provider || lease.provider === "local" || !lease.providerLeaseId
     || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)
     || (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "destroyed") return null;
-  return prepareStopAndRetain(db, lease, lease.status);
+  return prepareStopAndRetain(db, lease, lease.status, undefined, undefined, undefined, claim);
 }
 
 async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, recovery: Record<string, unknown> = {},

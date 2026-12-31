@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import { environmentLeases } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
+import { SANDBOX_OPEN_IN_DOUBT_KEY } from "./sandbox-open-in-doubt.fork.js";
 
 export const REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY = "reusableSandboxKeptAfterReplacement";
 
@@ -9,10 +10,10 @@ export function reusableSandboxKeptAfterReplacement(lease: Pick<EnvironmentLease
   return typeof marker === "object" && marker !== null && !Array.isArray(marker);
 }
 
-/** Fork: the mark is the server's own, on the one lease it was written on. */
+/** Fork: the mark and the note of a stop that is owed are the server's own, on the one lease they were written on. */
 export function withoutReplacementMarker<T extends Record<string, unknown> | null | undefined>(metadata: T): T {
-  if (!metadata || !Object.hasOwn(metadata, REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY)) return metadata;
-  const { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: _mark, ...rest } = metadata;
+  if (!metadata) return metadata;
+  const { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: _mark, [SANDBOX_OPEN_IN_DOUBT_KEY]: _note, ...rest } = metadata;
   return rest as T;
 }
 
