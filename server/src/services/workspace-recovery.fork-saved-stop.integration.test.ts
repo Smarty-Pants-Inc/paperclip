@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { createDb, environmentLeases, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+  nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { waitForReal } from "../__tests__/helpers/deferred-execution-receipt-harness.js";
 import { getStorageService } from "../storage/index.js";
 import { acceptedRemoteExport, action, connectionString, db, run, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
@@ -12,11 +13,14 @@ import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { registerWorkspaceRecoveryWork } from "./workspace-recovery-work.js";
 import { ENVIRONMENT_CLEANUP_RETRY_MS } from "./environment-cleanup-state.js";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
+import { getExecutionBlocker } from "./execution-blocker.js";
 import { heartbeatService } from "./heartbeat.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { prepareHistoricalSandboxStopVerification, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
+import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
+import { requestTaskRetry } from "./task-retry.js";
 import { reconcileRetainedWorkspaces, recoverRetainedWorkspace } from "./workspace-recovery.js";
 import { verifiedWorkspaceRepairReceipt, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 
@@ -121,6 +125,58 @@ describe("a saved remote workspace waiting only for its stop", () => {
     expect(workspaceRecoveryDisplay(held.evidence, f.runId)).toMatchObject({ status: "blocked", message: expect.stringMatching(/stop.*Retry/i) });
     expect(await f.leaseRow()).toMatchObject({ status: "pending_cleanup", metadata: { sandboxStopAndRetain: { leaseId: f.lease.id } } });
     expect((await f.finalizer()).phase).toBe("terminal_failure");
+    expect(f.downloads).toHaveLength(1);
+  }, 30_000);
+
+  it("offers Retry after the saved stop passes to the board despite a sibling's pending restore check", async () => {
+    const f = await scene();
+    // A failed opening, not an accepted result. The restore hold is resolved without replay;
+    // the separate crash hold still checks whether the files are ready.
+    const crash = "native_provider_process_crashed";
+    const restore = { workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: f.source.resultJson!.workspaceRestoreRecovery };
+    const [issue] = await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId)).returning();
+    await db.update(nativeRunFinalizations).set({ resultId: null, failureCode: crash }).where(eq(nativeRunFinalizations.runId, f.runId));
+    await db.delete(nativeRunResults).where(eq(nativeRunResults.runId, f.runId));
+    await db.update(heartbeatRuns).set({ errorCode: crash, resultJson: restore }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issueRecoveryActions).set({ cause: "native_continuation_requires_reconciliation", status: "resolved", outcome: "blocked",
+      evidence: { ...(await action(f.actionId)).evidence, ...restore, continuationDelivery: "invalidated",
+        automaticRecovery: { policy: "preserve_without_replay_v1", runId: f.runId, replay: "blocked", actionOutcome: "unknown" } },
+    }).where(eq(issueRecoveryActions.id, f.actionId));
+    f.runtime.retryPendingSandboxTeardown.mockResolvedValue({ providerLeaseId: f.providerLeaseId, state: "unknown" });
+    await f.start();
+    const waiting = await f.state();
+    expect(waiting).toMatchObject({ state: "awaiting_evidence", savedStop: { proof: "lineage_ended" } });
+    const deadline = waiting.deadlineAt!;
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      ownerType: "system", cause: crash, fingerprint: randomUUID(), nextAction: "Check the saved files",
+      evidence: { runId: f.runId, freshContinuationCheck: { kind: "exact_recovery_pending",
+        reason: "workspace_recovery_owns_restore", nextCheckAt: deadline + 60_000 } } });
+    const presentation = () => taskInterruptionPresentation(db, issue!);
+    vi.setSystemTime(deadline - 1);
+    expect(await presentation()).toMatchObject({ canRetry: false });
+    vi.setSystemTime(deadline);
+    await f.pass();
+    expect((await action(f.actionId)).ownerType).toBe("board");
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId, canRetry: true,
+      workspaceRepairRequired: true, workspaceRecovery: { status: "blocked", canRetry: true,
+        message: expect.stringContaining("Press Retry to check again.") } });
+    expect(await presentation()).toMatchObject({ observedRunId: f.runId, state: "failed", nextRetryAt: null, canRetry: true });
+
+    const { resultJson } = await run(f.runId);
+    await db.update(heartbeatRuns).set({ resultJson: { ...resultJson, personStop: { requestedAt: new Date().toISOString() } } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    expect(await presentation()).toMatchObject({ observedRunPersonStopped: true, canRetry: false });
+    await db.update(heartbeatRuns).set({ resultJson }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.source.agentId));
+    expect(await presentation()).toMatchObject({ state: "waiting_for_user", userAction: "resume", canRetry: false });
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.source.agentId));
+    const retry = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board",
+      actorSource: "local_implicit", observedRunId: f.runId, idempotencyKey: randomUUID() });
+    expect(retry).toMatchObject({ accepted: true, requestId: expect.any(String), observedRunId: f.runId });
+    expect(await f.state()).toMatchObject({ state: "scheduled", intentId: retry.requestId,
+      preservationOperationIds: waiting.preservationOperationIds });
+    expect(await presentation()).toMatchObject({ canRetry: false });
+    expect((await f.leaseRow()).status).toBe("pending_cleanup");
     expect(f.downloads).toHaveLength(1);
   }, 30_000);
 

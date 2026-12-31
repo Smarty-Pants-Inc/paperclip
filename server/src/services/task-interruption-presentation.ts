@@ -1249,14 +1249,27 @@ export async function taskInterruptionPresentations(
     if (list) list.push(row);
     else freshRowsByKey.set(key, [row]);
   }
-  const freshContinuationFor = (issueId: string, runId: string | undefined): ProjectionState["freshContinuation"] => {
-    const rows = runId ? (freshRowsByKey.get(`${issueId}:${runId}`) ?? []) : [];
+  const freshContinuationFor = (issueId: string, run: ProjectionRun | undefined): ProjectionState["freshContinuation"] => {
+    if (!run) return undefined;
+    const runId = run.id;
+    const rows = freshRowsByKey.get(`${issueId}:${runId}`) ?? [];
     // Only the primary record (it carries `freshContinuation`) says whether a
     // continuation is still on its way; holds coalesced into it never do.
     if (rows.some(row => row.recorded && ["not_requested", "pending"].includes(row.delivery ?? ""))) {
       const pendingSince = Math.max(...rows.filter(row => row.recorded && row.delivery === "pending" && row.status === "resolved"
         && row.schema === pendingSchema && row.reconciledRunId === runId).map(row => Date.parse(row.recordedAt ?? "")));
       return Number.isFinite(pendingSince) ? { state: "continuing", pendingSince } : { state: "continuing" };
+    }
+    // A sibling can still be checking the restore after its stop wait passed to the board.
+    // That check (or eligibility for it) isn't a scheduled turn. Keep real deliveries above
+    // and backoff below; let the normal Retry and restore-hold checks decide the offer.
+    const action = actionMap.get(issueId);
+    if (action?.boardHold && (run.status === "failed" || run.status === "timed_out") && !run.resultJson?.personStopped
+        && !run.resultJson?.pauseStop && !rows.some(row => row.checkKind === "backoff")) {
+      const recovery = readSystemRecovery(action.evidence);
+      if (recovery?.sourceRunId === runId && recovery.state === "exhausted" && !recovery.freshAttemptRunId
+          && recovery.failure?.retryClass === "user_action_required" && recovery.failure.cause?.label === "saved_stop_pending")
+        return undefined;
     }
     const [next] = rows.filter(row => ["exact_recovery_pending", "backoff"].includes(row.checkKind ?? "") && row.nextCheckAt)
       .sort((a, b) => Number(a.nextCheckAt) - Number(b.nextCheckAt));
@@ -1371,7 +1384,7 @@ export async function taskInterruptionPresentations(
     const projectionInput: ProjectionState = { ...facts,
       owedInput: owedInputs.get(issue.id), modelRetryOwed: modelRetryOwed.has(issue.id), failureRun: owedInputs.has(issue.id) ? failureRunMap.get(issue.id) ?? null : undefined,
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
-      freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
+      freshContinuation: freshContinuationFor(issue.id, facts.run),
       automaticDispositionAt: automaticDispositionAt.get(issue.id),
       waitingContinuation: waitingContinuationFor(facts.run),
       recoveryHandedToPerson: handedToPerson.has(issue.id),
