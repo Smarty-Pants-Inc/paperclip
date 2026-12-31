@@ -246,6 +246,7 @@ OAuth credential bodies and redirect locations are redacted from HTTP logs.
 | `paperclip_list_deliverables` | Documents, attachments and work-product references |
 | `paperclip_read_document` | Durable document body and current revision |
 | `paperclip_pending_approvals` | Pending approvals and existing decision links |
+| `paperclip_list_task_questions` | The question cards on a task that name the connected person, with that person's answers; read only. Off by default: see [Question cards](#question-cards-off-by-default) |
 
 `paperclip_create_task` takes at most one of `assigneeAgentId` and
 `assigneeUserId`, the same fields as the REST issues API; passing both is a
@@ -273,6 +274,43 @@ with a request-local verified actor. Existing handlers enforce all domain checks
 and own their transaction/scheduling semantics. Receipts do not turn existing
 asynchronous scheduling into an exactly-once execution guarantee. Creating a
 task is not proof that an agent started or finished it.
+
+### Question cards (off by default)
+
+`paperclip_list_task_questions` lets a person's assistant read the question cards
+on a task that name that person: questions, confirmations, checklists and verdicts.
+It exists only while the experimental setting `enableAssistantQuestionCards` is on.
+The setting covers the whole instance and is off by default. Only an administrator
+of the instance can change it. On a hosted instance that instance's own
+administrator can turn it on too; a Cloud-managed configuration cannot. The
+settings page has no switch for it, so the administrator sends, while signed in:
+
+```http
+PATCH /api/instance/settings/experimental
+{ "enableAssistantQuestionCards": true }
+```
+
+While it is off, the call is missing from `tools/list` and `paperclip_search_api`,
+and calling it is refused, also through `paperclip_call_api`.
+
+The person must be able to read the task. The call then returns, and counts, only
+the cards addressed to the person. A card addressed to somebody else or to an agent
+is neither listed nor counted. The same holds for a card that names nobody, so an
+empty list doesn't mean that nothing waits for this person. The call's description
+always says so; it never says that such a card is on a particular task.
+
+`waiting` says whether the card still waits, as in the Inbox. A card that was set
+aside, or whose place a newer confirmation for the same person took, no longer
+waits, although nobody answered it and its `status` is still `pending`. A card that
+the person only archived in their own Inbox still waits.
+
+`answer` holds only what this person decided: on a card with several items, only
+their own items. A card that somebody else closed has the status `resolved`, without
+the answer, the reason or who gave it. One that a later comment, a newer card or the
+end of the task closed is `expired`, without a reason. An answer that an agent
+recorded from the person's comment counts as the agent's. A card that holds a tool
+call, a secret or a sign-in shows its prompt alone. A card can only be answered in
+Paperclip.
 
 ## Hosted onboarding and release gates
 
