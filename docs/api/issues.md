@@ -96,6 +96,12 @@ Read-only bootstrap endpoint for cold browser loads of `/:companyPrefix/chats/:a
   - `bootstrap`: When `chat` is non-null, the single-issue chat-bootstrap payload (identical to `GET /api/issues/{ref}/chat-bootstrap`); `null` when `chat` is `null`.
 - **Error responses**: `400` on unexpected query parameters, `401` when unauthenticated, `403` for non-board or scoped board API keys, `404` when the company prefix is unknown/inaccessible, the agent is missing/unreadable, or the conversation is unreadable, and `409` when `agentRef` is ambiguous.
 
+## Edit or delete a work product
+
+`PATCH /api/work-products/{id}` lets an agent edit a work product but not change its `createdByRunId`. A change of creator is refused with `403` (`work_product_creator_kept`) before any part of the edit is saved.
+
+`DELETE /api/work-products/{id}` removes the work product from the task. After the usual task checks, an agent may remove it only if one of its own runs made it. Otherwise, including when no run is recorded, the server returns `403` (`work_product_kept`) and changes nothing. A person with permission to edit the task can still remove it.
+
 ## Pull request work products
 
 `GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`

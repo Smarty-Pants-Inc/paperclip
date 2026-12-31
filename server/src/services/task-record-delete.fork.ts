@@ -44,6 +44,28 @@ export async function assertAgentDeletesNoTaskRecord(tx: Pick<Db, "select">, tas
   );
 }
 
+/** Check the persisted creator after the task lock and hold the product through deletion, even against a board edit. */
+export async function assertAgentDeletesOwnWorkProduct(
+  tx: Pick<Db, "select">,
+  product: { id: string; companyId: string; issueId: string },
+  agentId: string,
+) {
+  const [owned] = await tx.select({ id: issueWorkProducts.id }).from(issueWorkProducts)
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, issueWorkProducts.createdByRunId),
+      eq(heartbeatRuns.companyId, issueWorkProducts.companyId),
+      eq(heartbeatRuns.agentId, agentId),
+    ))
+    .where(and(eq(issueWorkProducts.id, product.id), eq(issueWorkProducts.companyId, product.companyId),
+      eq(issueWorkProducts.issueId, product.issueId)))
+    .for("update", { of: issueWorkProducts });
+  if (owned) return;
+  throw forbidden(
+    "This work product isn't attributed to one of your runs; a person can remove it.",
+    { code: "work_product_kept" },
+  );
+}
+
 /**
  * Deleting a file erases its bytes for good. An agent may do that only to a file that an agent made: what a person uploaded, and what came in
  * by mail or chat (which records no uploader), is part of the task's record. Call this before anything of the file is withdrawn or removed.
