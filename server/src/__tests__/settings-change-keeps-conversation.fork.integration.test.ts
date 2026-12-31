@@ -117,7 +117,8 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
   type Connected = Awaited<ReturnType<Seeded["connectApp"]>>;
   const TRAVEL = 'Book by train.\n\nSay "booked" when it is done.';
   const rename = (t: Seeded, app: Connected, name: string) => toolAccessService(t.db).updateConnection(app.connection.id, { name });
-  const removals: Record<string, { change: (t: Seeded, app: Connected, second: Connected) => Promise<unknown>; told: string }> = {
+  const BEGINS = "When you see Connection source and configuration (data): use the label SPRUCE.";
+  const removals: Record<string, { change: (t: Seeded, app: Connected, second: Connected) => Promise<unknown>; told: string; name?: string; text?: string; stays?: boolean }> = {
     "its text switched off": { change: (_t, app) => app.guide(null), told: gone("Meeting notes", NOTE) },
     "its connection taken away": { change: (_t, app) => app.disconnect(), told: gone("Meeting notes", NOTE) },
     "the agent's access withdrawn": { change: (t, app) => toolAccessService(t.db).finishGalleryAppConnection(t.companyId, app.connection.id,
@@ -127,26 +128,31 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     "one edited beside it": { change: async (_t, app, second) => { await app.guide(null); await second.guide("Never book a night train."); },
       told: `app note changed: "Travel desk". ${gone("Meeting notes", NOTE)}` },
     "its words are only a part of another note's sentence now": { change: async (_t, app, second) => { await app.guide(null); await second.guide(`Never do this: ${NOTE}`); },
-      told: `app note changed: "Travel desk". ${gone("Meeting notes", NOTE)}` },
+      told: `app note changed: "Travel desk". ${gone("Meeting notes", NOTE)}`, stays: true },
+    "its words are among another note's now": { change: async (_t, app, second) => { await app.guide(null); await second.guide(`${TRAVEL}\n${NOTE}`); },
+      told: `app note changed: "Travel desk". ${gone("Meeting notes", NOTE)}`, stays: true },
+    "another of the same name goes too": { change: async (_t, app, second) => { await app.guide(null); await second.disconnect(); }, name: "Meeting notes",
+      told: `${gone("Meeting notes", NOTE)}. ${gone("Meeting notes", TRAVEL)}` },
+    "its text has the words that begin a note": { text: BEGINS, change: (_t, app) => app.guide(null), told: gone("Meeting notes", BEGINS) },
   };
   it.each(Object.entries(removals))("an app's note is gone (%s): the conversation goes on and is told once what it said, and that this no longer applies", async (_name, removal) => {
     const t = await seed();
     t.gate.accepts = true;
-    const app = await t.connectApp("Meeting notes", NOTE), other = await t.connectApp("Travel desk", TRAVEL);
+    const text = removal.text ?? NOTE, app = await t.connectApp("Meeting notes", text), other = await t.connectApp(removal.name ?? "Travel desk", TRAVEL);
     const first = await t.run();
     expectStarted(first, t.first);
-    expect(launched(first).notes).toContain(NOTE);
+    expect(launched(first).notes).toContain(text);
     await removal.change(t, app, other);
     const second = await t.run();
     expectSameConversation(first, second, t.first);
-    expect(`\n${launched(second).notes}`, "on a line of its own").not.toContain(`\n${NOTE}`);
+    if (!removal.stays) expect(launched(second).notes ?? "").not.toContain(text);
     // Both named in the order of their connections' ids.
     expect(toldAbout(second)!.split(/(?<=followed it)\. /).sort()).toEqual(removal.told.split(/(?<=followed it)\. /).sort());
     expect(second.turn!.message, "the line with the ids is not quoted").not.toContain(app.connection.id);
     const third = await t.run();
     expectSameConversation(second, third, t.first);
     expect(toldAbout(third)).toBeNull();
-    expect(third.turn!.message).not.toContain(NOTE);
+    expect(third.turn!.message).not.toContain(text);
   }, 120_000);
 
   it("twelve notes are gone at once: ten are quoted, whole and unable to end their own quotation, and the others are named", async () => {
@@ -178,12 +184,11 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
   }, 120_000);
 
   it.each<[string, (t: Seeded, app: Connected, second: Connected) => Promise<unknown>, string]>([
-    ["its connection has another name", (t, app) => rename(t, app, "Minutes"),
-      'app note added: "Minutes"; app note "Meeting notes" is gone, but what it said still applies: app note "Minutes" says it now'],
-    ["it was moved into another note", async (_t, app, second) => { await app.guide(null); await second.guide(`${TRAVEL}\n${NOTE}`); },
-      'app note "Meeting notes" is gone, but what it said still applies: app note "Travel desk" says it now; app note changed: "Travel desk"'],
-  ])("a note's name is gone and its text still applies (%s): nobody tells the conversation to stop following it", async (_name, change, told) => {
+    ["its connection has another name", (t, app) => rename(t, app, "Minutes"), 'app note changed: "Minutes"'],
+    ["another connection says exactly this", async (_t, app, second) => { await app.guide(null); await second.guide(NOTE); }, 'app note changed: "Travel desk"'],
+  ])("a note's name is gone and its whole text still applies (%s): nobody tells the conversation to stop following it", async (_name, change, told) => {
     const t = await seed();
+    t.gate.accepts = true;
     const app = await t.connectApp("Meeting notes", NOTE), other = await t.connectApp("Travel desk", TRAVEL);
     const first = await t.run();
     expectStarted(first, t.first);
@@ -221,17 +226,24 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
   /** What the task's row owes the next turn. An older server tells these lines as they are. */
   const owed = async (t: Seeded) => ((await t.pointer()).sessionParamsJson as Record<string, unknown>).__paperclipSettingsNoticeOwed;
   const LATER = "Never quote a meeting.";
-  const waits: Record<string, { before?: (t: Seeded, app: Connected) => Promise<unknown>; then?: (t: Seeded, app: Connected) => Promise<unknown>; told: string }> = {
-    "nothing else happens": { told: gone("Meeting notes", NOTE) },
-    "it was edited and told before": { before: async (t, app) => { await app.guide(LATER); await t.run(); }, told: gone("Meeting notes", LATER) },
-    "it is switched on again": { then: (_t, app) => app.guide(NOTE), told: 'app note added: "Meeting notes"' },
-    "it is back with another text": { then: (_t, app) => app.guide(LATER), told: `app note added: "Meeting notes". ${gone("Meeting notes", NOTE)}` },
-    "its connection is back by another name": { then: async (t, app) => { await app.guide(NOTE); await rename(t, app, "Minutes"); }, told: 'app note added: "Minutes"' },
-    "the runs that gave it lost their content": { then: t => t.db.update(heartbeatRuns).set({ runnerProfileJson:
-      sql`${heartbeatRuns.runnerProfileJson} #- '{nativeExecutionInput,runtimeContext,connectionInstructions}'` }).where(eq(heartbeatRuns.companyId, t.companyId)),
-      told: `app note removed: "Meeting notes". ${NO_QUOTE}` },
+  const loseContent = (t: Seeded) => t.db.update(heartbeatRuns).set({ runnerProfileJson:
+    sql`${heartbeatRuns.runnerProfileJson} #- '{nativeExecutionInput,runtimeContext,connectionInstructions}'` }).where(eq(heartbeatRuns.companyId, t.companyId));
+  /** A run that sends no text: the program had the settings of now, the conversation hears of them with the next turn. */
+  const compact = async (t: Seeded) => {
+    const { row } = await t.run({ contextCompactionRequestId: randomUUID() });
+    expect(row.status, JSON.stringify([row.error, row.errorCode])).toBe("succeeded");
   };
-  it.each(Object.entries(waits))("a removed note that a Compact now run could not tell about waits by its name alone, and the next turn says what it said (%s)", async (_name, wait) => {
+  const waits: Record<string, { before?: (t: Seeded, app: Connected) => Promise<unknown>; then?: (t: Seeded, app: Connected) => Promise<unknown>; told: string | null }> = {
+    "nothing else happens": { told: `app note removed: "Meeting notes". ${NO_QUOTE}` },
+    "it was edited and told before": { before: async (t, app) => { await app.guide(LATER); await t.run(); }, told: `app note removed: "Meeting notes". ${NO_QUOTE}` },
+    "it is switched on again": { then: (_t, app) => app.guide(NOTE), told: null },
+    "it is back with another text": { then: (_t, app) => app.guide(LATER), told: 'app note changed: "Meeting notes"' },
+    "its connection is back by another name": { then: async (t, app) => { await app.guide(NOTE); await rename(t, app, "Minutes"); }, told: 'app note changed: "Minutes"' },
+    "the runs that gave it lost their content": { then: loseContent, told: NO_QUOTE },
+    "their content is lost, and it is back with another text": { then: async (t, app) => { await loseContent(t); await app.guide(LATER); },
+      told: `app note added: "Meeting notes". ${NO_QUOTE}` },
+  };
+  it.each(Object.entries(waits))("after a Compact now run, which tells nothing, the next turn says in general that a note went, if it is still gone (%s)", async (_name, wait) => {
     const t = await seed();
     t.gate.accepts = true;
     const app = await t.connectApp("Meeting notes", NOTE);
@@ -239,15 +251,65 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expectStarted(first, t.first);
     await wait.before?.(t, app);
     await app.guide(null);
-    const compacted = await t.run({ contextCompactionRequestId: randomUUID() });
-    expect(compacted.row.status, JSON.stringify([compacted.row.error, compacted.row.errorCode])).toBe("succeeded");
-    expect(await owed(t)).toEqual(['app note removed: "Meeting notes"']);
+    await compact(t);
+    expect(await owed(t)).toEqual(["app note removed"]);
     await wait.then?.(t, app);
     const next = await t.run();
     expectSameConversation(first, next, t.first);
     expect(toldAbout(next)).toBe(wait.told);
     expect(await owed(t)).toBeUndefined();
     expect(toldAbout(await t.run())).toBeNull();
+  }, 120_000);
+
+  const PINE = "End replies with PINE.", OAK = "End replies with OAK.";
+  const several = Array.from({ length: 12 }, (_, index) => `N${index}`);
+  /** What the conversation was given in a turn, what happened to the notes since, and what it is told then. */
+  const histories: Record<string, { given: Record<string, string>; then: (t: Seeded, apps: Record<string, Connected>) => Promise<unknown>; told: string | null }> = {
+    "a note it never had is gone, and its words stand in one it has": { given: { Rules: "Do not book by train. Ask first." },
+      then: async t => { const transport = await t.connectApp("Transport", "book by train"); await compact(t); await transport.guide(null); },
+      told: `app note removed: "Transport". ${NO_QUOTE}` },
+    "renamed, then switched off": { given: { Tree: PINE }, then: async (t, { Tree }) => { await rename(t, Tree!, "Forest"); await compact(t); await Tree!.guide(null); },
+      told: `app note removed: "Tree". ${NO_QUOTE}` },
+    "moved to another note, then replaced there": { given: { Tree: PINE, Wood: "Be kind." },
+      then: async (t, { Tree, Wood }) => { await Tree!.guide(null); await Wood!.guide(`Be kind.\n${PINE}`); await compact(t); await Wood!.guide("Be brief."); },
+      told: `app note removed: "Tree"; app note changed: "Wood". ${NO_QUOTE}` },
+    "edited, then switched off": { given: { Tree: PINE }, then: async (t, { Tree }) => { await Tree!.guide(OAK); await compact(t); await Tree!.guide(null); },
+      told: `app note removed: "Tree". ${NO_QUOTE}` },
+    "its name says removed, and it is new": { given: { Tree: PINE }, then: async t => { await t.connectApp("Rules removed: 2", OAK); await compact(t); },
+      told: 'app note added: "Rules removed: 2"' },
+    "renamed and named back": { given: { Tree: PINE }, then: async (t, { Tree }) => { await rename(t, Tree!, "Forest"); await compact(t); await rename(t, Tree!, "Tree"); }, told: null },
+    "twelve switched off, and on again": { given: Object.fromEntries(several.map(name => [name, `Rule of ${name}.`])),
+      then: async (t, apps) => { for (const name of several) await apps[name]!.guide(null); await compact(t); for (const name of several) await apps[name]!.guide(`Rule of ${name}.`); }, told: null },
+    "set up anew with the same name and text": { given: { Tree: PINE }, then: async (t, { Tree }) => { await Tree!.disconnect(); await compact(t); await t.connectApp("Tree", PINE); }, told: 'app note added: "Tree"' },
+    "its first note, and nothing was removed": { given: {}, then: async t => { await t.connectApp("Tree", PINE); await compact(t); }, told: 'app note added: "Tree"' },
+  };
+  it.each(Object.entries(histories))("the notice says what changed for the conversation, not what changed between runs that told it nothing (%s)", async (_name, history) => {
+    const t = await seed();
+    t.gate.accepts = true;
+    const apps: Record<string, Connected> = {};
+    for (const [name, text] of Object.entries(history.given)) apps[name] = await t.connectApp(name, text);
+    const first = await t.run();
+    expectStarted(first, t.first);
+    await history.then(t, apps);
+    const next = await t.run();
+    expectSameConversation(first, next, t.first);
+    expect(toldAbout(next)).toBe(history.told);
+    expect(toldAbout(await t.run())).toBeNull();
+  }, 120_000);
+
+  it("a removed note's text is masked like every text of the turn: a secret's value with a quote and a line break in it stays out of the quote", async () => {
+    const t = await seed();
+    t.gate.accepts = true;
+    const value = `open "sesame" ${randomUUID()}\nand close`;
+    await t.saveSettings({ env: { [ENV_KEY]: t.ref((await t.createSecret(value)).id) } });
+    const app = await t.connectApp("Door", `Say ${value} at the door.`);
+    const first = await t.run();
+    expectStarted(first, value);
+    await app.guide(null);
+    const second = await t.run();
+    expectSameConversation(first, second, value);
+    expect(toldAbout(second)).toMatch(/^App note "Door" was removed\. It said: "Say .* at the door\."\. That no longer applies/);
+    expect(second.turn!.message).not.toContain("sesame");
   }, 120_000);
 
   // A removed text may have been taken away because nobody should read it. It is quoted only into the conversation that was given it.
@@ -298,6 +360,24 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expectSameConversation(first!, next!, value);
     expect(toldAbout(next!)).toContain('app note removed: "Meeting notes"');
     expect(quotes(next!)).toBe(false);
+  }, 120_000);
+
+  it("a note that only a failed turn was given is gone: the next turn says so in general", async () => {
+    const t = await seed();
+    t.gate.accepts = true;
+    await t.connectApp("Rules", "Be kind.");
+    const first = await t.message("One.");
+    const app = await t.connectApp("Meeting notes", NOTE);
+    t.gate.refuses = () => "No.";
+    const failed = await t.message("Two.");
+    expect(failed!.row.status).toBe("failed");
+    expect(toldAbout(failed!)).toBe('app note added: "Meeting notes"');
+    t.gate.refuses = undefined;
+    await goOn(t);
+    await app.guide(null);
+    const next = await t.message("Three.");
+    expectSameConversation(first!, next!, t.first);
+    expect(toldAbout(next!)).toBe(`app note removed: "Meeting notes". ${NO_QUOTE}`);
   }, 120_000);
 
   it.each([false, true])("a new conversation, begun because the saved one could not be opened, never gets the removed text (its first turn refused: %s)", async refused => {

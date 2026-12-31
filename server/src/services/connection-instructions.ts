@@ -41,17 +41,25 @@ export function connectionInstructionBlock({ connection, grantId }: InstructionS
   return `${CONNECTION_INSTRUCTION_BLOCK_PREFIX}${provenance}\n\n${parsed.data.text}`;
 }
 
-/** Fork: the connections whose guidance a snapshot holds, by name, each with its whole block. For a notice of what changed; it
- * decides nothing. */
-export function connectionInstructionNames(text: string | null | undefined): Map<string, string> {
-  const names = new Map<string, string>();
-  for (const block of (text ?? "").split(CONNECTION_INSTRUCTION_BLOCK_PREFIX).slice(1)) {
-    try {
-      const name: unknown = JSON.parse(block.split("\n", 1)[0]!).connectionName;
-      if (typeof name === "string" && name) names.set(name, block.replace(/\n\n---\n\n$/, ""));
-    } catch { /* a block an administrator wrote to look like one */ }
+/** Fork: the notes a snapshot holds, by their connections' ids, for a notice of what changed; it decides nothing. A note may hold the words
+ * that begin a block, so a block begins only after the header or a divider, with a line that names its connection. */
+export function connectionNotes(snapshot: string | null | undefined): Map<string, { name: string; text: string }> {
+  const notes = new Map<string, { name: string; text: string }>();
+  const start = `${CONNECTION_INSTRUCTIONS_HEADER}\n\n${CONNECTION_INSTRUCTION_BLOCK_PREFIX}`, divider = `\n\n---\n\n${CONNECTION_INSTRUCTION_BLOCK_PREFIX}`;
+  const at = snapshot?.indexOf(start) ?? -1;
+  if (!snapshot || at < 0) return notes;
+  let last: string | null = null;
+  for (const part of snapshot.slice(at + start.length).split(divider)) {
+    const [line, ...text] = part.split("\n\n");
+    let source: { connectionId?: unknown; connectionName?: unknown } | null = null;
+    try { source = JSON.parse(line!); } catch { /* the words of a note */ }
+    const id = source?.connectionId, name = source?.connectionName;
+    if (text.length && typeof id === "string" && typeof name === "string") {
+      notes.set(id, { name, text: text.join("\n\n") });
+      last = id;
+    } else if (last !== null) notes.get(last)!.text += divider + part;
   }
-  return names;
+  return notes;
 }
 
 /** Standing guidance identifies the session; availability and health notices belong only to this turn. */

@@ -677,7 +677,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ? [`your reasoning level is now ${JSON.stringify(sessionConfigMetadata.conversationIdentity?.reasoningLevel ?? "default")}`] : [])]) : [];
   if (settingsLines.length > 0) {
     sessionConfigMetadata.settingsNoticeCarried = linesToSave(settingsLines);
-    if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = linesToSave(settingsLines);
+    if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = sessionConfigMetadata.settingsNoticeCarried;
   }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
@@ -728,7 +728,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, personResetReason, taskSessionForRun,
-    settingsKept, settingsChanged: settingsKept && settingsDiffer, settingsLines,
+    settingsKept, settingsChanged: settingsKept && settingsDiffer, settingsLines, settingsSinceRunId: taskSession?.lastRunId ?? null,
     skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, credentialIdentityResetReason, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams,
     // Fork: after a change of workspace settings the folder is chosen as for a new conversation. The saved session's own
     // folder would otherwise answer for the changed setting; the native check then compares the two folders.

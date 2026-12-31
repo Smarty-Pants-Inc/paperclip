@@ -373,6 +373,6 @@ export const toldAbout = (ran: Ran) => {
   const opening = JSON.parse(ran.turn!.message);
   // A full opening says it in its text, a compact turn among its events.
   const text = opening.task ? opening.task.prompt : JSON.parse(opening.events).settingsChangeNotice ?? "";
-  const told = /not a message from a person\. ((?:Changed since your last turn, and in effect now: |App note ")[^\n]*)\.(?:\n|$)/.exec(text)?.[1];
+  const told = /not a message from a person\. ((?:Changed since your last turn, and in effect now: |App note "|A note of )[^\n]*)\.(?:\n|$)/.exec(text)?.[1];
   return told?.replace("Changed since your last turn, and in effect now: ", "") ?? null;
 };
