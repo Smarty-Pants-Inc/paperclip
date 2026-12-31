@@ -17,6 +17,7 @@ import { instanceSettingsRoutes } from "../routes/instance-settings.js";
 import { issueRoutes } from "../routes/issues.js";
 import { projectRoutes } from "../routes/projects.js";
 import { routineRoutes } from "../routes/routines.js";
+import { secretRoutes } from "../routes/secrets.js";
 import { flushBudgetEvaluationWorkPage } from "../services/budgets.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
@@ -58,6 +59,7 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
     app.use("/api", issueRoutes(pg.db, {} as never));
     app.use("/api", projectRoutes(pg.db));
     app.use("/api", routineRoutes(pg.db));
+    app.use("/api", secretRoutes(pg.db));
     app.use("/api", instanceSettingsRoutes(pg.db));
     app.use(errorHandler);
     const listen = async (target: Server) => {
@@ -86,7 +88,7 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
     const key = `board-${randomUUID()}`;
     await pg.db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await pg.db.insert(boardApiKeys).values({ userId, name: "Board", keyHash: createHash("sha256").update(key).digest("hex") });
-    return (method: "get" | "post" | "patch", path: string, body?: unknown) =>
+    return (method: "get" | "post" | "patch" | "delete", path: string, body?: unknown) =>
       request(server)[method](`/api${path}`).set("authorization", `Bearer ${key}`).send(body as object);
   }
 
@@ -499,6 +501,55 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
         await tx.execute(sql`update agents set adapter_config = adapter_config || '{"args":["-e","console.log(2)"]}' where id = ${agentId}`);
       });
       expect(await saying, "waiting").toBe(409);
+    }, 60_000);
+
+    it("does not cover a run whose script starts after the operator took the mark back", async () => {
+      const b = await board();
+      const agentId = await b.hire("process", node("console.log('checked')"));
+      await b.mark(agentId, true);
+      const releaseLaunch = await hold(sql`lock table environment_leases in access exclusive mode`);
+      const { id: runId } = await b.start(agentId);
+      await waitsFor("environment_leases");
+      expect(await runStatus(runId)).toBe("running");
+      await b.mark(agentId, false);
+      await releaseLaunch();
+      await b.settle();
+      expect(await runStatus(runId)).toBe("succeeded");
+      expect(await charges(runId)).toMatchObject([UNPRICED]);
+    }, 60_000);
+
+    it.each(["a secret of its environment is deleted", "its setup is finished"])("refuses an old request to turn the mark on also after %s", async (event) => {
+      const b = await board(), draft = event.startsWith("its setup"), name = `Timer ${randomUUID()}`;
+      const hire = { name, role: "engineer", adapterType: "process", adapterConfig: { ...node("console.log('checked')"), env: { FEED: { type: "plain", value: "local" } } } };
+      const setupId = randomUUID();
+      const created = await b.call("post", `/companies/${b.companyId}/agents`, draft ? { ...hire, setupId } : hire), path = `/agents/${created.id}`;
+      const configuration = () => b.call("get", `${path}/configuration`);
+      const old = { noPaidCalls: true, expectedConfigurationRevision: (await configuration()).configurationRevision };
+      await b.call("patch", path, old);
+      await b.mark(created.id, false);
+      if (draft) {
+        await b.call("post", `/companies/${b.companyId}/agent-hires`, { ...hire, appearance: created.appearance, setupAgentId: created.id });
+      } else {
+        const secret = await b.call("post", `/companies/${b.companyId}/secrets`, { name: `Feed ${randomUUID()}`, value: "made-up" });
+        await b.call("patch", path, { adapterConfig: { env: { ...hire.adapterConfig.env, EXTRA: { type: "secret_ref", secretId: secret.id, version: "latest" } } } });
+        await b.call("delete", `/secrets/${secret.id}?removeBindings=true`);
+        expect((await configuration()).adapterConfig.env).not.toHaveProperty("EXTRA");
+      }
+      expect((await configuration()).adapterConfig.callsNoModel).toEqual({ off: expect.any(String) });
+      expect((await b.send("patch", path, old)).status).toBe(409);
+    }, 60_000);
+
+    it("lets only those say it who may change the script's settings, and only when they may", async () => {
+      const b = await board();
+      const say = async (agentId: string) => (await b.send("patch", `/agents/${agentId}`, { noPaidCalls: true,
+        expectedConfigurationRevision: (await b.call("get", `/agents/${agentId}/configuration`)).configurationRevision })).status;
+      // Settings with instructions outside the server's own folder belong to an admin of the whole server.
+      const outside = await b.hire("process", { ...node("console.log('checked')"), instructionsBundleMode: "external", instructionsRootPath: "/tmp/made-up", instructionsEntryFile: "AGENTS.md" });
+      expect(await say(outside)).toBe(403);
+      await pg.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, b.companyId));
+      const { agent } = await b.call("post", `/companies/${b.companyId}/agent-hires`, { name: `Timer ${randomUUID()}`, role: "engineer", adapterType: "process", adapterConfig: node("console.log('checked')") });
+      expect(await say(agent.id)).toBe(409);
+      expect((await b.call("get", `/agents/${agent.id}`)).adapterConfig).not.toHaveProperty("callsNoModel");
     }, 60_000);
 
     it.each<[string, { approval?: boolean; linked?: boolean; draft?: boolean }]>([

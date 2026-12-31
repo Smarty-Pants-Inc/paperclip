@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { personStoppedTurn } from "../person-stop-result.js";
 import { personStopPressedAt } from "../saved-receipt-authority.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
@@ -62,6 +63,7 @@ import {
   type NativeWorkspaceFinalizationOwnership,
 } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createRunUsageRecorder, readAcceptedRunUsageCheckpoint } from "../usage-receipts.js";
+import { operatorSaysNoPaidCalls } from "../../lib/no-paid-calls-mark.js";
 import { workCostingCoversRun, workCostingTurn } from "../work-costing.js";
 import { applyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-result";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
@@ -1163,7 +1165,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
-      const coveredByWorkCosting = await workCostingCoversRun(db, workCostingTurn(run.contextSnapshot));
+      // Fork: said of the agent's own settings, so not of a run whose task, routine, project or environment changes them.
+      const noPaidCalls = agent.adapterType === "process" && !input.config.agentSettingsChangedForRun
+        && isDeepStrictEqual([runtimeConfig.command, runtimeConfig.args], [agent.adapterConfig.command, agent.adapterConfig.args])
+        && await workCostingCoversRun(db, workCostingTurn(run.contextSnapshot)) && await operatorSaysNoPaidCalls(db, agent.id, agent.adapterConfig);
       // Fork: a command-line adapter names its route's billing itself and does not know the gateway's mark.
       const asBilled = <T extends object>(usage: T): T => managedAiRuntime?.subscriptionBacked
         ? { ...usage, billingType: "subscription_included" } : usage;
@@ -1188,8 +1193,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 paperclipTaskMarkdownAssignmentCompact: `${compact}\n\n${answers}`,
               } : adapterContext,
               executionContinuation: executionContinuation ?? null,
-              ...(coveredByWorkCosting ? { coveredByWorkCosting } : {}),
-              ...(input.config.agentSettingsChangedForRun ? { agentSettingsChangedForRun: true } : {}),
+              ...(noPaidCalls ? { noPaidCalls } : {}),
               runtimeCommandSpec:
                 adapter.getRuntimeCommandSpec?.(runtimeConfig) ?? null,
               executionTarget,

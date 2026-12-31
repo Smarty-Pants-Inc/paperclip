@@ -26,13 +26,18 @@ export function NoPaidCallsPanel({ agent, busy }: { agent: Agent; /** The form a
       .map(queryKey => queryClient.invalidateQueries({ queryKey }))),
   });
   if (!read) return null;
-  const { command, args, callsNoModel } = read.adapterConfig as Record<string, unknown>;
-  const script = [command, ...(Array.isArray(args) ? args : [])].filter(part => typeof part === "string").join(" ");
+  const { command, args, cwd, env, callsNoModel } = read.adapterConfig as Record<string, unknown>;
+  const script = [command, ...(Array.isArray(args) ? args.map(part => JSON.stringify(part)) : [])].join(" ");
+  const variables = Object.keys(env && typeof env === "object" ? env : {});
   return (
     <AgentPanel title="Paid calls" aria-label="Paid calls" className="mt-3">
       <fieldset disabled={busy || isFetching || save.isPending} className="space-y-3 px-(--agent-detail-module-inset) pb-(--agent-detail-module-inset) disabled:opacity-60">
         <ToggleField label="This script makes no paid calls" checked={typeof callsNoModel === "string"} onChange={says => save.mutate(says)} />
-        <code className="block break-all text-xs">{script}</code>
+        <div className="space-y-1 break-all text-xs">
+          <code className="block">{script}</code>
+          {typeof cwd === "string" && cwd ? <p>Folder: <code>{cwd}</code></p> : null}
+          {variables.length > 0 ? <p>Variables: <code>{variables.join(", ")}</code></p> : null}
+        </div>
         <p className="text-xs text-muted-foreground">
           Turn it on only if the script calls no model and no other paid service. Its runs then cost a known $0. A cost the script reports itself is
           still recorded. A change of the command, arguments, folder or environment turns it off. It does not cover a run whose task, routine, project or

@@ -22,7 +22,9 @@ export async function detachDeletedSecretFromAgentConfig(
   const ref = JSON.stringify({ type: "secret_ref", secretId });
   const path = sql`array[${sql.join(configPath.map((key) => sql`${key}::text`), sql`, `)}]`;
   const [updated] = await tx.update(agents)
-    .set({ adapterConfig: sql`(${agents.adapterConfig} #- ${path}) - 'callsNoModel'`, updatedAt: new Date() })
+    // Fork: this changes the script's environment, so what an operator said of the script ends, as in any other save.
+    .set({ adapterConfig: sql`(${agents.adapterConfig} #- ${path}) || case when ${agents.adapterConfig} ? 'callsNoModel'
+      then jsonb_build_object('callsNoModel', jsonb_build_object('off', gen_random_uuid())) else '{}'::jsonb end`, updatedAt: new Date() })
     .where(and(
       eq(agents.companyId, companyId),
       eq(agents.id, agentId),
@@ -48,10 +50,12 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
   }
   // Fork: the caller read the number before this lock. An admin of the server may have set another one since.
   if (data.runtimeConfig && !options?.maySetReservedRuns) data = { ...data, runtimeConfig: withSavedReservedRuns(data.runtimeConfig, current.runtimeConfig) };
-  if (options?.noPaidCalls !== undefined) data = { ...data, adapterConfig: current.adapterConfig };
+  if (options?.noPaidCalls !== undefined) {
+    if (current.adapterType !== "process") throw conflict("Only a script agent can be marked as making no paid calls.");
+    data = { ...data, adapterConfig: { ...current.adapterConfig, callsNoModel: noPaidCallsMark(id, current.adapterConfig, options.noPaidCalls) } };
+  }
   const patch = await effects.prepareConfiguration(tx, current, data, options);
-  if (patch.adapterConfig) patch.adapterConfig = options?.noPaidCalls === undefined ? withStoredNoPaidCallsMark(id, patch.adapterConfig, current.adapterConfig)
-    : { ...patch.adapterConfig, callsNoModel: noPaidCallsMark(id, patch.adapterConfig, options.noPaidCalls) };
+  if (patch.adapterConfig && options?.noPaidCalls === undefined) patch.adapterConfig = withStoredNoPaidCallsMark(id, patch.adapterConfig, current.adapterConfig);
   assertConfigurationFields(patch);
   const patched = <K extends "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">(key: K) =>
     Object.prototype.hasOwnProperty.call(patch, key) && !jsonEqual(patch[key], current[key]);

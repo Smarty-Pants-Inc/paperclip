@@ -257,11 +257,9 @@ export interface AdapterExecutionContext {
   onProviderStopped?: () => Promise<void>;
   /** Server-owned, actor-attributed snapshot also rendered by legacy wake prompts. */
   executionContinuation?: ExecutionContinuationEnvelope | null;
-  /** The instance's work costing covers this run: it started after an admin turned `enableWorkCosting` on. Absent means no. */
-  coveredByWorkCosting?: boolean;
-  /** The run's task, routine, project or environment changes the agent's own settings or adds to its environment. What the
-   * operator said about the agent's own settings does not cover such a run. */
-  agentSettingsChangedForRun?: boolean;
+  /** An operator says of the script that this run starts that it makes no paid calls, and the instance's work costing covers the
+   * run. Absent means no. */
+  noPaidCalls?: boolean;
   runId: string;
   agent: AdapterAgent;
   runtime: AdapterRuntime;

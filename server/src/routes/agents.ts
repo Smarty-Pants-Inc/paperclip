@@ -6737,10 +6737,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     delete patchData.noPaidCalls;
     if (noPaidCalls !== undefined) {
       if (existing.adapterType !== "process") throw unprocessable("Only a script agent can be marked as making no paid calls.");
-      if ((noPaidCalls && !expectedConfigurationRevision) || Object.keys(patchData).length > 0) {
+      if ((noPaidCalls && !expectedConfigurationRevision)
+        || Object.keys(req.body).some(key => key !== "noPaidCalls" && key !== "expectedConfigurationRevision")) {
         throw unprocessable("Send noPaidCalls alone. To turn it on, add expectedConfigurationRevision: the configurationRevision from GET /api/agents/:id/configuration.");
       }
       assertNoAgentProcessAdapterMutation(req, existing.adapterType, true);
+      assertExternalInstructionsAdmin(req, existing);
     }
     if (expectedConfigurationRevision && expectedConfigurationRevision !== agentConfigurationRevision(existing)) {
       throw conflict("Agent configuration changed while you were editing. Reload the saved configuration and apply your changes again.");
