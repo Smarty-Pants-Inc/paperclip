@@ -6,15 +6,16 @@ import {
   createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness,
   describeToolGatewayEmbeddedPostgres, runSessionInput,
 } from "./helpers/tool-gateway-service-harness.js";
+import { remoteCallNeverSent, saysSessionEnded } from "../services/tool-failed-replay.fork.js";
 
 // An agent saves a note, the save fails, Paperclip says "Retry the action explicitly", and the agent sends the same call again.
 type Call = { method?: string; id?: string; params?: { arguments?: { content?: string } } };
-type Trouble = "none" | "away" | "refused" | "breaks off after saving" | "bad gateway";
+type Trouble = "none" | "away" | "refused" | "breaks off after saving" | "network goes away after saving" | "bad gateway" | "app's own 404 after saving";
 
 /** A memory server with sessions, as MCP describes them: an unknown session number answers 404 and nothing runs. */
 function memoryServer() {
   const state = { trouble: "none" as Trouble, session: 1, saved: [] as string[], calls: 0 };
-  const refused = () => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+  const refused = () => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED", syscall: "connect" }) });
   return {
     state,
     restart() { state.session += 1; state.trouble = "none"; },
@@ -24,12 +25,16 @@ function memoryServer() {
       if (state.trouble === "refused") throw refused();
       const answer = (result: unknown) => Response.json({ jsonrpc: "2.0", id: call.id, result }, { headers: { "mcp-session-id": `session-${state.session}` } });
       if (call.method === "initialize") return answer({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "memory", version: "1" } });
-      if (new Headers(init.headers).get("mcp-session-id") !== `session-${state.session}`) return new Response("no such session", { status: 404 });
+      if (new Headers(init.headers).get("mcp-session-id") !== `session-${state.session}`) {
+        return Response.json({ jsonrpc: "2.0", id: "server-error", error: { code: -32600, message: "Session not found" } }, { status: 404 });
+      }
       if (call.method !== "tools/call") return new Response(null, { status: 202 });
       state.calls += 1;
       if (state.trouble === "bad gateway") return new Response("<html>502</html>", { status: 502 });
       state.saved.push(call.params?.arguments?.content ?? "");
       if (state.trouble === "breaks off after saving") throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
+      if (state.trouble === "network goes away after saving") throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("read EHOSTUNREACH"), { code: "EHOSTUNREACH", syscall: "read" }) });
+      if (state.trouble === "app's own 404 after saving") return Response.json({ jsonrpc: "2.0", id: call.id, error: { code: -32000, message: "Checkout session not found" } }, { status: 404 });
       return answer({ content: [{ type: "text", text: "accepted" }] });
     },
   };
@@ -124,7 +129,7 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     expect(f.server.state.saved).toEqual(["a note"]);
   }, 40_000);
 
-  it.each(["breaks off after saving", "bad gateway"] as const)("never sends it twice when the call may have run (%s), and says so in words", async (trouble) => {
+  it.each(["breaks off after saving", "network goes away after saving", "app's own 404 after saving", "bad gateway"] as const)("never sends it twice when the call may have run (%s), and says so in words", async (trouble) => {
     const f = await fixture();
     await f.save("first note");
     f.server.state.trouble = trouble;
@@ -144,6 +149,23 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     await expect(f.save("a note")).rejects.toMatchObject({ status: 409, reasonCode: "failed_call_not_repeated", message: expect.stringContaining("no result yet") });
     expect(f.server.state.saved).toEqual(["a note"]);
   }, 40_000);
+
+  it("knows an ended session and a connection that was never made from everything that looks like them", () => {
+    for (const text of ["Session not found", "Not Found: Session has been terminated", "session expired", "Invalid session ID", "no such session"]) {
+      expect(saysSessionEnded(text)).toBe(true);
+      expect(saysSessionEnded(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: text } }))).toBe(true);
+    }
+    for (const text of ["Checkout session not found", "Project not found", "", "<html>404</html>", "Session not found for order 7", "{}", "null"]) expect(saysSessionEnded(text)).toBe(false);
+    const failed = (cause: object) => Object.assign(new TypeError("fetch failed"), { cause });
+    const connect = { code: "ECONNREFUSED", syscall: "connect" };
+    for (const cause of [connect, { code: "ETIMEDOUT", syscall: "connect" }, { code: "ENOTFOUND", syscall: "getaddrinfo" }, { code: "ECONNREFUSED", errors: [connect, connect] }]) {
+      expect(remoteCallNeverSent("sending_call", failed(cause))).toBe(true);
+    }
+    for (const cause of [{ code: "EHOSTUNREACH", syscall: "read" }, { code: "ECONNRESET", syscall: "read" }, { code: "UND_ERR_SOCKET" }, { code: "ECONNREFUSED", errors: [connect, { code: "ECONNRESET", syscall: "read" }] }]) {
+      expect(remoteCallNeverSent("sending_call", failed(cause))).toBe(false);
+    }
+    expect(remoteCallNeverSent("other", failed(connect))).toBe(false);
+  });
 
   it("still answers a repeat of a call that went through from its saved result", async () => {
     const f = await fixture();

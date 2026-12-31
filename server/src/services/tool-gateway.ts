@@ -38,8 +38,8 @@ import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
 import {
-  earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_SESSION_EXPIRED_MESSAGE,
-  remoteCallNeverSent, type RemoteCallPhase,
+  earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
+  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, saysSessionEnded, type RemoteCallPhase,
 } from "./tool-failed-replay.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
@@ -10268,7 +10268,7 @@ export function createToolGatewayService(
     callerHeaders?: ExecuteGatewayToolInput["callerHeaders"],
     useDefaultTimeout = false,
     /** `run` aborts when the run is stopped (the task is cancelled); `caller` when the caller leaves (it is kept). */
-    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null } = {},
+    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null; resumesSentCall?: boolean } = {},
   ): Promise<RemoteHttpExecutionResult> {
     const { entry, connection, sourceTemplateKey } = await resolveConnectedRemoteTool(
       session,
@@ -10563,7 +10563,7 @@ export function createToolGatewayService(
         // declares form questions; it is kept apart from sessions that only
         // read (resources, prompts, listing), which declare none. Mutating
         // tool calls also stay on a separate session without MCP Apps UI.
-        callPhase = "opening_session";
+        callPhase = taskSignals.resumesSentCall ? "other" : "opening_session";
         const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${appsScope}:${endpoint}`;
         const openSession = () => getMcpHttpSession({
           scope,
@@ -10757,7 +10757,7 @@ export function createToolGatewayService(
         // endpoint changed): report it rather than start the work again.
         throw mcpTaskExpiredError();
       }
-      callPhase = "sending_call";
+      callPhase = taskSignals.resumesSentCall ? "other" : "sending_call";
       let response = await dispatchRemote(endpoint, toolCallInit());
       callPhase = "other";
       // A stateless server rejects a request it cannot accept before running
@@ -10959,7 +10959,9 @@ export function createToolGatewayService(
         }
         throw new ToolGatewayHttpError(
           502,
-          sessionExpired ? REMOTE_SESSION_EXPIRED_MESSAGE : "Remote MCP server returned an HTTP error",
+          sessionExpired
+            ? !taskSignals.resumesSentCall && saysSessionEnded(body) ? REMOTE_SESSION_EXPIRED_MESSAGE : REMOTE_NOT_FOUND_IN_SESSION_MESSAGE
+            : "Remote MCP server returned an HTTP error",
           "mcp_remote_status",
           {
             status: response.status,
@@ -16481,6 +16483,8 @@ export function createToolGatewayService(
       let recoveredGitHubPublication: { content: string; data: unknown } | undefined;
       /** A keyed retry collecting its provider task (MCP Tasks); it may only attach to that task. */
       let retryingMcpTaskRecordId: string | null = null;
+      /** Fork: this call goes on with one that was already sent, so its own failure never proves that nothing was sent. */
+      let resumesSentCall = false;
       let effectiveParameters: unknown = requestedParameters;
       let effectiveArgumentsSummary: ReturnType<typeof summarizeToolValue>;
 
@@ -17044,6 +17048,7 @@ export function createToolGatewayService(
           && (await db.update(toolInvocations).set({ status: "authorized", errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
             .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, "failed")))
             .returning({ id: toolInvocations.id })).length > 0;
+        resumesSentCall = recorded.replayed && !retryingUnsentCall;
         if (retryingGitHubPublication) {
           // Invocation hashes describe shortened audit previews. The durable
           // publication checks the complete saved request and current authority.
@@ -17242,6 +17247,7 @@ export function createToolGatewayService(
                     ? adapterExecutionControls.get(session.runId)?.controller.signal : undefined,
                   caller: input.signal,
                   attachToTaskRecordId: retryingMcpTaskRecordId,
+                  resumesSentCall,
                 },
               ))
             : tool.providerType === "mcp_local_stdio"
