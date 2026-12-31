@@ -23,7 +23,7 @@ describeToolGatewayEmbeddedPostgres("GitHub connections offered to a run (fork)"
     const { companyId, agentId } = binding;
     const access = toolAccessService(db);
     const gateway = createTestToolGatewayService(db);
-    const other = delegated ? "acme-play/game" : "acme-games/ltp";
+    const other = delegated ? "acme-play/game" : "acme-games/demo";
     const repositories = ["acme/core", other];
     const lookups: string[] = [];
     const mints: string[] = [];
@@ -118,30 +118,30 @@ describeToolGatewayEmbeddedPostgres("GitHub connections offered to a run (fork)"
   it("uses the default choice for an App without a saved repository", async () => {
     const { search, guidance } = await fixture(false, { saved: "" });
     expect((await search()).tools.map(tool => tool.description)).toEqual(["acme/core"]);
-    expect((await guidance())?.text).not.toContain("Checklist for acme-games/ltp.");
+    expect((await guidance())?.text).not.toContain("Checklist for acme-games/demo.");
   });
 
   it("offers an App whose first saved repository goes to another App, by a later repository of its own", async () => {
-    const { search, guidance, repositories, lookups } = await fixture(false, { saved: "acme/core, acme-games/ltp" });
+    const { search, guidance, repositories, lookups } = await fixture(false, { saved: "acme/core, acme-games/demo" });
     expect((await search()).tools.map(tool => tool.description).sort()).toEqual([...repositories].sort());
-    expect((await guidance())?.text).toContain("Checklist for acme-games/ltp.");
+    expect((await guidance())?.text).toContain("Checklist for acme-games/demo.");
     expect(new Set(lookups).size).toBe(2);
   });
 
   it("stops after a bounded number of saved repositories", async () => {
     const others = Array.from({ length: 25 }, (_, index) => `acme/shared-${index}`);
-    const { search } = await fixture(false, { saved: [...others, "acme-games/ltp"].join(",") });
+    const { search } = await fixture(false, { saved: [...others, "acme-games/demo"].join(",") });
     expect((await search()).tools.map(tool => tool.description)).toEqual(["acme/core"]);
   });
 
   it("shares an unavailable installation result within a listing, not across listings", async () => {
     const { search, guidance, lookups } = await fixture(false, { suspended: true });
     expect((await search()).tools.map(tool => tool.description)).toEqual(["acme/core"]);
-    expect(lookups.filter(repo => repo === "acme-games/ltp")).toHaveLength(1);
+    expect(lookups.filter(repo => repo === "acme-games/demo")).toHaveLength(1);
     const instructions = await guidance();
     expect(instructions?.text).toContain("Checklist for acme/core.");
-    expect(instructions?.text).not.toContain("Checklist for acme-games/ltp.");
-    expect(lookups.filter(repo => repo === "acme-games/ltp")).toHaveLength(2);
+    expect(instructions?.text).not.toContain("Checklist for acme-games/demo.");
+    expect(lookups.filter(repo => repo === "acme-games/demo")).toHaveLength(2);
   });
 
   for (const state of ["revoked", "disabled"]) {
@@ -156,7 +156,7 @@ describeToolGatewayEmbeddedPostgres("GitHub connections offered to a run (fork)"
       expect((await search()).tools.map(tool => tool.description)).toEqual(["acme/core"]);
       const instructions = await guidance();
       expect(instructions?.text).toContain("Checklist for acme/core.");
-      expect(instructions?.text).not.toContain("Checklist for acme-games/ltp.");
+      expect(instructions?.text).not.toContain("Checklist for acme-games/demo.");
     });
   }
 });
