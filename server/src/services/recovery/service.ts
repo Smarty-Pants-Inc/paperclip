@@ -5660,6 +5660,19 @@ export function recoveryService(
       const stranded = await workspaceRecoverySource(issue, await getLatestIssueRun(issue.companyId, issue.id));
       if (stranded.stopped) { result.skipped += 1; continue; }
       let latestRun = stranded.latest;
+      // Shutdown can commit after the candidate read. Give a newly eligible Retry
+      // to the next sweep before generic escalation can block the task in place.
+      if (latestRun?.status === "interrupted" && latestRun.errorCode === "server_shutdown_interrupted"
+        && !issue.shutdownRetryIds.includes(latestRun.id)) {
+        const [current] = await db.select({ shutdownRetryIds }).from(issues).where(and(
+          eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+        ));
+        if (current?.shutdownRetryIds.includes(latestRun.id)) {
+          opts?.onDeferredDeadline?.(Date.now());
+          result.skipped += 1;
+          continue;
+        }
+      }
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
       // The run's own executor still settles it: it schedules the bounded retry
       // and releases the claim itself. Escalating in that window clears the
