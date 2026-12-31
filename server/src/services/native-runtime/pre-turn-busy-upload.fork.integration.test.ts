@@ -12,7 +12,7 @@ import { issueRoutes } from "../../routes/issues.js";
 import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -150,6 +150,23 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(notices.map(row => row.body)).toEqual([expect.stringContaining("saved conversation couldn't be opened")]);
     expect(await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
       .where(eq(nativeHarnessBackups.runId, first.id))).toContainEqual({ status: "current" });
+  }, 180_000);
+
+  boxIt("saves a finished turn that still owes completion evidence when the person writes again at once", async () => {
+    // Only the close can save this conversation. Refreshing tools makes the next start close the warm Runner.
+    vi.stubEnv("PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT", "false");
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    // Keep the actual accepted result and its released owner; model the outstanding task decision.
+    const [prior] = await t.db.update(nativeRunFinalizations).set({ phase: "retryable_failure", failureCode: "completion_evidence_incomplete" })
+      .where(eq(nativeRunFinalizations.runId, first!.id)).returning();
+    expect(prior).toMatchObject({ leaseOwner: null, resultId: expect.any(String), controllerBootId: expect.any(String) });
+    await t.say(WORDS, { refreshTools: true });
+    const runs = await t.drain();
+    expect(runs.map(run => run.status), runs[1]?.error ?? "next start").toEqual(["succeeded", "succeeded"]);
+    expect(await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.runId, first!.id))).toEqual([{ status: "current" }]);
+    await expectSameConversation(first!);
   }, 180_000);
 
   boxIt("keeps the conversation when the download that puts the warm session away is refused, and its next try hangs", async () => {
