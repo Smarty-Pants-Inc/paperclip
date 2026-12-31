@@ -2478,8 +2478,8 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
     if (root === "user-profile") return (data as UserProfileResponse).recentIssues?.some(matches);
     if (root === "company-search" && queryKey[6] !== "preview") return search(data as CompanySearchResponse);
     // Other changes reach the company's task reads through their own refreshes. Two cases those miss: a read that was
-    // on its way, and task summaries after a change to another task that somebody waits on.
-    const missed = wasReading || (source === "wait" && kind === "summaries");
+    // on its way, and task summaries after a change to another task: a blocker, or a tree that the task belongs to.
+    const missed = wasReading || ((source === "wait" || source === "tree") && kind === "summaries");
     if ((source !== "approval" && !missed) || root !== "issues" || kind === "visible-row-details") return false;
     // The Mine index read also supplies its context rows under a separate, disabled key.
     if (kind === "mine-by-me" && tab === "index" && typeof queryKey.at(-1) === "string") {

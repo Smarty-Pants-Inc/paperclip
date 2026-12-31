@@ -1159,6 +1159,21 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     await expect.soft.poll(listedRecent, { message: `recents after, ${device}`, timeout: 30_000 }).toBe(`red · Person: ${VENUE}`);
     await picture(page, info, `${device}-recents-after-blocker`);
 
+    // Cancelling a parent's tree and restoring it erases what its child asked for: Recents hears of both.
+    const stage = await create("Set up the stage");
+    const lights = await post(`/api/companies/${company.id}/issues`, { title: "Rent the lights", status: "todo", parentId: stage.id });
+    await patch(lights, { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    await post(`/api/companies/${company.id}/recent-tasks/me`, { issueId: lights.id });
+    await openLive(page, `/${company.issuePrefix}/projects`);
+    await openRecents(page, device === "phone");
+    const child = () => sign(rowSign(recents(page), lights)).catch(() => "no sign");
+    await expect.poll(child, { message: `recents, child asks, ${device}`, timeout: 30_000 }).toBe(`red · Person: ${SEND}`);
+    await post(`/api/issues/${stage.id}/tree-holds`, { mode: "cancel" });
+    await expect.soft.poll(child, { message: `recents, tree cancelled, ${device}`, timeout: 30_000 }).not.toMatch(/^(red|no sign)/);
+    await post(`/api/issues/${stage.id}/tree-holds`, { mode: "restore" });
+    await expect.soft.poll(child, { message: `recents, tree restored, ${device}`, timeout: 30_000 }).toBe(BLUE);
+    await picture(page, info, `${device}-recents-after-tree`);
+
     // The server keeps a list's answer for a moment. An approval has to end that, or the next read says red again.
     const paid = await create("Pay the baker");
     const bill = await post(`/api/companies/${company.id}/approvals`,
