@@ -492,6 +492,7 @@ replaceConnectionGrantMembers: async (
       await assertSecretRefs(
         connection.companyId,
         credentialSecretRefs,
+        { actor, stage: "company_only" },
       );
       const binding = actorBinding(actor);
       const grant = await db.transaction(async (tx) => {
@@ -501,6 +502,11 @@ replaceConnectionGrantMembers: async (
         // The connection's own sign-in token is named only at its own path: an installation grant names none.
         await assertSignInTokensOnlyAtTheirPaths(tx, connection.companyId, null, { credentialSecretRefs });
         await assertKeyKeepsSavedAddress(tx, connection.companyId, credentialSecretRefs);
+        await assertSecretRefs(
+          locked.companyId,
+          credentialSecretRefs,
+          { actor, stage: "caller_only", allowExistingToolConnectionReuse: true, db: tx },
+        );
         if (input.isDefault) {
           await tx
             .update(connectionGrants)

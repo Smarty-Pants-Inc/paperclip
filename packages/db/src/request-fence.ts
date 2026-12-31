@@ -38,7 +38,7 @@ export function withDatabaseRequestFence<T>(fence: DatabaseRequestFence, action:
  * by its successor. Refuse new work and release only that transaction's backend. Keep it reserved until the
  * interrupt has returned: a late interrupt must never hit the next borrower of a pooled connection. */
 async function fenced<T>(tx: postgres.TransactionSql, fence: DatabaseRequestFence,
-  control: Control, work: () => T, readsAlone = false): Promise<Awaited<T>> {
+  control: Control, work: () => T): Promise<Awaited<T>> {
   const { signal } = fence;
   signal.throwIfAborted();
   // Bound a lock wait even if a full database cannot accept the interrupt. Keep any shorter lock timeout.
@@ -63,9 +63,9 @@ async function fenced<T>(tx: postgres.TransactionSql, fence: DatabaseRequestFenc
   signal.addEventListener("abort", abort, { once: true });
   try {
     // The authority row is first in the lock order (also used by Stop and takeover), held through COMMIT.
-    // Fork: a read that is its own transaction has nothing to commit, so it is checked but holds no lock: a slow one
-    // would keep the owner's own lease from being renewed.
-    if (readsAlone || !backend.read_only) await fence.checkOwner(tx, !readsAlone);
+    // Fork: a READ ONLY transaction has nothing to commit, so it is checked but holds no lock: a slow one would keep the
+    // owner's own lease from being renewed.
+    await fence.checkOwner(tx, !backend.read_only);
     signal.throwIfAborted();
     const result = await work();
     signal.throwIfAborted();
@@ -119,7 +119,7 @@ function standalone(pending: Pending, client: postgres.Sql, fence: DatabaseReque
   const run = (readsAlone: boolean) => client.begin(readsAlone ? "read only" : "", tx => fenced(tx, fence, control, () => {
     const query = statement(tx);
     return pending.isRaw === "values" ? query.values() : pending.isRaw ? query.raw() : query;
-  }, readsAlone));
+  }));
   pending.handler = () => {
     // Fork: the refused statement wrote nothing (the server refuses before the first write, and its transaction is
     // rolled back), so it runs once more, under the lock like any write.

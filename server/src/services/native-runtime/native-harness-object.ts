@@ -18,6 +18,12 @@ export type NativeHarnessObjectReference = NativeHarnessObjectBinding & {
   schema: typeof SCHEMA; objectKey: string; sha256: string; byteSize: number;
   material: Record<string, unknown>; manifestSha256: string;
   providerArtifacts?: NativeProviderArtifactReceipt;
+  /** Fork: whose broken-off turn this is a record of (broken-off-turn.fork.ts). */
+  brokenOff?: Record<string, unknown>;
+  /** Fork: what the store said about the version that the save made: its own SHA-256, as S3 writes it, and its size. */
+  storeCheck?: { versionId: string; sha256: string; byteSize: number; at: string };
+  /** Fork: the version that was last fetched in full and opened. */
+  fullRead?: { versionId: string; byteSize: number; at: string };
 };
 /** The unwrapped per-object key record. `key` is secret: never log, return or retain it. */
 export type NativeHarnessObjectKeyRecord = {
@@ -29,6 +35,9 @@ type Binding = NativeHarnessObjectBinding;
 type Reference = NativeHarnessObjectReference;
 
 export function fail(reason: string): never { throw new Error(`native_harness_storage_${reason}`); }
+/** Fork: this copy itself is damaged or gone, so another try reads the same. An outage of the storage is neither. */
+export const isDamagedSave = (error: unknown): boolean => error instanceof Error && ((error as { status?: unknown }).status === 404
+  || /^native_harness_storage_(?:hash_mismatch|size_mismatch|reference_invalid|binding_mismatch|plaintext_mismatch)$/.test(error.message));
 export const aad = (binding: Binding) => Buffer.from(JSON.stringify([SCHEMA, binding.companyId, binding.scopeDigest, binding.id]));
 
 export function reference(row: Row): Reference {

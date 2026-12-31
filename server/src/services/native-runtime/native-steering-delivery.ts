@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { conflict, forbidden } from "../../errors.js";
 import type { SteerQueuedCommentInput } from "../../modules/wake-queue/index.js";
 import type { AuthorizationActor } from "../authorization.js";
@@ -17,6 +17,8 @@ export type SteeringAuthority = { userId: string; source?: AuthorizationActor["s
 export type NativeSteeringCommand = {
   attemptId?: string;
   reserved?: boolean;
+  /** Only an opening named by every copy that could have been accepted. */
+  combinedOpeningId?: string;
   input: SteerQueuedCommentInput;
   authority: SteeringAuthority;
   messageDigest: string;
@@ -86,18 +88,52 @@ export function nativeSteeringReserved(result: Record<string, unknown> | null | 
     || isReserved(result?.queuedSteeringReservations) || isReserved(wakePayload?.queuedSteeringReservations);
 }
 
+/**
+ * Fork: somebody has stopped or paused the turn before the receipt of a message that was sent into it was settled. That turn answers
+ * nobody any more, so the message goes on waiting for a run of its own. What the person who pressed Stop had typed in Paperclip goes back
+ * to their input box; a message that came from outside under their account doesn't (person-stop-before-turn.ts), and waits like the others.
+ * The caller holds the issue and the wake.
+ */
+export async function waitsAfterStop(tx: Pick<Tx, "select">, { companyId, runId, commentId }: { companyId: string; runId: string; commentId: string }) {
+  const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).for("no key update");
+  const stop = run?.result?.personStop as { userId?: unknown } | undefined;
+  if (run?.result?.pauseTurnStop || run?.result?.treeHoldTurnStop) return true;
+  if (!stop) return false;
+  const [comment] = await tx.select({ author: issueComments.authorUserId, outside: sql<string | null>`${issueComments.metadata}->>'sourceChannel'` }).from(issueComments)
+    .where(and(eq(issueComments.id, commentId), eq(issueComments.companyId, companyId)));
+  return comment !== undefined && (comment.author !== stop.userId || Boolean(comment.outside));
+}
+
 /** The owner's send claim: the caller already holds the coordinator (lockNativeSteeringOwner). */
-export async function reserveNativeSteering(tx: Tx, command: NativeSteeringCommand, owner: NativeCommandOwner) {
+export async function reserveNativeSteering(tx: Tx, command: NativeSteeringCommand, owner: NativeCommandOwner,
+  nextOpeningId: string | undefined, localReservation?: { combinedOpeningId?: string }) {
   const scope = runScope(command.input);
   const [run] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(scope, eq(heartbeatRuns.status, "running"))).for("no key update");
   const saved = commands(run?.result);
-  const current = saved.find(item => sameCommand(item, command.input) && item.attemptId === command.attemptId);
-  if (!current || current.state !== "pending") return false;
-  if (await automaticSendInFlight(tx, run?.result, command.input)) return false;
-  await assertNativeSteeringOwnerLive(tx, command.input, owner);
-  if (!current.reserved) await tx.update(heartbeatRuns).set({ resultJson: { ...run.result,
-    nativeSteeringCommands: saved.map(item => item === current ? { ...item, reserved: true } : item) } }).where(scope);
+  const current = pendingNativeSteeringAttempt(run?.result, command);
+  if (!current) return false;
+  const { input } = command;
+  const automatic = pendingAutomaticSteeringSend(run.result, input.queueId, input.commentId);
+  const receipt = await storedSteeringAcknowledgement(tx, {
+    companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId,
+  }, command.turnId);
+  if (automatic && (!receipt || automatic.turnId !== command.turnId)) return false;
+
+  // A stored yes is for the earlier send, even if a different sender reserved it.
+  const previous = current.reserved ? current : automatic ?? localReservation;
+  let combinedOpeningId = previous?.combinedOpeningId;
+  if (!receipt) {
+    // A retry can send again. Keep a name only if every possible copy agrees, including old reservations.
+    if (!previous) combinedOpeningId = nextOpeningId;
+    else if (combinedOpeningId !== nextOpeningId) combinedOpeningId = undefined;
+  }
+  await assertNativeSteeringOwnerLive(tx, input, owner);
+  if (!current.reserved || current.combinedOpeningId !== combinedOpeningId) {
+    await tx.update(heartbeatRuns).set({ resultJson: { ...run.result,
+      nativeSteeringCommands: saved.map(item => item === current ? { ...item, reserved: true, combinedOpeningId } : item) } }).where(scope);
+  }
   return true;
 }
 
@@ -190,8 +226,8 @@ export function assertNativeSteeringSession(input: SteerQueuedCommentInput) {
   if (!activeNativeExecutionRunIds.has(input.targetRunId)) throw ownerChanged();
 }
 
-export const nativeSteeringAttemptPending = (result: Record<string, unknown> | null | undefined, command: NativeSteeringCommand) =>
-  commands(result).some(saved => sameCommand(saved, command.input) && saved.attemptId === command.attemptId && saved.state === "pending");
+export const pendingNativeSteeringAttempt = (result: Record<string, unknown> | null | undefined, command: NativeSteeringCommand) =>
+  commands(result).find(saved => sameCommand(saved, command.input) && saved.attemptId === command.attemptId && saved.state === "pending");
 
 /** After the last lock, directly before the write. */
 export async function assertNativeSteeringOwnerLive(tx: Pick<Db, "select">, input: SteerQueuedCommentInput, owner: NativeCommandOwner) {

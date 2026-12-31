@@ -3,6 +3,7 @@ import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { closedPlace } from "./new-private-root.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -50,6 +51,7 @@ import {
   authorizationDeniedDetails,
   authorizationService,
   issueReadSqlCondition,
+  primaryAgentOwners,
   primaryAgentProtectionOwners,
   type AuthorizationActor,
   type AuthorizationDecision,
@@ -75,8 +77,9 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
-import { cardHoldsUnsettledInput, cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { cardHoldsUnsettledInput, cardMayReturnHeldInput, decisionGoesWithHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { withholdHeldAnswers } from "./held-answer-reads.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -177,6 +180,8 @@ const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
 const SCHEDULE_AUTHOR_ACCESS_LOST = "author_access_lost";
 /** An occurrence whose author is gone (both author ids null, as when a purged agent's id is nulled): decided as nobody. */
 const SCHEDULE_AUTHOR_MISSING = "author_missing";
+/** An occurrence for a channel whose default project is closed to new tasks. */
+const SCHEDULE_PROJECT_CLOSED = "project_closed";
 /** The target an author sees for their own schedule into an issue they can no longer read. */
 const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
 /** A post someone other than its author cancelled: its activity reason code, and the reason its author sees. */
@@ -287,10 +292,11 @@ export async function askOnIssue(
         .limit(1);
       if (existing) {
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
+        const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
           events: [] as BoardEventView[],
           view: serializeInteractionRow(
-            existing,
+            card!,
             issue.identifier ?? issue.id,
             cursor,
           ),
@@ -534,10 +540,11 @@ export async function confirmOnIssue(
         .limit(1);
       if (existing) {
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
+        const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
           events: [] as BoardEventView[],
           view: serializeInteractionRow(
-            existing,
+            card!,
             issue.identifier ?? issue.id,
             cursor,
           ),
@@ -1086,7 +1093,8 @@ async function resolveInteractionOnIssue(
     // A confirmation's accept or reject gives held input back too, and keeps its own wake: the agent learns the decision from it.
     const restoredHere = cardReturnsHeldInput(updatedInteraction)
       && (await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id })).length > 0;
-    const heldInputRestored = restoredHere && cardMayReturnHeldInput(updatedInteraction);
+    // Ours: a plain yes or no rides on that input's wake instead, so that the agent has both in one turn.
+    const heldInputRestored = restoredHere && (cardMayReturnHeldInput(updatedInteraction) || decisionGoesWithHeldInput(updatedInteraction));
     // A question its own chat turn held input on, answered here: the answer goes through the same durable delivery as the respond
     // route, whose wake is the one successor and carries what the card held (settleHeldOnAnswer). The later wake below is not made.
     const answerDelivered = isAsk && nextStatus === "answered" && Boolean(updatedInteraction.sourceRunId)
@@ -1614,7 +1622,9 @@ async function scheduledPostConversationRefusal(
   if (owners.length === 0 && created.length < 2 && !created[0]?.runId) return null;
   const ownersOwnChat = owners.some(owner => owner.userId === issue.conversationUserId);
   if (row.authorAgentId === issue.conversationAgentId && ownersOwnChat) return null;
-  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId) {
+  // Another agent's post also needs the chat's person to be an active owner now; a suspended or pending owner only protects.
+  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId
+    && (await primaryAgentOwners(tx, issue.companyId, issue.conversationAgentId)).some(owner => owner.userId === issue.conversationUserId)) {
     const proof = created.length === 1 ? created[0] : null;
     if (proof?.actorType === "agent" && proof.actorId === row.authorAgentId && proof.runId) {
       if (proof.details?.forChatOwner === true) {
@@ -1928,7 +1938,9 @@ export function createScheduledBoardPostsWorker(
 
             // The same recheck for a channel target, which creates a thread or task (or posts) as the author: an author
             // that is nobody, or whose access to the channel cannot be proven, cancels the series at this occurrence.
-            const channelRefusal = ch ? await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode) : null;
+            const channelRefusal = !ch ? null
+              : await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode)
+                ?? (await closedPlace(tx, row.companyId, { projectIds: [ch.defaultProjectId] }) ? SCHEDULE_PROJECT_CLOSED : null);
             if (channelRefusal) {
               await refuseOccurrence(tx, row, now, channelRefusal);
               continue;

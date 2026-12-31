@@ -22,11 +22,15 @@ import { adoptHistoricalWorkspaceRecoveries } from "../workspace-recovery-backfi
 import { workspaceOperationService } from "../workspace-operations.js";
 import { markAdapterCopyBackFailure, recordRequiredWorkspaceRestoreFailure, terminalizeLegacyExecution,
   UNRESTORED_FILES_NEXT_ACTION } from "../legacy-execution-recovery.js";
-import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
-import { updateSystemRecovery } from "../system-recovery.js";
+import { failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../system-recovery-state.js";
+import { loadSystemRecovery, updateSystemRecovery } from "../system-recovery.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { retainedWorkspaceCandidates } from "../workspace-recovery.js";
+import { nativeSha256 } from "./canonical.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 
+const SAVE_SPENT = "native_workspace_sync_out_retry_exhausted";
 const SESSION_NOT_RECOVERED = "The agent's run failed. This attempt did not finish. Your message is saved. Press Retry to start it again.";
 
 describe("a stopped run's retained files are held for the right owner with the right words (fork)", () => {
@@ -291,5 +295,76 @@ describe("a stopped run's retained files are held for the right owner with the r
     const { nextAction } = await holdOf(f.issueId);
     expect(nextAction).toMatch(/^Task description is too large\. The task description is 196 KB\./);
     expect(nextAction).not.toMatch(/no readable explanation|Press Retry/);
+  });
+
+  /** An answered run whose files could not be saved after every try: its box is stopped and kept, and the hold which that failure left
+   * is with the file worker, by the worker's own adoption. */
+  async function answeredRunWithSpentCopyBack() {
+    const f = await stoppedNativeRun({ failureCode: SAVE_SPENT, errorCode: SAVE_SPENT });
+    const { companyId, issueId, runId } = f, contractId = randomUUID(), resultId = randomUUID(), workspaceId = randomUUID(), pluginId = randomUUID();
+    const providerLeaseId = f.lease.providerLeaseId!, at = { leaseId: f.lease.id, providerLeaseId, remoteCwd: "/work" };
+    const [environment] = await db.insert(environments).values({ name: `sandbox-${runId}`, driver: "sandbox" }).returning();
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { objective: "Finish" }, canonicalSha256: contractId,
+      createdByActorType: "system", createdByActorId: "test" });
+    await db.update(heartbeatRuns).set({ completionContractId: contractId }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
+      serverFingerprint: resultId, schemaStatus: "accepted", resultJson: { work: "Edited notes.txt" }, canonicalSha256: resultId });
+    await db.update(nativeRunFinalizations).set({ resultId }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, mode: "shared_workspace",
+      strategyType: "task_directory", name: "Task directory", providerType: "cloud_sandbox", metadata: { remoteWorkspace: {
+        schema: "paperclip.remote-workspace.v1", epoch: 1, dirty: true, source: { kind: "empty" }, snapshotId: null, writerRunId: runId,
+        location: { environmentId: environment!.id, ...at } } } });
+    const stop = remoteTerminationReceipt(f.lease, { providerLeaseId, state: "stopped" });
+    await db.update(environmentLeases).set({ environmentId: environment!.id, executionWorkspaceId: workspaceId, status: "released",
+      leasePolicy: "reuse_by_environment", acquiredAt: new Date(Date.now() - 100_000), releasedAt: new Date(Date.now() + 1_000), cleanupStatus: "success",
+      metadata: { ...f.lease.metadata, pluginId, remoteExecutionTermination: stop, sandboxStopAndRetainReceipt: { ...stop,
+        schema: "paperclip.sandbox-stop-and-retain-receipt.v1", pluginId, method: "environmentStopLease", requestId: randomUUID() } },
+    }).where(eq(environmentLeases.id, f.lease.id));
+    const [run] = await db.update(heartbeatRuns).set({ runnerProfileJson: { remoteWorkspace: {
+      schema: "paperclip.remote-workspace-run.v1", workspaceId, ...at, state: "prepared", epoch: 1, snapshotId: null } },
+    }).where(eq(heartbeatRuns.id, runId)).returning();
+    const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", ownerType: "board",
+      cause: SAVE_SPENT, fingerprint: nativeSha256({ runId, failureCode: SAVE_SPENT }), status: "active", nextAction: UNRESTORED_FILES_NEXT_ACTION, evidence: { runId } }).returning();
+    return { ...f, run: run!, holdId: hold!.id };
+  }
+
+  // The worker's own candidates and its own reading of the hold are the measure, not a list kept here.
+  it.each([
+    ["is in order", null, true],
+    ["waits for its next try", { systemRecovery: { attempts: 1, nextAttemptAt: Date.now() + 1_800_000, deadlineAt: Date.now() + 7_200_000 } }, true],
+    ["is not made yet", "not adopted", true],
+    ["is empty, so the worker cannot adopt the hold", { systemRecovery: null }, false],
+    ["names another run", { systemRecovery: { sourceRunId: randomUUID() } }, false],
+    ["names another run for its files", { workspaceRecovery: { runId: randomUUID() } }, false],
+    ["has a state nobody knows", { systemRecovery: { state: "resting" } }, false],
+    ["says finished while the files are still in the box", { systemRecovery: { state: "complete" } }, false],
+    ["says scheduled with every try used", { systemRecovery: { attempts: 6, retriesUsed: 5 } }, false],
+    ["cannot be read", { systemRecovery: { retriesUsed: 99 } }, false],
+  ] as const)("an answered run's files are left to the first hold only if the file worker saves them: its record %s", async (_label, wrong, saves) => {
+    const f = await answeredRunWithSpentCopyBack();
+    const source = { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: f.holdId };
+    if (wrong !== "not adopted") await adoptHistoricalWorkspaceRecoveries(db);
+    if (wrong && wrong !== "not adopted") {
+      const { evidence } = await holdOf(f.issueId) as { evidence: Record<string, object> };
+      const patched = Object.fromEntries(Object.entries(wrong).map(([part, patch]) => [part, patch && { ...evidence[part], ...patch }]));
+      await db.update(issueRecoveryActions).set({ evidence: { ...evidence, ...patched } }).where(eq(issueRecoveryActions.id, f.holdId));
+    }
+
+    const kept = await preserveNativeFailedWorkspace(db, f.run);
+
+    // What the worker does with the first hold once its next try is due: adopt it, find it, read it, take a try.
+    await adoptHistoricalWorkspaceRecoveries(db);
+    await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{systemRecovery,nextAttemptAt}', 'null')` })
+      .where(and(eq(issueRecoveryActions.id, f.holdId), sql`jsonb_typeof(${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}') = 'number'`));
+    const found = (await retainedWorkspaceCandidates(db, undefined, true)).some(row => row.action.id === f.holdId);
+    const state = await loadSystemRecovery(db, source);
+    const taken = found && state !== null && reserveSystemRecoveryAttempt(state) !== null;
+    expect(taken, "the file worker takes the first hold").toBe(saves);
+    expect(Boolean(kept), "the files got a hold of their own").toBe(!saves);
+    const others = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).filter(hold => hold.id !== f.holdId);
+    expect(others).toHaveLength(saves ? 0 : 1);
+    if (!saves) expect(kept!.resultJson).toMatchObject({ workspaceRestoreRecovery: { leaseIds: [f.lease.id] } });
   });
 });

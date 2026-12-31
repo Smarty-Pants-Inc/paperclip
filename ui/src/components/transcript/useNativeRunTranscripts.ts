@@ -5,17 +5,22 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { QueryClientContext } from "@tanstack/react-query";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
-import { errorCodes } from "@/api/errors";
+import { errorCodes, errorRetryAfterMs } from "@/api/errors";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { nativeEnvironmentStartup, nativeEnvironmentStartupReceipt, nativeRunActivityLabel, nativeRunEventsToTranscript } from "./native-run-events";
 import { piStopReturnedCommentIds } from "./run-log-only-events";
 import { readTranscriptRequest } from "./read-transcript-request";
+import { allowHistoryReads, historyReadTurn, historyRetryDelay, holdHistoryReads, pageInBackground } from "./history-read-queue";
 
 const EVENT_PAGE_SIZE = 1_000;
 const EVENT_POLL_INTERVAL_MS = 2_000;
-// A chat's live line becomes ready within a second or two of the chat opening. A history read this young goes on through that;
-// an older one may hang on a connection that died with the socket, or in sleep, and starts again.
+// Once the live line has been lost, or the page has slept, a history read older than this may hang on a connection that died with
+// it, and starts again. A line that is only getting ready, however late, says nothing against a read under way.
 const YOUNG_READ_MS = 5_000;
+// A running reply that cannot be read is asked for again at least this often.
+const LIVE_RETRY_MS = 15_000;
+// How often a live line that is ready again may hurry the finished runs that wait after a failure.
+const HURRY_INTERVAL_MS = 60_000;
 
 interface SavedNativeHistory {
   events: HeartbeatRunEvent[];
@@ -30,12 +35,15 @@ export interface NativeRunTranscriptSource {
   status: string;
   conversationOnly?: boolean;
   runtimeMode?: "legacy" | "native";
+  createdAt?: string | Date | null;
 }
 
 export interface NativeRunTranscriptError {
   message: string;
   failedAt: string;
 }
+
+const startedAt = (run: NativeRunTranscriptSource) => run.createdAt ? new Date(run.createdAt).getTime() || 0 : 0;
 
 function isLive(status: string): boolean {
   return status === "queued" || status === "running";
@@ -87,7 +95,18 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [hydratedRunIds, setHydratedRunIds] = useState<ReadonlySet<string>>(new Set());
   const [hydratedStatusByRun, setHydratedStatusByRun] = useState(new Map<string, { status: string; full: boolean }>());
   const [retryGeneration, setRetryGeneration] = useState(0);
-  const retry = useCallback(() => setRetryGeneration((value) => value + 1), []);
+  // Failed reads in a row, per run. A new reader of the same run goes on from it.
+  const failuresRef = useRef(new Map<string, number>());
+  // Finished runs that wait to be read again after a failure.
+  const waitingToRetryRef = useRef(new Set<string>());
+  const hurriedAtRef = useRef(-Infinity);
+  // Failed runs that a person asked for again by hand.
+  const askedByHandRef = useRef(new Set<string>());
+  const retry = useCallback(() => {
+    failuresRef.current.clear();
+    allowHistoryReads();
+    setRetryGeneration((value) => value + 1);
+  }, []);
   const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[]; activityLabel?: string; stopReturned?: string[]; environment?: "reused" | "fresh" }>());
   const cursorByRunRef = useRef(new Map<string, number>());
   const conversationOnlyByRunRef = useRef(new Map<string, boolean>());
@@ -107,6 +126,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const readStartedAtRef = useRef(new WeakMap<AbortSignal, number>());
   // A reader outlives a change of the live line's state, so it asks for the state as it is now.
   const streamHealthyRef = useRef(false);
+  const streamWasReadyRef = useRef(false);
+  const wakesRef = useRef(0);
   const interruptedReadsRef = useRef(new Set<string>());
   // Runs whose terminal status the socket delivered before the run list caught up.
   const endedRunsRef = useRef(new Set<string>());
@@ -130,6 +151,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear(); pendingEventsByRunRef.current.clear();
     setLiveEnvironmentByRun(new Map());
+    streamWasReadyRef.current = false; failuresRef.current.clear();
     sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear(); endedRunsRef.current.clear(); readThroughRef.current.clear();
   }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
@@ -190,21 +212,23 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
 
   useEffect(() => {
     streamHealthyRef.current = stream.healthy;
+    const woke = stream.wakes !== wakesRef.current;
+    wakesRef.current = stream.wakes;
     const context = [stream.healthy, stream.epoch, retryGeneration, options.enabled, options.companyId, queryClient];
     const changed = context.map((value, index) => value !== refreshContextRef.current[index]);
     const streamChanged = changed[0] || changed[1];
+    // The epoch moves when the line opens, closes or resyncs. Before the line was ever ready here, that is still the first opening.
+    const lineLost = woke || (changed[1]! && streamWasReadyRef.current);
+    if (stream.healthy) streamWasReadyRef.current = true;
     if (streamChanged) for (const run of nativeRuns) if (isLive(run.status)) readThroughRef.current.add(run.id);
     const refreshExisting = changed.slice(2).some(Boolean);
     refreshContextRef.current = context;
+    if (changed[2] && retryGeneration) askedByHandRef.current = new Set(errorsByRun.keys());
     const runsById = new Map(nativeRuns.map(run => [run.id, run]));
-    // A stream transition has nothing to add to an already-hydrated terminal
-    // run. Every other run is disposed here and re-read below, as on Retry.
-    const settled = (run: NativeRunTranscriptSource) => !isLive(run.status) && hydratedStatusByRun.get(run.id)?.status === run.status
-      && !errorsByRun.has(run.id) && !historyReadsRef.current.has(run.id) && !sequence(run.id).needsCatchup;
     // Started again from the first row, a read under way would only fetch the same history twice.
     const readingNow = (id: string) => {
       const read = historyReadsRef.current.get(id);
-      return read !== undefined && Date.now() - (readStartedAtRef.current.get(read) ?? 0) < YOUNG_READ_MS;
+      return read !== undefined && (!lineLost || Date.now() - (readStartedAtRef.current.get(read) ?? 0) < YOUNG_READ_MS);
     };
     // Reconcile each run's reader, not the whole effect's shared lifetime.
     // Adding/removing a sibling or changing its status must not abort this run.
@@ -212,7 +236,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       const run = runsById.get(id);
       const keep = options.enabled !== false && !refreshExisting && run !== undefined
         && lifetime.status === run.status && lifetime.conversationOnly === Boolean(run.conversationOnly);
-      if (keep && (!streamChanged || settled(run))) continue;
+      // The line carries nothing new about a finished run: its reader goes on, or waits its time after a failure. Only a page
+      // that slept starts an old read again, because its connection may have died.
+      if (keep && (!streamChanged || (!isLive(run.status) && !(woke && historyReadsRef.current.has(id))))) continue;
       if (keep && readingNow(id)) {
         // A running reply may have stored rows the line did not carry: read on from the last row once this read is in.
         if (isLive(run.status)) refreshByRunRef.current.get(id)?.(true);
@@ -263,15 +289,21 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       return next.size === previous.size ? previous : next;
     });
     for (const map of [cursorByRunRef.current, sequencesRef.current, conversationOnlyByRunRef.current,
-      persistedEventsByRunRef.current, pendingEventsByRunRef.current]) {
+      persistedEventsByRunRef.current, pendingEventsByRunRef.current, failuresRef.current]) {
       for (const id of map.keys()) if (!retainedIds.has(id)) map.delete(id);
     }
     for (const id of gapPendingRef.current) if (!retainedIds.has(id)) gapPendingRef.current.delete(id);
     setCatchingUpRunIds(previous => previous.size === gapPendingRef.current.size ? previous : new Set(gapPendingRef.current));
 
-    for (const run of nativeRuns) {
+    // The line is back, so the server may be too. Not at every return: a line that comes and goes must not start them all.
+    if (changed[0] && stream.healthy && performance.now() - hurriedAtRef.current > HURRY_INTERVAL_MS) {
+      hurriedAtRef.current = performance.now();
+      for (const id of [...waitingToRetryRef.current]) refreshByRunRef.current.get(id)?.();
+    }
+    for (const run of [...nativeRuns].sort((a, b) => startedAt(b) - startedAt(a))) {
       if (readLifetimesRef.current.has(run.id)) continue;
       let cancelled = false;
+      let queued = false;
       const controller = new AbortController();
       let timer: number | undefined;
       let pendingRefresh = false;
@@ -280,12 +312,25 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         // A row that arrives while a read is in flight may be newer than that
         // read: re-read right after it instead of waiting for the poll timer.
         if (historyReadsRef.current.has(run.id)) { pendingRefresh = true; return; }
-        pendingRefresh = false;
+        if (queued) return;
         window.clearTimeout(timer);
         timer = undefined;
+        waitingToRetryRef.current.delete(run.id);
+        // Finished runs take turns. The running reply does not wait for them.
+        let release: (() => void) | null = null;
+        if (!isLive(run.status)) {
+          queued = true;
+          release = await historyReadTurn(startedAt(run), controller.signal, askedByHandRef.current.delete(run.id));
+          queued = false;
+          if (!release) return;
+          // Ended in the moment its turn came: it must not stand as a read under way, or the run's next reader waits for it.
+          if (cancelled) { release(); return; }
+        }
+        pendingRefresh = false;
         historyReadsRef.current.set(run.id, controller.signal);
         readStartedAtRef.current.set(controller.signal, Date.now());
         let failed = false;
+        let retryAfterMs: number | null = null;
         try {
           const saved = savedHistory.get(run.id);
           let cursor = cursorByRunRef.current.get(run.id) ?? saved?.cursor ?? 0;
@@ -351,6 +396,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             if (!run.conversationOnly) advanceLiveCoverage(tracked, pending, ready);
           }
           failed = tracked.needsCatchup;
+          if (!failed || isLive(run.status)) failuresRef.current.delete(run.id);
+          else failuresRef.current.set(run.id, (failuresRef.current.get(run.id) ?? 0) + 1);
           if (!failed && gapPendingRef.current.delete(run.id)) setCatchingUpRunIds(new Set(gapPendingRef.current));
           if (incoming.length > 0 || ready.length > 0) setEventsByRun((previous) => {
             const next = new Map(previous);
@@ -388,6 +435,9 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           if (cancelled) return;
           // Missing stored activity is not a transport failure. Leave Retry to the reader.
           failed = !errorCodes(error).includes("native_run_activity_missing");
+          retryAfterMs = errorRetryAfterMs(error);
+          if (retryAfterMs !== null) holdHistoryReads(retryAfterMs);
+          if (failed) failuresRef.current.set(run.id, (failuresRef.current.get(run.id) ?? 0) + 1);
           setErrorsByRun((previous) => {
             if (previous.has(run.id)) return previous;
             const next = new Map(previous);
@@ -397,6 +447,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
             });
             return next;
           });
+        } finally {
+          release?.();
         }
         if (historyReadsRef.current.get(run.id) === controller.signal) historyReadsRef.current.delete(run.id);
         if (cancelled) return;
@@ -404,10 +456,14 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         if (pendingRefresh) {
           void refreshRun();
         } else if ((isLive(run.status) && !streamHealthyRef.current) || failed) {
+          const failures = failuresRef.current.get(run.id) ?? 0;
+          if (!isLive(run.status)) waitingToRetryRef.current.add(run.id);
           timer = window.setTimeout(() => {
             timer = undefined;
+            // Coming back to the page reads a running reply again.
+            if (isLive(run.status) && pageInBackground()) return;
             void refreshRun();
-          }, EVENT_POLL_INTERVAL_MS);
+          }, failures ? historyRetryDelay(failures, retryAfterMs, isLive(run.status) ? LIVE_RETRY_MS : undefined) : EVENT_POLL_INTERVAL_MS);
         }
       };
       refreshByRunRef.current.set(run.id, (force = false) => {
@@ -419,6 +475,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         dispose: () => {
           cancelled = true;
           refreshByRunRef.current.delete(run.id);
+          waitingToRetryRef.current.delete(run.id);
+          if (queued) interruptedReadsRef.current.add(run.id);
           controller.abort();
           if (historyReadsRef.current.get(run.id) === controller.signal) {
             interruptedReadsRef.current.add(run.id);
@@ -430,7 +488,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       if (refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || isLive(run.status)
         || hydratedStatusByRun.get(run.id)?.status !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun();
     }
-  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
+  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, stream.wakes, queryClient, savedHistory]);
 
   const { transcriptByRun, activityLabelByRun, stopReturnedByRun, environmentStartupByRun } = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();

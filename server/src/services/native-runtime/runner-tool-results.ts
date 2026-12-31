@@ -86,11 +86,15 @@ export function unsavedRunnerToolResult(error: unknown, result: unknown, options
   const cause = error instanceof Error ? error.cause : undefined;
   const resultBytes = Buffer.byteLength(JSON.stringify(result));
   const maxResultBytes = options.presentation === "claude" ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
+  const outcome = result as { error?: unknown; data?: { isError?: unknown } } | null;
+  const toolFailed = Boolean(outcome?.error) || outcome?.data?.isError === true;
   const size = `Its result (${resultBytes} bytes) is larger than one tool result can carry (${maxResultBytes} bytes) and could not be saved.`;
   return {
     responseCaptureError: cause instanceof RunnerApiResponseLimitError ? cause.code : "tool_result_not_saved",
     resultBytes, maxResultBytes,
-    guidance: options.readOnly
+    guidance: toolFailed
+      ? `The tool answered with an error. ${size} Inspect the current state before you try again.`
+      : options.readOnly
       ? `The tool completed. ${size} Ask for less, such as a smaller part, a filter or a lower limit, or read it again later.`
       : `The action has been carried out. ${size} Do not repeat it to retrieve its result; inspect the current state instead.`,
   };
