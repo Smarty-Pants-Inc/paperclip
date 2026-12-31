@@ -247,6 +247,16 @@ async function checkWebhook(page: Page, data: Data) {
   console.log("Add hidden; API creation, configure, pause, remove and readback succeeded");
 }
 
+// A run can already count as succeeded a moment before its answer is there to read.
+async function replyOf(call: Data["call"], issueId: string, agentId: string): Promise<{ id: string; body: string }> {
+  let reply: { id: string; body: string } | undefined;
+  await expect.poll(async () => {
+    reply = (await call(`issues/${issueId}/comments`)).find((c: { authorAgentId: string }) => c.authorAgentId === agentId);
+    return Boolean(reply);
+  }, { message: "The agent's answer is there", timeout: 30_000 }).toBe(true);
+  return reply!;
+}
+
 // The Conference Room shows the open standing task with this title. The same
 // process fixture answers there; sending from the page itself needs a server
 // without sign-in.
@@ -260,7 +270,7 @@ async function writeRoomAnswer(data: Data): Promise<{ id: string; body: string }
   const runs = async () => (await call(`issues/${room.id}/runs`)).map((run: { status: string }) => run.status);
   await expect.poll(runs, { timeout: 60_000 }).toEqual(["succeeded"]);
   await call(`issues/${room.id}`, "PATCH", { status: "todo", assigneeAgentId: null });
-  return (await call(`issues/${room.id}/comments`)).find((c: { authorAgentId: string }) => c.authorAgentId === agent.id);
+  return replyOf(call, room.id, agent.id);
 }
 
 async function checkRoom(page: Page, root: string, answer: { id: string; body: string }, visible: boolean) {
@@ -333,11 +343,10 @@ test("the chat brief follows short menus without overwriting Classic workspace",
         runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
       });
       const chat = await call(`${scope}/chats/${agent.id}`, "POST", {});
-      const comments = `issues/${chat.id}/comments`;
-      await call(comments, "POST", { body: "Check the brief.", clientRequestId: randomUUID() });
+      await call(`issues/${chat.id}/comments`, "POST", { body: "Check the brief.", clientRequestId: randomUUID() });
       const runs = async () => (await call(`issues/${chat.id}/runs`)).map((run: { status: string }) => run.status);
       await expect.poll(runs, { timeout: 60_000 }).toEqual(["succeeded"]);
-      const reply = (await call(comments)).find((c: { authorAgentId: string }) => c.authorAgentId === agent.id);
+      const reply = await replyOf(call, chat.id, agent.id);
       briefs.push(reply.body);
       console.log("Hidden:", hidden || "none", "Saved: Classic. Model received:", reply.body);
     }
