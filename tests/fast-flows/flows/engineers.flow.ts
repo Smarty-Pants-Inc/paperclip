@@ -6,14 +6,15 @@ import { ACTIONS, Elsewhere, button, connectApp, dialog, visible, type Make, typ
 const NAME = {
   profile: 'Leaflet readers', name: 'Name', next: 'Continue', allTools: /^All Leaflet press tools/, choose: 'Select agents', done: 'Done', save: 'Save profile', saved: 'Profile saved', mayNot: 'Access profiles require editing access',
   edit: 'Edit', update: 'Save', updated: 'Profile updated', remove: 'Remove', removed: 'Assignment removed', nobody: 'Not assigned yet', delete: 'Delete', deleted: 'Profile deleted',
-  gateway: 'Toggle gateway', off: 'Gateway off', on: 'Gateway on', issue: 'Issue token', tokenName: /^Token name/, copyNow: /^New token/, dismiss: 'Dismiss new token', noGateway: "Couldn't load the gateway",
+  gateway: 'Toggle gateway', off: 'Gateway off', on: 'Gateway on', issue: 'Issue token', tokenName: /^Token name/, copyNow: /^New token/, dismiss: 'Dismiss new token', noGateway: "Couldn't load the gateway", why: /^Connection management requires an active, eligible company membership/,
 };
 const note = (x: X, text: string) => expect(x.screen.getByText(text, { exact: true, ...visible }).first()).toBeVisible();
 const tools = (x: X) => `/api/companies/${x.company.id}/tools`;
 const profiles = async (x: X): Promise<any[]> => (await x.stored(`${tools(x)}/profiles`)).profiles;
 const mine = async (x: X, name: string) => (await profiles(x)).find((p) => p.name === name);
 // The tools that this profile gives to the company's agent.
-const given = async (x: X, name: string): Promise<string[]> => (await x.stored(`${tools(x)}/profiles/effective/agents/${x.agent.id}`)).profiles.map((p: any) => p.name).filter((n: string) => n === name);
+const given = async (x: X): Promise<string[]> => (await x.stored(`${tools(x)}/profiles/effective/agents/${x.agent.id}`)).allowedTools.map((t: any) => t.title ?? t.name).sort();
+const every = Object.values(ACTIONS).sort();
 
 // ---- profiles
 const make: Steps = async (x) => {
@@ -22,11 +23,12 @@ const make: Steps = async (x) => {
   await x.step('its tools', async () => { await button(x.main, NAME.next).click(); await x.main.getByRole('checkbox', { name: NAME.allTools }).click(); await x.see('Allows 4 of 4 tools'); });
   await x.step('who gets it', async () => { await button(x.main, NAME.next).click(); await button(x.main, NAME.choose).click(); await dialog(x).getByRole('checkbox', { name: `Allow ${x.agent.name}` }).click(); await button(dialog(x), NAME.done).click(); await x.see(x.agent.name); });
   await x.step('saved', async () => { await button(x.main, NAME.save).click(); await note(x, NAME.saved); await x.see(ACTIONS.print); });
-  expect((await mine(x, NAME.profile)).status).toBe('active'); expect(await given(x, NAME.profile)).toEqual([NAME.profile]);
+  expect((await mine(x, NAME.profile)).status).toBe('active'); expect(await given(x)).toEqual(every);
 };
 const makeRefused: Steps = async (x) => {
   await x.go('/apps/advanced/profiles/new');
   await x.step('says who may', async () => { await expect(x.main.getByRole('heading', { name: NAME.mayNot })).toBeVisible(); await expect(x.main.getByRole('textbox')).toHaveCount(0); });
+  expect(await x.tries('POST', `${tools(x)}/profiles`, { profileKey: 'readers', name: NAME.profile, status: 'active', defaultAction: 'allow', entries: [] })).toBe(403); expect(await mine(x, NAME.profile)).toBeUndefined();
 };
 const open = async (x: X) => { await x.go(`/apps/advanced/profiles/${x.extra.profile}`); };
 const rename: Steps = async (x) => {
@@ -37,9 +39,9 @@ const rename: Steps = async (x) => {
 };
 const takeAway: Steps = async (x) => {
   await open(x);
-  await x.step('assigned', async () => { await expect(button(x.main, NAME.remove)).toBeVisible(); expect(await given(x, NAME.profile)).toEqual([NAME.profile]); });
-  await x.step('asks first', async () => { await button(x.main, NAME.remove).click(); await expect(dialog(x)).toBeVisible(); expect(await given(x, NAME.profile)).toEqual([NAME.profile]); });
-  await x.step('nobody has it', async () => { await button(dialog(x), NAME.remove).click(); await note(x, NAME.removed); await x.see(NAME.nobody); expect(await given(x, NAME.profile)).toEqual([]); });
+  await x.step('assigned', async () => { await expect(button(x.main, NAME.remove)).toBeVisible(); expect(await given(x)).toEqual(every); });
+  await x.step('asks first', async () => { await button(x.main, NAME.remove).click(); await expect(dialog(x)).toBeVisible(); expect(await given(x)).toEqual(every); });
+  await x.step('nobody has it', async () => { await button(dialog(x), NAME.remove).click(); await note(x, NAME.removed); await x.see(NAME.nobody); expect(await given(x)).toEqual([]); });
 };
 const remove: Steps = async (x) => {
   await open(x);
@@ -71,7 +73,12 @@ const token: Steps = async (x) => {
 };
 const gatewayRefused: Steps = async (x) => {
   await x.go(`/apps/gateways/${x.extra.gateway}/overview`);
-  await x.step('not shown, and says so', async () => { await x.see(NAME.noGateway); await expect(x.main.getByRole('switch')).toHaveCount(0); });
+  await x.step('not shown, and says why', async () => { await x.see(NAME.noGateway); await x.see(NAME.why); await expect(x.main.getByRole('switch')).toHaveCount(0); });
+  const at = `/api/tool-gateway/gateways/${x.extra.gateway}`, now = async () => (await x.stored(`${tools(x)}/gateways`)).gateways.map((g: any) => [g.id, g.status]), before = await now();
+  expect(before).toEqual([[x.extra.gateway, 'active']]);
+  expect(await x.tries('PATCH', at, { companyId: x.company.id, status: 'disabled' })).toBe(403);
+  expect(await x.tries('POST', `${at}/tokens`, { companyId: x.company.id, name: 'second', clientLabel: 'second', allowedActions: ['tools/list'] })).toBe(403);
+  expect(await now()).toEqual(before); expect(await uses(x, x.extra.token)).toBe(200);
 };
 
 // ---- what the companies hold
