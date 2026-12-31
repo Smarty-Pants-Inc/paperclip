@@ -33,10 +33,13 @@ function startedBeforeByOrderSql(run: StalledRunColumns) {
   if (runSlotShare() === null) return sql.empty();
   const task = (alias: string) => sql.raw(`coalesce(${alias}.issue_id, ${alias}.native_issue_id,
     case when ${alias}.context_snapshot->>'issueId' ~* '${UUID_TEXT}' then (${alias}.context_snapshot->>'issueId')::uuid end)`);
-  const rank = (alias: string, runAlias: string) => sql`(case when ${sql.raw(alias)}.priority = 'critical' then 1
-    when ${checkEndedSql(sql.raw(`${runAlias}.context_snapshot`))} then 1.5
-    when ${holdsManySql(sql.raw(`${alias}.company_id`), sql.raw(`${alias}.id`))} then 1.5
-    when ${sql.raw(alias)}.priority = 'high' then 2 when ${sql.raw(alias)}.priority = 'low' then 4 else 3 end)`;
+  // A check can also go first within the same rank (in particular, two critical tasks).
+  const rank = (alias: string, runAlias: string) => {
+    const check = checkEndedSql(sql.raw(`${runAlias}.context_snapshot`));
+    return sql`row(case when ${sql.raw(alias)}.priority = 'critical' then 1
+      when ${check} or ${holdsManySql(sql.raw(`${alias}.company_id`), sql.raw(`${alias}.id`))} then 1.5
+      when ${sql.raw(alias)}.priority = 'high' then 2 when ${sql.raw(alias)}.priority = 'low' then 4 else 3 end, not ${check})`;
+  };
   return sql`and not exists (select 1 from heartbeat_runs waits left join issues own on own.id = ${task("waits")}
     left join issues other on other.id = ${task("started")} where waits.id = ${run.id} and ${rank("other", "started")} < ${rank("own", "waits")})`;
 }
