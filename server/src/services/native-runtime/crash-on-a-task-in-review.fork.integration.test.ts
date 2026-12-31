@@ -178,20 +178,24 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
   }, LIMIT);
 
   // Six times an hour the server goes on with a task by itself. Only a person does not wait for that limit, and only for their own words.
-  boxIt.each([["an agent's", false], ["a person's", true]] as const)("the limit an hour holds for an agent's comment, whoever else waits, and not for a person's: %s", async (_, byPerson) => {
+  boxIt.each([["an agent's comment waits for it, a second person waits too", false, true], ["an agent's comment waits for it, and nobody else", false, false], ["a person's comment does not wait for it", true, false]] as const)("the limit an hour: %s", async (_, byPerson, waits) => {
     const s = await review();
     await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
     const comment = await s.crashes(() => byPerson ? s.says(WORDS) : s.colleagueSays(WORDS));
-    const theirs = byPerson ? null : await s.says(OTHER_WORDS, s.second);
+    const theirs = waits ? await s.says(OTHER_WORDS, s.second) : null;
     await s.goesOn(12);
     if (byPerson) return void await heardOnce(s, comment, "latestRequest");
     expect((await s.nextRuns()).length, await s.story()).toBe(0);
     expect((await s.holds()).map(hold => (hold.evidence.freshContinuationCheck as { kind?: string } | undefined)?.kind), await s.story()).toContain("backoff");
-    // As before: the person who waits is answered, and that turn has the agent's comment in the task's history.
-    await s.goesOn(80);
+    await s.goesOn(20);
+    // As before: a person is asked after half an hour, and does not have to wait for the end of the hour.
+    if (!waits) expect([(await askedPersons(s)).length, (await s.nextRuns()).length, (await s.task()).status], await s.story()).toEqual([1, 0, "blocked"]);
+    await s.goesOn(60);
     const [other, ...more] = await s.nextRuns(), [turn] = await s.newTurns(), story = await s.story();
+    if (!theirs) return void expect([(await askedPersons(s)).length, other], story).toEqual([1, undefined]);
+    // As before: the person who waits is answered, and that turn has the agent's comment in the task's history.
     expect([other?.status, other?.responsibleUserId, more.length], story).toEqual(["succeeded", s.second.id, 0]);
-    expect([await s.heard(theirs!, OTHER_WORDS), times(turn!.text, WORDS) > 0], story).toEqual([1, true]);
+    expect([await s.heard(theirs, OTHER_WORDS), times(turn!.text, WORDS) > 0], story).toEqual([1, true]);
   }, LIMIT);
 
   boxIt.each([["an agent's", false], ["a person's", true]] as const)("on a server where nothing else goes on, its run begins by itself as soon as the comment is saved again: %s", async (_, byPerson) => {

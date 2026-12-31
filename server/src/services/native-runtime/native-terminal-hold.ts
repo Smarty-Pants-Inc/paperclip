@@ -352,12 +352,15 @@ export function runOnlyCancellationCondition(db: Db) {
 }
 
 /** Fork: when a timed hold goes to the board (epoch ms): at its bound, or, when the hourly back-off had already set the
- * system's own next check by then, just after that check is due. A check made after the bound earns no further wait. */
+ * system's own next check by then, just after that check is due. A check made after the bound earns no further wait.
+ * On a task in review a crash goes there at its bound in any case: from then on nobody else waits for its comment (crash-start-owed.fork.ts). */
 export function nativeTerminalHoldHandOffAtSql() {
+  const crashInReview = sql`(${issueRecoveryActions.cause} = ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE} and exists (select 1 from issues reviewed
+    where reviewed.company_id = ${issueRecoveryActions.companyId} and reviewed.id = ${issueRecoveryActions.sourceIssueId} and reviewed.status = 'in_review'))`;
   const check = (key: "checkedAt" | "nextCheckAt") => sql`(${issueRecoveryActions.evidence}#>>${sql.raw(`'{freshContinuationCheck,${key}}'`)})::bigint`;
   const bound = sql`((extract(epoch from ${nativeTerminalHoldBoundFromSql()}) * 1000)::bigint
     + ${sql.raw(String(NATIVE_TERMINAL_HOLD_HANDOFF_MS))})`;
-  return sql<string>`(case when not (${awaitsReviewStop()}) and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
+  return sql<string>`(case when not (${awaitsReviewStop()}) and not ${crashInReview} and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
     and ${check("checkedAt")} < ${bound}
     then greatest(${bound}, ${check("nextCheckAt")} + ${sql.raw(String(NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS))}) else ${bound} end)`;
 }
