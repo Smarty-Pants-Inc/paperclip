@@ -2,6 +2,7 @@ import { and, count, desc, eq, gt, inArray, isNotNull, isNull, notInArray, or, s
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
+  agents,
   browserUseRuns,
   browserUseSessions,
   companies,
@@ -223,6 +224,13 @@ async function cancelWaitingRequests(db: Db, companyId: string, ids: string[], s
   }
 }
 
+/** This STOP still stands: nobody has resumed since, and nobody has pressed again. */
+async function stopStands(db: Pick<Db, "select">, companyId: string, stoppedAt: Date, waitForWriters = false) {
+  const row = db.select({ pauseReason: companies.pauseReason, stoppedAt: companies.stoppedAt }).from(companies).where(eq(companies.id, companyId));
+  const [company] = await (waitForWriters ? row.for("update") : row);
+  return company?.pauseReason === "emergency_stop" && company.stoppedAt?.getTime() === stoppedAt.getTime();
+}
+
 /**
  * A start admitted in the instant of the press may still have been writing its run or sandbox. The harder lock waits until each of those is
  * written and nothing new can follow. It only reads while it holds the lock, so nobody can wait for it in a circle.
@@ -235,12 +243,9 @@ async function lateStarts(db: Db, companyId: string, stoppedAt: Date, known: Rea
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.status, "active")));
     return { runs: runs.filter(({ id }) => !known.has(id)), leases: leases.filter(({ id }) => !known.has(id)) };
   };
-  const look = async (tx: Pick<Db, "select">, waitForWriters: boolean) => {
-    const row = tx.select({ pauseReason: companies.pauseReason, stoppedAt: companies.stoppedAt }).from(companies).where(eq(companies.id, companyId));
-    const [company] = await (waitForWriters ? row.for("update") : row);
-    // Somebody has resumed already: what runs now is meant to.
-    return company?.pauseReason === "emergency_stop" && company.stoppedAt?.getTime() === stoppedAt.getTime() ? read(tx) : null;
-  };
+  // If somebody has resumed already, what runs now is meant to.
+  const look = async (tx: Pick<Db, "select">, waitForWriters: boolean) =>
+    await stopStands(tx, companyId, stoppedAt, waitForWriters) ? read(tx) : null;
   return db.transaction(async (tx) => {
     // Not lock_timeout: that begins anew with each writer it waits for, and writers without a gap between them never let it end.
     await tx.execute(sql`set local statement_timeout = '5s'`);
@@ -331,6 +336,8 @@ export async function emergencyStopCompany(
       );
     const browserSessions = await tx.select({ id: browserUseSessions.id }).from(browserUseSessions).where(and(
       eq(browserUseSessions.companyId, companyId), notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES])));
+    const browserRuns = await tx.select({ id: browserUseRuns.id }).from(browserUseRuns).where(and(
+      eq(browserUseRuns.companyId, companyId), notInArray(browserUseRuns.status, [...TERMINAL_BROWSER_RUN_STATUSES])));
 
     // Collect active and retained environment leases (Daytona sandboxes) to terminate post-commit.
     const activeLeases = await tx
@@ -369,7 +376,7 @@ export async function emergencyStopCompany(
       },
     });
 
-    return { runsToCancel, activeLeases, waitingRequests };
+    return { runsToCancel, activeLeases, waitingRequests, browserSessions: browserSessions.map(({ id }) => id), browserRuns: browserRuns.map(({ id }) => id) };
   }));
 
   // The company stands still now. A step that fails leaves the others their turn, and none can undo the STOP.
@@ -377,7 +384,11 @@ export async function emergencyStopCompany(
     .catch((err: unknown) => logger.warn({ err, companyId }, `Emergency STOP could not ${what}`));
   // One agent a transaction: his row, and nothing of another agent's.
   await mapWithConcurrency([...new Set(captured.runsToCancel.map(({ agentId }) => agentId))], 4, agentId => step("mark a working agent as stopping",
-    () => retryStopTransaction(() => db.transaction(tx => fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused", agentId)))));
+    () => retryStopTransaction(() => db.transaction(async (tx) => {
+      // His row first: a Resume that came while somebody else held it has the last word, or its new turn would be ended.
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+      if (await stopStands(tx, companyId, now)) await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused", agentId);
+    }))));
   await step("cancel every waiting request",
     () => cancelWaitingRequests(db, companyId, captured.waitingRequests.map(({ id }) => id), stopMessage, now));
 
@@ -396,7 +407,7 @@ export async function emergencyStopCompany(
       })
       .where(
         and(
-          eq(browserUseSessions.companyId, companyId),
+          inArray(browserUseSessions.id, captured.browserSessions),
           isNotNull(browserUseSessions.providerSessionId),
           notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
         ),
@@ -414,7 +425,7 @@ export async function emergencyStopCompany(
     })
     .where(
       and(
-        eq(browserUseSessions.companyId, companyId),
+        inArray(browserUseSessions.id, captured.browserSessions),
         isNull(browserUseSessions.providerSessionId),
         notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
       ),
@@ -426,7 +437,7 @@ export async function emergencyStopCompany(
     })
     .where(
       and(
-        eq(browserUseRuns.companyId, companyId),
+        inArray(browserUseRuns.id, captured.browserRuns),
         notInArray(browserUseRuns.status, [...TERMINAL_BROWSER_RUN_STATUSES]),
       ),
     )));
