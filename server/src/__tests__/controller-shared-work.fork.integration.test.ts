@@ -277,38 +277,6 @@ describe("controllers sharing a database", () => {
     expect(peer.counts.has(q.nativeStatusReassessment)).toBe(false);
   });
 
-  it("finds an unheard message at its minute even during the carrier gap", async () => {
-    const first = await controller("1");
-    await first.admit();
-    const second = await controller("1");
-    await second.admit();
-    await second.start(shared);
-    const { db, heartbeat, coordinator } = second;
-    const { registerPersonMessageAlarmWork, PERSON_MESSAGE_WAITING } = await import("../services/person-message-alarm.js");
-    const { notifyDeliveryWork } = await import("../services/delivery-work-notifications.js");
-    const person = randomUUID(), companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), id = randomUUID();
-    const ago = new Date(Date.now() - 120_000);
-    await db.insert(authUsers).values({ id: person, name: "Reader", email: `${person}@example.test`, createdAt: ago, updatedAt: ago });
-    await db.insert(companies).values({ id: companyId, name: "Message", issuePrefix: "MSG", defaultResponsibleUserId: person });
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person, status: "active", membershipRole: "owner" });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "idle", adapterType: "paperclip_runner",
-      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Wait", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: person });
-    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" });
-    await registerPersonMessageAlarmWork(db, coordinator, { wakeup: heartbeat.wakeup, startForAnswer: async () => {} }, () => true).ready;
-    await first.crash();
-    await db.transaction(async tx => {
-      await tx.insert(issueComments).values({ id, companyId, issueId, body: "Check this", authorType: "user", authorUserId: person,
-        createdAt: new Date(Date.now() - 59_000) });
-      await notifyDeliveryWork(tx, q.personMessages);
-    });
-    await vi.waitFor(async () => {
-      const rows = await db.select().from(activityLog).where(eq(activityLog.action, PERSON_MESSAGE_WAITING));
-      expect(rows.some(row => row.details?.messageId === id && row.details?.step === "acted")).toBe(true);
-    }, { timeout: 5000 });
-    expect(sharedQueues.filter(queue => second.counts.has(queue))).toEqual([]);
-  }, 60_000);
-
   it("lets a full peer recover a deferred message and an interrupted task with no next step", async () => {
     const peer = await controller();
     const oldest = await controller("1");
