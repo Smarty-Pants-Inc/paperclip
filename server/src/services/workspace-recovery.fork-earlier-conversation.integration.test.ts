@@ -126,7 +126,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
   }
 
   type Source = Awaited<ReturnType<typeof answered>>;
-  async function fresh(f: Source, options: { elsewhere?: boolean; person?: string; author?: string; restricted?: boolean } = {}) {
+  async function fresh(f: Source, options: { elsewhere?: boolean; person?: string; author?: string; restricted?: boolean; previousRunId?: string } = {}) {
     const { companyId, agentId, issueId } = f, runId = randomUUID(), responsibleUserId = options.person ?? "board";
     const remoteCwd = options.elsewhere ? `${f.remote}-new` : f.remote;
     await mkdir(remoteCwd, { recursive: true });
@@ -134,7 +134,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     execFileSync(process.execPath, ["-e", instructionGitExcludeProgram, remoteCwd]);
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: options.author ?? responsibleUserId,
       body: "What was the receipt?" }).returning();
-    const context = { issueId, wakeCommentId: comment!.id, ...(options.restricted ? { executionPolicy: { trustPreset: "low_trust_review" } } : {}) };
+    const context = { issueId, wakeCommentId: comment!.id, previousRunId: options.previousRunId, ...(options.restricted ? { executionPolicy: { trustPreset: "low_trust_review" } } : {}) };
     const [next] = await db.insert(heartbeatRuns).values({ companyId, issueId, nativeIssueId: issueId, agentId, id: runId, responsibleUserId,
       status: "running", runtimeMode: "native", driverKind: "pi_rpc", nativeSessionId: randomUUID(), startedAt: new Date(), contextSnapshot: context }).returning();
     const load = createNativeSessionHandoffLoader({ db, companyId, agentId, issueId, responsibleUserId, before: next!.createdAt, excludeCommentIds: [comment!.id] });
@@ -180,6 +180,42 @@ describe("a fresh conversation after retained workspace recovery", () => {
       await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
     } finally { timer.mockRestore(); }
   });
+
+  async function opening(f: Source, eventType = "native.process_start_requested", age = 1000) {
+    const { companyId, issueId, agentId } = f, runId = randomUUID(), startedAt = new Date(Date.now() - age);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, issueId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+      driverKind: "pi_rpc", nativeSessionId: randomUUID(), status: eventType === "turn.cancelled" ? "cancelled" : "failed",
+      responsibleUserId: "board", createdAt: startedAt, startedAt, finishedAt: new Date() });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType });
+    return runId;
+  }
+
+  it.each(["answered", "cut"])("passes two fallen starts after a %s turn, including the retry's named start", async kind => {
+    const f = kind === "answered" ? await answered() : await cut();
+    await opening(f, "native.process_start_requested", 2000);
+    const previousRunId = await opening(f), next = await fresh(f, { previousRunId, elsewhere: true });
+    expect(next.prompt).toContain(f.relative);
+    expect(await readFile(next.file, "utf8")).toContain(kind === "answered" ? "indigo" : "violet");
+    await next.cleanup();
+  });
+
+  it("checks whom the real turn worked for, not just the named retry", async () => {
+    const f = await answered(), previousRunId = await opening(f);
+    await db.update(heartbeatRuns).set({ responsibleUserId: "another" }).where(eq(heartbeatRuns.id, f.runId));
+    const next = await fresh(f, { previousRunId });
+    expect(next.prompt).not.toContain("earlier-conversations");
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["turn.started", "turn.cancelled", "turn.failed", "provider.event", "tool.execution.completed", "unrelated", "deleted"])(
+    "does not look behind an intervening turn or unproved retry: %s", async event => {
+      const f = await answered();
+      const id = await opening(f, ["unrelated", "deleted"].includes(event) ? undefined : event);
+      if (event === "deleted") await db.update(heartbeatRuns).set({ resultJson: { [RUN_CONTENT_DELETED_MARKER]: true } }).where(eq(heartbeatRuns.id, id));
+      const next = await fresh(f, { previousRunId: event === "unrelated" ? randomUUID() : id });
+      expect(next.prompt).not.toContain("earlier-conversations");
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+    });
 
   it.each([0, 2])("brings the cut turn after %i earlier turns, even without a saved answer", async earlier => {
     const f = await cut("", earlier), next = await fresh(f, { elsewhere: earlier > 0 });

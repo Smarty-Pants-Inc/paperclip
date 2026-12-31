@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeHarnessBackups, workspaceOperations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -13,6 +13,7 @@ import { providerInputRedactor } from "../provider-input-redaction.js";
 import { redactRegisteredSecretValues, redactionForms } from "../run-secret-redaction.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
+import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 import { CONVERSATION_BYTE_LIMIT as LIMIT, placeEarlierConversation, removeEarlierConversation } from "./earlier-conversation-files.fork.js";
 
@@ -139,11 +140,28 @@ type Handoff = {
   responsibleUserId?: string | null; recipient: ConversationRecipient; values: string[];
 };
 
-/** Choose the last started run first; never search past another person's turn, a reset,
- * or a newer run without a save for an older file. */
+const deleted = sql<boolean>`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is not null
+  or ${heartbeatRuns.resultJson}->>${RUN_ANSWER_COPIES_DELETED_MARKER} is not null`;
+
+/** A failed launch is transparent only without evidence of its own provider work. A missing
+ * save, a different reader or a cancellation is not a reason to look one turn further back. */
 async function priorTurn(db: Db, input: Handoff) {
   const { companyId, issueId, agentId, recipient: { runId, context } } = input;
   const { lastTurnEvent } = await import("./last-saved-turn.fork.js");
+  const { NATIVE_RESUME_CANDIDATE_WINDOW } = await import("./kept-restart-source.fork.js");
+  const scope = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), ne(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.startedAt));
+  // Look at narrow rows before opening a checkpoint. An early failure may have no native session yet.
+  const starts = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt, deleted,
+    turn: lastTurnEvent, worked: sql<boolean>`exists (select 1 from heartbeat_run_events work
+      where work.company_id = heartbeat_runs.company_id and work.run_id = heartbeat_runs.id and (
+        work.event_type in (${sql.join(NATIVE_SESSION_PROVIDER_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}, 'turn.submitted', 'turn.accepted', 'turn.steer')
+        or work.event_type like 'tool.%' or work.event_type like 'semantic_tool.%' or work.event_type like 'item.%'))` })
+    .from(heartbeatRuns).where(and(scope, or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, issueId)))))
+    .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  const at = starts.findIndex(start => start.turn !== null || start.worked || start.deleted || start.createdAt >= input.before
+    || !["failed", "interrupted", "timed_out"].includes(start.status));
+  // A retry can name one of those fallen starts, never an unrelated run or an older turn.
+  if (at < 0 || (context.previousRunId != null && !starts.slice(0, at + 1).some(start => start.id === context.previousRunId))) return null;
   const [prior] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     status: heartbeatRuns.status, turn: lastTurnEvent, finishedAt: heartbeatRuns.finishedAt, runnerInstanceId: heartbeatRuns.runnerInstanceId,
     runtimeMode: heartbeatRuns.runtimeMode, driver: heartbeatRuns.driverKind,
@@ -151,14 +169,10 @@ async function priorTurn(db: Db, input: Handoff) {
     checkpoint: sql<Checkpoint>`jsonb_build_object('identity', ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,identity}',
       'providerSessionId', ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,providerSessionId}')`,
     nativeIssueId: heartbeatRuns.nativeIssueId, nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId,
-    deleted: sql<boolean>`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is not null or ${heartbeatRuns.resultJson}->>${RUN_ANSWER_COPIES_DELETED_MARKER} is not null`,
-    generation: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'` })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
-      ne(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.startedAt)))
-    .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    deleted, generation: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'` })
+    .from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.id, starts[at]!.id), eq(heartbeatRuns.nativeIssueId, issueId)));
   if (!prior || prior.deleted || prior.createdAt >= input.before || input.after && prior.createdAt <= input.after
     || prior.responsibleUserId !== input.responsibleUserId || !prior.nativeSessionId
-    || (context.previousRunId != null && context.previousRunId !== prior.id)
     || input.generation !== null && prior.generation !== String(input.generation)) return null;
   if (prior.runtimeMode !== "native" || prior.driver !== "pi_rpc" || !standard(companyId, prior.policy)) return null;
   if (prior.status === "succeeded") return prior.finishedAt && prior.turn === "turn.completed" ? prior : null;
