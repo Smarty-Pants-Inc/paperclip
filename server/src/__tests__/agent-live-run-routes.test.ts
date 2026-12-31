@@ -1839,6 +1839,7 @@ describe("agent live run routes", () => {
       agentId: "agent-1",
       status: "running",
       runtimeMode: "native",
+      scopeKind: "company",
     });
     const db = createRuntimeRequestDbStub({
       eventType: "runtime_request.created",
@@ -1887,6 +1888,7 @@ describe("agent live run routes", () => {
       agentId: "agent-1",
       status: "running",
       runtimeMode: "native",
+      scopeKind: "company",
     });
     const db = createRuntimeRequestDbStub({
       eventType: "runtime_request.created",
