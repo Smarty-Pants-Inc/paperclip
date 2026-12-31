@@ -10,7 +10,7 @@ import type { PluginWorkerManager } from "../../services/plugin-worker-manager.j
 
 type Run = { id: string; status: string; errorCode: string | null };
 export type Controller = {
-  wake(): Promise<Run>;
+  wake(taskId?: string): Promise<Run>;
   say(words: string): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
@@ -144,9 +144,10 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const text = await response.text();
       return { status: response.status, body: text ? JSON.parse(text) : null };
     },
-    async wake() {
-      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
-        contextSnapshot: { issueId, taskId: issueId } });
+    async wake(requested) {
+      const taskId = requested ?? issueId;
+      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: taskId },
+        contextSnapshot: { issueId: taskId, taskId } });
       return settled();
     },
     async say(words) {

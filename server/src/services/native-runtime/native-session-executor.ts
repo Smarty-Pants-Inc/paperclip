@@ -411,7 +411,7 @@ import {
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { MovedCheckpoint, UnreadCheckpoint } from "./checkpoint-file.fork.js";
-import { restoreSession, waitForCheckpoint, withRestoredCheckpoint } from "./checkpoint-restore.fork.js";
+import { CheckpointWaitExpired, restoreSession, waitForCheckpoint, withRestoredCheckpoint } from "./checkpoint-restore.fork.js";
 import { isNativeSessionId } from "./native-session-resume.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NATIVE_RETAINED_OWNER_WAIT, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, readWarmOwnerHandoverHint, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -15353,7 +15353,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     const session = nativeSessionKey(input.execution);
     if (isNativeSessionId(session)) {
       const stop = startup.providerPackSourceAbort.signal;
-      await waitForCheckpoint(() => restoreSession(input.db, input.execution.binding.companyId, session, stop), stop);
+      await waitForCheckpoint(wait => restoreSession(input.db, input.execution.binding.companyId, session, wait), stop);
     }
     // A handed-back warm bootstrap retry waits on its predecessor's live warm owner before anything else (the catch
     // below records the wait, asks the owner to hand over, and ends it at the bound with the session kept).
@@ -15555,6 +15555,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       : await executePaperclipNativeSessionWithinScope(await stageAttachments(), undefined, false, ownDiagnosticLease, clippedChatWakeComment);
   } catch (error) {
     executionFailure = error;
+    if (error instanceof CheckpointWaitExpired) {
+      await input.onEvent?.({ eventType: "lifecycle", level: "warn", message: error.message }).catch(() => undefined);
+    }
     if (error instanceof NativeControllerRecoveryWaitingError && !(error instanceof NativeRetiredRunnerStopPendingError)) {
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
         leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
