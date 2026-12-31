@@ -125,7 +125,8 @@ export const companiesApi = {
   updateBranding: (companyId: string, data: UpdateCompanyBranding) =>
     api.patch<Company>(`/companies/${companyId}/branding`, data),
   stopStatus: (companyId: string) =>
-    api.get<CompanyStopStatus>(`/companies/${companyId}/stop-status`),
+    // A post-Resume check must not join a poll that started before the press.
+    api.get<CompanyStopStatus>(`/companies/${companyId}/stop-status`, { fresh: true, cache: "no-store" }),
   emergencyStop: (companyId: string, reason?: string | null) =>
     api.post<CompanyStopStatus>(`/companies/${companyId}/emergency-stop`, { reason: reason ?? null }),
   emergencyResume: (companyId: string, reason?: string | null) =>

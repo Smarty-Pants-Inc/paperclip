@@ -21,7 +21,15 @@ export type RunRetryStateSummary = {
   retryOfRunId: string | null;
 };
 
+export const TOOL_CALL_LIMIT = "pi_tool_call_limit_reached";
+export const CONTINUATION_WAIT_LABEL = "The agent will continue.";
+
+export function isContinuationReason(reason: string | null | undefined) {
+  return reason === "max_turns_continuation" || reason === TOOL_CALL_LIMIT;
+}
+
 const RETRY_REASON_LABELS: Record<string, string> = {
+  [TOOL_CALL_LIMIT]: "Tool call limit reached",
   native_provider_overloaded: "Model at capacity",
   ai_connection_pool_wait: "Waiting for pool usage to recover",
   provider_limit_wait: "Waiting for provider usage to reset",
@@ -75,7 +83,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
   const retryOfRunId = readNonEmptyString(run.retryOfRunId);
   const exhaustedReason = readNonEmptyString(run.retryExhaustedReason);
   const dueAt = run.scheduledRetryAt ? formatDateTime(run.scheduledRetryAt) : null;
-  const isMaxTurnContinuation = effectiveRetryReason === "max_turns_continuation";
+  const continuation = isContinuationReason(effectiveRetryReason);
   const hasRetryMetadata =
     Boolean(retryOfRunId)
     || Boolean(reasonLabel)
@@ -92,14 +100,14 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
         ? "Provider usage limit"
         : effectiveRetryReason === "ai_connection_pool_wait"
           ? "Pool exhausted"
-          : isMaxTurnContinuation
+          : continuation
             ? "Continuation scheduled"
             : "Retry scheduled",
       tone: uiStyle("border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300", brandChipBadge.blue),
       detail: joinFragments([attemptLabel, reasonLabel]),
       secondary: dueAt
-        ? `${isMaxTurnContinuation ? "Next continuation" : "Next retry"} ${dueAt}`
-        : `${isMaxTurnContinuation ? "Next continuation" : "Next retry"} pending schedule`,
+        ? `${continuation ? "Next continuation" : "Next retry"} ${dueAt}`
+        : `${continuation ? "Next continuation" : "Next retry"} pending schedule`,
       retryOfRunId,
     };
   }
@@ -107,7 +115,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
   if (exhaustedReason) {
     return {
       kind: "exhausted",
-      badgeLabel: isMaxTurnContinuation ? "Continuation exhausted" : "Retry exhausted",
+      badgeLabel: continuation ? "Continuation exhausted" : "Retry exhausted",
       tone: uiStyle("border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300", brandChipBadge.amber),
       detail: joinFragments([attemptLabel, reasonLabel, "Automatic retries exhausted"]),
       secondary: exhaustedReason.includes("Manual intervention required")
@@ -119,7 +127,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
 
   return {
     kind: "attempted",
-    badgeLabel: isMaxTurnContinuation ? "Continued run" : "Retried run",
+    badgeLabel: continuation ? "Continued run" : "Retried run",
     tone: uiStyle("border-slate-500/20 bg-slate-500/10 text-slate-700 dark:text-slate-300", brandChipBadge.gray),
     detail: joinFragments([attemptLabel, reasonLabel]),
     secondary: null,

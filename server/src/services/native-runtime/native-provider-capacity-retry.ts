@@ -188,7 +188,14 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
   // (native-workspace-reconstruction.ts validateReconstructedWorkspaceDispatch).
   const keepTaskSession = lane.keepTaskSession === true && run.driverKind === "pi_rpc"
     && typeof predecessorContext.workspaceReconstructionActionId !== "string";
-  if (keepTaskSession) delete predecessorContext.forceFreshSession;
+  if (keepTaskSession) {
+    delete predecessorContext.forceFreshSession;
+    // The crash recovery authorized only the run that just took a turn. Resume its saved task session normally.
+    if (predecessorContext.requireSameSession === true) {
+      delete predecessorContext.requireSameSession;
+      delete predecessorContext.recoveryActionId;
+    }
+  }
   const contextSnapshot = {
     ...predecessorContext,
     issueId: input.issueId,

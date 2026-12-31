@@ -25,6 +25,7 @@ export interface CompanyEmergencyStopCardProps {
   onRefresh?: () => void;
   isStopping?: boolean;
   isResuming?: boolean;
+  alreadyResumed?: boolean;
   isRefreshing?: boolean;
   error?: string | null;
 }
@@ -80,6 +81,7 @@ export function CompanyEmergencyStopCard({
   onRefresh,
   isStopping = false,
   isResuming = false,
+  alreadyResumed = false,
   isRefreshing = false,
   error = null,
 }: CompanyEmergencyStopCardProps) {
@@ -89,6 +91,7 @@ export function CompanyEmergencyStopCard({
   const isStopped = status.emergencyStopped;
   const isOtherNonActive = !status.emergencyStopped && status.admissionBlocked;
   const isVerified = isStopped && status.verifiedStopped;
+  const olderRequests = status.olderPendingCreationCount ?? 0;
   const unconfirmedLeaseCount = status.unconfirmedLeaseCount ?? status.unconfirmedLeases.length;
   const hasUnconfirmedLeases = isStopped && !isVerified && unconfirmedLeaseCount > 0 && status.activeRuns === 0;
   const isDraining = isStopping || (isStopped && !isVerified && !hasUnconfirmedLeases);
@@ -121,11 +124,20 @@ export function CompanyEmergencyStopCard({
             <div>
               <div className="text-sm font-semibold">
                 {isVerified
-                  ? "Company stopped — verified zero active runs, leases, and sandboxes"
+                  ? "Company stopped — no active runs, leases, or sandboxes on record"
                   : isDraining
-                    ? "Emergency STOP in progress — cancelling runs and terminating sandboxes..."
-                    : `Company stopped — ${unconfirmedLeaseCount} provider sandbox termination ${unconfirmedLeaseCount === 1 ? "receipt" : "receipts"} still unconfirmed`}
+                    ? "Emergency STOP in progress — cancelling runs and stopping sandboxes..."
+                    : unconfirmedLeaseCount === 1
+                      ? "New work is stopped. One computer hasn't confirmed it stopped. You can still resume."
+                      : `New work is stopped. ${unconfirmedLeaseCount} computers haven't confirmed they stopped. You can still resume.`}
               </div>
+              {isVerified && olderRequests > 0 && (
+                <p className="mt-1 text-sm">
+                  {olderRequests === 1
+                    ? "1 older sandbox request went unanswered; check with the provider whether the sandbox is running."
+                    : `${olderRequests} older sandbox requests went unanswered; check with the provider whether any of those sandboxes are running.`}
+                </p>
+              )}
               <div className="mt-0.5 text-xs text-muted-foreground">
                 Persisted across restarts{stoppedAtFormatted ? ` since ${stoppedAtFormatted}` : ""}
                 {status.stopReason ? ` · Reason: ${status.stopReason}` : ""}
@@ -174,13 +186,13 @@ export function CompanyEmergencyStopCard({
                       : isDraining
                         ? "Stopping..."
                         : isVerified
-                          ? "Verified stopped"
+                          ? (olderRequests > 0 ? "Stopped; check provider" : "Verified stopped")
                           : `Stopped (${unconfirmedLeaseCount} unconfirmed)`}
                 </Badge>
               </div>
               <CardTitle className="mt-1 text-base">{companyName}</CardTitle>
               <CardDescription className="mt-1">
-                Blocks all new starts and retries, cancels queued and running work, terminates active Daytona sandboxes, and keeps the UI online so you can verify stop proof.
+                Blocks all new starts and retries, cancels queued and running work, stops active sandboxes, and keeps the UI online so you can verify stop proof.
               </CardDescription>
             </div>
 
@@ -202,8 +214,8 @@ export function CompanyEmergencyStopCard({
               </div>
               <p className="text-xs text-muted-foreground">
                 This will immediately block all manual, scheduled, webhook, and retry starts, cancel{" "}
-                <strong>{activeWorkTotal} active</strong> and <strong>{queuedTotal} queued</strong> runs, and terminate{" "}
-                <strong>{status.liveProviderSandboxes} active sandboxes</strong>. The company stays stopped across restarts until you click Resume.
+                <strong>{activeWorkTotal} active</strong> and <strong>{queuedTotal} queued</strong> runs, and stop{" "}
+                <strong>{status.liveProviderSandboxes} active sandboxes</strong>. The company stays stopped across restarts until you click Resume. Agents that are at work will begin a new conversation afterwards. Their files and the task's messages stay.
               </p>
               <Input
                 value={reasonDraft}
@@ -227,6 +239,12 @@ export function CompanyEmergencyStopCard({
                 </Button>
               </div>
             </div>
+          )}
+
+          {alreadyResumed && !status.admissionBlocked && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Someone already resumed the company. You don't need to do anything.
+            </p>
           )}
 
           {error && (
@@ -276,7 +294,7 @@ export function CompanyEmergencyStopCard({
                 neutral={!isStopped}
               />
               <VerificationRow
-                label="Provider sandboxes (Daytona environment_leases)"
+                label="Provider sandboxes (environment_leases)"
                 value={
                   unconfirmedLeaseCount === 0
                     ? `0 live · ${status.terminationReceipts} termination ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`

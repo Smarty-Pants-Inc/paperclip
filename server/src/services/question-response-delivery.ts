@@ -19,7 +19,9 @@ import type {
   PaperclipQuestionSetPayload,
 } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
+import { alias } from "drizzle-orm/pg-core";
 import { isUniqueViolation } from "../db-errors.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { isConversation } from "../lib/conversation-wake-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
@@ -83,6 +85,95 @@ type QuestionResponseSteer = (input: {
 type NativeQuestionResponseResolver = (
   interaction: AskUserQuestionsInteraction,
 ) => Promise<"not_native" | "pending" | "queued">;
+
+type WakeRow = typeof agentWakeupRequests.$inferSelect;
+/** The wake that carries a card's answer. The message it names is the one its card came from: a turn has read that message already. */
+export const isAnswerWake = (wake: Pick<WakeRow, "idempotencyKey">) => wake.idempotencyKey?.startsWith(DELIVERY_CORRELATION_PREFIX) === true;
+const heldByStop = sql`${agentWakeupRequests.status} = 'cancelled' and ${agentWakeupRequests.payload} ? 'heldByPersonStop'`;
+
+/**
+ * Fork: a person's Stop takes back what they had waiting, but an answer to a card has no input box to go back to. It is kept: its wake is
+ * cancelled, so nothing starts for it, and names the stopped run (`heldByPersonStop`) until the person's next step takes it along
+ * (takeHeldAnswers). Another person's answer, one given after the press, one in a connected chat and one on its way into the turn are left as
+ * they are; one the turn has read is not kept. The caller holds the task, these wakes and the run, and no turn was given the wakes.
+ */
+export async function holdStoppedAnswers(tx: Pick<Db, "update">, wakes: WakeRow[],
+  stop: { runId: string; userId: string; pressedAt: string; received: string[] }) {
+  const own = wakes.filter(wake => isAnswerWake(wake) && wake.requestedByActorType === "user" && wake.requestedByActorId === stop.userId &&
+    wake.payload?.externalChatContinuation !== true && !Object.keys(record(wake.payload?.queuedSteeringReservations)).length &&
+    !stop.received.includes(String(wake.payload?.interactionId)));
+  if (!own.length) return;
+  const { payload, companyId } = agentWakeupRequests, at = new Date();
+  await tx.update(agentWakeupRequests).set({ status: "cancelled", runId: null, finishedAt: at, updatedAt: at,
+    payload: sql`case when exists (select 1 from heartbeat_run_events seen where seen.company_id = ${companyId} and seen.run_id = ${stop.runId}
+        and seen.event_type = 'interaction.response_read' and seen.payload->>'interactionId' = ${payload}->>'interactionId'
+        and seen.payload->>'status' = 'answered') then ${payload}
+      else ${payload} || ${JSON.stringify({ heldByPersonStop: stop.runId })}::jsonb end`,
+  }).where(and(inArray(agentWakeupRequests.id, own.map(wake => wake.id)), sql`exists (select 1 from issue_thread_interactions card
+    where card.company_id = ${companyId} and card.id::text = ${payload}->>'interactionId' and card.resolved_at <= ${stop.pressedAt}::timestamptz)`));
+}
+
+/**
+ * Fork: the answers a person's own Stop kept go once with the next run that person starts there for the same agent (a message, a Retry,
+ * another card's answer), as answers to their cards. A run that never asks the model, or that serves a connected chat, takes none, and an
+ * adapter other than the Runner reads one card a run: the rest waits on. An answer whose run ended before its first turn is still owed: its
+ * retry, or the person's next step, takes it. Call it under the task's lock; `bind` once the run exists.
+ */
+export async function takeHeldAnswers(tx: Db, next: { companyId: string; wakeId: string; context: Record<string, unknown> }) {
+  const { context } = next, w = agentWakeupRequests, step = alias(w, "next_step");
+  const nothing = { context, bind: async (_runId: string) => {} };
+  if (context.contextCompactionRequestId || context.antigravitySwarmCommentId || context.chatConversationId ||
+      String(context.source ?? "").startsWith("chat:")) return nothing;
+  const held = await tx.select({ id: w.id, runId: w.runId, payload: w.payload, adapterType: agents.adapterType }).from(w)
+    .innerJoin(agents, eq(agents.id, w.agentId))
+    .innerJoin(step, and(eq(step.companyId, w.companyId), eq(step.id, next.wakeId), eq(step.agentId, w.agentId), eq(step.requestedByActorType, "user"),
+      eq(step.requestedByActorId, w.requestedByActorId), sql`${step.payload}->>'issueId' = ${w.payload}->>'issueId'`))
+    .where(and(eq(w.companyId, next.companyId), sql`${w.idempotencyKey} like 'question-response:%' and ${w.payload} ? 'heldByPersonStop'`,
+      sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${w.companyId} and other.idempotency_key = ${w.idempotencyKey}
+        and other.id <> ${w.id} and other.idempotency_key like 'question-response:%' and other.status not in ('skipped', 'failed', 'cancelled'))`,
+      sql`not exists (select 1 from issue_comments said where said.company_id = ${w.companyId}
+        and said.id = ${canonicalExecutionUuid(sql`${compactLine(context.wakeCommentId)}::text`)} and btrim(said.body) = '/new')`,
+      // An answer from before a '/new' belongs to the conversation that ended there.
+      sql`not exists (select 1 from issue_comments reset where reset.company_id = ${w.companyId} and reset.issue_id = ${canonicalExecutionUuid(sql`${w.payload}->>'issueId'`)}
+        and btrim(reset.body) = '/new' and reset.created_at > ${w.requestedAt})`))
+    .orderBy(asc(w.requestedAt), asc(w.id)).for("update", { of: w });
+  if (!held.length) return nothing;
+  const { readQueuedInteractionResponse } = await import("./queued-interaction-response.js");
+  const own = compactLine(context.interactionId), owed: typeof held = [];
+  for (const answer of held) {
+    const issueId = String(answer.payload?.issueId);
+    if (!await readQueuedInteractionResponse(tx, next.companyId, issueId, answer.payload)) continue;
+    // Try the bound run first, but a retry may have replaced the actual taker. Order only IDs,
+    // then open one context at a time until we have proof (including on older, failed runs).
+    const [taker] = await tx.execute(sql`
+      with candidates as materialized (
+        select id from heartbeat_runs where company_id = ${next.companyId} and context_snapshot->>'issueId' = ${issueId}
+        order by (id = ${answer.runId}::uuid) desc, created_at desc
+      )
+      select id from candidates c where exists (
+        select 1 from heartbeat_runs h where h.company_id = ${next.companyId} and h.id = c.id
+          and h.context_snapshot->'interactionIds' ? ${String(answer.payload?.interactionId)}
+          and (h.status in ('queued', 'running', 'scheduled_retry', 'succeeded') or h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb
+            or (h.runtime_mode is distinct from 'native' and h.runtime_mode_resolved_at is not null and h.started_at is not null)
+            or exists (select 1 from heartbeat_run_events turn where turn.company_id = h.company_id
+              and turn.run_id = h.id and turn.event_type like 'turn.%'))
+        offset 0
+      ) limit 1`);
+    if (!taker) owed.push(answer);
+  }
+  const taken = held[0]!.adapterType === "paperclip_runner" ? owed : own ? [] : owed.slice(0, 1);
+  if (!taken.length) return nothing;
+  const cards = taken.map(answer => String(answer.payload?.interactionId));
+  return {
+    context: { ...context, interactionIds: [...(own ? [own] : []), ...cards],
+      ...(own ? {} : { interactionId: cards.at(-1), interactionKind: "ask_user_questions", interactionStatus: "answered" }) },
+    bind: async (runId: string) => {
+      const at = new Date();
+      await tx.update(w).set({ status: "coalesced", runId, finishedAt: at, updatedAt: at })
+        .where(and(eq(w.companyId, next.companyId), inArray(w.id, taken.map(answer => answer.id))));
+    },
+  };
+}
 
 export interface QuestionResponseDeliveryEnvelope {
   schema: "paperclip.question_response_delivery.v1";
@@ -863,9 +954,10 @@ export function questionResponseDeliveryService(
         and(
           eq(agentWakeupRequests.companyId, input.companyId),
           eq(agentWakeupRequests.idempotencyKey, input.idempotencyKey),
-          inArray(agentWakeupRequests.status, [
+          // An answer a Stop kept is saved too: a second wake for it would start by itself.
+          or(inArray(agentWakeupRequests.status, [
             ...DURABLE_WAKE_REQUEST_STATUSES,
-          ]),
+          ]), heldByStop),
         ),
       )
       .orderBy(desc(agentWakeupRequests.createdAt))

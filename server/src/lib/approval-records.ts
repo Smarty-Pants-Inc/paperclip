@@ -1,8 +1,10 @@
 import { notifyToolReviewChange } from "../services/tool-review-work-notifications.js";
 import { writeApprovalChange } from "../services/approval-work-notifications.js";
 import { and, eq, inArray } from "drizzle-orm";
-import { approvals, type Db } from "@paperclipai/db";
+import { approvals, issueApprovals, type Db } from "@paperclipai/db";
+import { expediteFreshContinuationPendingDecisionCheck } from "../services/fresh-continuation-decision-expedite.js";
 import { notFound, unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 
 export const resolvableApprovalStatuses = ["pending", "revision_requested"];
 
@@ -57,6 +59,18 @@ export function approvalResolutionRecords(db: Db) {
       .returning()
       .then((rows) => rows[0] ?? null);
     }, { approvalId: id });
+
+    if (updated && (targetStatus === "approved" || targetStatus === "rejected")) {
+      // The decision is saved: a failure here is only logged, and the hourly check still runs.
+      // Each read and write has its own transaction (a savepoint inside a caller's), so a failure spoils neither.
+      const failed = (err: unknown) => logger.warn({ err, approvalId: updated.id },
+        "Saved an approval decision but could not bring its held check forward");
+      const linked = await database.transaction(tx => tx.select({ issueId: issueApprovals.issueId }).from(issueApprovals).where(and(
+        eq(issueApprovals.companyId, updated.companyId), eq(issueApprovals.approvalId, updated.id))))
+        .catch((err: unknown) => { failed(err); return []; });
+      for (const { issueId } of linked) await database.transaction(tx => expediteFreshContinuationPendingDecisionCheck(
+        tx as unknown as Db, { companyId: updated.companyId, issueId, reason: "approval_pending" })).catch(failed);
+    }
 
     if (updated) {
       return { approval: updated, applied: true };

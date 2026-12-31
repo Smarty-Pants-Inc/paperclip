@@ -1124,6 +1124,8 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
+  /** The repair's proof applies only to a capture begun under this owner. */
+  recoveryCapture?: boolean;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
   /** Check physical exit outside the transaction, then the exact Stop binding under the publication locks. */
   stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
@@ -1158,7 +1160,7 @@ export async function saveRemoteWorkspace(input: {
     await input.stoppedWriter?.assertBinding(tx as unknown as Db);
     // A writer that ended without changing its files keeps its saved version.
     // A stopped SSH writer that reached the provider always needs the full capture.
-    if (boundary === "final" && !input.stoppedWriter) {
+    if (boundary === "final" && !input.stoppedWriter && !input.recoveryCapture) {
       const baseline = readUnchangedBaseline(workspace.metadata);
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
@@ -1172,6 +1174,21 @@ export async function saveRemoteWorkspace(input: {
         return { kind: "unchanged" as const, saved: { snapshotId: snapshot.id, generation: snapshot.generation, sha256: snapshot.sha256,
           savedAt: snapshot.updatedAt.toISOString(), unchanged: true as const } };
       }
+    }
+    // A failed finalizer can leave both an immutable sandbox archive and an
+    // uploaded snapshot. Neither proves what was on disk after the stop. Move
+    // the unfinished boundary aside under the writer lock; normal retirement
+    // still owns its staging, and even an older server will take a fresh final.
+    if (input.recoveryCapture) {
+      if (!current.dirty || current.writerRunId !== input.runId || !sameExportLocation(current.location, expected.location!))
+        throw new Error("remote_workspace_authority_changed");
+      await tx.update(workspaceOperations).set({ metadata: sql`jsonb_set(${workspaceOperations.metadata}, '{boundary}',
+        to_jsonb('interrupted:' || ${workspaceOperations.id}::text))` }).where(and(
+        eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+        eq(workspaceOperations.heartbeatRunId, input.runId), eq(workspaceOperations.phase, "remote_workspace_snapshot"),
+        inArray(workspaceOperations.status, ["running", "pending", "failed"]),
+        sql`${workspaceOperations.metadata}->>'boundary' in ('final', 'recovery_before_stop')`,
+        sql`${workspaceOperations.metadata}->>'epoch' = ${String(current.epoch)}`));
     }
     const [previous] = await tx.select().from(workspaceOperations).where(and(eq(workspaceOperations.companyId, workspace.companyId),
       eq(workspaceOperations.executionWorkspaceId, workspace.id), eq(workspaceOperations.heartbeatRunId, input.runId),

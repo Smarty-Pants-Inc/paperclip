@@ -99,6 +99,7 @@ import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
+import { stopContinuationOf } from "../services/native-runtime/cap-start.fork.js";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
@@ -8367,7 +8368,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!requestId && !["running", "queued"].includes(existing.status)) {
       // A visible scheduled retry is still withdrawable. The locked startup reread below
       // separately fences retirement renewal if the failed run still owns the task claim.
-      if (existing.status === "failed") await withdrawRetry(existing);
+      // Fork: also of a run that ended otherwise. The server continues a turn that a limit ended, whatever its status.
+      if (["failed", "cancelled", "succeeded"].includes(existing.status)) {
+        const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
+        const withdrawn = await withdrawRetry(existing);
+        // The same Stop pressed again: the first one is written and told already.
+        if (taken === "standing" && !withdrawn) { res.json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
+        // Its continuation is opening already and ends at its start. The other two statuses are recorded below.
+        if (taken && !withdrawn && existing.status === "succeeded") await logStopActivity(existing);
+      }
       const settled = await settleStartupStop();
       if (settled) {
         // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
@@ -8391,7 +8400,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
-          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("update");
+          // Fork: not for update. An event append that holds the run row can need a key share of the task row.
+          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("no key update");
           // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
           const [owed] = settlement === "missed" ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
@@ -8400,7 +8410,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
           if (owed?.deferred && released) replay = released;
-          if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
+          // Fork: the turn's end was saved while this press waited for the run, and the run carries no mark of it. The receipt says that a person pressed.
+          const [late] = settlement === "release" || (confirmed && released) ? [] : await tx.select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "cancelled")));
+          if (late || (receipt && released)) await tx.insert(personStopReceipts).values({ runId })
             .onConflictDoNothing({ target: personStopReceipts.runId });
         });
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
@@ -8521,6 +8534,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const retry = await withdrawScheduledRetry(db, stopped, retryRunId => heartbeat.cancelRun(retryRunId, "Cancelled by a user", {
         expectedStatus: "scheduled_retry", resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null } }));
       if (retry) await logStopActivity(retry);
+      return retry;
     }
     async function cancelStoppedRun() { if (!existing) return;
     // Re-read under the same ownership locks if setup/runtime selection changed

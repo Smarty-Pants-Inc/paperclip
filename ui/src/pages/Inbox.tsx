@@ -10,6 +10,7 @@ import { topTaskTargets, usePreloadTaskChats } from "../hooks/usePreloadTaskChat
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
+import { retryWaitText } from "../components/execution-blocker-policy";
 import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -412,7 +413,7 @@ export function FailedRunInboxRow({
   const issue = issueId ? issueById.get(issueId) ?? null : null;
   const interruption = issue?.interruption;
   const displayError = isRetrying ? "Thinking"
-    : interruption?.retryWait ? interruption.retryWait.message
+    : interruption?.retryWait ? retryWaitText(interruption)
     : interruption?.state === "working" ? "Thinking"
     : interruption?.state === "retry_scheduled" ? "Trying again…"
       : interruption?.state === "failed" ? "Couldn’t finish this attempt. Your message is saved."
@@ -3184,6 +3185,7 @@ function StreamlinedInbox({
                   const originatingViaAgentId =
                     originatingActor?.kind === "user" ? originatingActor.viaAgentId ?? null : null;
                   const isLive = liveIssueIds.has(issue.id);
+                  const waiting = issueWaitingOf(liveIssueIds, issue.id);
                   const loadedSubtreeLiveCount = subtreeLiveCounts.get(issue.id) ?? 0;
                   const runningDescendantCount = resolveIssueRunningDescendantCount(issue, subtreeCounts.running.get(issue.id) ?? 0);
                   const blockerAttention = resolveInboxIssueBlockerAttention(issue, {
@@ -3232,11 +3234,12 @@ function StreamlinedInbox({
                         <span data-slot="task-row-disclosure-spacer" className={cn("h-4 w-4 shrink-0", !nestingEnabled && "hidden sm:block")} aria-hidden="true" />
                       ) : undefined}
                       statusSlot={streamlinedUiEnabled ? rowStatusIcon : undefined}
+                      metadataWithTitle={Boolean(waiting?.modelWait)}
                       metadata={streamlinedUiEnabled ? (
                         <InboxIssueMetaLeading
                           issue={issue}
                           isLive={isLive}
-                          waiting={issueWaitingOf(liveIssueIds, issue.id)}
+                          waiting={waiting}
                           subtreeLiveCount={runningDescendantCount}
                           showSubtreeLiveChip={showSubtreeLiveChip}
                           showStatus={false}
@@ -3270,7 +3273,7 @@ function StreamlinedInbox({
                           <InboxIssueMetaLeading
                             issue={issue}
                             isLive={isLive}
-                          waiting={issueWaitingOf(liveIssueIds, issue.id)}
+                            waiting={waiting}
                             subtreeLiveCount={runningDescendantCount}
                             showSubtreeLiveChip={showSubtreeLiveChip}
                             showStatus={showStatus}
