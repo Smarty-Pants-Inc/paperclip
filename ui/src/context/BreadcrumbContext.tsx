@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, u
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useHoldUnverifiedSavedPaint, useUnverifiedSession } from "../hooks/useUnverifiedSession";
 import { queryKeys } from "../lib/queryKeys";
+import { shortSettingsCrumbs } from "../lib/settings-short";
+import { savedShortMenus } from "../lib/short-menus-memory";
 
 export interface Breadcrumb {
   label: string;
@@ -149,7 +151,9 @@ export function BreadcrumbProvider({ children, companyName, viewPath }: Breadcru
   // The crumbs shown in an outage stay shown on recovery, for as long as the page at this address stays open.
   const holdSavedPaint = useHoldUnverifiedSavedPaint(client, viewPath);
   const hideSavedChrome = holdSavedPaint || leftRestoredAccount;
-  const visibleBreadcrumbs = hideSavedChrome ? EMPTY_BREADCRUMBS : breadcrumbs;
+  // The short Settings calls some pages by other names.
+  const shownBreadcrumbs = useMemo(() => (savedShortMenus() ? shortSettingsCrumbs(breadcrumbs) : breadcrumbs), [breadcrumbs]);
+  const visibleBreadcrumbs = hideSavedChrome ? EMPTY_BREADCRUMBS : shownBreadcrumbs;
   const visibleCompanyName = hideSavedChrome ? null : companyName;
 
   useEffect(() => {
