@@ -1505,6 +1505,7 @@ async function startServerWithDatabaseTeardown(
   }>) | null = null;
   let closeIdleWarmSessionsForShutdown: ((abort?: AbortSignal) => Promise<unknown>) | null = null;
   let heartbeatSchedulerStopped = false;
+  const githubMonitorShutdown = new AbortController();
   const heartbeatSchedulerInFlight = new Set<Promise<void>>();
   const trackHeartbeatSchedulerWork = (work: Promise<unknown>) => {
     const finishIdleWork = beginIdleTrackedWork();
@@ -2330,7 +2331,8 @@ async function startServerWithDatabaseTeardown(
         },
       });
       trackHeartbeatSchedulerWork(registerGitHubWatches(db, deliveryWork,
-        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped && readTaskDrain(new Date()) === null).ready);
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped && readTaskDrain(new Date()) === null,
+        githubMonitorShutdown.signal).ready);
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
         tickAgentTimers: async (signal, canContinue) => {
@@ -2528,6 +2530,8 @@ async function startServerWithDatabaseTeardown(
     exitProcess: boolean,
   ) => {
     const shutdownStartedAt = Date.now();
+    // Stop new and in-flight GitHub reads before draining HTTP or releasing the dispatch lease.
+    githubMonitorShutdown.abort();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
     stopProcessMonitors();
     const nativeHandOffStartedAt = Date.now();
