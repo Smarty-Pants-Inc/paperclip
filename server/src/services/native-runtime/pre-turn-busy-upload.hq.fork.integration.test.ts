@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { issueRoutes } from "../../routes/issues.js";
@@ -34,7 +34,7 @@ import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js"
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
-import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
@@ -55,7 +55,15 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   // In five parts: the files with ".part-2" to ".part-5" in their names play the other cases. All of them in one process fill
   // the stand-in store, and the sessions that earlier cases left open slow the later ones down until they run out of time.
   const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 5);
-  beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    t = await refusingSandboxTask(fixture);
+    // The cases share a company, a server process and its model. Work that an earlier case left waiting must not start in this one:
+    // it would take a sandbox of its own, and this case counts them.
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    await t.db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(and(eq(issues.companyId, t.companyId), ne(issues.id, t.issueId), isNull(issues.conversationAgentId)));
+    resetBacklogContinuationPacingForTests(t.db);
+  });
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn(chat = false) {
