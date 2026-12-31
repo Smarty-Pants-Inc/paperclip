@@ -193,7 +193,8 @@ test("a chat whose newest person message has a visible reply reveals it before t
       await held;
       await route.continue();
     });
-    await page.goto(f.route);
+    // Not the load event: that waits for every picture, and the time below is taken after it.
+    await page.goto(f.route, { waitUntil: "commit" });
     await expect.poll(() => heldCount, { timeout: 30_000 }).toBeGreaterThan(0);
     // A visible comment can still contain an empty or hidden answer.
     const answer = page.locator(`#comment-${newestReply.id}`).getByText(newestReply.body, { exact: true });
@@ -520,7 +521,7 @@ async function openWithStoppedMessage(page: Page, request: APIRequestContext, f:
     await held;
     await route.continue();
   });
-  await page.goto(f.route);
+  await page.goto(f.route, { waitUntil: "commit" });
   await expect.poll(() => heldCount, { timeout: 30_000 }).toBeGreaterThan(0);
   await expect(page.getByText(comments.at(-1)!.body, { exact: true })).toBeVisible({ timeout: 14_000 });
   const personMessages = async () => (await json(await request.get(`/api/issues/${chat.id}/comments?order=asc`)))
