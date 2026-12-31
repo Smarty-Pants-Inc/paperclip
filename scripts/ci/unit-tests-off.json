@@ -1,0 +1,102 @@
+{
+  "cli": [
+    "src/__tests__/channels.test.ts",
+    "src/__tests__/chat-cli-guidance.test.ts",
+    "src/__tests__/managed-install-check.test.ts",
+    "src/__tests__/service-install-command.test.ts",
+    "src/__tests__/update-notice.test.ts",
+    "src/node-version.test.ts"
+  ],
+  "packages/adapter-utils": [
+    "src/execution-phase.test.ts",
+    "src/paperclip-runner-lifecycle-default.test.ts",
+    "src/running-processes-registry.test.ts",
+    "src/workspace-snapshot-thread-imports.test.ts"
+  ],
+  "packages/adapters/claude-local": [
+    "src/server/model-order.test.ts"
+  ],
+  "packages/adapters/codex-local": [
+    "src/server/process-activity-monitor.test.ts"
+  ],
+  "packages/adapters/gemini-local": [
+    "src/ui/build-config.test.ts"
+  ],
+  "packages/paperclip-runner": [
+    "src/catalog/operation-groups-doc.test.ts",
+    "src/contracts/provider-tool-schema-shape.test.ts",
+    "src/contracts/semantic-input-bounds.test.ts",
+    "src/drivers/opencode/provider-traffic.test.ts",
+    "src/live/adopted-runner-poll-interval.test.ts",
+    "src/live/runner-tool-capacity.test.ts",
+    "src/protocol/prp-v1-expressiveness-crosswalk.test.ts"
+  ],
+  "packages/plugins/sdk": [
+    "tests/ui-clipboard.test.ts"
+  ],
+  "packages/shared": [
+    "src/headless/schemas-runner-contract.test.ts",
+    "src/routine-suggestions.test.ts",
+    "src/runner-goal.test.ts",
+    "src/telemetry/client-types.test.ts",
+    "src/validators/artifact.test.ts",
+    "src/validators/status-card.test.ts"
+  ],
+  "packages/skills-catalog": [
+    "src/frontmatter.test.ts"
+  ],
+  "server": [
+    "src/__tests__/agent-config-snapshot-patch.test.ts",
+    "src/__tests__/agent-directory-lock-crash-point.test.ts",
+    "src/__tests__/agent-skill-contract.test.ts",
+    "src/__tests__/app-vite-dev-routing.test.ts",
+    "src/__tests__/attention-source-lanes-overlap.test.ts",
+    "src/__tests__/body-limits.test.ts",
+    "src/__tests__/build-commit.test.ts",
+    "src/__tests__/build-version.test.ts",
+    "src/__tests__/crash-point-call-sites.test.ts",
+    "src/__tests__/db-errors.test.ts",
+    "src/__tests__/dev-runner-output.test.ts",
+    "src/__tests__/dev-runner-paths.test.ts",
+    "src/__tests__/dev-watch-ignore.test.ts",
+    "src/__tests__/env-limits.test.ts",
+    "src/__tests__/github-pull-request-merge.test.ts",
+    "src/__tests__/hire-hook.test.ts",
+    "src/__tests__/issue-goal-fallback.test.ts",
+    "src/__tests__/logger-tz.test.ts",
+    "src/__tests__/parse-status-filter.test.ts",
+    "src/__tests__/plugin-lifecycle-restart.test.ts",
+    "src/__tests__/runner-project-icon-contract.test.ts",
+    "src/__tests__/server-package-otel-peer-metadata.test.ts",
+    "src/__tests__/server-package-sentry-peer-metadata.test.ts",
+    "src/__tests__/skill-repository-dependencies.test.ts",
+    "src/__tests__/skill-source-retry.test.ts",
+    "src/__tests__/static-ui-cache.test.ts",
+    "src/__tests__/storage-request-stats.test.ts",
+    "src/__tests__/task-search-query.test.ts",
+    "src/event-loop-stall-monitor.test.ts",
+    "src/modules/active-run-watchdog/domain/policy.fork.test.ts",
+    "src/services/adapter-models-env.test.ts",
+    "src/services/agent-lifecycle-driver.test.ts",
+    "src/services/connectors/slack-endpoint-preparation.test.ts",
+    "src/services/heartbeat/queued-run-line.test.ts",
+    "src/services/native-runtime/codex-runtime-compatibility.test.ts",
+    "src/services/native-runtime/native-run-failure-explanation.test.ts",
+    "src/services/native-runtime/opencode-startup-spans.test.ts",
+    "src/services/native-runtime/plugin-runner-probe-runner-mismatch.test.ts",
+    "src/services/native-runtime/remote-runner-poll-interval.test.ts",
+    "src/services/routines-formatter-cache.test.ts",
+    "src/services/user-display-name.test.ts"
+  ],
+  "tests/runner-e2e": [
+    "chat-catalog-domains/internal-support-links.test.ts",
+    "chat-catalog-domains/rendered-reply-wait.test.ts",
+    "chat-plugin-source-fingerprint.test.ts",
+    "chat-scenario-catalog.test.ts",
+    "connection-reviews.test.ts",
+    "product-journeys/task-document-flow.test.ts",
+    "source-sdk-proof-packages.test.ts",
+    "source.test.ts",
+    "story-artifact.test.ts"
+  ]
+}
