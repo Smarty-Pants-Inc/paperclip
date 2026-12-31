@@ -566,7 +566,9 @@ export async function resolveEnvironmentExecutionTarget(input: {
                 try {
                   result = await input.environmentRuntime!.execute({
                     environment: input.environment as Environment,
-                    lease: input.lease!,
+                    lease: commandInput.sandboxProgramDeadline === undefined ? input.lease! : {
+                      ...input.lease!, metadata: { ...input.lease!.metadata, sandboxProgramCheck: commandInput.sandboxProgramDeadline },
+                    },
                     command: commandInput.command,
                     args: commandInput.args,
                     cwd: commandInput.cwd ?? remoteCwd,

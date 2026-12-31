@@ -4,6 +4,7 @@ import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
+import { cancelEnvironmentPrograms, releasedProgramLease } from "./sandbox-program-stop.fork.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -909,6 +910,7 @@ export function environmentService(db: Db) {
         .returning()
         .then((rows) => rows[0] ?? null);
       if (!archived) return null;
+      await cancelEnvironmentPrograms(tx as unknown as Db, archived.id);
 
       // Archival is a Paperclip-owned availability transition. Record only
       // that status change in each installed baseline. Deriving the new hash
@@ -1292,6 +1294,7 @@ export function environmentService(db: Db) {
           }
           throw error;
         });
+      if (row?.status === "archived") await cancelEnvironmentPrograms(writeDb as unknown as Db, row.id);
       return row ? toEnvironment(row) : null;
     },
 
@@ -1898,6 +1901,7 @@ export function environmentService(db: Db) {
         .where(condition)
         .returning()
         .then((rows) => rows[0] ?? null);
+        if (released && process.env.PAPERCLIP_STILL_RUNNING) await releasedProgramLease(tx as unknown as Db, released);
         if (released) await clearRemoteWorkspaceLocationForReleasedLease({ db: tx, lease: toEnvironmentLease(released) });
         return released;
       });
