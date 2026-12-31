@@ -724,6 +724,19 @@ if (process.argv[2] === "--report-server") {
       expect(await posted(check)).toEqual(["The watering is on time.", "Garden reply."]);
     }, 120_000);
 
+    // With the work shared between servers, the card's answer waits for the next turn, and its wake-up names the text the card was asked about once more.
+    it("a text written after the person answered a card about the opening still joins the running reply", async () => {
+      const finish = hold(0); await start();
+      await send(words[0]!); const live = await turn(0);
+      const card = await askCard();
+      await send(words[1]!); await look();
+      await answerCard(card); await look();
+      await send(words[2]!); await look();
+      expect(inputs(live)).toEqual(words.slice(0, 3));
+      finish();
+      expect(await settled()).toEqual([words.slice(0, 3), [""]]);
+    }, 120_000);
+
     it("returns just the unanswered order after a partial answer", async () => {
       const finish = hold(0); await start();
       await send("Planters: how wide is the planter?"); await turn(0);
