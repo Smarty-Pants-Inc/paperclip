@@ -14,8 +14,9 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { nativeSha256 } from "./canonical.js";
-import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { findNativeSessionResumeRun, findNativeSessionRunBefore, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
@@ -24,6 +25,7 @@ import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
+import { writerBeforeFallenOpening } from "./fallen-opening-writer.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
@@ -544,7 +546,12 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   if (owner.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
   }
-  if (owner.leaseOwner || (owner.phase !== "committed" && !stoppedWithoutResult)) {
+  // A finished turn can bind this read while its task still needs evidence. The Runner must
+  // still prove suspension for this run; this does not authorize adoption of a live Runner.
+  const needsProof = owner.phase !== "committed" && !stoppedWithoutResult;
+  const [finished] = needsProof && owner.leaseOwner === null && owner.resultId
+    ? await selectFinishedTurnAwaitingEvidence(db, input, owner.resultId) : [];
+  if (owner.leaseOwner || (needsProof && !finished)) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
@@ -567,7 +574,11 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
     eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)));
   if (!current) return { kind: "missing_evidence", reason: "current_binding" };
-  const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true });
+  const selection = { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true };
+  let source = await findNativeSessionResumeRun(db, selection);
+  // Fork: a start that crashed while it opened the conversation has no record of its own. The run before it saved the conversation.
+  if (source?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && source.runnerProfileJson.nativeControllerRecovery == null)
+    source = await writerBeforeFallenOpening(db, input, source, skipped => findNativeSessionRunBefore(db, selection, skipped)) ?? source;
   if (!source) {
     // An exhausted candidate window is unknown history, not fresh-bootstrap
     // proof. Read only IDs, and retain the selector's existing 32-row boundary.

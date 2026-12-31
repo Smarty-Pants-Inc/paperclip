@@ -4500,6 +4500,8 @@ type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
 };
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
+  reason?: string | null;
+  status?: string | null;
 };
 type IssueBlockerAttentionAgentRow = {
   id: string;
@@ -4519,6 +4521,7 @@ export type PreloadedBlockerAttentionFacts = {
   activeWakes?: readonly {
     companyId: string;
     status: string;
+    reason?: string | null;
     runId: string | null;
     payloadIssueId?: string | null;
     recoveryActionId?: string | null;
@@ -5823,7 +5826,7 @@ async function readIssueBlockerAttentionBatch(
             if (!liveBlockerWake(row, preloadedLiveRunIdSet)) return [];
             const payloadIssueId = row.payloadIssueId ?? null;
             if (!payloadIssueId || !nodeIdSet.has(payloadIssueId)) return [];
-            return [{ issueId: payloadIssueId }];
+            return [{ issueId: payloadIssueId, reason: row.reason ?? null, status: row.status }];
           }),
         )
       : (async () => {
@@ -5835,6 +5838,8 @@ async function readIssueBlockerAttentionBatch(
                   issueId: sql<
                     string | null
                   >`${agentWakeupRequests.payload} ->> 'issueId'`,
+                  reason: agentWakeupRequests.reason,
+                  status: agentWakeupRequests.status,
                 })
                 .from(agentWakeupRequests)
                 .leftJoin(
@@ -6035,7 +6040,20 @@ async function readIssueBlockerAttentionBatch(
     if (issueId) activeIssueIds.add(issueId);
   }
   for (const row of activeWakeRows) {
-    if (row.issueId) activeIssueIds.add(row.issueId);
+    if (!row.issueId) continue;
+    const node = evidenceNodes.get(row.issueId);
+    const terminalStatus =
+      node?.status === "done" || node?.status === "cancelled";
+    // A queued status-change wake for a terminal dependency is a leftover of
+    // the transition, not active work on that dependency.
+    if (
+      terminalStatus &&
+      row.status === "queued" &&
+      row.reason === "issue_status_changed"
+    ) {
+      continue;
+    }
+    activeIssueIds.add(row.issueId);
   }
   for (const row of explicitInteractionRows) {
     const interactionHost = evidenceNodes.get(row.issueId);
@@ -11666,7 +11684,7 @@ export function issueService(db: Db) {
       };
     },
 
-    createChild: async (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
+    createChild: (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
       const childDb = childTx as unknown as Db;
       const parent = await childDb
         .select()
@@ -11757,13 +11775,11 @@ export function issueService(db: Db) {
       // boundary; create() then resolves the target project's own workspaces.
       const childProjectId = issueData.projectId ?? parent.projectId;
       const childInheritsParentProject = childProjectId === parent.projectId;
-      const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
-      ).enableIsolatedWorkspaces;
       const inheritedProjectWorkspaceId =
         issueData.projectWorkspaceId === undefined && childInheritsParentProject
           ? (parent.projectWorkspaceId ?? null)
           : null;
+      const isolatedWorkspacesEnabled = await instanceSettings.getChildWorkspaceDecision(childTx);
       const hasExplicitStorageWorkspaceOverride =
         issueData.workspaceSelection !== undefined ||
         issueData.projectWorkspaceId != null ||
@@ -11869,7 +11885,7 @@ export function issueService(db: Db) {
             }
           : {}),
         skipExecutionWorkspaceInheritance: true,
-      });
+      }, childDb, isolatedWorkspacesEnabled);
 
       if (blockParentUntilDone) {
         await childDb.transaction(async tx => {
@@ -12317,6 +12333,7 @@ export function issueService(db: Db) {
       companyId: string,
       data: IssueCreateInput,
       dbOrTx: Db | DbTransaction = db,
+      childWorkspaceDecision?: boolean,
     ) => {
       const pluginOrigin = currentPluginInteractionOrigin();
       if (pluginOrigin) data = { ...data, createdByAgentId: pluginOrigin.agentId,
@@ -12370,7 +12387,7 @@ export function issueService(db: Db) {
       issueData.title = resolvedTitle;
       const { sandboxSize, ...workspaceSettings } = issueData.executionWorkspaceSettings ?? {};
       if (sandboxSize !== undefined) issueData.executionWorkspaceSettings = Object.keys(workspaceSettings).length ? workspaceSettings : undefined;
-      const isolatedWorkspacesEnabled = (
+      const isolatedWorkspacesEnabled = childWorkspaceDecision ?? (
         await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (!isolatedWorkspacesEnabled) {
