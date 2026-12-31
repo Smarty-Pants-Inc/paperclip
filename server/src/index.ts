@@ -86,6 +86,7 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
+import { registerGitHubWatches } from "./services/github-wake.fork.js";
 import {
   coordinationDeadlinesService,
   RoutineBatchRunFailedError,
@@ -2317,6 +2318,8 @@ async function startServerWithDatabaseTeardown(
           }
         },
       });
+      trackHeartbeatSchedulerWork(registerGitHubWatches(db, deliveryWork,
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped && readTaskDrain(new Date()) === null).ready);
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
         tickAgentTimers: async (signal, canContinue) => {

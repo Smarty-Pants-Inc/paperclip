@@ -5,18 +5,31 @@ import { unprocessable } from "../errors.js";
 import { authorizationService, issueReadSqlCondition, monitorRecipientCanRead, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { setTaskMonitorSchema } from "./issue-monitors.js";
+import type { bookGitHubWatches } from "./github-wake.fork.js";
+import { parseGitHubWatch } from "./github-wake-name.fork.js";
 import { taskAndAbove } from "./task-ancestors.fork.js";
 
 type Monitor = z.infer<typeof setTaskMonitorSchema>["monitor"];
 const taskName = /^[A-Z][A-Z0-9]*-[1-9]\d*$/i;
-const pull = /^(?:[\w.-]+\/)?[\w.-]+#[1-9]\d*$/;
-const check = /^(?:[\w.-]+\/)?[\w.-]+@[a-f0-9]{7,64}:[^\x00-\x1f\x7f]+$/i;
 
 export function parseWakeWhen(name: string) {
   if (taskName.test(name)) return { kind: "task" as const, name: name.toUpperCase() };
-  if (pull.test(name)) return { kind: "pull" as const, name };
-  if (check.test(name)) return { kind: "check" as const, name };
-  throw unprocessable("Expected a task number, repository#number or repository@commit:check name in wakeWhen.");
+  const watch = parseGitHubWatch(name);
+  if (watch) return { kind: watch.number ? "pull" as const : "check" as const, name };
+  throw unprocessable("Expected a task number, repository#number or repository@<40-hex commit>:check name in wakeWhen.");
+}
+
+function pullOffer(notes: string) {
+  // Suggestions echo only the note. Never guess an owner or probe GitHub.
+  const reference = /(?:^|[^\w./#-])((?:[\w.-]+(?:\/[\w.-]+)?)?#[1-9]\d{0,9})(?![\w-])/g;
+  for (const [, name] of notes.matchAll(reference)) {
+    if (!name) continue;
+    const bare = name.startsWith("#");
+    if (!parseGitHubWatch(bare ? "repo" + name : name)) continue;
+    if (bare) return `You name ${name}. Name the repository to be woken when it merges or closes: wakeWhen: ["<repository>${name}"].`;
+    return `You name ${name}. To be woken when it merges or closes, call again with wakeWhen: ["${name}"].`;
+  }
+  return null;
 }
 
 function outcome(name: string, status: string) {
@@ -25,25 +38,23 @@ function outcome(name: string, status: string) {
   return null;
 }
 
-// Non-task references stay on the booking even where there is no event source.
-export function bookRepositoryEvents(names: string[]) {
-  return { names, notices: names.length ? [`${names.join(", ")}: only the date counts for these references.`] : [] };
-}
-
 /** The caller already holds the waiting task. A share lock on each readable source
  * orders the booking before its terminal UPDATE or sees that UPDATE's new version. */
-export async function bookWakeWhen(tx: Db, actor: AuthorizationActor, companyId: string, monitor: Monitor) {
+export async function bookWakeWhen(tx: Db, actor: AuthorizationActor, companyId: string, monitor: Monitor,
+  bookRepositoryEvents: (names: string[]) => ReturnType<typeof bookGitHubWatches>) {
   const notices: string[] = [];
   if (!monitor) return { monitor, notices };
   const explicit = monitor.wakeWhen !== undefined;
   const names = monitor.wakeWhen ?? monitor.notes.match(/\b[A-Z][A-Z0-9]*-[1-9]\d*\b/g)?.slice(0, 10) ?? [];
-  if (!names.length) return { monitor, notices };
   const parsed = names.map(parseWakeWhen);
   // Resolve each canonical identifier once, but quote the caller's own spelling on refusal.
   const tasks = new Map<string, string>();
   for (const [index, ref] of parsed.entries()) {
     if (ref.kind === "task" && !tasks.has(ref.name)) tasks.set(ref.name, names[index]!);
   }
+  // Finish the bounded external read before locking any source task.
+  const repositoryNames = [...new Set(parsed.filter(n => n.kind !== "task").map(n => n.name))];
+  const repositories = repositoryNames.length ? await bookRepositoryEvents(repositoryNames) : null;
   const open: string[] = [];
   if (tasks.size) {
     const query = tx.select({ id: issues.id, name: issues.identifier, status: issues.status }).from(issues)
@@ -62,22 +73,24 @@ export async function bookWakeWhen(tx: Db, actor: AuthorizationActor, companyId:
   }
   if (!explicit) {
     if (open.length) notices.push(`You name ${open[0]}. To be woken when it closes, call again with wakeWhen: ["${open[0]}"].`);
+    const offer = pullOffer(monitor.notes);
+    if (offer) notices.push(offer);
     return { monitor, notices };
   }
-  const repositories = bookRepositoryEvents([...new Set(parsed.filter(n => n.kind !== "task").map(n => n.name))]);
-  notices.push(...repositories.notices);
-  const wakeWhen = [...open, ...repositories.names];
+  if (repositories) notices.push(...repositories.notices);
+  const wakeWhen = [...open, ...(repositories?.names ?? [])];
   if (!wakeWhen.length) return { monitor: null, notices: [...notices, "Nothing was booked."] };
   const userIds = [...new Set([actor.onBehalfOfUserId, actor.authorizingUserId].filter((id): id is string => !!id))];
-  return { monitor: { ...monitor, wakeWhen, wakeBooking: { agentId: actor.agentId!, userIds } }, notices };
+  return { monitor: { ...monitor, wakeWhen, wakeBooking: { agentId: actor.agentId!, userIds } }, notices,
+    github: repositories?.state };
 }
 
 /** Move only still-armed, matching timers. The row lock and event marker select
  * one winner even across servers. Keep the date on all ineligible bookings.
  * No run creation here: the normal monitor queue owns claims, limits and delivery. */
 export async function advanceIssueMonitors(tx: Pick<Db, "execute">, input: {
-  companyId: string; names: string[]; message: string; taskId?: string;
-}) {
+  companyId: string; names: string[]; message: string;
+} & ({ taskId: string; waitingIssueId?: never } | { taskId?: never; waitingIssueId: string })) {
   if (!input.names.length) return 0;
   const now = new Date().toISOString();
   const booking = sql`w.execution_policy #> '{monitor,wakeBooking}'`;
@@ -90,6 +103,7 @@ export async function advanceIssueMonitors(tx: Pick<Db, "execute">, input: {
     with matched as (
       select w.id from issues w
       where w.company_id = ${input.companyId} and w.monitor_next_check_at is not null
+        ${input.waitingIssueId ? sql`and w.id = ${input.waitingIssueId}` : sql``}
         and w.monitor_next_check_at > ${now}::timestamptz and w.monitor_wake_requested_at is null
         and w.status in ('in_progress','in_review') and w.assignee_user_id is null
         and w.assignee_agent_id::text = ${booking}->>'agentId'
