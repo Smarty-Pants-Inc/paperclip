@@ -274,8 +274,10 @@ Under `automatic`, a request is refused with `403`, saved nowhere and shown to n
 when the company, the proposer, the target or a manager between them is not active, one of
 them is not approved yet, one of them or a task or project has low trust, or the
 person the run acts for is not an active member or is a viewer. No person is asked
-in these cases. Under `approval`, a request is refused in the same way when a task
-has low trust, or when that person is not an active member or is a viewer.
+in these cases. Under `approval`, a request is refused in the same way when the task
+the run was started for has low trust, or when that person is not an active member
+or is a viewer. Another task that the run holds is not checked then, since a person
+decides.
 
 Under `approval`, and for the other requests above that do not qualify (for example
 a marked secret, a secret not sorted yet, a connection's own credential, a
