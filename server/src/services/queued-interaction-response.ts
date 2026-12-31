@@ -135,6 +135,9 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
     WHERE response_read.company_id = ${companyId}
       AND response_read.event_type = ${INTERACTION_RESPONSE_READ_EVENT}
       AND response_read.payload->>'issueId' = ${issueId}
+      -- Reading and acknowledging a plan decision cannot do the work. Only its implementation turn delivers it.
+      AND NOT (issue_thread_interactions.kind = 'request_confirmation' AND issue_thread_interactions.status = 'accepted'
+        AND issue_thread_interactions.payload @> '{"target":{"type":"issue_document","key":"plan"}}'::jsonb)
       AND response_read.payload->>'interactionId' = issue_thread_interactions.id::text
       AND response_read.payload->>'status' = issue_thread_interactions.status
       AND (response_read.payload->>'resolvedAt')::timestamptz = issue_thread_interactions.resolved_at

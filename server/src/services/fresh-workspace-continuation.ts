@@ -1,3 +1,4 @@
+import { readKeptPiCrash } from "./native-runtime/native-terminal-hold.js";
 import { NATIVE_TURN_START_REFUSED } from "./native-runtime/native-turn-start-refusal.js";
 import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { lstat, realpath } from "node:fs/promises";
@@ -475,7 +476,16 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
     if (!source) throw new Error("Fresh retry source changed");
     // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart: the task goes on in its own
     // workspace, chosen as for a person's message.
-    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed" && source.errorCode === NATIVE_TURN_START_REFUSED) {
+    // Move Forward can also be the watchdog's exact continuation of a plan that never started.
+    // Use the same workspace selection as automatic delivery; an isolated folder cannot open that checkpoint.
+    const approvedCrash = run.contextSnapshot?.requireSameSession === true
+      && run.contextSnapshot.workspaceRefreshReason === "accepted_plan_confirmation"
+      && typeof run.contextSnapshot.interactionId === "string" && run.contextSnapshot.interactionId === source.contextSnapshot?.interactionId
+      && (await readKeptPiCrash(db, {
+        companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
+      }))?.sourceRunId === source.id;
+    if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed" &&
+        (source.errorCode === NATIVE_TURN_START_REFUSED || approvedCrash)) {
       await db.update(agentWakeupRequests).set({
         payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
       }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.runId, run.id),

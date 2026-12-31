@@ -88,6 +88,7 @@ export function renderNativeSessionHandoff(input: {
 export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
   throughCommentId?: string | null; excludeCommentIds?: string[];
+  approvedRevisionId?: string | null;
   /** Fork: whom the new turn works for. Without it nothing is said about earlier turns. */
   responsibleUserId?: string | null;
   /** Fork: the run that opens, and the messages it was started with, as they stand when the history is built. */
@@ -191,6 +192,8 @@ export async function buildNativeSessionHandoff(input: {
         else ${documents.latestBody} end`, sourceTrust: documents.sourceTrust,
     }).from(issueDocuments).innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, companyId)))
       .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), lte(documents.updatedAt, input.before), afterBoundary(issueDocuments.createdAt),
+        // The assignment supplies the approved text. Don't contradict it with a later draft in fresh-session history.
+        input.approvedRevisionId ? sql`(${issueDocuments.key} <> 'plan' or ${documents.latestRevisionId}::text = ${input.approvedRevisionId})` : undefined,
         cutoff ? lte(documents.updatedAt, cutoff.createdAt) : undefined))
       .orderBy(sql`case when ${issueDocuments.key} = 'plan' then 0 else 1 end`, desc(documents.updatedAt)).limit(4),
     db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,

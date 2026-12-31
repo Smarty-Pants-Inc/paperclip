@@ -26,7 +26,7 @@ type Source = { companyId: string; runId: string; issueId?: string; agentId?: st
 type Purpose = "resume" | "legacy" | "publish";
 type Opening = Required<Source> & { retry?: "task" | "detail" };
 
-function providerWork(input: Source) {
+export function providerWork(input: Source) {
   return sql<boolean>`exists (select 1 from ${heartbeatRunEvents} where company_id = ${input.companyId} and run_id = ${input.runId}
       and (event_type like 'turn.%' or event_type like 'tool.%' or event_type like 'item.%'
         or event_type in ('provider.event', 'provider.rpc_result', 'run.result.proposed')))

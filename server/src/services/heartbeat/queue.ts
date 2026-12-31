@@ -72,6 +72,7 @@ import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifi
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, deferRetryDuringSetupCleanup, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
   restartHasSavedInput, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+import { interruptedPlanApproval, planApprovalSuperseded } from "../accepted-plan-recovery.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -1873,6 +1874,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const runContext = parseObject(run.contextSnapshot);
     const systemContinuationReason = readNonEmptyString(runContext.wakeReason);
     const continuedIssueId = readNonEmptyString(runContext.issueId);
+    if (!run.startedAt && continuedIssueId && runContext.workspaceRefreshReason === "accepted_plan_confirmation"
+      && typeof runContext.interactionId === "string" && await planApprovalSuperseded(db,
+        { companyId: run.companyId, issueId: continuedIssueId }, runContext.interactionId)) {
+      const errorCode = "plan_approval_superseded";
+      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(), errorCode,
+        error: "A newer plan was approved before work began." });
+      if (cancelled) {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: cancelled.finishedAt!, error: errorCode });
+        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
+      return null;
+    }
     // For a recovery run judged still needed: whether that answer saw the run it continues as a finished chat turn.
     let sourceTurnSeen: boolean | null = null;
     if (systemContinuationReason === ONBOARDING_CHAT_GREETING_REASON && !run.startedAt) {
@@ -8029,6 +8042,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (!heldRunId) {
               for (const id of liveRestartIds) if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
+            }
+          }
+          // The automatic pass and both Retry buttons meet here, before the successor's receipt is written.
+          // A newer interaction brings its own decision. Do not turn a message into an approval.
+          if (failedSource && (deliveryId || opts.taskRetryRequestId || opts.failedRunId) && !failedChatRetry
+            && !wakeCommentId && !enrichedContextSnapshot.interactionId && !isConversation(issue)) {
+            const approval = await interruptedPlanApproval(tx as unknown as Db, {
+              companyId: issue.companyId, issueId: issue.id, agentId, runId: failedSource,
+            });
+            if (approval) {
+              payload = { ...payload, ...approval.payload };
+              Object.assign(enrichedContextSnapshot, approval.contextSnapshot, { workspaceRefreshReason: "accepted_plan_confirmation" });
             }
           }
           const authorizedRetryRunId = failedChatRetry ? durableRequest!.failedRunRetry!.failedRunId : opts.failedRunId;

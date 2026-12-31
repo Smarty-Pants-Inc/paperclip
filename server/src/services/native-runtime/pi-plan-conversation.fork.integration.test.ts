@@ -6,7 +6,7 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, documentRevisions, documents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, projects, provisionProcessWorkClaims } from "@paperclipai/db";
+import { heartbeatRunEvents, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, documentRevisions, documents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, projects, provisionProcessWorkClaims } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -20,6 +20,8 @@ import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, rese
 import { registerCrossProcessWorkTopic, startCrossProcessWork } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { requestTaskRetry } from "../task-retry.js";
 import { heartbeatService } from "../heartbeat.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { createRunStartHandover, registerRunStartHandover } from "../run-start-handover.js";
@@ -35,12 +37,21 @@ describeEmbeddedPostgres("a Pi task that enters and leaves Plan mode", () => {
   afterEach(() => { vi.unstubAllEnvs(); });
 
   const EARLY = "the person approves the plan and presses Steer while the turn that made it still runs";
-  for (const crossProcess of ["false", "true"]) for (const lifecycleMode of ["per_turn", "warm"]) for (const back of ["the person changes the mode", "the person approves the plan", EARLY]) realProcessIt(`goes on in the same conversation, each time with Pi started anew (${lifecycleMode}, ${back}, cross-process work ${crossProcess})`, async () => {
+  const READ = "the planner reads and replies to the approval";
+  const REPLACE = "the person approves a second revision before work starts";
+  const crashes = ["automatic recovery", "run-detail Retry", "Move Forward"];
+  const cases = ["false", "true"].flatMap(crossProcess => ["per_turn", "warm"].flatMap(lifecycleMode =>
+    ["the person changes the mode", "the person approves the plan", EARLY].map(back => ({ crossProcess, lifecycleMode, back }))));
+  for (const back of [READ, REPLACE, ...crashes]) cases.push({ back, lifecycleMode: "per_turn", crossProcess: "false" });
+  for (const { crossProcess, lifecycleMode, back } of cases) realProcessIt(`goes on in the same conversation, each time with Pi started anew (${lifecycleMode}, ${back}, cross-process work ${crossProcess})`, async () => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json"), log = join(root, "log"), hold = join(root, "hold");
+    const crash = crashes.includes(back), early = back === EARLY || back === READ || back === REPLACE;
+    const fail = join(root, "crash-once");
+    let approvedId: string | undefined;
     await mkdir(root);
     await writeFile(log, "");
     await writeFile(proxy, `#!${process.execPath}
@@ -85,6 +96,11 @@ createInterface({input:process.stdin}).on('line', line => {
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'thread/start') { thread = 'conversation-' + readFileSync(log, 'utf8').split('"new"').length; say('new', thread, process.pid); }
   if (method === 'thread/resume') say('resumed', thread = params.threadId, process.pid);
+  if (method === 'thread/resume' && existsSync(${JSON.stringify(fail)})) {
+    require('node:fs').unlinkSync(${JSON.stringify(fail)});
+    child.stdin.end();
+    process.exit(1);
+  }
   if (method === 'turn/start') say('turn', params.threadId, process.pid, JSON.stringify(params.input));
   if (method === 'turn/steer') say('steered', thread, process.pid, JSON.stringify(params.input));
   child.stdin.write(line.replaceAll(JSON.stringify(thread), JSON.stringify(KNOWN))+'\\n');
@@ -119,7 +135,7 @@ child.on('exit', code => process.exit(code ?? 0));
             criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
           evidence: [], verification: [], attentionRequests: [],
           // The agent that shows its plan during the turn does not end the turn with a second one.
-          artifacts: planning && back !== EARLY ? [{ kind: "native_provider_plan", ref: "<proposed_plan>\n1. Read it.\n</proposed_plan>" }] : [] }));
+          artifacts: planning && !early ? [{ kind: "native_provider_plan", ref: "<proposed_plan>\n1. Read it.\n</proposed_plan>" }] : [] }));
         homes.push(context?.runnerEnvironment?.().AGENT_HOME);
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
           const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: MODEL,
@@ -171,13 +187,23 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id, wakeReason: "issue_commented" } });
       await drain();
     };
+    // Change the document head *after* approval. Only accepting the new card should advance the instruction.
+    const saveDraft = async (revisionId: string) => {
+      const [first] = await db.select().from(documentRevisions).where(eq(documentRevisions.id, revisionId));
+      const documentId = first!.documentId, id = randomUUID(), body = "2. Review the later draft.";
+      await db.insert(documentRevisions).values({ companyId, id, documentId, title: "Plan", format: "markdown", revisionNumber: 2, body });
+      await db.update(documents).set({ latestBody: body, latestRevisionId: id, latestRevisionNumber: 2 }).where(eq(documents.id, documentId));
+      return id;
+    };
     const app = express();
     app.use(express.json(), (req, _res, next) => {
-      (req as unknown as { actor: unknown }).actor = { type: "board", userId: owner, companyIds: [companyId], source: "session", isInstanceAdmin: true };
+      (req as unknown as { actor: unknown }).actor = req.get("test-run")
+        ? { type: "agent", agentId, companyId, runId: req.get("test-run") }
+        : { type: "board", userId: owner, companyIds: [companyId], source: "session", isInstanceAdmin: true };
       next();
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(root, "storage")))), errorHandler);
-    /** The agent shows its plan and goes on working. The person approves it, and presses Steer on the approval that waits in the line. */
+    /** The agent shows its plan and goes on working. The person approves it while the planner is still active. */
     const approveEarly = async () => {
       await writeFile(hold, "");
       const planning = say("planning", "Make a plan for May first.");
@@ -195,11 +221,27 @@ child.on('exit', code => process.exit(code ?? 0));
         await request(app).post(`/api/issues/${issueId}/interactions/${card.id}/accept`).send({}).expect(200);
         await expect.poll(async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
           eq(agentWakeupRequests.status, "deferred_issue_execution")))).length).toBe(1);
-        const queue = (await request(app).get(`/api/issues/${issueId}/queued-comments`).expect(200)).body;
-        expect(queue).toMatchObject({ targetRunId: runId, entries: [{ comment: { id: card.id } }] });
-        expect.soft(queue).toMatchObject({ steeringDisposition: "unsupported", entries: [{ source: { requiresFreshSession: true } }] });
-        const pressed = await request(app).post(`/api/issues/${issueId}/queued-comments/${card.id}/steer`).send({ queueId: queue.queueId, revision: queue.revision, targetRunId: runId });
-        expect.soft({ status: pressed.status, code: pressed.body.details?.code }).toEqual({ status: 409, code: "queued_response_requires_fresh_session" });
+        if (back === READ) {
+          approvedId = revisionId;
+          await saveDraft(revisionId);
+          await request(app).get(`/api/issues/${issueId}/interactions`).set("test-run", runId).expect(200);
+          await expect.poll(async () => (await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
+            eq(heartbeatRunEvents.eventType, "interaction.response_read")))).map(event => event.payload?.interactionId)).toEqual([card.id]);
+          await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
+            createdByRunId: runId, body: "I have read the approval." });
+        } else if (back === REPLACE) {
+          approvedId = await saveDraft(revisionId);
+          const next = await issueThreadInteractionService(db).create({ id: issueId, companyId }, { kind: "request_confirmation",
+            continuationPolicy: "wake_assignee", sourceRunId: runId, payload: { version: 1, prompt: "Approve the revision?",
+              target: { type: "issue_document", issueId, documentId, key: "plan", revisionId: approvedId, revisionNumber: 2 } } }, { agentId });
+          await request(app).post(`/api/issues/${issueId}/interactions/${next.id}/accept`).send({}).expect(200);
+        } else {
+          const queue = (await request(app).get(`/api/issues/${issueId}/queued-comments`).expect(200)).body;
+          expect(queue).toMatchObject({ targetRunId: runId, entries: [{ comment: { id: card.id } }] });
+          expect.soft(queue).toMatchObject({ steeringDisposition: "unsupported", entries: [{ source: { requiresFreshSession: true } }] });
+          const pressed = await request(app).post(`/api/issues/${issueId}/queued-comments/${card.id}/steer`).send({ queueId: queue.queueId, revision: queue.revision, targetRunId: runId });
+          expect.soft({ status: pressed.status, code: pressed.body.details?.code }).toEqual({ status: 409, code: "queued_response_requires_fresh_session" });
+        }
       } finally { await rm(hold); }
       await planning;
       await drain();
@@ -213,15 +255,39 @@ child.on('exit', code => process.exit(code ?? 0));
       await db.insert(heartbeatRuns).values({ id: place, companyId, agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
       await request(app).post(`/api/issues/${issueId}/interactions/${card!.id}/accept`).send({}).expect(200);
       await expect.poll(async () => (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")))).length).toBe(1);
+      if (crash) {
+        approvedId = (card!.payload as { target: { revisionId: string } }).target.revisionId;
+        await saveDraft(approvedId);
+        await writeFile(fail, "");
+      }
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, place));
       await drain();
     };
     try {
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
       await drain();
-      if (back === EARLY) await approveEarly(); else {
+      if (early) await approveEarly(); else {
         await say("planning", "Make a plan for May first.");
-        if (back === "the person approves the plan") await approve(); else await say("standard", "Now do it.");
+        if (back === "the person changes the mode") await say("standard", "Now do it."); else await approve();
+        if (crash) {
+          const [failed] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "failed")));
+          expect(failed?.errorCode).toBe("native_provider_process_crashed");
+          await settleUnrecoverableExecutions(db, new Date());
+          if (back === "run-detail Retry") {
+            await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
+              failedRunId: failed!.id, requestedByActorType: "user", requestedByActorId: owner,
+              payload: { issueId, taskId: issueId }, contextSnapshot: { actorId: owner, responsibleUserId: owner,
+                triggeredBy: "board", forceFreshSession: false } });
+          } else if (back === "Move Forward") {
+            const retry = await requestTaskRetry({ db, companyId, issueId, actorId: owner, actorSource: "local_implicit",
+              observedRunId: failed!.id, retryAction: "move_forward", idempotencyKey: randomUUID() });
+            expect(retry.accepted).toBe(true);
+            await heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+          }
+          // Also run the automatic delivery pass after a click: it must not send the approval again.
+          await deliverReconciledExecutions(db, heartbeat.wakeup);
+          await drain();
+        }
       }
     } finally {
       for (const bundle of transports) await bundle.transport.close().catch(() => undefined);
@@ -229,16 +295,28 @@ child.on('exit', code => process.exit(code ?? 0));
     }
 
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt));
-    expect(runs.map(run => [run.status, run.error])).toEqual([["succeeded", null], ["succeeded", null], ["succeeded", null]]);
+    if (crash) expect(runs[3]).toMatchObject({ retryOfRunId: runs[2]!.id, contextSnapshot: {
+      wakeReason: back === "Move Forward" ? "task_retry" : back === "run-detail Retry" ? "retry_failed_run" : "issue_recovery_action_restored",
+    } });
+    expect(runs.map(run => [run.status, run.errorCode])).toEqual([["succeeded", null], ["succeeded", null],
+      ...(crash ? [["failed", "native_provider_process_crashed"]] : []),
+      ...(back === REPLACE ? [["cancelled", "plan_approval_superseded"]] : []), ["succeeded", null]]);
     const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line) as [string, string, number, string?]);
     expect(lines.map(([what, thread]) => [what, thread])).toEqual([["new", "conversation-1"], ["turn", "conversation-1"],
-      ["resumed", "conversation-1"], ["turn", "conversation-1"], ["resumed", "conversation-1"], ["turn", "conversation-1"]]);
-    expect(homes.map(home => home?.includes(`/agents/${agentId}/`))).toEqual([true, true, true]);
+      ["resumed", "conversation-1"], ["turn", "conversation-1"], ...(crash ? [["resumed", "conversation-1"]] : []),
+      ["resumed", "conversation-1"], ["turn", "conversation-1"]]);
+    expect(homes.map(home => home?.includes(`/agents/${agentId}/`))).toEqual(Array(crash ? 4 : 3).fill(true));
     // In the conversation that made the plan, the approval is news: the turn has to say it, and which revision it is.
     const [plan] = await db.select({ revisionId: documents.latestRevisionId }).from(documents)
       .innerJoin(issueDocuments, eq(issueDocuments.documentId, documents.id)).where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, "plan")));
-    if (back !== "the person changes the mode") for (const text of ["Implement the accepted plan on this issue.", `Approved plan: revision 1 ${plan!.revisionId}`]) expect(lines.at(-1)![3]).toContain(text);
+    if (back !== "the person changes the mode") for (const text of ["Implement the accepted plan on this issue.", `Approved plan: revision ${back === REPLACE ? 2 : 1} ${approvedId ?? plan!.revisionId}`])
+      expect(lines.at(-1)![3]?.includes(text), text).toBe(true);
+    if (approvedId) {
+      expect(runs.at(-1)?.contextSnapshot).toMatchObject({ planReviewInteraction: { acceptedTargetRevision: { revisionId: approvedId } } });
+      expect(lines.at(-1)![3]?.includes("2. Review the later draft.")).toBe(back === REPLACE);
+      if (back !== REPLACE) expect(lines.at(-1)![3]?.includes("1. Read it.")).toBe(true);
+    }
     // Pi reads its tools at its start, so the process of one mode never serves the other.
-    expect(new Set(lines.map(([, , pid]) => pid)).size).toBe(3);
+    expect(new Set(lines.map(([, , pid]) => pid)).size).toBe(crash ? 4 : 3);
   }, 200_000);
 });
