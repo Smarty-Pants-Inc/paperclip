@@ -1,4 +1,5 @@
 // Smarts, the living documents, from outside: a real server, real sign-ins, made-up people.
+import { readFileSync } from "node:fs";
 import * as decoding from "lib0/decoding";
 import * as encoding from "lib0/encoding";
 import pg from "pg";
@@ -256,9 +257,9 @@ describe("Paperclip's own documents", () => {
   it("a picture is an attachment of the task, and only of this task", async () => {
     const id = await newSmart("Pictures");
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
-    const upload = async (on: string) => {
+    const upload = async (on: string, bytes = png) => {
       const form = new FormData();
-      form.set("file", new Blob([png], { type: "image/png" }), "dot.png");
+      form.set("file", new Blob([bytes], { type: "image/png" }), "dot.png");
       return (await ada.ok("POST", `/api/companies/${company}/issues/${on}/attachments`, form)).id as string;
     };
     const attachmentId = await upload(task);
@@ -267,6 +268,16 @@ describe("Paperclip's own documents", () => {
     expect(led.status).toBe(302);
     expect((await ben.ask("GET", led.headers.get("location")!)).body.equals(png)).toBe(true);
     expect((await ada.ok("GET", `/api/issues/${task}/attachments`)).map((a: any) => a.id)).toContain(attachmentId);
+
+    // Saved again under the same name: what is answered with "ok" is what opens.
+    const newer = Buffer.concat([png, Buffer.from("newer")]);
+    const newerId = await upload(task, newer);
+    await ben.ok("PUT", `/api/smarts/${id}/files/hash-of-it`, { attachmentId: newerId });
+    const shown = await ada.ask("GET", `/api/smarts/${id}/files/hash-of-it`);
+    expect((await ada.ask("GET", shown.headers.get("location")!)).body.equals(newer)).toBe(true);
+    await ada.ok("DELETE", `/api/attachments/${newerId}`);
+    expect((await ada.ask("GET", `/api/smarts/${id}/files/hash-of-it`)).body.code).toBe("no-file");
+    await ada.ok("PUT", `/api/smarts/${id}/files/hash-of-it`, { attachmentId });
 
     const elsewhere = await upload(await newTask("Another task"));
     expect((await ada.ask("PUT", `/api/smarts/${id}/files/other`, { attachmentId: elsewhere })).body.code).toBe("no-file");
@@ -515,6 +526,89 @@ describe("when something is in the way", () => {
     });
     expect((await ben.open(id)).text()).toBe("Before\n");
   });
+
+  it("the first content is claimed and finished on the same terms as an edit is saved", async () => {
+    const seedOf = (id: string) => sql(async (db) => (await db.query("select seed_state from smart_documents where document_id = $1", [id])).rows[0].seed_state);
+    const kim = await Person.signUp(server, "Kim");
+    await ada.invite(company, "operator", kim);
+    const role = (name: string) => sql((db) => db.query("update company_memberships set membership_role = $3 where company_id = $1 and principal_id = $2", [company, kim.id, name]));
+    // While the question about Kim waits, she becomes a reader. The answer counts, not what was known when she claimed.
+    const asReader = async (w: Window, t: string) => {
+      const answer = await sql(async (db, watch) => {
+        await db.query("begin");
+        await db.query("lock table company_memberships in access exclusive mode");
+        const said = w.request({ t });
+        await until("the question about Kim waits", async () => (await watch.query("select 1 from pg_stat_activity where wait_event_type = 'Lock' and query like '%company_memberships%'")).rowCount);
+        await db.query("update company_memberships set membership_role = 'viewer' where company_id = $1 and principal_id = $2", [company, kim.id]);
+        await db.query("commit");
+        return said;
+      });
+      await role("operator");
+      return answer;
+    };
+    const claimed = await newSmart("Claimed by a reader");
+    expect(await asReader(await kim.open(claimed), "seed")).toMatchObject({ t: "seed", granted: false, done: false });
+    expect(await seedOf(claimed)).toBeNull();
+
+    const finished = await newSmart("Finished by a reader");
+    const w = await kim.open(finished);
+    expect(await w.request({ t: "seed" })).toMatchObject({ granted: true });
+    expect(await asReader(w, "seeded")).toMatchObject({ t: "seeded", ok: false });
+    expect(await seedOf(finished)).toBe("granted");
+
+    // Paperclip had said yes, and the claim waits for the document's row. By then she may only read.
+    const late = await newSmart("Too late for a claim");
+    const kims = await kim.open(late);
+    const refused = await sql(async (db, watch) => {
+      await db.query("begin");
+      await db.query("select 1 from documents where id = $1 for update", [late]);
+      const said = kims.request({ t: "seed" });
+      await until("the claim waits for the row", async () => (await watch.query("select 1 from pg_stat_activity where application_name = 'paperclip-smarts' and wait_event_type = 'Lock'")).rowCount);
+      await role("viewer");
+      await until("the page has heard that she may only read", () => kims.heard.some((m) => m.t === "may" && m.write === false));
+      await db.query("commit");
+      return said;
+    });
+    await role("operator");
+    expect(refused).toMatchObject({ t: "seed", granted: false, done: false });
+    expect(await seedOf(late)).toBeNull();
+
+    // Locked at the same moment: the claim waits for the lock, then finds it.
+    const locked = await newSmart("Locked meanwhile");
+    const a = await ada.open(locked);
+    await sql(async (db, watch) => {
+      await db.query("begin");
+      await db.query("update documents set locked_at = now() where id = $1", [locked]);
+      const said = a.request({ t: "seed" });
+      await until("the claim waits for the lock", async () => (await watch.query("select 1 from pg_stat_activity where application_name = 'paperclip-smarts' and wait_event_type = 'Lock'")).rowCount, 5_000);
+      await db.query("commit");
+      expect(await said).toMatchObject({ t: "seed", granted: false, done: false });
+    });
+    expect(await seedOf(locked)).toBeNull();
+  }, 60_000);
+
+  it("a save that the database refuses: the log says what kind of error it was, and nothing of what was typed or by whom", async () => {
+    const id = await newSmart("Refused by the database");
+    const w = await ada.open(id);
+    await w.type("Before");
+    const from = readFileSync(server.log, "utf8").length;
+    await sql((db) => db.query("alter table smart_updates add constraint made_up_for_this_test check (byte_size < 0) not valid"));
+    try {
+      expect((await w.type("Nobody else's business")).t).not.toBe("ack");
+      const said = () => readFileSync(server.log, "utf8").slice(from);
+      await until("the log says so", () => said().includes("commit failed"));
+      // An error takes several lines: all of them are there once something later is.
+      await sql((db) => db.query("alter table smart_updates drop constraint made_up_for_this_test"));
+      await (await ada.open(id)).type("After");
+      const logged = said();
+      if (process.env.SHOW) console.log(logged);
+      expect(logged).toMatch(/commit failed.*made_up_for_this_test/);
+      expect(logged).not.toContain("Failing row");
+      expect(logged).not.toContain(ada.id);
+    } finally {
+      await sql((db) => db.query("alter table smart_updates drop constraint if exists made_up_for_this_test"));
+    }
+  }, 60_000);
 
   it("another process has taken the right to write: the next save is refused, though nobody was told", async () => {
     const id = await newSmart("Taken over");

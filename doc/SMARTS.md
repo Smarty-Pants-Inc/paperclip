@@ -30,6 +30,13 @@ people write in it at the same time. It is off until the experimental setting
   so a late save is refused. It is held only while a document is open.
 - **Locking and deleting are in one order with the saves.** Each save locks
   Paperclip's own row of the document and looks at it.
+- **Whoever writes the first content claims it on the same terms:** Paperclip is
+  asked after the claim arrived, and the claim is written like a save.
+- **The server's log gets the kind of an error and its place, never its words**
+  (`service/kind-of.ts`). A database quotes the row it refused, and in that row is
+  what somebody typed.
+- **The edits are kept as long as the document.** Deleting it deletes them, as it
+  deletes the revisions of any document.
 - **Paperclip's ordinary way of writing refuses a Smart** (`409`), for people and
   agents. Reading, locking and deleting work as for any document.
 - **The way a draft is stored has a number,** `smart_documents.storage_version`.
