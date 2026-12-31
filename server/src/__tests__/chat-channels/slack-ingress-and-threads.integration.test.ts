@@ -529,7 +529,6 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     const conversations = () => db.select().from(chatConversations).where(eq(chatConversations.endpointId, endpoint.id)).orderBy(asc(chatConversations.createdAt));
     const [first] = await conversations();
     const [task] = await db.select().from(issues).where(eq(issues.id, first.issueId));
-    expect(task.priority).toBe("medium");
     expect(task.projectId).toBeNull();
     expect(task.workspaceSelection).toEqual({ version: 1, selection: { kind: "task_directory" }, source: "channel" });
     const [resource] = (await service.listResources(endpoint.id)).filter(row => row.providerResourceId === "C-WORKSPACE");

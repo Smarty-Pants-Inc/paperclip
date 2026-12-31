@@ -15,7 +15,6 @@ import {
   type QueuedRunDispatchFacts,
   type QueuedRunDispatchInput,
 } from "./queued-run-dispatch-order.js";
-import { issueRunPriorityRank, rankQueuedIssues } from "./run-priority.js";
 import { isHeartbeatConcurrencyConfigurable, parseHeartbeatPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS, cleanContinuationSourceRunId, listCleanContinuationSourceRunIds } from "./queued-run-provenance.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "../instance-settings.js";
@@ -62,6 +61,16 @@ function queuedRunContextSnapshotSql() {
     QUEUED_RUN_ORDER_CONTEXT_KEYS.map((key) => sql`${key}::text, ${heartbeatRuns.contextSnapshot}->${key}::text`),
     sql`, `,
   )})`;
+}
+
+export function issueRunPriorityRank(priority: string | null | undefined) {
+  switch (priority) {
+    case "critical": return 0;
+    case "high": return 1;
+    case "medium": return 2;
+    case "low": return 3;
+    default: return 4;
+  }
 }
 
 export function personOriginRunSql(companyId: SQL, runId: SQL) {
@@ -554,7 +563,6 @@ async function batchAgentQueuedRunLines(
       : Promise.resolve(new Set<string>()),
   ]);
 
-  await rankQueuedIssues(db, issueRows);
   const issueById = new Map(issueRows.map((row) => [row.id, row]));
   const userRequestIds = new Set(userRequests.map((row) => row.id));
   const joinedUserKeys = new Set(
