@@ -22,7 +22,7 @@ export default defineConfig({
   workers: 1,
   fullyParallel: false,
   timeout: 300_000,
-  use: { ...base.use, trace: "retain-on-failure",
+  use: { ...base.use, trace: "off", // A trace would hold the key of the helper's agent.
     launchOptions: process.env.PAPERCLIP_E2E_CHROMIUM ? { executablePath: process.env.PAPERCLIP_E2E_CHROMIUM } : {} },
   outputDir: "../../test-results/plan-without-plan",
   reporter: [["list"]],

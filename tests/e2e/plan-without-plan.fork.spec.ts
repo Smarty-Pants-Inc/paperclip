@@ -31,6 +31,9 @@ test("an agent that brings no plan in Plan mode works twice, and then the Inbox 
   expect.soft((await runs(plan)).length, "starts of the agent in Plan mode").toBe(2);
 
   await page.goto(`/${company.issuePrefix}/issues/${plan.identifier}`);
+  await expect(page.getByText("In a sentence, please.").first()).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText(/^Worked for/).first(), "the page shows what became of the turns").toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText(/Retry scheduled/), "no retry comes, so none is promised").toHaveCount(0);
   await page.getByRole("link", { name: "Inbox" }).first().click();
   await expect(page.getByText("Ask it to write the plan, or switch the task out of Plan mode.").first()).toBeVisible({ timeout: 30_000 });
 });
@@ -90,11 +93,15 @@ test("a missing plan is in the Inbox of the person who asked for it, and in nobo
   const lastByAnAgent = await org.give({ workMode: "standard", status: "backlog" }, org.asHelper);
   for (const workMode of ["planning", "standard"]) await json(await request.patch(`/api/issues/${lastByAnAgent.id}`, { data: { workMode } }));
   await json(await request.patch(`/api/issues/${lastByAnAgent.id}`, { data: { workMode: "planning", status: "todo" }, headers: org.asHelper }));
-  for (const task of [hers, anAgents, switchedByHer, lastByAnAgent]) await org.rested(task, 2);
+  // She made the task, but only an agent ever asked for a plan on it.
+  const hersPlanByAnAgent = await org.give({ workMode: "standard", status: "backlog" });
+  await json(await request.patch(`/api/issues/${hersPlanByAnAgent.id}`, { data: { workMode: "planning", status: "todo" }, headers: org.asHelper }));
+  for (const task of [hers, anAgents, switchedByHer, lastByAnAgent, hersPlanByAnAgent]) await org.rested(task, 2);
   await expect.poll(() => org.card(hers), { timeout: 30_000 }).toBe("mine");
   await expect.poll(() => org.card(switchedByHer), { timeout: 30_000 }).toBe("mine");
   await expect.poll(() => org.card(anAgents), { timeout: 30_000 }).toBe("company");
   await expect.poll(() => org.card(lastByAnAgent), { timeout: 30_000 }).toBe("company");
+  await expect.poll(() => org.card(hersPlanByAnAgent), { timeout: 30_000 }).toBe("company");
   org.release();
 });
 

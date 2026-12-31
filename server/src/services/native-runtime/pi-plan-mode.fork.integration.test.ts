@@ -15,6 +15,7 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { documentService } from "../documents.js";
 import { heartbeatService } from "../heartbeat.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 const PLAN = "1. Read the March report.\n2. List the gaps.";
 const MODEL = "example/model";
@@ -35,6 +36,8 @@ describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
     workLeft?: boolean;
     /** The agent sets the task a timer in every turn. It's due by the time the turn has ended. */
     ownTimer?: boolean;
+    /** In its first turn, outside Plan mode, the agent sets the task a timer with its own tool and waits for it. The tool isn't there in Plan mode. */
+    toolTimer?: boolean;
     /** A person sets the task to Plan while the agent works. */
     planChosenMeanwhile?: boolean;
     /** Whose the review card is by the time the report reads it. */
@@ -123,13 +126,16 @@ child.on('exit', code => process.exit(code ?? 0));
           summary: "The plan is ready.", completionClaim: { contractRevision: contract.revision, objectiveSatisfied: !input.workLeft,
             criteria: contract.criteria.map(c => ({ criterionId: c.id, status: input.workLeft ? "not_satisfied" : "satisfied", evidenceRefs: [] })),
             remainingWork: input.workLeft ? [{ description: "The second step", blocksCompletion: true }] : [] },
-          evidence: [], verification: [], attentionRequests: [], artifacts: [], ...input.report };
+          evidence: [], verification: [], attentionRequests: [], artifacts: [], ...input.report,
+          ...(input.toolTimer && turn === 0 ? { reportedWorkDisposition: "yielded", continuation: { kind: "monitor", summary: "Look again later", idempotencyKey: "look-again" } } : {}) };
         turn += 1;
         if (input.ownTimer) {
           const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
           await db.update(issues).set(prepareIssueMonitorUpdate(task!, { nextCheckAt: new Date(Date.now() + 50).toISOString(), notes: "Look again" }, { type: "agent", agentId, companyId }))
             .where(eq(issues.id, issueId));
         }
+        if (input.toolTimer && turn === 1) await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId }).execute({ tool: "set_task_monitor", callId: randomUUID(),
+          arguments: { idempotencyKey: "look-again", monitor: { nextCheckAt: new Date(Date.now() + 15_000).toISOString(), notes: "Look again" } } });
         if (input.planChosenMeanwhile) await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, issueId));
         if (input.savedInTurn === turn) {
           await documentService(db).upsertIssueDocument({ issueId, key: "plan", title: "Plan", format: "markdown", body: PLAN,
@@ -348,6 +354,18 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(REASONS(task.runs)).toEqual(["manual", "issue_status_changed", "issue_monitor_due", "issue_status_changed",
       "issue_commented", "issue_status_changed", "issue_monitor_due", "issue_status_changed"]);
     expect(counts).toEqual([4, 8]);
+    expect(task.status).toBe("in_progress");
+  }, 240_000);
+
+  realProcessIt("a timer that the agent set with its own tool still starts it, once, after a person has chosen Plan mode", async () => {
+    const task = await runTask({ title: "Think about April", workMode: "standard", toolTimer: true, report: DONE, then: async t => {
+      await t.db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, t.issueId));
+      expect((await t.runs()).length, "it waits for its timer").toBe(1);
+      await vi.waitFor(async () => { await t.heartbeat.tickIssueMonitors(); await t.drain(); expect((await t.runs()).length).toBeGreaterThan(1); }, { timeout: 60_000, interval: 500 });
+      for (let look = 0; look < 3; look += 1) { await t.heartbeat.tickIssueMonitors(); await t.drain(); await t.sweeps(1); }
+    } });
+    expect(REASONS(task.runs)).toEqual(["manual", "issue_monitor_due", "issue_status_changed"]);
+    expect(task.modes.slice(1), "both later turns are in Plan mode").toEqual(["plan", "plan"]);
     expect(task.status).toBe("in_progress");
   }, 240_000);
 

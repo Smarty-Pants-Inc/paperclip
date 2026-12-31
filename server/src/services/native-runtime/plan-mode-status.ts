@@ -70,7 +70,8 @@ export async function personWhoAskedForPlan(db: Pick<Db, "select">, { companyId,
   )).orderBy(desc(activityLog.createdAt)).limit(1);
   const [task] = await db.select({ person: issues.createdByUserId, agent: issues.createdByAgentId }).from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-  const person = switched?.actor === "user" ? switched.id : task?.agent ? null : task?.person;
+  // Whoever made the task counts only if nobody has switched it since. An agent can ask for a plan on a person's task, too.
+  const person = switched ? (switched.actor === "user" ? switched.id : null) : task?.agent ? null : task?.person;
   if (!person) return null;
   const [member] = await db.select({ id: companyMemberships.id }).from(companyMemberships).where(and(eq(companyMemberships.companyId, companyId),
     eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, person), eq(companyMemberships.status, "active")));
