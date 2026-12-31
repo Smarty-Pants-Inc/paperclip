@@ -131,6 +131,29 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
       }
     }, 90_000);
 
+  realProcessIt("a directory Retry sees a late turn even after the replacement claims the task", async () => {
+    const { db, companyId, agentId, owner } = box.current();
+    const { issueId, runId } = await lostUpload(owner, 1, true);
+    const queued = await press("task", await openBoard(owner, true), issueId, runId);
+    box.beforeSelection = waitForDirectory;
+    await drain();
+    const scheduled = (await runs(issueId)).at(-1)!;
+    expect.soft(scheduled).toMatchObject({ retryOfRunId: queued.id, scheduledRetryReason: "agent_directory_busy",
+      contextSnapshot: { executionRetryAccounting: { agentDirectoryWaits: 1, failureRetries: 0 } } });
+    let pinAtClaim: unknown;
+    box.afterClaim = async id => {
+      if (id !== scheduled.id) return;
+      box.afterClaim = undefined;
+      pinAtClaim = (await runs(issueId)).find(run => run.id === id)?.contextSnapshot?.preTurnRetrySession;
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "turn.accepted",
+        stream: "provider", level: "info", message: "The earlier opening was accepted." });
+    };
+    await promote(issueId);
+    expect.soft(pinAtClaim).toMatchObject({ receivingRunId: scheduled.id, failedStartId: runId, personRetry: true });
+    expect((await runs(issueId)).at(-1)).toMatchObject({ id: scheduled.id, status: "failed", errorCode: "native_checkpoint_resume_refused" });
+    expect(await opens()).toHaveLength(1);
+  }, 90_000);
+
   realProcessIt.each([...box.common, ...box.taskControls].map(cause => ({ route: "task", cause })))(
     "the $route continuation after $cause respects the current conversation", box.checkContinuation, 60_000);
 
