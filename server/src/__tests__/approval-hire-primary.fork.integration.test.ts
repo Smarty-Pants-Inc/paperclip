@@ -6,6 +6,7 @@ import { approvalService } from "../services/approvals.js";
 import { runWithAttribution } from "../lib/request-attribution.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
+// test-budget:allow-standalone-db: Preserve the O2 approval-service regression without the route suite's signed-in request context.
 const support = await getEmbeddedPostgresTestSupport();
 if (!support.supported) console.warn(`Approval hire primary tests unavailable: ${support.reason}`);
 

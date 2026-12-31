@@ -58,6 +58,8 @@ export const HOST_CALL_POLICY_REFUSALS = [
    * is not its owner or an instance admin.
    */
   "primary_agent_owner",
+  /** The hosting operator has disabled this write. */
+  "settings_operator_managed",
 ] as const;
 export type PluginHostCallPolicyRefusal = typeof HOST_CALL_POLICY_REFUSALS[number];
 

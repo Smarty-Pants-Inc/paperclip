@@ -1,0 +1,2 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "agent_wakeup_requests_human_assignment_idx" ON "agent_wakeup_requests" USING btree ("company_id","agent_id",left(coalesce("payload"->>'issueId', "payload"->>'taskId',
+        "payload"->'_paperclipWakeContext'->>'issueId', "payload"->'_paperclipWakeContext'->>'taskId'), 36)) WHERE "agent_wakeup_requests"."run_id" IS NULL AND "agent_wakeup_requests"."reason" = 'issue_human_assignment' AND "agent_wakeup_requests"."status" = 'completed';

@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, budgetIncidents, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
@@ -9,7 +9,7 @@ import {
   resolveApprovalSchema,
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
@@ -22,7 +22,7 @@ import {
   issueApprovalService,
   logActivity,
 } from "../services/index.js";
-import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, assertMaySetReservedRuns, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { assertMayResolveApproval, assertMayWriteConversation, gatedIssueByReference, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -198,7 +198,7 @@ export async function cancelApprovalAndNotify(input: {
   }
 
   const reviewPath = approvalReviewPathWakes(db, heartbeat);
-  const linkedIssues = await issueApprovalService(db).listIssuesForApproval(approval.id);
+  const linkedIssues = await issueApprovalService(db).listIssuesForApproval(approval.id, { companyId: approval.companyId });
   const linkedIssueIds = linkedIssues.map((issue) => issue.id);
   const primaryIssueId = linkedIssueIds[0] ?? null;
   const lostReviewIssueIds = await reviewPath.lostReviewPathIssueIds(approval.companyId, linkedIssues);
@@ -318,6 +318,28 @@ export function approvalRoutes(
   const { approvalReviewPathContext, lostReviewPathIssueIds, queueAdditionalApprovalReviewPathWakes } =
     approvalReviewPathWakes(db, heartbeat);
 
+  // Fork: a budget override approval is decided only through the budget incident
+  // resolve route, which settles the incident and updates the limit on the
+  // policy. Refuse the generic approve/reject routes so a status change alone
+  // cannot leave the incident open or claim a limit raise that did not happen.
+  async function refuseBudgetOverrideDecision(
+    approval: { id: string; companyId: string; type: string },
+    action: "approve" | "reject",
+  ) {
+    if (approval.type !== "budget_override_required") return;
+    const [incident] = await db
+      .select({ id: budgetIncidents.id })
+      .from(budgetIncidents)
+      .where(and(eq(budgetIncidents.companyId, approval.companyId), eq(budgetIncidents.approvalId, approval.id)))
+      .limit(1);
+    const resolvePath = incident
+      ? `/api/companies/${approval.companyId}/budget-incidents/${incident.id}/resolve`
+      : `/api/companies/${approval.companyId}/budget-incidents/:incidentId/resolve`;
+    throw conflict(
+      `Budget override approvals are decided through POST ${resolvePath} with action "raise_budget_and_resume" to approve or "keep_paused" to reject; POST /approvals/:id/${action} is not supported for this type.`,
+    );
+  }
+
   /** Who an approval card is for, read before a person decides it (PAP-749 plan §6). */
   async function approvalHandledFor(id: string, userId: string | null | undefined) {
     const approval = await svc.getById(id);
@@ -379,9 +401,11 @@ export function approvalRoutes(
   router.get("/companies/:companyId/approvals", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const readConditionPromise = approvalReadSqlCondition(db, req.actor);
+    readConditionPromise.catch(() => {});
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
-    const result = await svc.list(companyId, status, await approvalReadSqlCondition(db, req.actor));
+    const result = await svc.list(companyId, status, await readConditionPromise);
     res.json(result.map((approval) => redactApprovalPayload(approval)));
   });
 
@@ -404,17 +428,37 @@ export function approvalRoutes(
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
     const { issueIds: _issueIds, ...approvalInput } = req.body;
+    // Fork: approving a hire applies its runtimeConfig, so a proposal needs the same right.
+    if (approvalInput.type === "hire_agent") assertMaySetReservedRuns(req, approvalInput.payload?.runtimeConfig);
     // Linking an approval into a person's chat with their primary agent writes to it, as /issues/:id/approvals does.
     if (!primaryAgentRuleAlwaysAllows(req.actor)) {
       for (const issueId of uniqueIssueIds) await assertMayWriteConversation(db, req, await gatedIssueByReference(db, issueId));
     }
 
     const actor = getActorInfo(req);
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    // Fork: the authenticated submitting agent is the requester; callers cannot choose another agent's identity.
+    const requestedByAgentId =
+      actor.actorType === "agent"
+        ? actor.actorId
+        : (approvalInput.requestedByAgentId ?? null);
+    if (requestedByAgentId && actor.actorType !== "agent") {
+      if (!uuidRe.test(requestedByAgentId.trim())) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+      const [requestingAgent] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.id, requestedByAgentId), eq(agents.companyId, companyId)))
+        .limit(1);
+      if (!requestingAgent) {
+        throw unprocessable("Requesting agent must belong to this company");
+      }
+    }
     const approval = await svc.create(companyId, {
       ...approvalInput,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
-      requestedByAgentId:
-        approvalInput.requestedByAgentId ?? (actor.actorType === "agent" ? actor.actorId : null),
+      requestedByAgentId,
       status: "pending",
       decisionNote: null,
       decidedByUserId: null,
@@ -448,7 +492,7 @@ export function approvalRoutes(
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
     if (!(await assertApprovalAccessAllowed(req, res, approval.companyId))) return;
-    const issues = await issueApprovalsSvc.listIssuesForApproval(id);
+    const issues = await issueApprovalsSvc.listIssuesForApproval(id, { companyId: approval.companyId });
     res.json(issues);
   });
 
@@ -461,13 +505,14 @@ export function approvalRoutes(
       return;
     }
     await assertMayResolveApproval(db, req, found);
+    await refuseBudgetOverrideDecision(found, "approve");
     const decidedByUserId = req.actor.userId ?? "board";
     // Who the card was for, read before the decision (PAP-749 plan §6).
     const handledFor = await approvalHandledFor(id, req.actor.userId);
     const { approval, applied } = await svc.approve(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
-      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
+      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const linkedIssueIds = linkedIssues.map((issue) => issue.id);
       const primaryIssueId = linkedIssueIds[0] ?? null;
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
@@ -583,12 +628,13 @@ export function approvalRoutes(
       return;
     }
     await assertMayResolveApproval(db, req, found);
+    await refuseBudgetOverrideDecision(found, "reject");
     const decidedByUserId = req.actor.userId ?? "board";
     const handledFor = await approvalHandledFor(id, req.actor.userId);
     const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
-      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
+      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
       await logActivity(db, {
         companyId: approval.companyId,
@@ -677,6 +723,9 @@ export function approvalRoutes(
       return;
     }
 
+    if (existing.type === "hire_agent" && req.body.payload) {
+      assertMaySetReservedRuns(req, req.body.payload.runtimeConfig, existing.payload.runtimeConfig); // Fork: as on create.
+    }
     const approval = await svc.resubmit(id, req.body.payload);
     const actor = getActorInfo(req);
     await logActivity(db, {
@@ -696,7 +745,7 @@ export function approvalRoutes(
     const id = req.params.id as string;
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
-    const comments = await svc.listComments(id);
+    const comments = await svc.listComments(id, { companyId: approval.companyId });
     res.json(comments);
   });
 

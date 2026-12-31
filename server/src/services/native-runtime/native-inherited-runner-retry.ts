@@ -1,8 +1,9 @@
-import { and, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, not, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
+import { cameAfter, lastStartedAt } from "./native-run-order.fork.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { hasNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
@@ -104,10 +105,11 @@ async function settledPredecessorWithRunnerIdentity(tx: Pick<Db, "select">, run:
     .from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
     eq(heartbeatRuns.nativeSessionId, run.nativeSessionId), ne(heartbeatRuns.id, run.id),
-    lt(heartbeatRuns.createdAt, run.createdAt), inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES),
+    // Fork: the order of the starts, not of creation: a waiting run can take over what a later-made one left.
+    not(cameAfter(run.companyId, run.id)), inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES),
     run.processPid === null ? isNull(heartbeatRuns.processPid) : eq(heartbeatRuns.processPid, run.processPid),
     run.processGroupId === null ? isNull(heartbeatRuns.processGroupId) : eq(heartbeatRuns.processGroupId, run.processGroupId),
-  )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  )).orderBy(desc(lastStartedAt())).limit(1);
   return predecessor && sameTime(predecessor.processStartedAt, run.processStartedAt) ? predecessor : null;
 }
 
@@ -128,6 +130,7 @@ async function launchedRunnerNeverAuthenticated(
   tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "nativeSessionId" | "runnerInstanceId">,
   binding: { companyId: string; issueId: string; runId: string },
+  allowContinuationRotation: boolean,
 ): Promise<boolean> {
   if (!run.nativeSessionId || !run.runnerInstanceId) return false;
   const [runnerEvidence] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
@@ -137,7 +140,8 @@ async function launchedRunnerNeverAuthenticated(
   )).limit(1);
   if (runnerEvidence) return false;
   return nativeRunnerNeverAuthenticated(tx, binding,
-    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId });
+    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId },
+    { allowContinuationRotation });
 }
 
 export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string): Promise<InheritedRunnerRetirement> {
@@ -148,6 +152,7 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
     if (!candidate?.issueId) return "not_applicable";
     // Same lock order as same-run resumption: issue, coordinator, run.
+    // Workspace retry admission already holds the run, so it takes the coordinator only with NOWAIT.
     const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.issueId))).for("update").limit(1);
     if (!issue) return "not_applicable";
@@ -177,8 +182,11 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
     if ((await nativeSessionProviderEvidence(tx, [run.id])).has(run.id)) return "not_applicable";
     const binding = { companyId: run.companyId, issueId: issue.id, runId: run.id };
     const ownCheckpoint = await hasNativeRunnerCheckpoint(tx, binding);
+    // Reconcile a refused upload in a new sandbox. Retiring this inherited
+    // identity would retry in place and overwrite the transfer's backoff.
+    const refusedUpload = detail.beforeFirstTurn === true && detail.recoveryUploadRefused === true;
     if ((ownCheckpoint || await hasNativeExecutionStartEvidence(tx, run))
-      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding))) return "not_applicable";
+      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding, !refusedUpload))) return "not_applicable";
 
     const predecessor = await settledPredecessorWithRunnerIdentity(tx, run);
     if (!predecessor) return "not_applicable";

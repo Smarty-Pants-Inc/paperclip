@@ -10,6 +10,14 @@ const BARE_ISSUE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/i;
 const ISSUE_SCHEME_RE = /^issue:\/\/:?([^?#\s]+)([?#].*)?$/i;
 const ISSUE_REFERENCE_TOKEN_RE = /issue:\/\/:?[^\s<>()]+|https?:\/\/[^\s<>()]+|\/(?:[^\s<>()/]+\/)*issues\/[A-Z][A-Z0-9]*-\d+(?=$|[\s<>)\],.;!?:])|\b[A-Z][A-Z0-9]*-\d+\b/gi;
 
+function safeDecodeURIComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 export function parseIssuePathIdFromPath(pathOrUrl: string | null | undefined): string | null {
   if (!pathOrUrl) return null;
   const value = pathOrUrl.trim();
@@ -20,7 +28,7 @@ export function parseIssuePathIdFromPath(pathOrUrl: string | null | undefined): 
   const segments = pathname.split("/").filter(Boolean);
   const issueIndex = segments.findIndex((segment) => segment === "issues");
   if (issueIndex === -1 || issueIndex === segments.length - 1) return null;
-  const issuePathId = decodeURIComponent(segments[issueIndex + 1] ?? "");
+  const issuePathId = safeDecodeURIComponent(segments[issueIndex + 1] ?? "");
   if (!issuePathId || issuePathId.startsWith(":")) return null;
   return BARE_ISSUE_IDENTIFIER_RE.test(issuePathId) ? issuePathId.toUpperCase() : issuePathId;
 }
@@ -33,7 +41,8 @@ export function parseIssueReferenceFromHref(
   const trimmed = href.trim();
   const issueSchemeMatch = trimmed.match(ISSUE_SCHEME_RE);
   if (issueSchemeMatch?.[1]) {
-    const issuePathId = decodeURIComponent(issueSchemeMatch[1]);
+    const issuePathId = safeDecodeURIComponent(issueSchemeMatch[1]);
+    if (!issuePathId) return null;
     return {
       issuePathId,
       href: issueHref(issuePathId, issueSchemeMatch[2] ?? "", null, knownPrefixes),
@@ -118,8 +127,16 @@ function createIssueLinkNode(value: string, href: string, childType: "text" | "i
   };
 }
 
-function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>): MarkdownNode[] | null {
-  const nodes: MarkdownNode[] = [];
+export type IssueReferenceTextPart =
+  | { kind: "text"; value: string }
+  | { kind: "issue"; value: string; issuePathId: string; href: string };
+
+/** Split plain text into literal text and prefix-aware issue references. */
+export function splitIssueReferencesInText(
+  value: string,
+  knownPrefixes?: Set<string>,
+): IssueReferenceTextPart[] | null {
+  const parts: IssueReferenceTextPart[] = [];
   let cursor = 0;
   let matched = false;
 
@@ -135,20 +152,28 @@ function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>
 
     matched = true;
     if (start > cursor) {
-      nodes.push({ type: "text", value: value.slice(cursor, start) });
+      parts.push({ kind: "text", value: value.slice(cursor, start) });
     }
-    nodes.push(createIssueLinkNode(core, issueRef.href));
+    parts.push({ kind: "issue", value: core, issuePathId: issueRef.issuePathId, href: issueRef.href });
     if (trailing) {
-      nodes.push({ type: "text", value: trailing });
+      parts.push({ kind: "text", value: trailing });
     }
     cursor = end;
   }
 
   if (!matched) return null;
   if (cursor < value.length) {
-    nodes.push({ type: "text", value: value.slice(cursor) });
+    parts.push({ kind: "text", value: value.slice(cursor) });
   }
-  return nodes;
+  return parts;
+}
+
+function linkifyIssueReferencesInText(value: string, knownPrefixes?: Set<string>): MarkdownNode[] | null {
+  const parts = splitIssueReferencesInText(value, knownPrefixes);
+  if (!parts) return null;
+  return parts.map((part) => part.kind === "text"
+    ? { type: "text", value: part.value }
+    : createIssueLinkNode(part.value, part.href));
 }
 
 function rewriteMarkdownTree(node: MarkdownNode, knownPrefixes?: Set<string>) {

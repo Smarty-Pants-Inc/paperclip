@@ -101,6 +101,20 @@ export async function loadRunBoundIssue(
   return issue ?? null;
 }
 
+/** The task that a run of this company is bound to, or null. A new task that names no parent takes its privacy from it. */
+export async function loadRunSourceIssue(
+  db: Db,
+  companyId: string,
+  runId: string | null | undefined,
+): Promise<IssueRow | null> {
+  if (!runId || !isUuidLike(runId)) return null;
+  const [run] = await db
+    .select()
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  return run ? loadRunBoundIssue(db, run) : null;
+}
+
 /**
  * Resolves the task from which an issue was created. The recorded
  * `origin_issue_id` wins; otherwise the task the origin run (or, for historical

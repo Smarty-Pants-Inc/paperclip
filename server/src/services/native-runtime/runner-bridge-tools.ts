@@ -1,3 +1,4 @@
+import { assertHostProcessAllowed } from "@paperclipai/adapter-utils/host-process-policy";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants, existsSync } from "node:fs";
@@ -5,6 +6,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { resolvePaperclipSkillReference } from "@paperclipai/adapter-utils/server-utils";
+import { fileContinuesInstruction, itemReserve, skillPageEnd, type SkillPage } from "./skill-file-pages.fork.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { taskDocumentKeySchema } from "../../vendor/paperclip-runner/index.js";
 import { openRunnerApiWorkspaceFile, openRunnerWorkspaceFile } from "./runner-api-files.js";
@@ -102,12 +104,35 @@ export async function readWorkspaceUploadFile(root: string, name: string): Promi
     return bytes.subarray(0, length);
   } finally { await handle.close(); }
 }
-async function readFilePage(file: string, offset: number) {
+export async function openWorkspaceUploadFile(root: string, name: string, maxBytes: number) {
+  const handle = await openRunnerApiWorkspaceFile(await confined(root, name));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error("runner_bridge_file_path_denied");
+    }
+    if (stat.size > maxBytes) {
+      throw new Error("runner_bridge_file_size_limit");
+    }
+    return { handle, byteSize: stat.size };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+// Upstream's page size, kept as the tools' own default: workspace_read uses it, and the Runner's authority passes a larger one for skills.
+const WORKSPACE_PAGE_CHARS = 6000;
+async function readFilePage(file: string, offset: number, page: number | { page: SkillPage; reserved: number } = WORKSPACE_PAGE_CHARS,
+  expected?: { sha256: string; size: number }) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error("runner_bridge_file_size_limit");
     const bytes = await handle.readFile();
+    const sha256 = digest(bytes);
+    if (expected && (sha256 !== expected.sha256 || bytes.length !== expected.size)) {
+      throw new Error("runner_skill_file_digest_mismatch");
+    }
     // Offsets remain UTF-16 units, but page boundaries preserve complete code points.
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const splitsCharacter = (at: number) => {
@@ -115,26 +140,49 @@ async function readFilePage(file: string, offset: number) {
       return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
     };
     if (splitsCharacter(offset)) throw new Error("runner_bridge_offset_splits_character");
-    let end = Math.min(offset + 6000, text.length);
+    let end = typeof page === "number" ? Math.min(offset + page, text.length) : skillPageEnd(text, offset, page.page, page.reserved);
     if (splitsCharacter(end)) end--;
-    const page = text.slice(offset, end);
-    return { text: page, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
+    return { text: text.slice(offset, end), sha256, byteSize: bytes.length, nextOffset: end < text.length ? end : null };
   } finally { await handle.close(); }
 }
-export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown) {
+type AssignedSkill = NativeRuntimeContextSnapshot["skills"][number];
+type RestoreSkill = (skill: AssignedSkill, relative: string) => Promise<AssignedSkill>;
+export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown,
+  pageOrRestore: number | SkillPage | RestoreSkill = WORKSPACE_PAGE_CHARS, restoreFile?: RestoreSkill) {
+  const page = typeof pageOrRestore === "function" ? WORKSPACE_PAGE_CHARS : pageOrRestore;
+  const restore = typeof pageOrRestore === "function" ? pageOrRestore : restoreFile;
   const args = RUNNER_BRIDGE_SCHEMAS.get("read_assigned_skill")!.parse(raw) as { skill: string; path: string; offset: number };
   const key = resolvePaperclipSkillReference(args.skill, context.skills);
   const skill = key ? context.skills.find(entry => entry.key === key) : undefined;
   if (!skill) throw new Error("runner_skill_not_assigned");
+  try {
+    return await readPinnedFile(skill, args, page);
+  } catch (error) {
+    // Retry only an admitted file, once, after rechecking its version and access.
+    if (!restore || !skill.versionId || ((error as NodeJS.ErrnoException).code !== "ENOENT"
+      && !(error instanceof Error && ["runner_skill_file_digest_mismatch", "runner_skill_manifest_digest_mismatch"].includes(error.message)))) throw error;
+    return readPinnedFile(await restore(skill, args.path), args, page);
+  }
+}
+
+async function readPinnedFile(skill: AssignedSkill, args: { path: string; offset: number }, page: number | SkillPage) {
   const manifestText = await fs.readFile(path.join(path.dirname(path.dirname(skill.bundle.rootPath)), "manifests", `${skill.bundle.digest}.json`), "utf8");
   if (digest(manifestText) !== skill.bundle.manifestDigest) throw new Error("runner_skill_manifest_digest_mismatch");
   const manifest = JSON.parse(manifestText);
   if (manifest.digest !== skill.bundle.digest || digest(JSON.stringify(manifest.files)) !== skill.bundle.digest) throw new Error("runner_skill_bundle_digest_mismatch");
   const expected = manifest.files.find((file: { path: string }) => file.path === args.path);
   if (!expected) throw new Error("runner_skill_file_not_pinned");
-  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset);
-  if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
-  return { skill: skill.key, versionId: skill.versionId, path: args.path, ...result };
+  // Every other field of the item, longest case: nextOffset is at most the 16 MiB file cap, the page may continue, and the digest and
+  // size follow the text. The budget is the whole item as finally encoded.
+  const reserved = typeof page === "number" ? 0 : itemReserve({ skill: skill.key, versionId: skill.versionId, path: args.path,
+    nextOffset: 16 * 1024 * 1024, instruction: fileContinuesInstruction(16 * 1024 * 1024, { versionId: false }),
+    sha256: "0".repeat(64), byteSize: 16 * 1024 * 1024 });
+  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset,
+    typeof page === "number" ? page : { page, reserved }, expected);
+  // nextOffset and the continue line come before the text: a harness that cuts a long result loses the fields after it.
+  const { text, nextOffset, ...rest } = result;
+  return { skill: skill.key, versionId: skill.versionId, path: args.path, nextOffset,
+    ...(nextOffset !== null ? { instruction: fileContinuesInstruction(nextOffset, { versionId: false }) } : {}), text, ...rest };
 }
 // Read failures have no ambiguous external effect. Return a bounded terminal
 // receipt so a missing file or rejected path cannot leave the turn pending.
@@ -188,6 +236,7 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
     }
     return { path: input.path, sha256: digest(bytes), byteSize: bytes.length };
   }
+  await assertHostProcessAllowed();
   if (name !== "workspace_run" || !workspaceCommandSandboxAvailable()) throw new Error("runner_workspace_command_sandbox_unavailable");
   const cwd = await fs.realpath(root), privateHome = path.join(cwd, ".paperclip-dot-home");
   await fs.mkdir(privateHome, { recursive: true, mode: 0o700 });

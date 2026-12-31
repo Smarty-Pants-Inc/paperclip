@@ -1,0 +1,1 @@
+ALTER TABLE "companies" ADD COLUMN "primary_agents_cross_company_enabled" boolean DEFAULT true NOT NULL;

@@ -206,6 +206,7 @@ async function scanRunLogForPatterns(
   remainingIndexes: Set<number>,
   redactor: RunTextRedactor | null,
   budget: { bytes: number; deadlineMs: number; now: () => number },
+  recordedBytes: number | undefined,
 ): Promise<{
   matched: Map<number, string | undefined>;
   truncated: boolean;
@@ -235,7 +236,7 @@ async function scanRunLogForPatterns(
     let chunk: { content: string; nextOffset?: number };
     try {
       chunk = await readWithDeadline(
-        logStore.read({ store, logRef }, { offset, limitBytes: readLimit, signal: controller.signal }),
+        logStore.read({ store, logRef }, { offset, limitBytes: readLimit, signal: controller.signal, recordedBytes }),
         remainingMs,
         controller,
       );
@@ -386,6 +387,7 @@ export async function searchCustomerSuccessRuns(
     stdoutExcerpt: string | null;
     logStore: string | null;
     logRef: string | null;
+    logBytes: number | null;
     createdAt: Date;
   };
 
@@ -436,6 +438,7 @@ export async function searchCustomerSuccessRuns(
           stdoutExcerpt: schema.heartbeatRuns.stdoutExcerpt,
           logStore: schema.heartbeatRuns.logStore,
           logRef: schema.heartbeatRuns.logRef,
+          logBytes: schema.heartbeatRuns.logBytes,
           createdAt: schema.heartbeatRuns.createdAt,
         })
         .from(schema.heartbeatRuns)
@@ -729,6 +732,7 @@ export async function searchCustomerSuccessRuns(
       // Fail closed: never use an identity fallback when includeExcerpts is true.
       includeExcerpts ? (redactorsByRun.get(run.id) ?? null) : null,
       logBudget,
+      run.logBytes ?? undefined,
     );
     if (scanned.truncated) truncated = true;
     for (const [patternIdx, excerpt] of scanned.matched) {

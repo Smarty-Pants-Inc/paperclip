@@ -1425,7 +1425,7 @@ export function builtInAgentService(db: Db) {
 
   async function createOrResetRoutine(agent: Agent, definition: BuiltInAgentDefinition, existing: Routine | null, mode: "reconcile" | "reset") {
     const routine = definition.bundle!.routine;
-    const actor = { agentId: null, userId: "built-in-bundles" };
+    const actor = { agentId: null, userId: "built-in-bundles", requester: null };
     const nextRoutine = existing
       ? await routineSvc.update(existing.id, {
         title: routine.title,
@@ -2157,6 +2157,7 @@ export function builtInAgentService(db: Db) {
 
 export async function reconcileBuiltInAgentsOnStartup(db: Db) {
   const svc = builtInAgentService(db);
+  const skills = companySkillService(db);
   const companyRows = await db
     .select({ id: companies.id })
     .from(companies);
@@ -2168,6 +2169,7 @@ export async function reconcileBuiltInAgentsOnStartup(db: Db) {
   let companyFailures = 0;
   for (const company of companyRows) {
     try {
+      await skills.syncBundledSkills(company.id);
       const result = await svc.autoProvisionBundledAgents(company.id);
       autoEnsured += result.autoEnsured;
       pendingApprovals += result.pendingApprovals;

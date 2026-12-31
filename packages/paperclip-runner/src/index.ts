@@ -10,6 +10,7 @@ export * from "./contracts/codex.js";
 export * from "./contracts/provider-performance.js";
 export * from "./contracts/durable-recovery.js";
 export * from "./contracts/sandbox-disk-full.js";
+export * from "./contracts/sandbox-taken.js";
 export * from "./contracts/harness-driver.js";
 export * from "./contracts/local-runner.js";
 export * from "./contracts/native-execution.js";
@@ -47,6 +48,8 @@ export {
   inspectStagedRunAttachment,
   inspectRetainedRunInstructions,
   inspectStagedRunAttachmentHeader,
+  inspectReconcilableSuspendReceiptState,
+  type ReconcilableSuspendReceipt,
   type StagedRunAttachment,
   type DurablePrpControlPlaneOptions,
   type DurablePrpCheckpoint,
@@ -57,9 +60,12 @@ export {
   inspectDurablePrpCheckpointRunner,
   inspectUnclaimedBootstrapCheckpoint,
   inspectUnauthenticatedBootstrapCheckpoint,
+  inspectUnauthenticatedContinuationCheckpoint,
   inspectUnclaimedBootstrapState,
   type PrpWireConnection,
   type PrpWireAttachment,
+  type PrpAuthStage,
+  type PrpAuthProgress,
   type TransportCloseReason,
   type RunnerProcessConnection,
   type RunnerProcessLaunchSpec,
@@ -72,6 +78,7 @@ export {
   interruptedToolCallbackOutcome,
   recoverToolCallback,
   toolCallbackOwnedByThisProcess,
+  toolCallbackRunningInThisProcess,
 } from "./control-plane/orphaned-tool-callback.js";
 export type { DurableRecoveryIdentity } from "./control-plane/prp-transport-types.js";
 export * from "./drivers/codex/app-server-transport.js";
@@ -88,6 +95,7 @@ export * from "./drivers/acpx/qualified-profiles.js";
 export { isAntigravityNativeTarget, parseAcpxCandidateAdmission, type AcpxCandidateAdmission } from "./drivers/acpx/candidate-admission.js";
 export { startAntigravityBrowserLogin, verifyAntigravityCredential, sanitizeAntigravityCredential, type AntigravityBrowserLoginFailureReason, type AntigravityBrowserLoginState } from "./drivers/acpx/antigravity-auth.js";
 export { AntigravityRuntimeUnavailableError } from "./drivers/acpx/antigravity-runtime-unavailable.js";
+export { runAgyAccountCommand } from "./drivers/acpx/agy-sign-in.js";
 export {
   GENERATED_ANTIGRAVITY_SWARM_CHANNELS, GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD, GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL,
   readGeneratedAntigravitySwarmCredentialFacts, type GeneratedAntigravitySwarmChannel, type GeneratedAntigravitySwarmCredentialFacts,
@@ -107,18 +115,24 @@ export * from "./drivers/runner-tool-bridge.js";
 export {
   createRunnerdCodexTransport,
   revertUnattachedRelaunchRotation,
+  isRunnerStageUploadFailure,
+  isRunnerIngressUploadFailure,
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
+  NativeEnvironmentProbeInterruptedError,
   runnerCodexDynamicToolsFit,
+  rejectedInitialCatalogCommand,
   defaultCapabilityRunnerdBinary,
   defaultCapabilityRunnerdBinaryAsync,
   readRunnerdArtifactBinding,
   drainRetainedRunnerdMaintenanceOperations,
   coldAdmissionTimeoutMs,
+  releasedResumeAdmissionTimeoutMs,
   resolveSourceCodexHome,
   settleRetainedRunnerdSession,
   retainedRunnerdCleanupProofIsCurrent,
   retainedRunnerdMaintenanceIsIdle,
+  savedProviderIsStopped,
   type RetainedRunnerdCleanupProof,
   type RetainedRunnerdMaintenanceEpochReceipt,
   type RunnerdCodexTransport,
@@ -126,6 +140,7 @@ export {
   type RunnerApplicationFrontier,
   type RunnerdStartupStep,
 } from "./live/runnerd-codex-transport.js";
+export { selectRunnerDirectTools } from "./live/direct-tool-selection.js";
 export * from "./live/workspace-file-reference.js";
 export { readLinuxProcessStartedAt, type LinuxProcessStartOptions } from "./live/linux-process-start.js";
 export * from "./protocol/replay-contract.js";
@@ -164,3 +179,13 @@ export { archiveCursorCloudSessionCheckpoint } from "./drivers/cursor-cloud/chec
 export { readProviderFailure, type ProviderFailure } from "./contracts/provider-failure.generated.js";
 export { providerFailureFromError, providerStartupFailedStage, type ProviderStartupFailedStage } from "./drivers/provider-failure.js";
 export { SAFE_ERROR_CAUSE_PATTERN, safeErrorCauseCode } from "./control-plane/safe-error-cause.js";
+export {
+  isNativeRunnerCheckpointOwnershipLossCode,
+  nativeRunnerCheckpointError,
+  type NativeRunnerCheckpointErrorCode,
+} from "./control-plane/checkpoint-errors.js";
+export { materializeNativeRuntimeSkills, remoteSkillNameFormatter } from "./drivers/runtime-context-materializer.js";
+export {
+  REQUEST_HUMAN_INPUT_DECISION_VIEW_DESCRIPTION_SUFFIX,
+  withInteractiveDecisionViewRequestHumanInput,
+} from "./protocol-actions/request-human-input.js";

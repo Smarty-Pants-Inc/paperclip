@@ -1,3 +1,4 @@
+import { bindDesignProposal } from "@/lib/design-proposal";
 import { activatePreparedFixtures } from "../support/capability-gaps/api";
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import type { Preview } from "@storybook/react-vite";
@@ -9,6 +10,7 @@ import {
   instanceGeneralSettingsSchema,
   type WorkTimelineResult,
 } from "@paperclipai/shared";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { MemoryRouter } from "@/lib/router";
 import { ONBOARDING_STORAGE_KEY } from "@/components/OnboardingWizard";
 import { STORYBOOK_COMPANY_ID } from "../fixtures/onboardingDraft";
@@ -765,6 +767,7 @@ if (typeof window !== "undefined") {
 
 function applyStorybookTheme(theme: "light" | "dark") {
   if (typeof document === "undefined") return;
+  document.documentElement.toggleAttribute("data-ui-refresh", uiRefresh);
   document.documentElement.classList.toggle("dark", theme === "dark");
   document.documentElement.style.colorScheme = theme;
 }
@@ -858,11 +861,16 @@ const preview: Preview = {
       const width = styles?.[viewport?.isRotated ? "height" : "width"];
       const initialViewportWidth = context.parameters.waitForViewport && typeof width === "string" && /^\d+px$/.test(width)
         ? Number.parseInt(width, 10) : undefined;
-      return (
+      const proposal = context.parameters.paperclip?.home === "design-proposals" && context.parameters.designProposalTheme !== false;
+      const content = (
         <StorybookProviders key={`${context.id}:${theme}`} theme={theme} initialViewportWidth={initialViewportWidth} initialEntries={context.parameters.initialEntries}>
-          {context.parameters.paperclip?.home === "design-proposals" && context.parameters.designProposalTheme !== false ? <AvatarInitialProvider><div className="design-proposal-theme"><Story /></div></AvatarInitialProvider> : <Story />}
+          {proposal ? <AvatarInitialProvider><Story /></AvatarInitialProvider> : <Story />}
         </StorybookProviders>
       );
+      // Bind before themeReady lets the story read tokens in its own layout effects.
+      return proposal ? (
+        <div key={`${context.id}:${theme}`} ref={bindDesignProposal} className="design-proposal-theme">{content}</div>
+      ) : content;
     },
   ],
   globalTypes: {

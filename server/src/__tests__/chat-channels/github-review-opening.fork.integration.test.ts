@@ -4,6 +4,8 @@ import { and, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { agents, issues, nativeRunFinalizations, heartbeatRunEvents, chatDeliveries, chatGitHubConfigurations, heartbeatRuns, toolActionRequests, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { DEFAULT_AGENT_OBSERVABILITY_CAPTURE } from "@paperclipai/shared";
+import { agentObservabilityService } from "../../services/agent-observability.js";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
@@ -125,13 +127,13 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
 
   /** The run's real configuration step, as the heartbeat runs it before dispatch; returns the wake it leaves. */
   async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>,
-    options: { env?: Record<string, unknown>; aiBinding?: unknown; recoveredRunId?: string } = {}) {
+    options: { env?: Record<string, unknown>; aiBinding?: unknown; recoveredRunId?: string; useSavedAgent?: boolean } = {}) {
     const { companyId, agentId, issueId } = f.session;
     // A recovered run re-enters configuration as itself: its agent as it ran, its saved context and its persisted input.
     const runId = options.recoveredRunId ?? f.session.runId;
     if (!options.recoveredRunId) await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: "owner-user",
       messageIds: ["41801"], cause: "chat_message" }).catch(() => undefined);
-    const [agent] = options.recoveredRunId ? await db.select().from(agents).where(eq(agents.id, agentId))
+    const [agent] = options.recoveredRunId || options.useSavedAgent ? await db.select().from(agents).where(eq(agents.id, agentId))
       : await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic",
         // A preconfigured home uses the host's own sign-in; a managed AI connection needs a run home.
         ...(options.aiBinding ? {} : { homeMode: "preconfigured" }),
@@ -166,7 +168,7 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
     expect(prepared.prepared).toBe(true);
     const wake = context.paperclipWake as Record<string, unknown>;
     const opening = typeof wake.githubReviewOpening === "string" ? wake.githubReviewOpening : null;
-    return { wake, opening, prompt: firstPrompt(opening) };
+    return { wake, opening, prompt: firstPrompt(opening), spans: prepared.prepared ? prepared.nativeRunnerPreparationSpans : [] };
   }
 
   const firstPrompt = (opening: string | null) => renderPaperclipWakePrompt({
@@ -346,6 +348,32 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       const { opening, wake } = await prepareRun(f);
       expect(opening).toContain("The file:");
       expect(JSON.stringify(wake)).not.toContain("signed_payload_signature_value_012345");
+    });
+
+    it("applies the same company telemetry masks on a cold and a cached review opening", async () => {
+      const marker = "violetOrchardFixture";
+      const f = await reviewRun({ comments: [commentJson(1, `Review note: ${marker}`)] });
+      const { companyId, agentId } = f.session;
+      await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "claude", homeMode: "preconfigured" } })
+        .where(eq(agents.id, agentId));
+      await agentObservabilityService(db).configure(companyId, "owner-user", {
+        expectedRevision: null, enabled: true, capture: { ...DEFAULT_AGENT_OBSERVABILITY_CAPTURE },
+        destination: { provider: "otlp", endpointBaseUrl: "https://collector.example.com/otel" },
+        credentials: { mode: "replace", headers: [{ name: "x-review-fixture", value: marker }] },
+      });
+      for (const outcome of ["miss", "hit"]) {
+        if (outcome === "hit") {
+          const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", runtimeMode: "native",
+            contextSnapshot: f.run.contextSnapshot }).returning();
+          f.session.runId = next.id;
+        }
+        const { spans, opening, wake } = await prepareRun(f, { useSavedAgent: true });
+        expect(spans).toContainEqual(expect.objectContaining({ name: "warm_prepare_cache", attributes: expect.objectContaining({ outcome }) }));
+        expect(opening).toContain("Review note:");
+        expect((await readCalls(f.session.runId)).filter(call => call.status === "succeeded")).toHaveLength(3);
+        expect(JSON.stringify(wake).includes(marker), `${outcome} wake`).toBe(false);
+        expect((await storedForRun(f.session.runId)).includes(marker), `${outcome} stored calls`).toBe(false);
+      }
     });
 
     it("masks the run's resolved secrets in GitHub text before the gateway stores its summary", async () => {

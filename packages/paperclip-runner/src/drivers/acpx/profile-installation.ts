@@ -40,6 +40,12 @@ export function assertAcpxProfileEnvironment(agent: QualifiedAcpxAgent, environm
   if (agent === "kimi" && !environment.KIMI_API_KEY?.trim()) {
     throw Object.assign(new Error("Kimi Code credentials are missing. Bind a company secret to KIMI_API_KEY in the agent environment."), { code: "KIMI_CREDENTIALS_MISSING", retryable: false });
   }
+  if (agent === "antigravity" && environment.PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER?.trim()) {
+    if (environment.GEMINI_API_KEY || environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET || environment.PAPERCLIP_ACPX_AUTH_JSON_FILE) {
+      throw new Error("An agy-managed sign-in cannot use another credential source.");
+    }
+    return;
+  }
   if (agent === "antigravity" && !environment.GEMINI_API_KEY?.trim() && !environment.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET?.trim()) {
     throw Object.assign(new Error("Google Antigravity requires an explicitly bound Google runtime connection. Connect a Google account or Gemini API key before starting a task."), { code: "ANTIGRAVITY_CREDENTIALS_MISSING", retryable: false });
   }
