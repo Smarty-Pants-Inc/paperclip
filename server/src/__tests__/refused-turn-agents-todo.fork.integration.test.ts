@@ -130,7 +130,7 @@ describe.skipIf(!support.supported)("an agent sets a task to 'To do' whose text 
     const t = await held();
     await issueService(t.db).update(t.issueId, { status: "done", actorUserId: t.owner });
     const { status, body } = await t.api("another agent").post(`/api/issues/${t.issueId}/comments`).send({ body: "My part is ready.", resume: true });
-    expect(status, JSON.stringify(body)).toBe(201);
+    expect({ status, ...body.delivery }, JSON.stringify(body)).toMatchObject({ status: 201, reason: "issue_done", message: expect.stringContaining("owner to reopen it") });
     expect((await task(t)).status).toBe("done");
     expect(await t.patch("another agent", { comment: "Mine too.", resume: true })).toMatchObject({ status: 200, answer: { status: "done" } });
     await t.passes();
