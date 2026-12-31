@@ -107,7 +107,12 @@ describeEmbeddedPostgres("a Runner that dies before its first order", () => {
 
   boxIt("goes on in the saved conversation at the run's second try", async () => {
     const { first, thread } = await firstTryFalls();
+    // The provider can use the same account session for different threads.
+    const admitted = (await secondRun()).runnerProfileJson?.sessionCheckpoint;
+    expect(admitted).toMatchObject({ sessionId: thread, providerSessionId: expect.any(String) });
+    expect(admitted).not.toMatchObject({ providerSessionId: thread });
     const run = await secondTry();
+    expect.soft(run.runnerProfileJson?.sessionCheckpoint).toMatchObject({ sessionId: thread });
     expect.soft(await t.opens(), "the model's own conversation").toEqual([{ event: "start", thread }, { event: "resume", thread }]);
     expect.soft((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     expect.soft(run).toMatchObject({ nativeSessionId: first.nativeSessionId, sessionIdAfter: first.sessionIdAfter });
@@ -134,17 +139,21 @@ describeEmbeddedPostgres("a Runner that dies before its first order", () => {
   }, 280_000);
 
   boxIt.each([
-    ["the save is gone", async () => { await t.db.delete(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)); }],
-    ["the save is not of the run that last worked in it", async () => {
+    ["the save is gone", false, async () => { await t.db.delete(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)); }],
+    ["the save is not of the run that last worked in it", false, async () => {
       await t.db.update(nativeHarnessBackups).set({ runId: (await secondRun()).id }).where(eq(nativeHarnessBackups.issueId, t.issueId)); }],
-    ["nobody can say whether the Runner is dead", async () => {
+    ["nobody can say whether the Runner is dead", false, async () => {
       t.provider.needs = command => command.includes("paperclip-runner-recovery-check") ? Number.MAX_SAFE_INTEGER : 0; }],
-    ["the model's program gives no answer to it", () => t.holdNextResume()],
-  ] as const)("answers in a new conversation, in the same try, when %s", async (_why, change) => {
+    ["the model's program gives no answer to it", true, () => t.holdNextResume()],
+  ] as const)("answers in a new conversation, in the same try, when %s", async (_why, expectsResume, change) => {
     const { thread } = await firstTryFalls();
     await change();
     await secondTry();
-    const starts = (await t.opens()).filter(open => open.event === "start");
+    const opens = await t.opens();
+    expect(opens.filter(open => open.event === "resume"), "attempts to reopen the save").toEqual(
+      expectsResume ? [{ event: "resume", thread }] : [],
+    );
+    const starts = opens.filter(open => open.event === "start");
     expect(starts, "one new conversation").toHaveLength(2);
     expect(starts[1]!.thread).not.toBe(thread);
     expect((await t.turns()).map(turn => [turn.thread, turn.before])).toEqual([[thread, 0], [starts[1]!.thread, 0]]);

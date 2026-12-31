@@ -11059,7 +11059,8 @@ async function returnToSavedConversation(input: {
     const [run] = await input.db.select({ resultJson: heartbeatRuns.resultJson, runnerProfileJson: heartbeatRuns.runnerProfileJson })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId))).limit(1);
     const admitted = record(record(run?.runnerProfileJson).sessionCheckpoint);
-    if (!run || run.resultJson?.firstTurnDispatchCommitted || typeof admitted.providerSessionId !== "string" || !admitted.providerSessionId) return false;
+    if (!run || run.resultJson?.firstTurnDispatchCommitted || typeof admitted.sessionId !== "string" || !admitted.sessionId
+      || typeof admitted.providerSessionId !== "string" || !admitted.providerSessionId) return false;
     const saved = await resolveNativeControllerRecovery(input.db, { ...binding, currentRunId: binding.runId, normalizedSessionId: nativeSessionId });
     if (saved.kind !== "recoverable" || saved.snapshot.sessionId !== admitted.sessionId
       || saved.snapshot.providerSessionId !== admitted.providerSessionId
@@ -11076,8 +11077,12 @@ async function returnToSavedConversation(input: {
       runnerInstanceId: saved.checkpoint.recoveryEvidence.runnerInstanceId });
     saved.checkpoint.restoreSessionDirectory(scratch);
     const writer = readRunnerdDurableIdentity(scratch);
-    if (!backup || !durableIdentityMatchesSession(writer, input.execution) || runnerdAuthorityLifecycle(backup.root, writer) !== "suspended"
-      || record(backup.manifest.providerSessionIdentity).providerSessionId !== admitted.providerSessionId
+    // The manifest calls the thread providerSessionId; the checkpoint calls it sessionId.
+    // The backend session can be shared by several threads, so match both separately.
+    const identity = record(backup?.manifest.providerSessionIdentity);
+    if (!backup || backup.root !== resolve(backups, "current") || !durableIdentityMatchesSession(writer, input.execution)
+      || writer.runId !== saved.snapshot.identity.runId || runnerdAuthorityLifecycle(backup.root, writer) !== "suspended"
+      || identity.providerSessionId !== admitted.sessionId || identity.providerBackendSessionId !== admitted.providerSessionId
       || nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: scratch })) return false;
     archiveRunnerdStateKeepingBackup(root);
     saved.checkpoint.restoreSessionDirectory(root);
