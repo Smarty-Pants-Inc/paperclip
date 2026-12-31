@@ -108,17 +108,13 @@ export async function lastPersonStopPressAt(db: Db, run: { companyId: string; id
   return Number.isFinite(last) ? new Date(last) : null;
 }
 
-/** Since when the run's owner has had a Stop it has not settled: an interrupt still pending (from its dispatch,
- * once sent), or a press held for the first turn. null: no Stop is open. */
-export function unsettledPersonStopSince(run: Pick<Run, "id" | "resultJson">): number | null {
-  const { presses, attempts } = readRecords(run.resultJson, run.id);
-  const since = presses.flatMap(press => {
-    const attempt = attempts.find(saved => saved.attemptId === press.attemptId);
-    const open = attempt ? attempt.state === "pending" : press.target === "hold";
-    const at = open ? Date.parse(attempt?.dispatchedAt ?? press.pressedAt) : NaN;
-    return Number.isFinite(at) ? [at] : [];
-  });
-  return since.length ? Math.min(...since) : null;
+/** Both forms of a live Stop: a local route's claim, or a routed press
+ * awaiting a turn or the answer to its interrupt. No wall-clock arithmetic. */
+export function personStopPending(run: Pick<Run, "id" | "resultJson">) {
+  const { mark, presses, attempts } = readRecords(run.resultJson, run.id);
+  return (Array.isArray(mark?.pending) && mark.pending.length > 0)
+    || attempts.some(attempt => attempt.state === "pending")
+    || presses.some(press => press.target === "hold" && !press.attemptId);
 }
 
 /** The owner could not confirm a Stop's interrupt and cancels the run itself. */
@@ -433,10 +429,20 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
     const target = { companyId: row.companyId, runId: row.id, issueId: row.issueId, agentId: row.agentId,
       owner: { bootId, generation: row.generation } };
     if (row.held && await bindHeldPersonStop(db, row.companyId, row.id) === "waiting") again = true;
-    const read = async () => readRecords((await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-      .where(scope(row.companyId, row.id)))[0]?.result, row.id).attempts;
-    for (const attempt of await read()) if (attempt.state === "pending") await deliverPersonStopInterrupt(db, target, attempt);
-    if (cancellation) for (const attempt of await read()) {
+    const read = async () => (await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(scope(row.companyId, row.id)))[0]?.result;
+    const current = await read();
+    const pause = object(current?.pauseTurnRequest), sender = object(pause.dispatchedBy);
+    for (const attempt of readRecords(current, row.id).attempts) if (attempt.state === "pending") {
+      // A local Stop joins the in-flight Pause on the session. A replacement
+      // cannot join (or resend) its predecessor's RPC. Honour a recorded ACK;
+      // otherwise the ordinary unconfirmed Stop owes cancellation.
+      if (pause.turnId === attempt.turnId && pause.dispatchedAt &&
+          (sender.bootId !== bootId || sender.generation !== row.generation)) {
+        await settlePersonStopAttempt(db, target, attempt, pause.state === "acknowledged" ? "acknowledged" : "unconfirmed");
+      } else await deliverPersonStopInterrupt(db, target, attempt);
+    }
+    if (cancellation) for (const attempt of readRecords(await read(), row.id).attempts) {
       if (attempt.fallback === "cancel_run" && !await payOwedCancellation(db, cancellation, target, attempt)) again = true;
     }
   }

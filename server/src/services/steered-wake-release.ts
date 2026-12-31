@@ -6,6 +6,8 @@ import { inSavedOrder, runOpenedWith, unansweredHandedInputs, unansweredSteeredO
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
 import { hasGovernedPayload } from "./issue-question-context.js";
+import { effectivePersonStopPresses } from "./native-runtime/native-person-stop-delivery.js";
+import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
@@ -518,7 +520,10 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const [current] = await tx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     const result = record(current?.resultJson);
-    if (typeof record(result.personStop).requestedAt === "string") return restored;
+    const stopped = typeof record(result.personStop).requestedAt === "string";
+    const paused = Boolean(result.pauseTurnStop || (stopped && result.pauseTurnRequest)) && !result.treeHoldTurnStop;
+    if (stopped && !paused) return restored;
+    const presses = stopped ? effectivePersonStopPresses({ id: run.id, resultJson: result }) : [];
     const acknowledgements = Object.entries(record(result.queuedSteeringAcknowledgements))
       .flatMap(([commentId, value]) => { const ack = record(value); return ack.status === "acknowledged" ? [{ commentId, queueId: typeof ack.queueId === "string" ? ack.queueId : null,
         turnId: typeof ack.turnId === "string" && ack.turnId.length > 0 ? ack.turnId : null,
@@ -530,13 +535,13 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const replyReceipts = Object.values(record(result.continuousReplies)).map(value => record(value).questionCommentIds);
     const done: string[] = [];
     let held = false;
-    const answer = await answerWaitingAfterFall(tx, run);
+    const answer = stopped ? null : await answerWaitingAfterFall(tx, run);
     if (answer) wakes.set(answer.userId, answer.id);
     // The opening wake was consumed by this run, not cancelled by the steer. Retain its history and
     // create one normal deferred request for the still-owed openings under the same run lock.
     // While the turn's own card still waits (ownCardTakingUpSql), they wait on it instead: no run starts before the person
     // answers, the answer's wake carries the turn on, and they come back once if that card closes unanswered (restoreHeldOnClosedCards).
-    const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
+    const opening = stopped ? null : await unansweredSteeredOpening(tx, input.companyId, run.id);
     const returned: string[] = [], answered: string[] = [];
     for (const commentId of opening?.commentIds ?? []) {
       if (released[commentId] || holds[commentId]) continue;
@@ -553,12 +558,17 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     for (const ack of acknowledgements) {
       if (released[ack.commentId] || holds[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
       if (replyReceipts.some(ids => Array.isArray(ids) && ids.includes(ack.commentId))) continue;
-      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId, userId: issueComments.authorUserId }).from(issueComments)
-        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId), eq(issues.conversationAgentId, run.agentId)))
+      // An agent Pause also releases unanswered steers on ordinary tasks.
+      // Do not revive the stop author's old input or an existing hand-back.
+      if (record(result.personStopReadmitted)[ack.commentId] || record(result.pauseReturnedReadmitted)[ack.commentId]) continue;
+      const [message] = await tx.select({ id: issueComments.id, issueId: issueComments.issueId, userId: issueComments.authorUserId,
+        createdAt: issueComments.createdAt }).from(issueComments)
+        .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId),
+          paused && chatId ? and(eq(issues.id, chatId), eq(issues.assigneeAgentId, run.agentId)) : eq(issues.conversationAgentId, run.agentId)))
         .where(and(
         eq(issueComments.id, ack.commentId), eq(issueComments.companyId, input.companyId), isNull(issueComments.deletedAt),
         sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId)));
-      if (!message) continue;
+      if (!message || presses.some(press => press.userId === message.userId && message.createdAt.getTime() <= Date.parse(press.pressedAt))) continue;
       const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
         agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
       if (covered[0]?.covered === true) continue;
@@ -586,7 +596,9 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // A channel's receipt is admitted again by the channel itself, with only its own message (findExistingDeferredWake).
       const alone = own?.key?.startsWith("chat-inbound:") === true, together = alone ? undefined : wakes.get(userId);
       const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: [commentId], now })
-        : await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId, commentId, now });
+        : await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId, commentId, now,
+          extra: paused && !alone ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
+            "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) } : undefined });
       if (!wakeId) continue;
       if (!alone) wakes.set(userId, wakeId);
       released[commentId] = { wakeId, at: now.toISOString() };

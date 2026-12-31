@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
@@ -8,20 +9,18 @@ import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { notifyNativeCommand, readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
-import { pauseTurnOnAnotherController, type PauseTurnInterrupt } from "./native-runtime/native-pause-turn-delivery.js";
+import { deliverOwnedPauseTurnStops, pauseRequest, requestLive, type PauseTurnRequest } from "./native-runtime/native-pause-turn-delivery.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
-import { admitPersonStop, answerPersonStop, personStopUnconfirmed, unsettledPersonStopSince } from "./native-runtime/native-person-stop-delivery.js";
+import { admitPersonStop, answerPersonStop, personStopUnconfirmed, personStopPending } from "./native-runtime/native-person-stop-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { processMayOwnRuns } from "./server-process-role.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import { personStopOutcome } from "./person-stop-result.js";
 
 // The lifecycle worker revisits a nonterminal run. End this grace period before
 // the finalizer's first retry.
 const ACCEPTED_RESULT_FINISH_MS = 30_000;
 const PAUSE_TURN_INTERRUPT_MS = 10_000;
-// How long a Pause leaves the turn to the controller that has it: a person's Stop, or its own request.
-// Counted from the request, and again from the interrupt once sent. That interrupt takes 10 s at most.
-const TURN_OWNER_SETTLE_MS = 30_000;
 
 export async function deferManualPauseForAcceptedResult(db: Db, runId: string, reason: string): Promise<boolean> {
   if (reason !== AGENT_PAUSE_STOP_REASON && reason !== AGENT_LIFECYCLE_STOP_REASON) return false;
@@ -97,69 +96,62 @@ async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Pr
   const accepted = sql`coalesce(${nativeRunResults.createdAt}, (select min(${heartbeatRunEvents.createdAt})
     from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
     and ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.eventType} = 'run.result.accepted'))`;
-  const finishing = async () => {
-    const [current] = await db.select({ status: heartbeatRuns.status, resultId: nativeRunFinalizations.resultId,
-      phase: nativeRunFinalizations.phase,
-      ageMs: sql<number | null>`(extract(epoch from (now() - ${accepted})) * 1000)::float8` }).from(heartbeatRuns)
-      .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
-      .leftJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
-        eq(nativeRunResults.companyId, heartbeatRuns.companyId))).where(scope);
-    return current?.status === "running" && !!current.resultId && current.phase !== "committed" &&
-      current.phase !== "terminal_failure" && current.ageMs !== null && current.ageMs < ACCEPTED_RESULT_FINISH_MS;
-  };
-  const mark = sql`${heartbeatRuns.resultJson}->'pauseTurnStop'`;
-  const clearMark = (saved: unknown, graceMs: number | null) => db.update(heartbeatRuns).set({
-    resultJson: sql`${heartbeatRuns.resultJson} - 'pauseTurnStop'`,
-  }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${mark} = ${JSON.stringify(saved)}::jsonb`, graceMs !== null
-    ? sql`now() - coalesce(${mark}#>>'{interrupt,dispatchedAt}', ${mark}->>'requestedAt')::timestamptz >= ${`${graceMs} milliseconds`}::interval` : undefined))
-    .returning({ id: heartbeatRuns.id });
-  // The owning controller has already interrupted this turn. A different controller has no local
-  // session to interrupt; falling through to cancel here would cut off the owner's settlement.
-  const stop = parseObject(run.resultJson?.personStop);
-  const interrupt = parseObject(stop.interrupt);
-  if (interrupt.state === "acknowledged" && typeof interrupt.turnId === "string") {
-    const active = await readActiveNativeTurn(db, run.companyId, runId);
-    if (!active || active === interrupt.turnId) return true;
+  const [owner] = await db.select({ boot: nativeRunFinalizations.controllerBootId, resultId: nativeRunFinalizations.resultId,
+    live: sql<boolean>`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`,
+    phase: nativeRunFinalizations.phase,
+    ageMs: sql<number | null>`(extract(epoch from (clock_timestamp() - ${accepted})) * 1000)::float8` }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+    .leftJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.companyId, heartbeatRuns.companyId))).where(scope);
+  if (owner?.resultId) return owner.phase !== "committed" && owner.phase !== "terminal_failure"
+    && owner.ageMs !== null && owner.ageMs < ACCEPTED_RESULT_FINISH_MS;
+  const interrupt = parseObject(parseObject(run.resultJson?.personStop).interrupt);
+  const turnId = await readActiveNativeTurn(db, run.companyId, runId);
+  const pending = personStopPending(run);
+  const confirmed = !pending && personStopOutcome(run.resultJson) === "confirmed" &&
+    (typeof interrupt.turnId !== "string" || interrupt.state === "acknowledged" && (!turnId || turnId === interrupt.turnId));
+  if (personStopUnconfirmed(run)) return false;
+  const request = run.resultJson?.pauseTurnRequest as PauseTurnRequest | undefined;
+  // A fresh database clock for the Pause's wait, not a press time written on
+  // another machine. Neither a later send nor a lifecycle retry buys more time.
+  if (request || run.resultJson?.pauseTurnStop) {
+    const acknowledged = confirmed || request?.state === "acknowledged";
+    const [current] = await db.select({
+      waiting: sql<boolean>`case when ${pauseRequest} is null then
+        (${heartbeatRuns.resultJson}#>>'{pauseTurnStop,requestedAt}')::timestamptz + interval '30 seconds' > clock_timestamp()
+        when ${acknowledged} then (${pauseRequest}->>'requestedAt')::timestamptz + interval '10 minutes' > clock_timestamp()
+        else ${requestLive} end`,
+    }).from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.status, "running"),
+      request ? sql`${pauseRequest} = ${JSON.stringify(request)}::jsonb` : sql`${pauseRequest} is null`,
+      sql`${heartbeatRuns.resultJson}->'personStop' is not distinct from ${run.resultJson?.personStop ? JSON.stringify(run.resultJson.personStop) : null}::jsonb`));
+    if (!current) return true; // a concurrent answer or run end: read afresh next pass
+    if (!current.waiting) return false;
+    if (pending || confirmed || !request) return true;
+    if (request.state === "unconfirmed" && turnId === request.turnId) return false;
+    if (request.turnId || !turnId) return true;
   }
-  // The same before that controller has settled the Stop: cancelled here, the run would end as the Pause's.
-  // A Stop it cannot confirm cancels the run itself. One it never settles stops holding this pause back.
-  const unsettledSince = unsettledPersonStopSince(run);
-  if (unsettledSince !== null && Date.now() - unsettledSince < TURN_OWNER_SETTLE_MS) return true;
-  if (await finishing()) return true;
-  const saved = run.resultJson?.pauseTurnStop;
-  if (saved) {
-    // Asked of the turn's own controller: cancel when it could not end the turn, or did not in time.
-    const asked = parseObject(saved).interrupt as PauseTurnInterrupt | undefined;
-    const graceMs = !asked ? PAUSE_TURN_INTERRUPT_MS : asked.state === "unconfirmed" ? null : TURN_OWNER_SETTLE_MS;
-    return (await clearMark(saved, graceMs)).length === 0;
-  }
-  if (!processMayOwnRuns()) return Boolean(await readActiveNativeTurn(db, run.companyId, runId));
-  // Another controller has the turn: nothing here can interrupt it, so ask that one. A later visit reads its answer.
-  // One that has just failed to settle a person's Stop is not asked again.
-  const stopFailed = unsettledSince !== null || personStopUnconfirmed(run);
-  const turnId = stopFailed ? null : await pauseTurnOnAnotherController(db, run.companyId, runId);
-  const request: { interrupt?: PauseTurnInterrupt } = turnId ? { interrupt: { turnId, state: "pending" } } : {};
-  const claim = (tx: Pick<Db, "update">) => tx.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('pauseTurnStop',
-      jsonb_build_object('requestedAt', now()) || ${JSON.stringify(request)}::jsonb)`,
-  }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${mark} is null`,
-    sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
-      and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.resultId} is not null)`))
-    .returning({ mark: sql<unknown>`${heartbeatRuns.resultJson}->'pauseTurnStop'` });
-  const [claimed] = await db.transaction(async tx => {
-    if (turnId) await notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
-    return claim(tx);
+  const waiting = pending || confirmed;
+  if (!waiting && !turnId) return false;
+  if (!waiting && !(owner?.boot && owner.live)) return false;
+  const routed = crossProcessWorkEnabled();
+  const next = { id: randomUUID(), turnId: waiting ? null : turnId, state: "pending" };
+  const claimed = await db.transaction(async tx => {
+    if (routed && !waiting) await notifyNativeCommand(tx, DELIVERY_QUEUES.nativePause, runId);
+    const [row] = await tx.update(heartbeatRuns).set({
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('pauseTurnRequest',
+        jsonb_build_object('requestedAt', coalesce(${pauseRequest}->'requestedAt', to_jsonb(clock_timestamp()))) || ${JSON.stringify(next)}::jsonb)`,
+    }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${heartbeatRuns.resultJson}->'pauseTurnStop' is null`,
+      request ? sql`${pauseRequest}->>'id' = ${request.id}` : sql`${pauseRequest} is null`,
+      sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+        and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.resultId} is not null)`))
+      .returning({ id: heartbeatRuns.id });
+    return row;
   });
-  if (!claimed) {
-    const [current] = await db.select({ marked: sql<boolean>`${mark} is not null` }).from(heartbeatRuns).where(scope);
-    return current?.marked === true;
+  if (claimed && !routed && !waiting) {
+    await deliverOwnedPauseTurnStops(db, [runId], currentControllerBootId(), new AbortController().signal);
   }
-  if (turnId) return true;
-  const outcome = await interruptNativeTurn({ runId, reason: "person_stop", timeoutMs: PAUSE_TURN_INTERRUPT_MS }).catch(() => null);
-  if (outcome && outcome !== "no_turn") return true;
-  if ((await clearMark(claimed.mark, null)).length === 0) return true;
-  return finishing();
+  return true;
 }
 
 /**

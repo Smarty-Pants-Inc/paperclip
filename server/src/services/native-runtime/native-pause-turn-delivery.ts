@@ -1,93 +1,92 @@
-import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { and, eq, gt, inArray, isNotNull, ne, sql } from "drizzle-orm";
-import { currentControllerBootId } from "../controller-process-identity.js";
-import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { lockNativeCommandOwner, nativeCommandOwnerLive, readActiveNativeTurn, type NativeCommandOwnerTarget } from "./native-command-delivery.js";
 
-/**
- * A manual agent Pause of a turn that another controller runs. The lifecycle worker that carries out the Pause
- * can be on any controller, and only the one with the session can end the turn. The Pause therefore leaves its
- * request in the run's own `pauseTurnStop` mark (pause-turn-before-cancel.ts), and the run's owner delivers it here,
- * beside a person's Stop. It is not a personStop: Resume starts the work again (agent-pause-resume.ts).
- *
- * pending: asked, and from `dispatchedAt` on, sent. acknowledged: the turn was interrupted. unconfirmed: the
- * owner could not end it, so the Pause cancels the run. The Pause also does so when no answer comes in time.
- */
-export type PauseTurnInterrupt = { turnId: string; state: "pending" | "acknowledged" | "unconfirmed"; dispatchedAt?: string };
+/** Delivery state only. Not pauseTurnStop: neither the request nor a successful RPC
+ * proves a Pause ended a turn. Pi reports even a stopped turn as turn.completed. */
+export type PauseTurnRequest = {
+  id: string;
+  requestedAt: string;
+  turnId: string | null; // null while waiting on a person's Stop
+  state: "pending" | "acknowledged" | "unconfirmed";
+  dispatchedAt?: string;
+  dispatchedBy?: { bootId: string; generation: number };
+};
 
-const mark = sql`${heartbeatRuns.resultJson}->'pauseTurnStop'`;
+export const pauseRequest = sql`${heartbeatRuns.resultJson}->'pauseTurnRequest'`;
+export const requestLive = sql`(${pauseRequest}->>'requestedAt')::timestamptz + interval '30 seconds' > clock_timestamp()`;
 
-/** The live turn of a run whose owner is another controller with a current lease; null when this process has to act itself. */
-export async function pauseTurnOnAnotherController(db: Db, companyId: string, runId: string): Promise<string | null> {
-  if (!crossProcessWorkEnabled()) return null;
-  const [owner] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-    eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
-    isNotNull(nativeRunFinalizations.controllerBootId), ne(nativeRunFinalizations.controllerBootId, currentControllerBootId()),
-    gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`))).limit(1);
-  return owner ? readActiveNativeTurn(db, companyId, runId) : null;
-}
+type Target = NativeCommandOwnerTarget & { request: PauseTurnRequest };
 
-/** Owner side: the pending Pause requests of this controller's live executions. Returns whether one needs another look. */
-export async function deliverOwnedPauseTurnStops(db: Db, runIds: string[], bootId: string, signal: AbortSignal): Promise<boolean> {
-  const rows = await db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
-    generation: nativeRunFinalizations.controllerGeneration, interrupt: sql<PauseTurnInterrupt>`${mark}->'interrupt'` })
-    .from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId))).where(and(
-      inArray(heartbeatRuns.id, runIds), eq(heartbeatRuns.status, "running"), eq(nativeRunFinalizations.controllerBootId, bootId),
-      gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`), sql`${mark}#>>'{interrupt,state}' = 'pending'`));
-  let again = false;
-  for (const { runId, companyId, generation, interrupt: { turnId } } of rows) {
-    signal.throwIfAborted();
-    if (!activeNativeExecutionRunIds.has(runId)) continue;
-    const target = { companyId, runId, owner: { bootId, generation } };
-    if (await readActiveNativeTurn(db, companyId, runId) !== turnId) {
-      // The turn is over. Interrupted, by a Stop or an earlier send, it is what this Pause asked for. A turn that
-      // ended by itself must not count as paused, so the mark goes.
-      await settle(db, target, turnId, await turnInterrupted(db, target, turnId) ? "acknowledged" : null);
-      continue;
-    }
-    const { interruptAttachedPersonTurn } = await import("./native-session-executor.js");
-    // A claim the database refused sent nothing: this pass fails and is repeated. Only a failed send is unconfirmed.
-    const claimFailures: unknown[] = [];
-    const result = await interruptAttachedPersonTurn(runId, turnId, () => claimDispatch(db, target, turnId)
-      .catch(error => { claimFailures.push(error); return false; })).catch(() => null);
-    if (claimFailures.length) throw claimFailures[0];
-    // Not attached here yet, or no longer this controller's: the attachment, or the next owner, looks again.
-    if (result === undefined) continue;
-    // The turn ended before the interrupt, and that is not stored yet: look again. The Pause's time limit still runs.
-    if (result === "no_turn") again = true;
-    else await settle(db, target, turnId, result ? "acknowledged" : "unconfirmed");
-  }
-  return again;
-}
-
-const pendingFor = ({ companyId, runId }: NativeCommandOwnerTarget, turnId: string) => and(
-  eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
-  sql`${mark}->'interrupt' @> ${JSON.stringify({ turnId, state: "pending" })}::jsonb`);
-
-/** Recorded as sent, by the run's current owner only, before the provider call. A repeated send keeps the first time. */
-function claimDispatch(db: Db, target: NativeCommandOwnerTarget, turnId: string) {
+/** Dispatch, answer and recording the stopped turn all need the same request,
+ * generation and a live lease after the last lock wait. No locks across the RPC. */
+async function change(db: Db, target: Target, step: "dispatch" | "stopped" | "acknowledged" | "unconfirmed") {
+  const { companyId, runId, request } = target;
+  const result = heartbeatRuns.resultJson;
   return db.transaction(async tx => {
     if (!await lockNativeCommandOwner(tx, target)) return false;
-    const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(pendingFor(target, turnId)).for("no key update");
+    const scope = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
+      sql`${pauseRequest}->>'id' = ${request.id}`, sql`${pauseRequest}->>'turnId' = ${request.turnId}`);
+    const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(scope).for("no key update");
     if (!run || !await nativeCommandOwnerLive(tx, target)) return false;
-    await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{pauseTurnStop,interrupt,dispatchedAt}',
-      coalesce(${mark}#>'{interrupt,dispatchedAt}', to_jsonb(clock_timestamp())))` }).where(eq(heartbeatRuns.id, target.runId));
-    return true;
+    const dispatch = step === "dispatch";
+    const stopped = step === "stopped";
+    const [written] = await tx.update(heartbeatRuns).set({ resultJson: stopped
+      ? sql`(${result} - 'pauseTurnRequest') || jsonb_build_object('pauseTurnStop', jsonb_build_object('requestedAt', ${pauseRequest}->'dispatchedAt'))`
+      : dispatch ? sql`jsonb_set(${result}, '{pauseTurnRequest}', ${pauseRequest} ||
+          jsonb_build_object('dispatchedAt', clock_timestamp(), 'dispatchedBy', ${JSON.stringify(target.owner)}::jsonb))`
+      : sql`jsonb_set(${result}, '{pauseTurnRequest,state}', ${JSON.stringify(step)}::jsonb)` })
+      .where(and(scope, sql`${result}->'nativeCancellation' is null`,
+        stopped ? sql`${pauseRequest}->>'state' <> 'unconfirmed'` : sql`${pauseRequest}->>'state' = 'pending' and ${requestLive}`,
+        dispatch ? sql`${pauseRequest}->'dispatchedAt' is null
+          and (${result}->'personStop' is null or (${result}#>>'{personStop,interrupt,state}' = 'acknowledged'
+            and ${result}#>>'{personStop,interrupt,turnId}' <> ${request.turnId}))
+          and not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${runId}
+            and ${nativeRunFinalizations.companyId} = ${companyId} and ${nativeRunFinalizations.resultId} is not null)`
+          : sql`${pauseRequest}->'dispatchedAt' is not null`))
+      .returning({ id: heartbeatRuns.id });
+    return Boolean(written);
   });
 }
 
-/** null removes the mark. A request the Pause has given up on, or replaced, stays as it is. */
-async function settle(db: Db, target: NativeCommandOwnerTarget, turnId: string, state: "acknowledged" | "unconfirmed" | null) {
-  await db.update(heartbeatRuns).set({ resultJson: state === null ? sql`${heartbeatRuns.resultJson} - 'pauseTurnStop'`
-    : sql`jsonb_set(${heartbeatRuns.resultJson}, '{pauseTurnStop,interrupt,state}', ${JSON.stringify(state)}::jsonb)` })
-    .where(pendingFor(target, turnId));
+/** Only the short reply that replaces a missing task result needs the Pause
+ * disposition. An ordinary semantic finish, even during dispatch, never gets it. */
+export async function recordPausedReply(db: Db, target: NativeCommandOwnerTarget, turnId: string | null | undefined, value?: unknown) {
+  if (!turnId) return false;
+  const request = (value as PauseTurnRequest | undefined) ?? (await db.select({ request: sql<PauseTurnRequest>`${pauseRequest}` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, target.runId), eq(heartbeatRuns.companyId, target.companyId))))[0]?.request;
+  return request?.turnId === turnId && !!request.dispatchedAt && change(db, { ...target, request }, "stopped");
 }
 
-async function turnInterrupted(db: Db, { companyId, runId }: NativeCommandOwnerTarget, turnId: string) {
-  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.interrupted"),
-    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${turnId}`)).limit(1);
-  return Boolean(event);
+async function deliver(db: Db, target: Target) {
+  const { companyId, runId, request: { turnId } } = target;
+  if (!turnId || !activeNativeExecutionRunIds.has(runId) || await readActiveNativeTurn(db, companyId, runId) !== turnId) return;
+  const { interruptNativeTurn } = await import("./native-session-executor.js");
+  let claimed = false;
+  const sent = await interruptNativeTurn({ runId, expectedTurnId: turnId, reason: "person_stop",
+    pause: { generation: target.owner.generation, claim: async () => claimed = await change(db, target, "dispatch") },
+  }).catch(error => {
+    if (!claimed) throw error;
+    return null;
+  });
+  if (!claimed || sent === "no_turn") return;
+  if (sent) await change(db, target, "acknowledged");
+  else if (await readActiveNativeTurn(db, companyId, runId) === turnId) await change(db, target, "unconfirmed");
+}
+
+/** A claimed request is never resent, including after controller replacement.
+ * The lifecycle worker owns the deadline even when the owner disappears. */
+export async function deliverOwnedPauseTurnStops(db: Db, runIds: string[], bootId: string, signal: AbortSignal) {
+  const rows = await db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+    generation: nativeRunFinalizations.controllerGeneration, request: sql<PauseTurnRequest>`${pauseRequest}` })
+    .from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId))).where(and(
+      inArray(heartbeatRuns.id, runIds), eq(heartbeatRuns.status, "running"), eq(nativeRunFinalizations.controllerBootId, bootId),
+      gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`), requestLive,
+      sql`${pauseRequest}->>'state' = 'pending' and ${pauseRequest}->>'turnId' is not null and ${pauseRequest}->'dispatchedAt' is null`));
+  await Promise.all(rows.map(({ runId, companyId, generation, request }) => {
+    signal.throwIfAborted();
+    return deliver(db, { companyId, runId, owner: { bootId, generation }, request });
+  }));
 }

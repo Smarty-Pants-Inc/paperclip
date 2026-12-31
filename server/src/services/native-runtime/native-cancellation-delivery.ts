@@ -122,11 +122,11 @@ export async function waitForRecordedNativeCancellation(db: Db, runId: string, t
  * no idle scan, new command table, or competing execution claim is introduced. */
 export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   options: { personStopRunCancellation?: PersonStopRunCancellation; onlyHeldStops?: boolean } = {}) {
-  let personStopRecheck = false, pauseRecheck = false;
+  let personStopRecheck = false;
   const worker = coordinator.register(DELIVERY_QUEUES.nativeCancellation, {
     retryMs: 1000, runDuringDrain: true,
     async run(signal) {
-      personStopRecheck = pauseRecheck = false;
+      personStopRecheck = false;
       const ids = [...activeNativeExecutionRunIds];
       if (!ids.length) return;
       const identity = await currentNativeControllerIdentity();
@@ -152,14 +152,22 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
       // Fork: a server of its own waits for the turn in its own memory. A Stop that the server before it had taken is only written on the run.
       const stopped = crossProcessWorkEnabled() ? ids : ids.filter(id => !personStopsHeldHere.has(id));
       if (stopped.length) personStopRecheck = await deliverOwnedPersonStops(db, stopped, identity.bootId, signal, options.personStopRunCancellation);
-      // So does a manual agent Pause that a controller without the turn has asked for.
-      if (crossProcessWorkEnabled()) pauseRecheck = await deliverOwnedPauseTurnStops(db, ids, identity.bootId, signal);
     },
-    // A held Stop waits for its turn to be published, or an owed run cancellation
-    // failed; recheck until it binds or is requested. So does a paused turn whose end is not stored yet.
-    hasPending: async () => personStopRecheck || pauseRecheck,
+    hasPending: async () => personStopRecheck,
   });
-  const unsubscribe = subscribeActiveNativeExecutions(worker.wake);
-  const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(worker.wake);
-  return { ready: worker.ready, async stop() { unsubscribe(); unsubscribeAttachment?.(); await worker.stop(); } };
+  // Never put a budget, archive or termination behind a provider's Pause RPC.
+  const pause = crossProcessWorkEnabled() && !options.onlyHeldStops ? coordinator.register(DELIVERY_QUEUES.nativePause, {
+    retryMs: 1000, runDuringDrain: true,
+    async run(signal) {
+      const ids = [...activeNativeExecutionRunIds];
+      if (ids.length) await deliverOwnedPauseTurnStops(db, ids, currentControllerBootId(), signal);
+    },
+    hasPending: async () => false,
+  }) : null;
+  const wake = () => { worker.wake(); pause?.wake(); };
+  const unsubscribe = subscribeActiveNativeExecutions(wake);
+  const unsubscribeAttachment = subscribeNativeCommandOwnerAttachment(wake);
+  return { ready: Promise.all([worker.ready, pause?.ready]).then(() => undefined), async stop() {
+    unsubscribe(); unsubscribeAttachment?.(); await Promise.all([worker.stop(), pause?.stop()]);
+  } };
 }

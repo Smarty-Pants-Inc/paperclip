@@ -204,77 +204,66 @@ describe("a manual Pause during a person's Stop", () => {
       if (stage === "owner gone") await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1000) }).where(eq(nativeRunFinalizations.runId, f.runId));
       await createAgentLifecycle(db).pauseAgent(f.agentId);
       const visit = () => deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON);
-      const mark = async () => (await f.readRun()).resultJson?.pauseTurnStop as { requestedAt: string; interrupt?: Record<string, string> } | undefined;
-      const change = (path: string, value: unknown) => db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
-        ${path}::text[], ${JSON.stringify(value)}::jsonb)` }).where(eq(heartbeatRuns.id, f.runId));
-      const ago = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+      const request = async () => (await f.readRun()).resultJson?.pauseTurnRequest;
       const first = await visit();
       expect(first).toBe(stage !== "owner gone");
-      if (first) expect(await mark()).toEqual({ requestedAt: expect.any(String), interrupt: { turnId: "turn-1", state: "pending" } });
-      if (stage === "sent late" || stage === "no answer" || stage === "sent, no answer") await change("{pauseTurnStop,requestedAt}", ago(stage === "sent late" ? 50 : 31));
-      if (stage === "sent late" || stage === "sent, no answer") await change("{pauseTurnStop,interrupt,dispatchedAt}", ago(stage === "sent late" ? 5 : 31));
-      if (stage === "unconfirmed") await change("{pauseTurnStop,interrupt,state}", "unconfirmed");
+      if (first) expect(await request()).toMatchObject({ turnId: "turn-1", state: "pending" });
+      const saved = await request();
+      if (["sent late", "no answer", "sent, no answer", "acknowledged"].includes(stage)) {
+        await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{pauseTurnRequest}',
+          ${heartbeatRuns.resultJson}->'pauseTurnRequest' || jsonb_build_object('requestedAt', clock_timestamp() - interval '31 seconds')
+          || ${JSON.stringify(stage === "no answer" ? {} : { dispatchedAt: new Date().toISOString(),
+            ...(stage === "acknowledged" ? { state: "acknowledged" } : {}) })}::jsonb)` }).where(eq(heartbeatRuns.id, f.runId));
+      }
+      if (stage === "unconfirmed") await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+        '{pauseTurnRequest,state}', '"unconfirmed"')` }).where(eq(heartbeatRuns.id, f.runId));
       if (stage === "budget") await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as unknown as typeof db, f.companyId, f.agentId, true));
-      if (stage === "acknowledged" || stage === "turn already over") await f.settle!(stage === "acknowledged" ? "turn.interrupted" : "turn.completed");
-      if (stage === "acknowledged") expect((await mark())?.interrupt).toEqual({ turnId: "turn-1", state: "acknowledged" });
-      // The turn's own finish does not count as paused.
-      if (stage === "turn already over") { expect(await mark()).toBeUndefined(); return; }
-      // False: the caller cancels the whole run.
-      expect(await visit()).toBe(["asked again", "sent late", "acknowledged"].includes(stage));
-      expect((await f.readRun()).resultJson?.personStop).toBeUndefined();
+      if (stage === "turn already over") await f.settle!("turn.completed");
+      // An ordinary end has time to finish, but a late send buys no extra time.
+      expect(await visit()).toBe(["asked again", "turn already over", "acknowledged"].includes(stage));
+      if (stage === "asked again") expect(await request()).toEqual(saved);
+      const result = (await f.readRun()).resultJson;
+      expect(result?.pauseTurnStop).toBeUndefined();
+      expect(result?.personStop).toBeUndefined();
     }, 60_000);
 
+  // The real Runner and the lifecycle controller carry these orders through
+  // Resume in pause-two-servers. Here check the handoff before any answer.
   it.each([["queued", ""], ["none", ""], ["queued", "then Stop"], ["none", "then Stop"]] as const)(
-    "a turn that another controller ended for a manual Pause goes on once after Resume, %s message waiting, %s", async (extra, then) => {
-    const f = await stopped(extra, "no stop");
-    const lifecycle = createAgentLifecycle(db);
-    await lifecycle.pauseAgent(f.agentId);
-    const driver = createLifecycleDriver(db, {} as never);
-    const work = configureAgentLifecycle(db, driver);
-    try {
-      const current = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!;
-      const heartbeat = heartbeatService(db);
-      const visit = async () => {
-        expect(await driver.runHost(await current() as never).catch(error => error)).toEqual({ pending: "run_not_terminal" });
-        const run = await f.readRun();
-        expect(run.resultJson?.nativeCancellation).toBeUndefined();
-        expect(run.status).toBe("running");
-      };
-      await visit();
+    "keeps a request distinct from an interruption, %s message waiting, %s", async (extra, then) => {
+      const f = await stopped(extra, "no stop");
+      await createAgentLifecycle(db).pauseAgent(f.agentId);
+      const visit = () => deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON);
+      expect(await visit()).toBe(true);
       if (then) {
         expect((await admitPersonStop(db, await f.readRun(), { userId: f.owner, pressedAt: new Date().toISOString(), requestId: null })).kind).toBe("turn");
-        await visit();
+        await f.settle!();
+        expect((await f.readRun()).resultJson?.personStop).toMatchObject({ interrupt: { state: "acknowledged" },
+          ...(extra === "queued" ? { returned: [f.mine] } : {}) });
       }
-      await f.settle!();
-      await visit();
-      expect((await f.readRun()).resultJson).toMatchObject({ pauseTurnStop: { interrupt: { state: "acknowledged" } },
-        ...(then ? { personStop: { userId: f.owner, interrupt: { state: "acknowledged" } } } : {}) });
-      // Provider terminal and release: the opening is answered.
-      const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
-        authorAgentId: f.agentId, createdByRunId: f.runId, body: "The opening is answered." }).returning();
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(),
-        resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id } })}::jsonb` })
-        .where(eq(heartbeatRuns.id, f.runId));
-      await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, f.runId));
-      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, f.original.id));
-      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+      expect(await visit()).toBe(true);
+      expect((await f.readRun()).resultJson?.pauseTurnStop).toBeUndefined();
+      expect((await f.readRun()).resultJson?.nativeCancellation).toBeUndefined();
+    }, 60_000);
+
+  it("caps lifecycle backoff at the database deadline even after a late first visit", async () => {
+    const f = await stopped("none", "no stop");
+    await createAgentLifecycle(db).pauseAgent(f.agentId);
+    expect(await deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON)).toBe(true);
+    await db.update(agents).set({ lifecycleOperation: sql`jsonb_set(${agents.lifecycleOperation}, '{pendingPasses}', '5')` })
+      .where(eq(agents.id, f.agentId));
+    await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+      '{pauseTurnRequest,requestedAt}', to_jsonb(clock_timestamp() - interval '20 seconds'))` }).where(eq(heartbeatRuns.id, f.runId));
+    const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
+    try {
       await work.process(f.agentId);
-      expect((await current()).lifecycleState).toBe("paused");
-      const successors = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
-      expect(await successors()).toHaveLength(0);
-      await lifecycle.resumeAgent(f.agentId);
-      await work.process(f.agentId);
-      expect((await current()).lifecycleState).toBe("ready");
-      for (let pass = 0; pass < 2; pass++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
-      const next = await successors();
-      // A Stop on top of the Pause: its own waiting messages go back to that person, and Resume restarts nothing.
-      if (then) expect((await f.readRun()).resultJson?.personStop).toMatchObject(extra === "queued" ? { returned: [f.mine] } : {});
-      const ids = then ? [f.other] : [f.mine, f.other];
-      expect(next.map(run => ({ reason: run.contextSnapshot?.wakeReason, messages: run.contextSnapshot?.wakeCommentIds }))).toEqual(
-        then ? extra === "queued" ? [{ reason: "issue_commented", messages: ids }] : []
-          : [{ reason: "agent_pause_resumed", messages: extra === "queued" ? ids : undefined }]);
+      const [next] = await db.select({ until: sql<number>`extract(epoch from (
+        (${agents.lifecycleOperation}->>'retryAt')::timestamptz -
+        (${heartbeatRuns.resultJson}#>>'{pauseTurnRequest,requestedAt}')::timestamptz))::float8` })
+        .from(agents).innerJoin(heartbeatRuns, eq(heartbeatRuns.agentId, agents.id)).where(eq(heartbeatRuns.id, f.runId));
+      expect(next!.until).toBeCloseTo(30, 2);
     } finally { await work.stop(); }
-  }, 60_000);
+  });
 
   it("does not replace an acknowledged Stop with a run cancellation on a different controller", async () => {
     const f = await stopped();
@@ -290,7 +279,7 @@ describe("a manual Pause during a person's Stop", () => {
     await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 5,
       eventType: "turn.started", payload: { prpEvent: { turnId: "turn-2" } } });
     expect(await deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON)).toBe(true);
-    expect((await f.readRun()).resultJson?.pauseTurnStop).toMatchObject({ interrupt: { turnId: "turn-2", state: "pending" } });
+    expect((await f.readRun()).resultJson?.pauseTurnRequest).toMatchObject({ turnId: "turn-2", state: "pending" });
   }, 60_000);
 
   it.each(["pending", "held", "never settled", "unconfirmed", "budget"] as const)(
@@ -298,8 +287,11 @@ describe("a manual Pause during a person's Stop", () => {
       const f = await stopped("none", stage === "held" ? "held" : "pending");
       if (stage === "budget") await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as unknown as typeof db, f.companyId, f.agentId, true));
       else await createAgentLifecycle(db).pauseAgent(f.agentId);
-      if (stage === "never settled") await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
-        '{personStopPresses,0,pressedAt}', ${JSON.stringify(new Date(Date.now() - 31_000).toISOString())}::jsonb)` }).where(eq(heartbeatRuns.id, f.runId));
+      if (stage === "never settled") {
+        expect(await deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON)).toBe(true);
+        await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+          '{pauseTurnRequest,requestedAt}', to_jsonb(clock_timestamp() - interval '31 seconds'))` }).where(eq(heartbeatRuns.id, f.runId));
+      }
       if (stage === "unconfirmed") await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
         '{personStopAttempts,0}', ${heartbeatRuns.resultJson}#>'{personStopAttempts,0}' || '{"state":"unconfirmed","fallback":"cancel_run"}'::jsonb)` })
         .where(eq(heartbeatRuns.id, f.runId));
@@ -587,7 +579,9 @@ describe("a manual Pause during a person's Stop", () => {
         await db.update(agentWakeupRequests).set({ payload: { ...(await wake()).payload, promotedAfterPersonStopRunId: randomUUID() } })
           .where(eq(agentWakeupRequests.id, queued[0]!.wakeupRequestId!));
         await heartbeat.cancelActiveForAgent(f.agentId);
-        expect((await wake()).status).toBe("cancelled");
+        // The lifecycle worker can win the cancellation. Its terminal
+        // run write precedes settlement of that run's wake.
+        await expect.poll(async () => (await wake()).status, { timeout: 10_000 }).toBe("cancelled");
         return;
       }
       if (first === "route") await heartbeat.cancelActiveForAgent(f.agentId);
