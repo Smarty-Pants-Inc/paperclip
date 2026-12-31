@@ -383,8 +383,9 @@ function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot
   return opening.size > 1;
 }
 
-/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run.
- * A message whose files this turn can't take has no say in it; one whose files it can take counts as a text does. */
+/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. What the queue passes over
+ * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new,
+ * or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
@@ -401,7 +402,8 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
   }).from(w).leftJoin(c, and(eq(c.companyId, issue.companyId), eq(c.issueId, issue.id), isNull(c.deletedAt),
     sql`${c.id}::text = ${w.payload}->>'commentId'`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
-      or ${w.status} = 'deferred_issue_execution')`)).orderBy(c.createdAt, c.id);
+      or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+        and (${c.id} is null or ${currentConversationCommentCondition()})))`)).orderBy(c.createdAt, c.id);
   const waiting = await waitingFileCommentIds(executor, issue, activeRun.id, all.flatMap(row => row.filed && row.id ? [row.id] : []));
   const rows = all.filter(row => !row.filed || !waiting.has(row.id!));
   const [opening] = rows;
