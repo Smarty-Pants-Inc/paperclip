@@ -14,6 +14,6 @@ await api(`/issues/${contextSnapshot.issueId}`, "PATCH", {
   comment: "The page isn't there yet.",
   executionPolicy: { monitor: {
     nextCheckAt: new Date(Date.now() + 3 * 60 * 60 * 1_000).toISOString(), scheduledBy: "assignee",
-    notes: "Is Dr. Lee's page ready? Then tell Sam.",
+    notes: "Check plan A. Then tell Sam.",
   } },
 });

@@ -53,7 +53,7 @@ export interface DerivedMonitorState {
   nextCheckAt: MonitorDate | null;
   attemptCount: number;
   serviceName: string | null;
-  /** What the agent will check, in the first sentence of its own note, and when it last checked. */
+  /** The note of the check, as it was written, and when the agent last checked. */
   note?: string;
   lastCheckedAt?: MonitorDate | null;
 }
@@ -189,16 +189,6 @@ export function formatMonitorAbsoluteFull(
   return `${datePart}, ${timePart}`;
 }
 
-/** Up to the first sentence end the browser finds. It takes the full stop of a title or an initial ("Dr. Lee") for one. */
-function firstSentence(text: string | null | undefined): string | undefined {
-  let first = "";
-  for (const { segment } of new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(text?.trim() ?? "")) {
-    first += segment;
-    if (!/(?<![\p{L}\p{N}])(?:Mr|Mrs|Ms|Dr|Prof|St|vs|\p{Lu})\.\s+$/u.test(first)) break;
-  }
-  return first.trim() || undefined;
-}
-
 export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = new Date()): DerivedMonitorState {
   if (issue.status === "done" || issue.status === "cancelled") {
     return { state: "none", source: "none", nextCheckAt: null, attemptCount: 0, serviceName: null };
@@ -228,7 +218,7 @@ export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = n
   const booked = serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
   const details = {
     source, nextCheckAt, attemptCount, serviceName,
-    note: booked ? firstSentence(policyMonitor?.notes ?? runtimeMonitor?.notes) : undefined,
+    note: booked ? (policyMonitor?.notes ?? runtimeMonitor?.notes)?.trim() : undefined,
     lastCheckedAt: booked ? runtimeMonitor?.lastTriggeredAt : undefined,
   } as const;
 

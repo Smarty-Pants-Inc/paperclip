@@ -33,11 +33,13 @@ for (const [form, viewport] of [["desktop", { width: 1440, height: 900 }], ["pho
       }, { timeout: 60_000, message: `turn ${turns} has answered and booked its check` }).toBe(turns);
       const strip = page.getByTestId("issue-monitor-composer-strip");
       const banner = page.locator('[role="note"]:not([data-testid])', { hasText: "You can write any time" });
-      // Both places say what the agent will check, and keep the rest of its note to the agent.
-      const bothSay = async (check: string) => {
+      // Both places show the note of the check as it was written, in two lines at most.
+      const bothSay = async (note: string) => {
         for (const place of [strip, banner]) {
-          await expect(place).toContainText(check, { timeout: 30_000 });
-          await expect(place, "the rest of the note is for the agent").not.toContainText("tell Sam");
+          const line = place.getByText(`It will check: ${note}`, { exact: true });
+          await expect(line).toBeVisible({ timeout: 30_000 });
+          expect(await line.evaluate(el => Math.round(el.clientHeight / parseFloat(getComputedStyle(el).lineHeight))),
+            "the note takes two lines at most").toBeLessThanOrEqual(2);
         }
       };
       const picture = (name: string) => page.screenshot({ path: testInfo.outputPath(`${name}.png`) });
@@ -45,7 +47,7 @@ for (const [form, viewport] of [["desktop", { width: 1440, height: 900 }], ["pho
       await answered(1);
       await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
       await expect(strip, "nobody has written yet, so the check is named").toContainText("You can write any time", { timeout: 30_000 });
-      await bothSay("It will check: Is Dr. Lee's page ready?");
+      await bothSay("Check plan A. Then tell Sam.");
       await expect(strip, "it hasn't checked yet").not.toContainText("Last checked");
       await picture("1-before-anybody-writes");
 
@@ -66,11 +68,11 @@ for (const [form, viewport] of [["desktop", { width: 1440, height: 900 }], ["pho
       const checkedAt = await page.evaluate(at => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(at)), lastTriggeredAt);
       await expect(strip, "after Check now it says when the agent last checked").toContainText("Last checked: ", { timeout: 30_000 });
       await expect(strip).toContainText(`, ${checkedAt}`);
-      await bothSay("It will check: Is Dr. Lee's page ready?");
+      await bothSay("Check plan A. Then tell Sam.");
       await picture("3-after-check-now");
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "nothing runs off the side").toBe(true);
 
-      // Other bookings on a task that hasn't been checked yet: a quoted question, no note at all, and the server's own wait for a
+      // Other bookings on a task that hasn't been checked yet: a long note, no note at all, and the server's own wait for a
       // provider's quota, whose note is an instruction to the server.
       const other = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
         title: "Look again tomorrow", status: "backlog", assigneeAgentId: f.agent.id } }));
@@ -80,8 +82,10 @@ for (const [form, viewport] of [["desktop", { width: 1440, height: 900 }], ["pho
           nextCheckAt: new Date(Date.now() + 86_400_000).toISOString(), scheduledBy: "board", ...monitor } } } }));
         await page.goto(`/${f.company.issuePrefix}/issues/${other.identifier}`);
       };
-      await book({ notes: "“Is the page ready?” Then tell Sam." });
-      await bothSay("It will check: “Is the page ready?”");
+      const long = "Is Dr. Lee's page ready? ".repeat(20).trim();
+      await book({ notes: long });
+      await bothSay(long);
+      await picture("4-a-long-note");
       for (const monitor of [{}, { serviceName: "AI provider quota", notes: "Provider usage quota reached; retry the original assignee at the provider reset time." }]) {
         await book(monitor);
         for (const place of [strip, banner]) {

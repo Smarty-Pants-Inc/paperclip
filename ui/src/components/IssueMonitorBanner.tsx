@@ -50,7 +50,7 @@ export interface MonitorSurfaceCopy {
   stripMeta: string[];
   /** Optional state-specific hint rendered beneath the strip metadata inside the left column. */
   stripHint?: string;
-  /** What the agent will check, in its own words. */
+  /** The note of the check, as it was written. Both surfaces hold it to two lines. */
   note?: string;
   /** `warning` (amber) once overdue, `info` (blue) while still on schedule. */
   tone: "info" | "warning";
