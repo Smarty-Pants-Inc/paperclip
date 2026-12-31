@@ -888,7 +888,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "POST /api/agents/me/secret-proposals": {
     "section": "Secrets",
-    "description": "Propose a secret or agent binding for approval"
+    "description": "Propose a secret, or bind an existing company secret to yourself or a report (no person needed under the company's automatic policy)"
   },
   "GET /api/agents/me/secret-proposals": {
     "section": "Secrets",
