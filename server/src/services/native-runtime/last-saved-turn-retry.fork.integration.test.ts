@@ -143,7 +143,7 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(next.status, next.error ?? "fresh start").toBe("succeeded");
     expect(next.nativeSessionId).not.toBe(t.saved.nativeSessionId);
     expect(next.runnerProfileJson?.lastSavedTurn).toBeUndefined();
-    expect((await t.turns()).at(-1)?.before).toBe(0);
+    expect((await t.turns()).at(-1)?.before).toBe(2);
   }, 300_000);
 
   async function cutTurn(sameBoot = false) {
@@ -214,9 +214,11 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     const next = (await t.drain()).at(-1)!, turns = await t.turns();
     expect(next.status, next.error ?? "next start").toBe("succeeded");
     expect(t.boxes.size).toBe(1);
-    expect(inventories > 0).toBe(which !== "off");
+    // On this line the switch covers only the further steps back. A start behind a restarted or cleared sandbox goes back without it.
+    expect(inventories).toBeGreaterThan(0);
     if (which.startsWith("live")) expect(survived).toBe(true);
-    if (which === "complete") {
+    // Here the start itself stops a Runner of the cut turn that still lives, and has the receipt before it goes back (stopCutRunner).
+    if (["complete", "live Runner", "off"].includes(which)) {
       expect(next.nativeSessionId).toBe(saved.nativeSessionId);
       expect(next.runnerProfileJson?.lastSavedTurn).toMatchObject({ savedRunId: saved.id, lostRunId: cut, sandbox: "reaped" });
       expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
@@ -267,7 +269,8 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
       expect((await t.current()).runId).toBe(fallen.id);
       await t.say(NEXT);
     }
-    const runs = await t.afterCrash(fallen.id, who), next = runs.at(-1)!;
+    // On this line her message waits for the server's own start and goes along with it (crash-start-owed.fork.ts).
+    const runs = await t.afterCrash(fallen.id), next = runs.at(-1)!;
     expect(runs).toHaveLength(5);
     if (who === "the server") expect(next).toMatchObject({ retryOfRunId: fallen.id, contextSnapshot: { requireSameSession: true } });
     expect(next, next.error ?? "second opening").toMatchObject({ status: "succeeded", nativeSessionId: saved.nativeSessionId,
@@ -278,7 +281,8 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
     expect(turns[2]!.text).toContain("Your last turn was cut off");
     expect(told(turns[2]!.text, CUT)).toBe(1);
-    expect(told(turns[2]!.text, NEXT)).toBe(who === "the person" ? 1 : 0);
+    // A message that joins a start on its way stands in the task's list and in the request itself. What counts is that one turn hears it.
+    expect(await t.heard(NEXT)).toBe(who === "the person" ? 1 : 0);
     expect(await db.select().from(issueComments).where(eq(issueComments.clientRequestId, `last-saved-turn:${cut}`))).toHaveLength(1);
     await t.recover();
     expect(await t.drain()).toHaveLength(5);
@@ -359,15 +363,15 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(await t.heard(NEXT)).toBe(1);
   }, 400_000);
 
-  boxIt("switching off before pickup leaves the queued reset alone", async () => {
+  boxIt("behind a restarted sandbox the next start goes back also without the switch", async () => {
     const t = await cutTurn();
     vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "0");
     await t.start({ forceFreshSession: true, freshOnlyAfterUnfinishedRun: true });
     const next = (await t.drain()).at(-1)!;
     expect(next.status, next.error ?? "fresh start").toBe("succeeded");
-    expect(next.nativeSessionId).not.toBe(t.saved.nativeSessionId);
-    expect(next.runnerProfileJson?.lastSavedTurn).toBeUndefined();
-    expect((await t.turns()).at(-1)?.before).toBe(0);
+    expect(next.nativeSessionId).toBe(t.saved.nativeSessionId);
+    expect(next.runnerProfileJson?.lastSavedTurn).toMatchObject({ savedRunId: t.saved.id, missingRunIds: [t.cut], sandbox: "restarted" });
+    expect((await t.turns()).at(-1)?.before).toBe(2);
   }, 300_000);
 
   boxIt("off leaves ordinary exact crash delivery alone", async () => {

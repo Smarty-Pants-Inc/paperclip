@@ -60,7 +60,7 @@ import { savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
 import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
-import { opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { startsSince } from "./undelivered-attachment.fork.js";
@@ -13124,7 +13124,8 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const back = await readLastSavedTurnPin(db, execution.binding);
   await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
     // The start that nobody confirmed can have saved itself since. That save holds its message, so the one before it is opened.
-    reopen: back?.sandbox === "unconfirmed" && back.retry?.manifestSha256 ? { savedRunId: back.savedRunId, failedRunId: back.retry.failedRunId, manifestSha256: back.retry.manifestSha256 } : undefined,
+    // So it is after a start that went back and fell: exactly the save that it had chosen.
+    reopen: back?.retry?.manifestSha256 && (back.sandbox === "unconfirmed" || opensSameSandboxSave(back)) ? { savedRunId: back.savedRunId, failedRunId: back.retry.failedRunId, manifestSha256: back.retry.manifestSha256 } : undefined,
     scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
     backupRoot: harnessBackupRoot(root), signal: stop,
     downloadIdleTimeoutMs: limits.idleMs, restoreMaxMs: limits.totalMs, replaceLocal: limits.replaceLocal,
@@ -29717,6 +29718,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // accepted, mark the checkpoint not resumable: the next run starts a fresh
   // provider session instead of failing once on the missing state. A retained
   // sandbox or SSH host keeps the live state, so it keeps the resume path.
+  // Fork: while a start of its own opens a saved Pi conversation, and after it failed to. A new conversation is saved as always.
+  let openingSaved = false;
   // Fork: only this acquisition's own checkpoint (keepsSavedIdleTurn) may keep the recovered predecessor's
   // verified idle save; a later run that direct-attaches to the warm runner received a turn and must save it.
   const createRunCheckpointRemoteRunner = (runCtx: {
@@ -29754,6 +29757,15 @@ async function createRunnerdBackendWithinSessionClaim(
         if (settlement !== "settled") throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unsettled");
         await savedIdleProof.verifySuspension();
         await runCtx.onLog?.("stdout", "[paperclip-runner] Verified the suspended Runner and kept its saved idle turn.\n");
+        return;
+      }
+      // Fork: this start never opened the conversation. Its Runner's state doesn't fit the journal that the next start goes on from,
+      // and holds nothing newer. The save of the run before it stays the one to open.
+      // Behind a cut turn the preceding journal is the cut one, not the save we just restored.
+      if (keepsSavedIdleTurn && openingSaved && (opensSameSandboxSave(await readLastSavedTurnPin(input.db, input.execution.binding))
+        || await savedByRunBeforeOpening(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+          nativeSessionId: nativeSessionKey(input.execution), scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex") }))) {
+        await runCtx.onLog?.("stdout", "[paperclip-runner] Kept the saved conversation: this start did not open it.\n");
         return;
       }
       let saved: boolean;
@@ -31559,6 +31571,7 @@ async function createRunnerdBackendWithinSessionClaim(
     },
     descriptor: () => (replacementBackend ?? backend).descriptor(),
     openSession: async (sessionInput) => {
+      openingSaved = false;
       await prepareDeferredRemoteLaunchInputs();
       cursorCloudRuntime?.register();
       try {
@@ -31581,7 +31594,11 @@ async function createRunnerdBackendWithinSessionClaim(
       cursorCloudRuntime?.register({ cleanupOnly: true });
       transientResumeProviderStateReadFailure = undefined;
       try {
+        openingSaved = input.execution.provider.kind === "pi_rpc" && (!input.restartRecovery || input.returnsToSavedConversation === true)
+          && !input.remoteWarmRecovery && !input.unsentAttachAfterRetiredRunnerExit
+          && (durableNativeHarnessStorage() !== null || !!await readLastSavedTurnPin(input.db, input.execution.binding));
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
+        if (result.recovered) openingSaved = false;
         // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail
         // the run here, before the runtime may archive the saved state and open a replacement.
         const checkpointRefusal = nativeCheckpointRefusalInRecovery(result as Parameters<typeof nativeCheckpointRefusalInRecovery>[0]);
@@ -31666,6 +31683,7 @@ async function createRunnerdBackendWithinSessionClaim(
       return { providerLeaseId, sandboxStop: "stop_and_retain" as const };
     },
     openReplacementSession: async (sessionInput, previous) => {
+      openingSaved = false;
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
         throw new NativeControllerDetachedForRestartError();
       }
