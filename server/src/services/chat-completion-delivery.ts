@@ -420,12 +420,38 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
   if (rows.length !== ids(run).length) throw new Error("chat_completion_superseded");
   return null;
 }
+/** Of the texts a turn saved, the one that may settle its report: the first that links a reported task, else the
+ * first. A message that joined the turn can be answered before the report is written. */
+export async function reportingReply<T extends { text: string }>(tx: Connection, runId: string, replies: T[]): Promise<T> {
+  const [run] = await tx.select({ updates: sql<Array<{ identifier?: string | null }> | null>`${heartbeatRuns.contextSnapshot}->'chatCompletionUpdates'` })
+    .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const reported = new Set((run?.updates ?? []).flatMap(update => update.identifier ? [update.identifier.toUpperCase()] : []));
+  return replies.find(reply => extractIssueReferenceMatches(reply.text)
+    .some(match => reported.has(match.identifier.toUpperCase()))) ?? replies[0]!;
+}
+
 /** The opening reply owns only the frozen input; later steering requires explicit attribution. */
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string, answers?: string[]) {
   let reported = answers;
   if (!reported) {
-    const [run] = await tx.select(completionReplyRunColumns).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [run] = await tx.select({ ...completionReplyRunColumns,
+      updates: sql<Array<{ identifier?: string | null }> | null>`${heartbeatRuns.contextSnapshot}->'chatCompletionUpdates'`,
+      joined: sql<boolean>`coalesce(jsonb_path_exists(${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
+        '$.* ? (@.status == "acknowledged")'), false)`,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     reported = run ? ids(run) : [];
+    // A message that joined the report's turn can draw the text to itself. Then only a task the text links is
+    // reported; the others stay queued, and the delivery's own repeat reports them.
+    if (run?.joined && reported.length) {
+      const [comment] = await tx.select({ body: issueComments.body }).from(issueComments)
+        .where(and(eq(issueComments.id, commentId), eq(issueComments.companyId, run.companyId)));
+      const linked = new Set(extractIssueReferenceMatches(comment?.body ?? "").map(match => match.identifier.toUpperCase()));
+      // The frozen updates are in the order of the delivery ids (prepareChatCompletionTurn).
+      reported = reported.filter((_, index) => {
+        const identifier = run.updates?.[index]?.identifier;
+        return !identifier || linked.has(identifier.toUpperCase());
+      });
+    }
   }
   if (!reported.length) return;
   await tx.update(deliveries).set({ status: "delivered", responseCommentId: commentId, error: null })

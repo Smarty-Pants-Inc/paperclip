@@ -188,7 +188,10 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
     ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : []), context.wakeCommentId,
     ...(readFirstTurnQueuedInputReceipt({ id: input.runId, contextSnapshot: context })?.commentIds ?? []),
   ].filter((id): id is string => typeof id === "string" && id.length > 0 && id !== input.messageId))];
-  if (!opening.length) return null;
+  // A report's turn: until it has replied, the finished task is as unanswered as an opening message.
+  const report = context.wakeReason === "chat_task_completed" &&
+    Array.isArray(context.chatCompletionDeliveryIds) && context.chatCompletionDeliveryIds.length > 0;
+  if (!opening.length && !report) return null;
   const [issue] = await executor.select({ conversationAgentId: issues.conversationAgentId })
     .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
   if (!issue?.conversationAgentId) return null;
@@ -204,14 +207,15 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
       where progress_run.id = ${input.runId} and progress_run.company_id = ${input.companyId}
         and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1);
   if (replied) return null;
-  const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
+  const earlier = opening.length ? await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
-    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId)));
-  if (!earlier.length) return null;
+    isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId))) : [];
+  if (!earlier.length && !report) return null;
   const many = earlier.length > 1;
   return {
-    text: `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`,
-    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : undefined,
+    text: (earlier.length ? `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]` : "") +
+      (report ? "\n\n[Paperclip note, not from the person: this turn reports finished delegated work, and the person hasn't got that report yet. Give them both: the report with its task link, and your answer to the message above. If you already wrote the report in this turn, don't write it again.]" : ""),
+    combinedOpeningId: opening.length === 1 ? earlier[0]?.id : undefined,
   };
 }
 

@@ -36,6 +36,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
 import {
+  chatReportRunTakesPersonMessage,
   deferredWakeIsChatRequest,
   firstTurnClaimedCommentIds,
   readFirstTurnQueuedInputReceipt,
@@ -378,13 +379,32 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
   return wait.savedAtPauseStop === true || wait.trigger === "pause_lifted";
 }
 
+type ReportWake = Pick<IssueQueueWake, "payload"> & Partial<Pick<IssueQueueWake, "requestedByActorType" | "requestedByActorId">>;
+
+/** A finished task's report takes into its live turn only what its first turn would take (first-turn-queued-input.ts):
+ * the chat person's own message of the chat's current session. Anything else waits for a turn of its own. Without a
+ * requester the question is about the chat person's next message. */
+async function reportTurnRefuses(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id" | "contextSnapshot">, wake: ReportWake) {
+  if (run.contextSnapshot?.wakeReason !== "chat_task_completed") return false;
+  const [row] = await executor.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId,
+    conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+    conversationSessionGeneration: issues.conversationSessionGeneration,
+  }).from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
+    sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`)).where(eq(heartbeatRuns.id, run.id));
+  return !row || !chatReportRunTakesPersonMessage(wake.requestedByActorType === undefined
+    ? { requestedByActorType: "user", requestedByActorId: row.conversationUserId }
+    : { requestedByActorType: wake.requestedByActorType, requestedByActorId: wake.requestedByActorId ?? null },
+    { agentId: row.agentId, responsibleUserId: row.responsibleUserId, contextSnapshot: run.contextSnapshot }, row);
+}
+
 /** The reply publisher cannot attribute an opening final to several questions once a steer joins the turn: an
  * opening with more than one input (a batch, or a carried question plus a message) is held, so the release drain
- * takes the next message. A report run publishes only its opening reply, never a separate reply to a steer. */
-function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot">, wake: Pick<IssueQueueWake, "payload">) {
+ * takes the next message. A finished task's report takes only its own chat person's message (reportTurnRefuses). */
+async function waitsForCarriedOpening(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id" | "contextSnapshot">,
+  wake: ReportWake) {
   // Parked input has no independent turn. Interaction responses have their own delivery contract.
   if (wake.payload?.preDispatchInputOnly === true || isInteractionWake(wake)) return false;
-  if (run.contextSnapshot?.wakeReason === "chat_task_completed") return true;
+  if (await reportTurnRefuses(executor, run, wake)) return true;
   const opening = new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot),
     ...(readFirstTurnQueuedInputReceipt({ id: run.id, contextSnapshot: run.contextSnapshot })?.commentIds ?? [])]);
   return opening.size > 1;
@@ -467,7 +487,7 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   if (!run || run.status !== "running") return;
   // Behind a carried opening nothing more is steered (findAutomaticSteeringHead holds it and a person's Steer is refused):
   // the queue shows the next message held for its own turn and offers no Steer.
-  const separate = waitsForCarriedOpening(run, wake);
+  const separate = await waitsForCarriedOpening(executor, run, wake);
   if (separate) queue.steeringDisposition = "unsupported";
   const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
   // While the turn is starting, or can't be steered at all, no Steer is offered that would have to be taken away.
@@ -584,7 +604,7 @@ export async function findAutomaticSteeringHead(
     const parkedCurrent = parked && issue.conversationAgentId
       ? await parkedInCurrentSession(executor, issue, wake, ordered.map(comment => comment.id)) : null;
     if (parkedCurrent && parkedCurrent.size === 0) continue;
-    if (issue.conversationAgentId && waitsForCarriedOpening(activeRun, wake)) return null;
+    if (issue.conversationAgentId && await waitsForCarriedOpening(executor, activeRun, wake)) return null;
     if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = mode === "manual"
       ? activeRun.createdAt.getTime() : await chatSteeringBoundary(executor, issue, activeRun);
     if (pauseSaved(wake)) {
@@ -644,7 +664,7 @@ export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRo
   if (await issueTreeControlService(executor as Db).getActivePauseHoldGate(current.companyId, current.id)) return false;
   if (await conversationDeliveryBlock(executor as Db, current)) return false;
   // The new message's own wake would be an ordinary comment wake.
-  if (waitsForCarriedOpening(run, { payload: {} })) return false;
+  if (await waitsForCarriedOpening(executor, run, { payload: {} })) return false;
   if (await chatSteeringBoundary(executor, current, run) > Date.now()) return false;
   const wakes = await executor.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, current.companyId), eq(agentWakeupRequests.agentId, current.assigneeAgentId),
@@ -1112,7 +1132,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             if (group) queue.revision = group.revision;
             // Explicit Steer and routed sends must honor the same boundary as
             // automatic delivery, even if the caller saw an earlier queue.
-            if (issue.conversationAgentId && run && wake && waitsForCarriedOpening(run, wake)) {
+            if (issue.conversationAgentId && run && wake && await waitsForCarriedOpening(tx, run, wake)) {
               throw new QueuedCommentMutationError("queued_response_requires_fresh_session",
                 "The agent is answering a batch of messages. This message stays queued for the next turn.");
             }

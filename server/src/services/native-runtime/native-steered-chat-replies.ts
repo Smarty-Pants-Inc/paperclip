@@ -37,8 +37,7 @@ export async function readSteeredChatReplies(tx: Db, input: {
   responseInput: Parameters<typeof resolveHeartbeatRunResponse>[0];
 }) {
   const context = parseObject(input.contextSnapshot);
-  if (parseObject(input.resultJson)[RUN_CONTENT_DELETED_MARKER] != null ||
-    (Array.isArray(context.chatCompletionDeliveryIds) && context.chatCompletionDeliveryIds.length > 0)) return null;
+  if (parseObject(input.resultJson)[RUN_CONTENT_DELETED_MARKER] != null) return null;
   const acks = acknowledgedSteering(input.resultJson).filter(ack => ack.turnId === input.turnId);
   if (acks.length === 0 || input.finals.length < 2) return null;
   const openIds = [...new Set([
