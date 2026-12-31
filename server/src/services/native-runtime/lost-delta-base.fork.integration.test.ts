@@ -8,7 +8,7 @@ import { asc, desc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
-import { activityLog, agents, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -64,6 +64,19 @@ describeEmbeddedPostgres("a task whose last save needs a base that the store has
     return { base, small, back, workspaceId: (await workspace()).id,
       saves: (await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.companyId, t.companyId))).length };
   }
+  /** Another agent gave the task away, from a task of his own. He is at work, so what reaches him stays in his queue. */
+  async function givenByAgent() {
+    const maker = randomUUID(), origin = randomUUID(), run = randomUUID(), companyId = t.companyId;
+    await t.db.insert(agents).values({ id: maker, companyId, name: "Manager", role: "ceo", status: "running", adapterType: "process", runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+    await t.db.insert(issues).values({ id: origin, companyId, title: "Coordinate", status: "in_progress", assigneeAgentId: maker, responsibleUserId: t.owner });
+    await t.db.insert(heartbeatRuns).values([{ id: run, companyId, agentId: maker, issueId: origin, status: "succeeded", contextSnapshot: { issueId: origin }, finishedAt: new Date() },
+      { companyId, agentId: maker, status: "running", startedAt: new Date() }]);
+    await t.db.update(issues).set({ createdByAgentId: maker, originRunId: run }).where(eq(issues.id, t.issueId));
+    await t.db.insert(activityLog).values({ companyId, actorType: "agent", actorId: maker, agentId: maker, runId: run, action: "issue.created", entityType: "issue", entityId: t.issueId,
+      details: { assigneeAgentId: t.agentId } });
+    return { maker, origin, heard: () => t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, maker)) };
+  }
+  const holds = () => t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
   const removeBox = () => environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }).destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
   async function press() {
     const failed = (await t.runs()).at(-1)!, app = express();
@@ -106,8 +119,7 @@ describeEmbeddedPostgres("a task whose last save needs a base that the store has
     // The server says it once, and keeps the same one case open. Neither offers a try that can't help.
     const said = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.authorType === "system");
     expect(said.filter(comment => comment.body.includes("Trying again doesn't help until that part is back."))).toHaveLength(1); expect(said.map(comment => comment.body).join("\n")).not.toMatch(/Press Retry/);
-    const cases = await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
-    expect(cases).toEqual([expect.objectContaining({ cause: "stranded_assigned_issue", status: "active", nextAction: expect.stringContaining("write a message here") })]);
+    expect(await holds()).toEqual([expect.objectContaining({ cause: "stranded_assigned_issue", status: "active", nextAction: expect.stringContaining("write a message on this task") })]);
   }
 
   boxIt("stops by name and stays in its folder: after a message, Retry and the server's own work, and goes on when the base is back", async () => {
@@ -120,6 +132,20 @@ describeEmbeddedPostgres("a task whose last save needs a base that the store has
     expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
     expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("never committed\n");
     expect(await t.heard(WORDS)).toBe(1);
+    expect(await holds()).toEqual([expect.objectContaining({ ownerType: "board", status: "resolved" })]);
+  }, 280_000);
+
+  boxIt("tells the agent who gave the task away first, and goes on when the base is back", async () => {
+    const work = await smallSaved(), { maker, origin, heard } = await givenByAgent(); await removeBox();
+    await t.say(WORDS); await t.drain(); await expectStopped(work, 4);
+    for (let pass = 0; pass < 2; pass++) await t.heartbeat.reconcileStrandedAssignedIssues();
+    expect(await holds()).toEqual([expect.objectContaining({ ownerType: "agent", ownerAgentId: maker, returnOwnerAgentId: t.agentId })]);
+    expect(await heard()).toEqual([expect.objectContaining({ reason: "issue_blocker_stalled", status: "queued", payload: expect.objectContaining({ issueId: origin, stalledIssueId: t.issueId }) })]);
+    await t.say("And July."); await t.drain(); await expectStopped(work, 5); expect(await heard()).toHaveLength(1);
+    await work.back(); await t.say("It's repaired."); await t.drain();
+    expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+    expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("never committed\n");
+    expect(await holds()).toEqual([expect.objectContaining({ status: "resolved" })]);
   }, 280_000);
 
   boxIt("keeps the old sandbox after such a stop, which has the only whole copy of the folder, also at the end of the task", async () => {

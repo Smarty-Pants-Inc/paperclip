@@ -206,7 +206,8 @@ function record(value: unknown) {
 export async function preparedContextSnapshot(db: Db, context: Record<string, unknown>, scope: RunScope) {
   let wake = record(context.paperclipWake);
   const action = record(record(wake?.blockerStall)?.recoveryAction);
-  if (action?.ownerType === "agent" && isAssignmentRefusal(action.cause)) {
+  // Fork: an active action of an agent is always such a maker's.
+  if (action?.ownerType === "agent" && (isAssignmentRefusal(action.cause) || action.status === "active")) {
     // Origin readers may not read the refused task. Keep its two IDs in
     // context.blockerStall, not a second copy of the live maker instruction.
     wake = { ...wake, blockerStall: null };
