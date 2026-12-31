@@ -342,6 +342,8 @@ export interface ChatFailedRunRetryResponse {
 }
 
 export interface HeartbeatRunEvent {
+  /** Only on reduced pages when the full event file couldn't be read. */
+  archiveUnavailable?: boolean;
   id: number;
   companyId: string;
   runId: string;

@@ -708,6 +708,11 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
       {(events.length > 0 || eventsError) && (
         <div>
           <div className="mb-2 text-xs font-medium text-muted-foreground">Events ({events.length})</div>
+          {events.some(event => event.archiveUnavailable) && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Full event history is unavailable. Showing the steps kept in the database.
+              </p>
+            )}
           {eventsError && <p className="text-sm text-destructive">{eventsError}</p>}
           {(hasMoreEvents || eventsError) && (
             <Button variant="outline" size="sm" disabled={loadingMoreEvents} onClick={() => loadMoreEventsRef.current?.()}>

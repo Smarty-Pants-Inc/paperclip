@@ -1022,6 +1022,11 @@ export function RunnerInspector({
         <SheetHeader className="border-b border-border pr-12">
           <div className="flex flex-wrap items-center gap-2">
             <SheetTitle>Runner Inspector</SheetTitle>
+            {events.some(event => event.archiveUnavailable) && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Full event history is unavailable. Showing the steps kept in the database.
+              </p>
+            )}
             {inspection?.trace ? (
               <>
                 <Badge variant={statusVariant(inspection.trace.status)}>

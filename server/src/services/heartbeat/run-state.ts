@@ -45,6 +45,7 @@ import {
   agentRuntimeState,
   agentTaskSessions,
   heartbeatRunEvents,
+  heartbeatRunEventShortenings,
   heartbeatRuns,
   workspaceRestoreFailureCodesSql,
   issues,
@@ -77,6 +78,7 @@ import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "
 import { isUnsafeSessionWorkspaceCwd } from "../session-workspace-cwd.js";
 import { runContentDeleted, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { presentStorageFailureMessage } from "../../storage/storage-unavailable.js";
+import { markFor, originalPage } from "../run-event-copies/shortened.js";
 import { mergeRunSpanEvents, runEventPageLimit, runSpanEventSnapshotColumns, type RunSpanEventSnapshot } from "./run-span-events.js";
 import {
   createRunSecretRedactionRegistry,
@@ -2553,6 +2555,7 @@ export function createHeartbeatRunState(db: Db) {
 
     listEvents: async (runId: string, afterSeq = 0, limit = 200, view: boolean | "full" | "conversation" | "reasoning" = false) => {
       let snapshot: RunSpanEventSnapshot | null = null;
+      let archiveUnavailable = false;
       const reduced = view === "reasoning" ? reasoningEventView() : view === true || view === "conversation"
         ? { columns: conversationEventColumns(runId), condition: conversationEventCondition(runId) }
         : null;
@@ -2590,12 +2593,14 @@ export function createHeartbeatRunState(db: Db) {
           Object.keys(columns).map((key) => [key, page[key as keyof typeof columns]]),
         ) as unknown as typeof columns;
         const rows = await db
-          .select({ ...pageColumns, spanIndexed: sql<boolean>`${heartbeatRuns.logSpanIndex} is not null` })
+          .select({ ...pageColumns, spanIndexed: sql<boolean>`${heartbeatRuns.logSpanIndex} is not null`,
+            shortened: sql<boolean>`exists(select from ${heartbeatRunEventShortenings} s
+              where s.run_id=${heartbeatRuns.id} and s.company_id=${heartbeatRuns.companyId})` })
           .from(heartbeatRuns)
           .leftJoinLateral(page, sql`true`)
           .where(eq(heartbeatRuns.id, runId))
           .orderBy(asc(page.seq));
-        events = rows.filter((row) => row.id != null).map(({ spanIndexed: _spanIndexed, ...event }) => event);
+        events = rows.filter((row) => row.id != null).map(({ spanIndexed: _spanIndexed, shortened: _shortened, ...event }) => event);
         if (rows[0]?.spanIndexed) {
           snapshot = await db
             .select(runSpanEventSnapshotColumns)
@@ -2604,12 +2609,36 @@ export function createHeartbeatRunState(db: Db) {
             .then((found) => found[0]?.logSpanIndex != null ? found[0] : null);
           if (snapshot) events = await readDatabaseEvents();
         }
+        if (rows[0]?.shortened) {
+          const mark = await markFor(db, runId);
+          if (!mark) {
+            // Put back committed after the page snapshot.
+            events = await readDatabaseEvents();
+          } else if (afterSeq < mark.nextEventSeq - 1 && !await runContentDeleted(db, mark.companyId, runId)) {
+            try {
+              const original = await originalPage(mark, afterSeq, pageLimit());
+              // Retry may have appended receipts since shortening. Those
+              // are newer than the file, and must still be visible.
+              const tail = events.filter(event => event.seq >= mark.nextEventSeq);
+              if (!await runContentDeleted(db, mark.companyId, runId)) events = [...original, ...tail].slice(0, pageLimit());
+              else events = await readDatabaseEvents();
+            } catch {
+              // The reduced page remains useful even when verification fails.
+              archiveUnavailable = true;
+            }
+          }
+        }
       }
-      if (snapshot && !snapshot.contentDeletedAt) {
+      // During an archive outage even indexed spans may be unavailable.
+      // The reduced database page must not depend on another store read.
+      if (snapshot && !snapshot.contentDeletedAt && !archiveUnavailable) {
         events = await mergeRunSpanEvents(snapshot, events, { afterSeq, limit: pageLimit() });
         if (events.some(({ id }) => id < 0) && await runContentDeleted(db, snapshot.companyId, runId)) {
           events = await readDatabaseEvents();
         }
+      }
+      if (archiveUnavailable && events.length) {
+        return events.map(event => ({ ...event, archiveUnavailable: true }));
       }
       if (events.length || afterSeq !== 0) return events;
 

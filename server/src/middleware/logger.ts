@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import pino from "pino";
 import { newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { postgresErrorCode } from "../services/transient-lock-contention.js";
@@ -73,6 +74,20 @@ function prettyTransport() {
     },
   });
   return cache[PRETTY_TRANSPORT_KEY];
+}
+
+/**
+ * Ends the log for good and waits until its last line is written. For a command that promises its result as the last
+ * line: the pretty-print worker writes on its own time, and a flush only reaches its input. Log nothing afterwards.
+ */
+export async function endLog(): Promise<void> {
+  const transport = (globalThis as typeof globalThis & PrettyTransportCache)[PRETTY_TRANSPORT_KEY] as
+    (ReturnType<typeof pino.transport> & { writable: boolean; ref(): void }) | undefined; // Not in its published types.
+  if (!transport?.writable) return; // In production each line is written before the call returns.
+  transport.ref(); // Else the process may end while the worker still writes.
+  const closed = once(transport, "close").catch(() => {}); // A log that fails must not cost the result.
+  transport.end();
+  await closed;
 }
 
 // An error that defines bounded log fields is logged by them alone, never by its
