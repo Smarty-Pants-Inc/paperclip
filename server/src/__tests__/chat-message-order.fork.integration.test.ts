@@ -35,7 +35,7 @@ import { createStorageService } from "../storage/service.js";
 
 type Backend = NonNullable<runs.HeartbeatServiceOptions["nativeSessionBackendFactory"]>;
 type Turn = { run: string; pid: number; opening: string; inbox: { id: string; text: string }[] };
-type Finish = "answer" | "fail" | "cancel" | "first-only";
+type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers";
 const shared = crossProcessWorkEnabled();
 const service = runs.heartbeatService;
 
@@ -76,6 +76,9 @@ function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Prom
         if (finish !== "cancel") {
           const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run));
           const answers = [row?.context?.wakeCommentId, ...inbox.map(m => m.id)].filter(Boolean);
+          // What opened the reply first, naming no message, then the messages that joined it.
+          if (finish === "two answers") yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
+            text: "The watering is on time.", answers: [] }, `${turnId}:final:b0`);
           yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
             text: finish === "first-only" ? "The planter is 30 cm wide." : `Garden reply ${turnId}.`,
             answers: finish === "first-only" ? answers.slice(0, 1) : answers }, `${turnId}:final:b1`);
@@ -548,6 +551,18 @@ if (process.argv[2] === "--report-server") {
         payload: { issueId, commentId: id }, contextSnapshot: { issueId, commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
       await send(words[2]!); finish(); await turn(1);
       expect((await settled()).slice(1)).toEqual(words.slice(0, 3).map(word => [word]));
+    }, 120_000);
+
+    it("posts what a check without a message found and the answer to a text that joined it", async () => {
+      const finish = await ending(), next = hold(1);
+      await owner!.heartbeat.wakeup(agentId, { source: "automation", reason: "issue_monitor_due", triggerDetail: "system",
+        requestedByActorType: "system", requestedByActorId: "monitor", payload: { issueId, mutation: "monitor" },
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_monitor_due", source: "issue.monitor" } });
+      finish(); const check = await turn(1);
+      await send(words[0]!); await look(); next("two answers");
+      expect((await settled()).slice(1)).toEqual([["", words[0]]]);
+      const replies = await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.createdByRunId, check.run)).orderBy(issueComments.createdAt);
+      expect(replies.map(reply => reply.body.replace(/ [0-9a-f-]{36}/, ""))).toEqual(["The watering is on time.", "Garden reply."]);
     }, 120_000);
 
     it("returns just the unanswered order after a partial answer", async () => {
