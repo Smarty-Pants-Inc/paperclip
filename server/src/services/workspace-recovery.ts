@@ -881,17 +881,20 @@ export async function scheduleRecoveredWorkspaceCleanup(db: Db, run: typeof hear
  * waits stay with the obligation pass. */
 export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedOnly = false, obligationsOnly = false, inFlightRunIds: string[] = [],
   dueOnly = false) {
-  const cleanup = sql`(((${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,resourceDisposition}' = 'destroy'
-    and ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,leaseId}' is not null)
-    or (${heartbeatRuns.runnerProfileJson}->>'nativeResourceDisposition' = 'destroy'
-      and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,schema}' = 'paperclip.remote-workspace-run.v1'
-      and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'saved')) and exists (
-    select 1 from ${environmentLeases} where ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
-    and ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
-    and ${environmentLeases.id}::text = coalesce(${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,leaseId}',
-      ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}')
-    and ${environmentLeases.status} = 'released' and ${environmentLeases.cleanupStatus} = 'success'
-    and ${environmentLeases.metadata}->'workspaceRecoveryCleanup' is null))`;
+  // Open the run's profile only for a lease that can still need cleanup.
+  const cleanup = sql`exists (select 1 from ${environmentLeases}
+    where ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
+      and ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
+      and case when ${environmentLeases.status} = 'released' and ${environmentLeases.cleanupStatus} = 'success'
+        and ${environmentLeases.metadata}->'workspaceRecoveryCleanup' is null
+      then ((${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,resourceDisposition}' = 'destroy'
+          and ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,leaseId}' is not null)
+        or (${heartbeatRuns.runnerProfileJson}->>'nativeResourceDisposition' = 'destroy'
+          and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,schema}' = 'paperclip.remote-workspace-run.v1'
+          and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'saved'))
+        and ${environmentLeases.id}::text = coalesce(${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,leaseId}',
+          ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}')
+      else false end)`;
   // A server can die between committing the recovery receipt and handing the
   // result back to the finalizer. Rediscover that handoff, not another copy.
   const pendingResult = sql`(${issueRecoveryActions.status} in ('active', 'escalated')
@@ -927,17 +930,24 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
         ${issueRecoveryActions.evidence}#>>'{nativeBootstrapFailureBlock,statusVersion}' = ${issues.statusVersion}::text)))`;
   const now = Date.now();
   const dueHold = sql`(${retainedSourceFallbackDueCondition(now)} or ${stopProofRearmDueCondition(now)} or ${capturePolicyRearmDueCondition(now)})`;
-  // Only the run's id is used: its attempt reads the run again when it needs it. A whole row weighs hundreds of kilobytes.
-  return db.select({ action: issueRecoveryActions, run: { id: heartbeatRuns.id } }).from(issueRecoveryActions)
+  // Order the partial index's candidates before the expensive run probes. OFFSET 0
+  // keeps this order below the join; only the fully qualified page is limited.
+  const sources = db.select().from(issueRecoveryActions).where(and(
+    sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+    cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
+    unfinishedOnly ? sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
+      or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
+        and ${issueRecoveryActions.evidence}->>'bootstrapPreparationSettledAt' is not null
+        and coalesce(${issueRecoveryActions.evidence}->>'bootstrapPreparationContinuation', 'pending') = 'pending'))` : undefined,
+    // All three re-arm/fallback paths in dueHold require exhaustion.
+    dueOnly ? sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'` : undefined,
+  )).orderBy(sql`${issueRecoveryActions.id} offset 0`).as("issue_recovery_actions");
+  return db.select({ action: issueRecoveryActions, run: { id: heartbeatRuns.id } }).from(sources)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id,
       sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
         then (${issueRecoveryActions.evidence}->>'runId')::uuid end`)))
     .where(and(inArray(heartbeatRuns.status, terminal),
       workspaceRecoverySourceEligible(true), not(saveWaitsOnEmergencyStop()),
-      unfinishedOnly ? sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
-        or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
-          and ${issueRecoveryActions.evidence}->>'bootstrapPreparationSettledAt' is not null
-          and coalesce(${issueRecoveryActions.evidence}->>'bootstrapPreparationContinuation', 'pending') = 'pending'))` : undefined,
       obligationsOnly ? sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
         or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete' and (${cleanup} or ${interruptedPreparation} or ${pendingResult})) or ${waitingInput}
         or ${dueHold})` : undefined,
@@ -948,7 +958,6 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
           or ${newStopReceipt(now)} or ${savedStopReceipt()}))`,
       sql`(${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' is distinct from 'recovered' or
         ${cleanup} or ${waitingInput} or ${interruptedPreparation} or ${pendingResult})`,
-      cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
       inFlightRunIds.length ? notInArray(heartbeatRuns.id, inFlightRunIds) : undefined,
     )).orderBy(asc(issueRecoveryActions.id)).limit(5);
 }
