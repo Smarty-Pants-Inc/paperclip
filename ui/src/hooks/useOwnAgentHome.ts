@@ -1,4 +1,5 @@
 import { useContext, useMemo } from "react";
+import type { Agent, PrimaryAgentPreference } from "@paperclipai/shared";
 import { QueryClientContext, useQuery, type QueryClient } from "@tanstack/react-query";
 import { agentsApi } from "@/api/agents";
 import { useAccountSessionQuery, useCompanyListQuery } from "@/api/companies-query";
@@ -14,14 +15,19 @@ import { useShortMenus } from "./useShortMenus";
 /** `action` names what could not be read, for the error page. */
 type Answer = OwnAgentHome & { error: unknown; action?: string; retry: () => void };
 
-/** How often one question starts over at most, so that it ends in a company where something moves all the time. */
+/** How often one question is asked before the page offers Retry, in a company where something changes all the time. */
 const MOST_ROUNDS = 5;
 let questions = 0;
+
+function addressOf(roster: readonly Agent[], id: string | null) {
+  const agent = roster.find((item) => item.id === id);
+  return agent && agent.status !== "terminated" ? agentRouteRef(agent) : null;
+}
 
 /**
  * Asks the server for the person's main agent and its address, with requests of its own: one that is
  * already under way was sent earlier, so its answer can be older than a change made since then.
- * The main agent comes last, and is asked again if news of it arrives while its answer is on the way.
+ * If news of either arrives meanwhile, both are asked again. An answer known to be old opens nothing.
  */
 async function askForOwnAgent(client: QueryClient, companyId: string, userId: string, question: number, signal: AbortSignal) {
   const account = bindAccount(client);
@@ -29,38 +35,43 @@ async function askForOwnAgent(client: QueryClient, companyId: string, userId: st
   const home = client.getQueryCache().find({ queryKey: queryKeys.primaryAgent.home(companyId, userId, question), exact: true });
   const mine = queryKeys.primaryAgent.mine(companyId, userId);
   const list = queryKeys.agents.list(companyId);
-  let roster = await agentsApi.list(companyId, options);
+  const known = () => ({
+    mine: client.getQueryState<PrimaryAgentPreference>(mine),
+    list: client.getQueryState<Agent[]>(list),
+  });
   let missing: string | null = null;
-  for (let round = 1; ; round += 1) {
+  for (let round = 0; round < MOST_ROUNDS; round += 1) {
     home?.setState({ isInvalidated: false });
-    const knownAt = client.getQueryState(mine)?.dataUpdatedAt;
+    const before = known();
+    const roster = await agentsApi.list(companyId, options);
     const preference = await primaryAgentApi.get(companyId, options);
     const id = preference.primaryAgentId;
-    const agent = id ? roster.find((item) => item.id === id) : undefined;
-    // A live event marks this question; a choice made on this page, or a later answer, is in the shared cache.
-    const outdated = () => {
-      const known = client.getQueryState<typeof preference>(mine);
-      return !!home?.state.isInvalidated || (known?.dataUpdatedAt !== knownAt && !!known?.data && known.data.primaryAgentId !== id);
-    };
-    const last = round === MOST_ROUNDS;
-    if (id && !agent && missing !== id && !last) {
+    if (id && missing !== id && !roster.some((agent) => agent.id === id)) {
       // Made after the list was read. An agent the next list lacks as well has no address.
       missing = id;
-      roster = await agentsApi.list(companyId, options);
       continue;
     }
-    if (outdated() && !last) continue;
-    if (!outdated() && account.isCurrentAccount()) {
+    const agentRef = addressOf(roster, id);
+    // A live event marks this question. A change made on this page, or a later answer, is in the shared cache.
+    const outdated = () => {
+      const now = known();
+      return !!home?.state.isInvalidated
+        || (now.mine?.dataUpdatedAt !== before.mine?.dataUpdatedAt && !!now.mine?.data && now.mine.data.primaryAgentId !== id)
+        || (now.list?.dataUpdatedAt !== before.list?.dataUpdatedAt && !!now.list?.data && addressOf(now.list.data, id) !== agentRef);
+    };
+    if (outdated()) continue;
+    if (account.isCurrentAccount()) {
       // The sidebar and the chat read these. An older request still under way must not put its answer over them.
       await Promise.all([mine, list].map((queryKey) => client.cancelQueries({ queryKey, exact: true })));
-      if (outdated() && !last) continue;
-      if (!outdated() && account.isCurrentAccount()) {
+      if (outdated()) continue;
+      if (account.isCurrentAccount()) {
         client.setQueryData(mine, preference);
         client.setQueryData(list, roster);
       }
     }
-    return { agentRef: agent && agent.status !== "terminated" ? agentRouteRef(agent) : null };
+    return { agentRef };
   }
+  throw new Error("The main agent or the list of agents changed each time they were read.");
 }
 
 function useAnswer(client: QueryClient, companyIdGiven: string | null | undefined, wanted: boolean): Answer | undefined {
