@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { companies, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
@@ -42,11 +42,28 @@ const wakeEndsAt = sql`(${environmentLeases.metadata}#>>'{sandboxWakeAttempt,unt
 
 /** A sandbox of a stopped company that says it is stopped, while a wake is on its way to it or got no answer. A start tries for
  * six minutes at most, so an older mark isn't of this STOP. The date comes first: it spares reading the long column. */
-export function sandboxWakeUnsettled() {
-  return and(emergencyStopped(), eq(environmentLeases.status, "released"),
-    sql`${environmentLeases.updatedAt} > ${companies.stoppedAt} - interval '10 minutes'`,
+function recentRelease(stoppedAt: SQLWrapper) {
+  return and(eq(environmentLeases.status, "released"),
+    sql`${environmentLeases.updatedAt} > ${stoppedAt} - interval '10 minutes'`);
+}
+
+function wakeInFlight() {
+  return and(
     sql`${environmentLeases.metadata}->${SANDBOX_WAKE_KEY}->>'leaseId' = ${environmentLeases.id}::text`,
-    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' is distinct from 'destroyed'`);
+    sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' is distinct from 'destroyed'`,
+  );
+}
+
+export function sandboxWakeUnsettled() {
+  return and(emergencyStopped(), recentRelease(companies.stoppedAt), wakeInFlight());
+}
+
+// Read the company's STOP time once in the lease query's own snapshot. CASE keeps the metadata
+// closed on old releases and when there is no such STOP (the scalar subquery returns NULL).
+export function sandboxWakeUnsettledForCompany(db: Db, companyId: string) {
+  const stop = db.select({ at: companies.stoppedAt }).from(companies).where(and(eq(companies.id, companyId), emergencyStopped()));
+  return and(eq(environmentLeases.companyId, companyId),
+    sql`case when ${recentRelease(sql`(${stop})`)} then ${wakeInFlight()} else false end`);
 }
 
 /** The company is on Emergency STOP: a start may not wake a sandbox again, nor take a new one instead. */

@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { and, count, desc, eq, exists, gt, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -25,7 +25,7 @@ import { environmentService } from "./environments.js";
 import { httpErrorCode } from "./heartbeat/run-stop-errors.js";
 import { mapWithConcurrency } from "./issue-comment-stats.js";
 import { trackIdleWork } from "./task-admission.js";
-import { sandboxWakeUnsettled } from "./own-sandbox-stop.fork.js";
+import { sandboxWakeUnsettledForCompany } from "./own-sandbox-stop.fork.js";
 import { keptSandboxRunning } from "./sandbox-stop-and-retain.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyGitHubCompanyChange } from "./github-connection-notifications.js";
@@ -73,8 +73,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   const unfinishedRun = inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]);
   const recentCreation = gt(sandboxCreationOperations.createdAt, new Date(checkedAt.getTime() - SANDBOX_CREATION_GRACE_MS));
   // Fork: a wake that is on its way counts here, and not where a company is deleted.
-  const unconfirmedLeaseWhere = or(unconfirmedCompanyLease(companyId), and(eq(environmentLeases.companyId, companyId),
-    exists(db.select({ id: companies.id }).from(companies).where(and(eq(companies.id, companyId), sandboxWakeUnsettled())))));
+  const unconfirmedLeaseWhere = or(unconfirmedCompanyLease(companyId), sandboxWakeUnsettledForCompany(db, companyId));
 
   const [company, runCounts, browserSessionRow, controllerLeaseRow, pendingCreations, activeLeaseRows, receiptRow] = await Promise.all([
     db

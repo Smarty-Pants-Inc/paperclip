@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: fork-only stop status and cleanup deadlines share a database without other workers or deadlines.
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, environmentLeases, heartbeatRuns, sandboxCreationOperations } from "@paperclipai/db";
 import { getCompanyStopStatus } from "../services/company-emergency-stop.js";
@@ -9,6 +9,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { requireSandboxProvider } from "../services/sandbox-provider-runtime.js";
 import { prepareUnconfirmedSourceSandboxStop } from "../services/sandbox-stop-and-retain.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureClientQueries, flattenRawPlan } from "./helpers/query-plan.js";
 
 const suite = (await getEmbeddedPostgresTestSupport()).supported ? describe : describe.skip;
 
@@ -32,6 +33,62 @@ suite("sandbox work during Emergency STOP", () => {
     await db.delete(environmentLeases);
   });
   afterAll(async () => { await database?.cleanup(); });
+
+  it("counts a recent wake alone as unconfirmed, but only for its own emergency stop", async () => {
+    const id = "abcdefab-1234-4567-8901-abcdefabcdef";
+    const [company] = await db.select().from(companies).where(eq(companies.id, stopped));
+    const cutoff = new Date(company!.stoppedAt!.getTime() - 600_000);
+    const wake = { sandboxWakeAttempt: { leaseId: id } };
+    const lease = { companyId: stopped, status: "released", updatedAt: new Date(cutoff.getTime() + 1) };
+    await db.insert(environmentLeases).values({ ...lease, id, metadata: wake, updatedAt: cutoff });
+    expect((await getCompanyStopStatus(db, stopped)).verifiedStopped).toBe(true);
+    await db.update(environmentLeases).set({ updatedAt: lease.updatedAt }).where(eq(environmentLeases.id, id));
+    expect(await getCompanyStopStatus(db, stopped)).toMatchObject({ verifiedStopped: false, liveProviderSandboxes: 0,
+      unconfirmedLeaseCount: 1, unconfirmedLeases: [{ leaseId: id }] });
+    expect((await getCompanyStopStatus(db, paused)).verifiedStopped).toBe(true);
+    for (const metadata of [null, {}, { sandboxWakeAttempt: { leaseId: "bad" } }, { sandboxWakeAttempt: { leaseId: id.toUpperCase() } },
+      { ...wake, remoteExecutionTermination: { state: "destroyed" } }]) {
+      await db.update(environmentLeases).set({ metadata }).where(eq(environmentLeases.id, id));
+      expect((await getCompanyStopStatus(db, stopped)).verifiedStopped).toBe(true);
+    }
+    await db.update(environmentLeases).set({ metadata: wake, companyId: paused }).where(eq(environmentLeases.id, id));
+    expect((await getCompanyStopStatus(db, paused)).verifiedStopped).toBe(true);
+    const undated = randomUUID();
+    await db.insert(companies).values({ id: undated, name: "Undated", issuePrefix: "UND", status: "paused", pauseReason: "emergency_stop" });
+    await db.update(environmentLeases).set({ companyId: undated }).where(eq(environmentLeases.id, id));
+    expect((await getCompanyStopStatus(db, undated)).verifiedStopped).toBe(true);
+  });
+
+  it("counts overlapping cleanup failures only once and orders equal-time leases by id", async () => {
+    const updatedAt = new Date(), id = randomUUID();
+    const rows = [
+      { id, status: "released", cleanupStatus: "failed", metadata: { sandboxWakeAttempt: { leaseId: id } } },
+      { id: randomUUID(), status: "retained", cleanupStatus: null },
+      { id: randomUUID(), status: "retained", cleanupStatus: "success", providerLeaseId: "held" },
+      { id: randomUUID(), status: "pending_cleanup", cleanupStatus: "failed" },
+      { id: randomUUID(), status: "expired", cleanupStatus: "failed" },
+    ];
+    await db.insert(environmentLeases).values([...rows, { id: randomUUID(), status: "retained", cleanupStatus: "success" }]
+      .map(row => ({ ...row, companyId: stopped, updatedAt })));
+    const result = await getCompanyStopStatus(db, stopped);
+    expect(result).toMatchObject({ verifiedStopped: false, unconfirmedLeaseCount: rows.length, liveProviderSandboxes: rows.length });
+    expect(result.unconfirmedLeases.map(row => row.leaseId)).toEqual(rows.map(row => row.id).sort().reverse());
+  });
+
+  it("checks the company's stop once, not for every old released sandbox", async () => {
+    await db.execute(sql`drop index if exists heartbeat_runs_company_bound_issue_updated_idx`);
+    await db.execute(sql`insert into environment_leases (company_id, status, cleanup_status, updated_at)
+      select ${stopped}, 'released', 'success', now() - interval '1 day' from generate_series(1, 2048)`);
+    await db.execute(sql`analyze environment_leases`);
+    const { result, queries } = await captureClientQueries(db, () => getCompanyStopStatus(db, stopped));
+    expect(result.verifiedStopped).toBe(true);
+    const read = queries.find(q => q.query.includes("environment_leases") && q.query.includes("over ()"))!;
+    const [row] = await db.$client.unsafe(`explain (analyze, format json) ${read.query}`, read.params as never[]);
+    const nodes = flattenRawPlan((row!["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan);
+    const checks = nodes.filter(n => n["Subplan Name"] || n["Relation Name"] === "companies");
+    expect(checks.length).toBeGreaterThan(0);
+    for (const node of checks) expect(Number(node["Actual Loops"])).toBeLessThanOrEqual(1);
+  });
 
   it("waits for this company's pending creation even before there is a lease", async () => {
     await db.insert(sandboxCreationOperations).values([stopped, paused].map(companyId => ({
