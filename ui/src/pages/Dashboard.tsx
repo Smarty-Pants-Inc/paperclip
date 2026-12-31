@@ -677,7 +677,7 @@ function DashboardContent() {
               icon={ShieldCheck}
               value={data.pendingApprovals + data.budgets.pendingApprovals}
               label="Pending Approvals"
-              to={short ? undefined : "/approvals"}
+              to={short ? "/decisions" : "/approvals"}
               description={
                 <span>
                   {data.budgets.pendingApprovals > 0

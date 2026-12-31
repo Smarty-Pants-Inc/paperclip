@@ -21,8 +21,9 @@ const addedMark = (page: string) => `added:${page}`;
  * Adds each page to a person's pins once, so that everybody starts with all of them and a page they unpin
  * afterwards stays away. Answers the same array when there is nothing left to add.
  *
- * The first time, a list nobody arranged takes the order above; an order of their own stays, and the missing
- * pages follow it. A page that is new later goes behind the one that stands before it above.
+ * The first time, a list with only the two default pages of these, Tasks and right behind it Inbox, takes the
+ * order above. Any other list is somebody's own: its order stays, and the missing pages follow it.
+ * A page that is new later goes behind the one that stands before it above.
  */
 export function withShortPages(pins: string[]): string[] {
   const pages: string[] = SHORT_PAGES.map((page) => page.to);
@@ -31,10 +32,10 @@ export function withShortPages(pins: string[]): string[] {
   let list = [...pins];
   if (due.length === pages.length) {
     const mine = list.filter((key) => pages.includes(key));
-    // Check the original sequence, not just the page pins. A task between
-    // Tasks and Inbox is an arrangement; a task after the pair is not.
+    // Look at the whole list, not just at its pages. A task between Tasks and
+    // Inbox is an arrangement; a task after the pair is not.
     const tasks = list.indexOf("/issues");
-    const originalPair = tasks !== -1 && list[tasks + 1] === "/decisions";
+    const originalPair = mine.length === 2 && tasks !== -1 && list[tasks + 1] === "/decisions";
     if (!mine.length || originalPair) {
       const at = originalPair ? tasks : list.indexOf("new-task") + 1;
       if (originalPair) list.splice(at, 2);

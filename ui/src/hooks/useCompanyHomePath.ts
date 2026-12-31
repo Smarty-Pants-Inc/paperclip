@@ -3,18 +3,31 @@ import { useOwnAgentHome } from "./useOwnAgentHome";
 import { useResponsibilitiesEnabled } from "./useResponsibilitiesEnabled";
 
 /**
- * The company-relative home path (`/dashboard`, `/responsibilities`, or with the short
- * menus the chat with the person's own main agent). It is the one of `companyId`, or else of
- * the company in the address, or else of the selected one.
+ * The company-relative home path (`/dashboard` or `/responsibilities`).
  *
  * Links keep the saved Responsibilities target while it is checked.
- * Redirects wait for `loaded` (or use `CompanyHomeRedirect`).
+ * Redirects use `useCompanyHomeRedirectPath` (or `CompanyHomeRedirect`).
  */
-export function useCompanyHomePath(companyId?: string | null): {
+export function useCompanyHomePath(): Home {
+  return useHome(undefined, false);
+}
+
+/**
+ * Where to send somebody who opens a company without naming a page. With the short menus that is the
+ * chat with their own main agent, in `companyId`, or else in the company of the address, or else in the
+ * selected one. Only what redirects asks this: it waits for `loaded`, and shows `error` with `retry`.
+ */
+export function useCompanyHomeRedirectPath(companyId?: string | null): Home {
+  return useHome(companyId, true);
+}
+
+interface Home {
   path: CompanyHomePath; loaded: boolean; error: unknown; action: string; retry: () => void;
-} {
+}
+
+function useHome(companyId: string | null | undefined, redirects: boolean): Home {
   const flag = useResponsibilitiesEnabled({ forHome: true });
-  const own = useOwnAgentHome(companyId, flag.loaded && !flag.enabled);
+  const own = useOwnAgentHome(companyId, redirects && flag.loaded && !flag.enabled);
   const resolved = resolveCompanyHomePath(flag, own);
   return {
     path: resolved ?? (flag.enabled ? RESPONSIBILITIES_HOME_PATH : DASHBOARD_HOME_PATH),

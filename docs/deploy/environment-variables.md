@@ -249,9 +249,11 @@ Daytona snapshot for future leases.
   without deleting votes. This only changes the UI.
   The sidebar shows Inbox, Projects, Tasks, Agents, Routines and Dashboard, which
   each person can still move, unpin and pin again, and the organization and
-  account menus are shorter. The app opens with the person's own main agent, or
-  with the Dashboard if they have none. Every address still opens, and other pins
-  stay saved.
+  account menus are shorter. On a person's first visit the pages they lack are
+  added to their saved pins once; their own order and their other pins stay. The
+  app opens with the person's own main agent, or with the Dashboard if they have
+  none. Where Responsibilities is on, it still opens first and is the Dashboard
+  row. Every address still opens.
 - `routines.addWebhook` hides the "Add webhook" button in a routine's Edit
   window. Saved webhooks stay, and can still be opened, changed and removed. This
   key only controls UI visibility: the API still adds new webhooks.

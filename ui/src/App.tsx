@@ -9,7 +9,7 @@ import { Layout } from "./components/Layout";
 import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
-import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
+import { useCompanyHomeRedirectPath } from "./hooks/useCompanyHomePath";
 import { StatusCardsExperimentalGate } from "./components/StatusCardsExperimentalGate";
 import { instanceSettingsApi } from "./api/instanceSettings";
 import { queryKeys } from "./lib/queryKeys";
@@ -661,7 +661,7 @@ export function OnboardingRoutePage() {
 function CompanyRootRedirect() {
   const { companies, selectedCompany, loading } = useCompany();
   const location = useLocation();
-  const home = useCompanyHomePath((selectedCompany ?? companies[0])?.id ?? null);
+  const home = useCompanyHomeRedirectPath((selectedCompany ?? companies[0])?.id ?? null);
 
   if (!loading && home.error) {
     return <QueryErrorState error={home.error} size="page" action={home.action} onRetry={home.retry} />;
