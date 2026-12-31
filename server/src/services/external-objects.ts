@@ -57,6 +57,8 @@ export interface ExternalObjectDetector {
     companyId: string;
     urls: ExternalObjectCanonicalUrl[];
     sourceContext: ExternalObjectSourceContext;
+    /** The transaction that saves what is found; a detector that reads the database reads it here. */
+    connection?: Db;
   }): Promise<ExternalObjectDetection[]> | ExternalObjectDetection[];
 }
 
@@ -325,6 +327,7 @@ export function createExternalObjectDetectorRegistry(detectors: ExternalObjectDe
     companyId: string;
     urls: ExternalObjectCanonicalUrl[];
     sourceContext: ExternalObjectSourceContext;
+    connection?: Db;
   }) {
     const claimed = new Set<string>();
     const detections: ExternalObjectDetection[] = [];
@@ -395,7 +398,7 @@ function objectSnapshot(object: ExternalObjectRecord): PluginExternalObjectRecor
   };
 }
 
-async function readyObjectReferencePlugins(db: Db, companyId?: string) {
+async function readyObjectReferencePlugins(db: Pick<Db, "select">, companyId?: string) {
   return db
     .select({
       id: plugins.id,
@@ -422,7 +425,11 @@ function createPluginProviderDetector(
   return {
     key: "plugin-object-reference-providers",
     async detect(input) {
-      const providers = await readyObjectReferencePlugins(db, input.companyId);
+      // The registry catches detector errors and continues with ordinary links.
+      // Roll back a failed lookup before those detectors use the same transaction.
+      const providers = input.connection
+        ? await input.connection.transaction(tx => readyObjectReferencePlugins(tx, input.companyId))
+        : await readyObjectReferencePlugins(db, input.companyId);
       const detections: ExternalObjectDetection[] = [];
 
       for (const provider of providers) {
@@ -521,7 +528,9 @@ export function externalObjectService(
     resolvers?: ExternalObjectResolver[];
     pluginWorkerManager?: PluginWorkerManager;
     github?: GitHubExternalObjectProviderOptions | false;
-    enabled?: boolean | (() => boolean | Promise<boolean>);
+    enabled?: boolean | ((connection: Db) => boolean | Promise<boolean>);
+    /** A newer answer to the same question, if already known. Must never start a read. */
+    peekEnabled?: () => boolean | undefined;
   } = {},
 ) {
   const githubProvider = opts.github === false ? null : createGitHubExternalObjectProvider(db, opts.github);
@@ -573,9 +582,17 @@ export function externalObjectService(
     )!;
   }
 
-  async function isEnabled() {
-    if (typeof opts.enabled === "function") return await opts.enabled();
-    return opts.enabled ?? true;
+  async function isEnabled(connection: Db = db) {
+    return typeof opts.enabled === "function" ? await opts.enabled(connection) : opts.enabled ?? true;
+  }
+
+  // Don't hold a connection while asking for the switch. A slow answer may already
+  // have expired by BEGIN; keep it for this save unless a newer answer is known.
+  async function syncStandalone(sync: Parameters<Db["transaction"]>[0]) {
+    if (!(await isEnabled()) && !opts.peekEnabled?.()) return;
+    await db.transaction(async tx => {
+      if (opts.peekEnabled?.() !== false) await sync(tx);
+    });
   }
 
   function emptySummary() {
@@ -656,6 +673,7 @@ export function externalObjectService(
       companyId: input.companyId,
       urls,
       sourceContext: input,
+      connection: dbOrTx,
     });
     if (detections.length === 0) return;
 
@@ -692,7 +710,6 @@ export function externalObjectService(
   }
 
   async function syncIssue(issueId: string, dbOrTx: any = db) {
-    if (!(await isEnabled())) return;
     const runSync = async (tx: any) => {
       const issue = await issueById(issueId, tx);
       if (!issue) throw notFound("Issue not found");
@@ -715,7 +732,8 @@ export function externalObjectService(
         text: issue.description,
       }, tx);
     };
-    return dbOrTx === db ? db.transaction(runSync) : runSync(dbOrTx);
+    if (dbOrTx === db) return syncStandalone(runSync);
+    if (await isEnabled(dbOrTx)) await runSync(dbOrTx);
   }
 
   async function deleteMissingSourceMentions(kind: "comment" | "document", recordId: string, tx: any) {
@@ -726,9 +744,8 @@ export function externalObjectService(
     await tx.delete(externalObjectMentions).where(source);
   }
 
-  async function syncComment(commentId: string, dbOrTx: any = db) {
-    const runSync = async (tx: any) => {
-      if (!(await isEnabled())) return;
+  function commentSync(commentId: string) {
+    return async (tx: any) => {
       const comment = await tx
         .select({
           id: issueComments.id,
@@ -753,12 +770,33 @@ export function externalObjectService(
         text: comment.body,
       }, tx);
     };
-    return dbOrTx === db ? db.transaction(runSync) : runSync(dbOrTx);
+  }
+
+  async function syncComment(commentId: string, dbOrTx: any = db) {
+    const runSync = commentSync(commentId);
+    if (dbOrTx === db) return syncStandalone(runSync);
+    // An unprepared caller already owns its transaction. Keep its own gate
+    // and any database error inside the same savepoint as the optional write.
+    await dbOrTx.transaction(async (tx: Db) => {
+      if (await isEnabled(tx)) await runSync(tx);
+    });
+  }
+
+  // Prepare once before a queue mutation or deletion. All notes deleted with a
+  // comment share its decision, but each optional write has its own savepoint.
+  async function prepareCommentSync() {
+    let before: boolean | undefined;
+    await safeSync("comment", async () => { before = await isEnabled(); });
+    let enabled: boolean | undefined;
+    return (commentId: string, tx: Db) => safeSync("comment", async () => {
+      if (before === undefined) return;
+      enabled ??= opts.peekEnabled?.() ?? before;
+      if (enabled) await tx.transaction(commentSync(commentId));
+    });
   }
 
   async function syncDocument(documentId: string, dbOrTx: any = db) {
     const runSync = async (tx: any) => {
-      if (!(await isEnabled())) return;
       const document = await tx
         .select({
           documentId: documents.id,
@@ -785,7 +823,8 @@ export function externalObjectService(
         text: document.body,
       }, tx);
     };
-    return dbOrTx === db ? db.transaction(runSync) : runSync(dbOrTx);
+    if (dbOrTx === db) return syncStandalone(runSync);
+    if (await isEnabled(dbOrTx)) await runSync(dbOrTx);
   }
 
   async function safeSync(label: string, fn: () => Promise<void>) {
@@ -1442,6 +1481,7 @@ export function externalObjectService(
     readIdleSchedule,
     syncIssue,
     syncComment,
+    prepareCommentSync,
     syncDocument,
     syncIssueSafely,
     syncCommentSafely,
