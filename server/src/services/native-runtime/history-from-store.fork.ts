@@ -82,9 +82,21 @@ async function verifiedTail(input: StoreClaim, backupRoot: string, directory: st
     || !bytes.subarray(0, saved.bytes).equals(prefix)) return null;
   const tail = bytes.subarray(saved.bytes);
   if (tail.at(-1) !== 10) return null;
+  // The chain proves bytes, not Pi entry identity or order. Fall back on ambiguity.
+  const ids = new Set<string>();
+  const known = new TextDecoder("utf-8", { fatal: true }).decode(prefix.subarray(0, -1));
+  for (const line of known.split("\n")) {
+    const entry = JSON.parse(line);
+    if (entry.type === "session") continue;
+    if (typeof entry.id !== "string" || !entry.id || ids.has(entry.id)) return null;
+    ids.add(entry.id);
+  }
   for (const line of new TextDecoder("utf-8", { fatal: true }).decode(tail.subarray(0, -1)).split("\n")) {
     const entry = JSON.parse(line);
-    if (typeof entry?.type !== "string" || entry.type === "session") return null;
+    if (typeof entry?.type !== "string" || entry.type === "session"
+      || typeof entry.id !== "string" || !entry.id || ids.has(entry.id)
+      || entry.parentId !== null && !ids.has(entry.parentId)) return null;
+    ids.add(entry.id);
   }
   return { tail, saved, end, through, place: { ...save, runId: tip.runId, part, receiptVersionId: tip.receiptVersionId } };
 }
