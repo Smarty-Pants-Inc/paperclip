@@ -15,7 +15,8 @@ import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
-import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./predecessor-retirement.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA,
+  type ReplaceBeforeReuseMarker } from "./predecessor-retirement.js";
 import { NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE } from "./failed-before-provider-turn.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
@@ -195,7 +196,7 @@ async function askForSpentFiles(tx: Db, run: typeof heartbeatRuns.$inferSelect, 
 /** An accepted cancellation records a cut, not an answer. The original message is on the failed run,
  * not necessarily on a deferred wake. Use the normal interruption decision and its one delivery, and
  * settle the export hold against that decision in the same transaction. Never open a second save. */
-async function continueCutTurn(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, resultId: string, actionId: string) {
+async function continueCutTurn(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, resultId: string, actionId: string, leaseId: string) {
   const { companyId, id: runId } = run;
   const { hasRequestedStopMark } = await import("../explicit-native-continuation.js");
   const { BACKLOG_CONTINUATION_MAX_AGE_MS, continueFreshInTransaction, isHumanGate, settleHoldIntoAbandonedEpochContinuation, waitingPersonReceipt } =
@@ -226,8 +227,18 @@ async function continueCutTurn(tx: Db, run: typeof heartbeatRuns.$inferSelect, i
   const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(waitingPersonReceipt(companyId, issueId)).limit(1);
   const decision = await continueFreshInTransaction(tx, { companyId, runId, trigger: waiting ? "held_recovery" : "recovery_refused" });
   if (decision.kind === "exact_recovery_pending" || decision.kind === "backoff") return decision.retryAt.getTime();
-  if (decision.kind === "continued" && !await settleHoldIntoAbandonedEpochContinuation(tx, { companyId, issueId, runId, actionId }))
+  if (decision.kind !== "continued") return;
+  if (!await settleHoldIntoAbandonedEpochContinuation(tx, { companyId, issueId, runId, actionId }))
     throw new Error("cut_turn_workspace_not_settled");
+  // The stopped box still owns the unsaved conversation. Ask for replacement before the
+  // first start, not after it fails to close that conversation. The cut turn itself holds
+  // this lease; acquisition checks the committed snapshot and keeps the spent export's disk.
+  const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId, predecessorRunId: runId,
+    recordedAt: new Date().toISOString() };
+  await tx.update(environmentLeases).set({ updatedAt: new Date(),
+    metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb` })
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, leaseId), eq(environmentLeases.heartbeatRunId, runId),
+      eq(environmentLeases.leasePolicy, "reuse_by_environment"), sql`not (${environmentLeases.metadata} ? ${REPLACE_BEFORE_REUSE_KEY})`));
 }
 
 export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeof heartbeatRuns.$inferSelect,
@@ -308,7 +319,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
           || run.errorCode !== coordinator.failureCode || run.nativeIssueId !== issueId || adapterExecutionControls.has(run.id)
           || (task.status !== "blocked" && task.status !== "in_progress" && task.status !== "todo")
           || (task.chat && run.contextSnapshot?.conversationSessionGeneration !== task.generation)) return;
-        const retryAt = await continueCutTurn(tx as unknown as Db, run, issueId, coordinator.resultId!, own.id);
+        const retryAt = await continueCutTurn(tx as unknown as Db, run, issueId, coordinator.resultId!, own.id, source.id);
         if (retryAt !== undefined) options.recheckSpentExport.defer(retryAt);
         return;
       }

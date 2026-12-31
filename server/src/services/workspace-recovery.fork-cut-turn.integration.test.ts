@@ -103,6 +103,7 @@ describeEmbeddedPostgres("a warm conversation that cannot give back its files", 
       expect(saved).toMatchObject({ attempts: attempt, state: attempt === 6 ? "exhausted" : "scheduled",
         failure: { code: "export_interrupted", retryClass: "retry_transient" } });
       if (attempt === 6) break;
+      expect((await f.lease()).metadata?.replaceBeforeReuse).toBeUndefined();
       expect(await deliver()).toHaveLength(2);
       expect((await t.holds()).some(h => h.evidence.freshContinuation)).toBe(false);
       await advanceStoredTimeBesideWork(t.db, Math.max(1, saved!.nextAttemptAt! - Date.now() + 1));
@@ -113,11 +114,20 @@ describeEmbeddedPostgres("a warm conversation that cannot give back its files", 
     await expect.poll(async () => (await t.holds()).filter(h => h.evidence.freshContinuation), { timeout: 10_000 })
       .toMatchObject([{ evidence: { continuationDelivery: "pending", freshContinuation: {
         sourceRunId: f.id, workspace: { snapshotId: f.saved.snapshotId } } } }]);
+    expect((await f.lease()).providerLeaseId).toBe(f.saved.providerLeaseId);
+    const oldBox = t.boxes.get(f.saved.providerLeaseId)!;
+    expect(oldBox.runners(), "the cut turn's Runner is already gone").toBe(0);
+    const resumes: string[] = [];
+    t.provider.before = (method, id) => { if (method === "environmentResumeLease" && id) resumes.push(id); };
     await deliver();
     const runs = await deliver();
-    expect(runs.map(r => r.status)).toEqual(["succeeded", "failed", "succeeded"]);
+    expect.soft(resumes, "the new start must not wake the stopped box").not.toContain(f.saved.providerLeaseId);
+    expect(runs.map(r => r.status), runs[2]?.error ?? "first start after the cut").toEqual(["succeeded", "failed", "succeeded"]);
     const next = runs[2]!, folder = next.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
     expect(next.nativeSessionId).not.toBe(runs[1]!.nativeSessionId);
+    expect(folder.providerLeaseId).not.toBe(f.saved.providerLeaseId);
+    expect(t.boxes.get(f.saved.providerLeaseId)).toBe(oldBox);
+    expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(true);
     expect(await readFile(join(t.boxes.get(folder.providerLeaseId)!.outside(folder.remoteCwd), "month.txt"), "utf8")).toBe("March");
     expect((await t.turns()).slice(2).map(turn => turn.text)).toEqual([expect.stringContaining(question)]);
     expect(await replies()).toEqual([next.id]);
@@ -128,6 +138,7 @@ describeEmbeddedPostgres("a warm conversation that cannot give back its files", 
     t.provider.refuse = () => false;
     await f.save();
     expect(await f.state()).toMatchObject({ state: "complete", attempts: 1 });
+    expect((await f.lease()).metadata?.replaceBeforeReuse).toBeUndefined();
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await deliver();
     const runs = await deliver();
