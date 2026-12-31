@@ -4,7 +4,9 @@ import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { badRequest, HttpError, unprocessable } from "../../../errors.js";
 import { parseRemoteHttpEndpoint } from "../../remote-http-endpoint-guard.js";
 import { guardedRemoteHttpFetch } from "../../remote-http-fetch.js";
+import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { secretService } from "../../secrets.js";
+import { CLIENT_PRIVATE_KEY_NEXT_PATH, CLIENT_PRIVATE_KEY_PATH } from "../oauth/client-credentials.js";
 
 import { tokenBrokerHttpFetchOptions } from "./endpoint-policy.js";
 import { readConfigString, readConfigStringArray, tokenBrokerConfig, isPagesTokenConnection, exchangeTokenUrl, pagesNamespaceFromScope } from "./configuration.js";
@@ -50,7 +52,11 @@ export function createConnectionTokenExchange(now: () => Date, secrets: ReturnTy
       (ref) =>
         ref.configPath !== "oauth.access_token" &&
         ref.configPath !== "oauth.refresh_token" &&
-        ref.configPath !== "oauth.client_secret",
+        ref.configPath !== "oauth.client_secret" &&
+        // Fork: nor are the connection's own private keys for anybody else.
+        ref.configPath !== CLIENT_PRIVATE_KEY_PATH &&
+        ref.configPath !== CLIENT_PRIVATE_KEY_NEXT_PATH &&
+        ref.configPath !== RAILWAY_SSH_SECRET_PATH,
     );
     // Fork: a shared connection keeps a secret ref for each of its headers too,
     // so its first secret ref says nothing about the credential named here. The

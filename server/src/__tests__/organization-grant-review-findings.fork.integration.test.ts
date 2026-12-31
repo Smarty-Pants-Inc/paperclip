@@ -3828,6 +3828,36 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
 
+    // The connection's own private keys are for its own sign-in and its
+    // container only. Settings that name no credential of it take another one.
+    it.each(["oauth.client_private_key", "oauth.client_private_key_next", "railway.ssh_private_key"].flatMap((place) => [[place, "nothing"], [place, "a header it doesn't have"]] as const))("a key at %s never goes to the exchange when the settings name %s", async (place, settings) => {
+      const allowedHosts = process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS;
+      process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS = "127.0.0.1";
+      const company = await companyWithManager();
+      const ownKey = synthetic(), header = synthetic();
+      const exchanged: string[] = [];
+      const remote = await startRecordingMcpServer();
+      const broker = await startAnsweringServer(200, JSON.stringify({ token: "synthetic-issued", access_token: "synthetic-issued", expires_in: 300 }), (headers) => {
+        exchanged.push(String(headers.authorization ?? null).replaceAll(ownKey, "its own private key").replaceAll(header, "the header's key"));
+      });
+      try {
+        const first = await createSecretThroughRoute(db, company.id, ownKey), second = await createSecretThroughRoute(db, company.id, header);
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          credentialRefs: [headerRef(second.id)], credentialSecretRefs: [secretRef(first.id, place), secretRef(second.id)],
+          config: { url: remote.url, tokenBroker: {
+            enabled: true, path: "exchange", protocol: "generic", tokenUrl: `${broker.url}exchange`, parentScopes: ["read"], ...(settings === "nothing" ? {} : { parentCredentialName: "elsewhere" }),
+          } },
+        });
+        const answer = await tokenRequest(company.id, connection.id);
+        expect({ status: answer.status, exchanged }).toEqual({ status: 200, exchanged: ["Bearer the header's key"] });
+      } finally {
+        await remote.close();
+        await broker.close();
+        if (allowedHosts === undefined) delete process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS;
+        else process.env.PAPERCLIP_TOKEN_BROKER_ALLOWED_HOSTS = allowedHosts;
+      }
+    });
+
     // One agent's token request, with an install, a run and a profile that allow it.
     async function tokenRequest(companyId: string, connectionId: string) {
       const [agent] = await db.insert(agents).values({
