@@ -872,6 +872,20 @@ export async function prepareRemoteWorkspace(input: {
           }
           const replaceRetiredRoot = retiredResult.value;
           step = "sandbox_restore";
+          if (target.transport === "sandbox") {
+            // Even the first command can change the root. A lost reply (or a dead server) must leave
+            // evidence on this lease, without publishing a location or creating a running operation.
+            const restore = { leaseId: input.lease.id, workspaceId: input.workspace.id, epoch: initial.epoch, snapshotId: snapshot.id };
+            const [marked] = await input.db.update(environmentLeases).set({
+              metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteWorkspaceRestore: restore })}::jsonb`,
+              updatedAt: new Date(),
+            }).where(and(eq(environmentLeases.id, input.lease.id), eq(environmentLeases.companyId, input.workspace.companyId),
+              eq(environmentLeases.status, "active"), eq(environmentLeases.heartbeatRunId, input.runId),
+              eq(environmentLeases.environmentId, input.lease.environmentId), eq(environmentLeases.providerLeaseId, input.lease.providerLeaseId),
+              or(isNull(environmentLeases.executionWorkspaceId), eq(environmentLeases.executionWorkspaceId, input.workspace.id))))
+              .returning({ id: environmentLeases.id });
+            if (!marked) throw new Error("remote_workspace_lease_changed");
+          }
           restoredExport = await measureRunPhase("workspace.snapshot.sandbox_restore", () => restoreRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, archivePath, manifestDigest: snapshot.manifestDigest,
             restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: migration !== null,
             allocationFiles: migration ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
@@ -1103,7 +1117,9 @@ export async function prepareRemoteWorkspace(input: {
       || (lease.executionWorkspaceId && lease.executionWorkspaceId !== workspace.id)) throw new Error("remote_workspace_lease_changed");
     const extraLeaseMetadata = input.buildLeaseMetadata?.({ lease: lease as EnvironmentLease, remoteRoot }) ?? {};
     const [savedLease] = await tx.update(environmentLeases).set({
-      metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id, ...extraLeaseMetadata },
+      // The successful restore receipt below replaces the lease's marker in this same transaction.
+      metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id, ...extraLeaseMetadata,
+        remoteWorkspaceRestore: undefined },
       updatedAt: new Date(),
     }).where(eq(environmentLeases.id, lease.id)).returning();
     const recipe = eligible && checked && taskId && !current.location && !current.dirty && !current.snapshotId

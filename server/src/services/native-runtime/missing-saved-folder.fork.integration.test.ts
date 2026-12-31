@@ -938,6 +938,92 @@ exec $own "$@"
     } finally { await quiet?.(); }
   }, 280_000);
 
+  // A start that never published the folder may still have put the files there.
+  async function leaveBeforeRetry() {
+    await t.say(WORDS);
+    await t.drain();
+    await t.heartbeat.drainActiveRunExecutions();
+    expect(await t.heard(WORDS)).toBe(0);
+    await t.db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.agentId, t.agentId), sql`${heartbeatRuns.status} in ('queued', 'scheduled_retry')`));
+  }
+
+  boxIt.each(["lost", "readable"])("a restore interrupted before preparation commits in a reused box, restored save %s", async state => {
+    await withRepositories("main.git", "second.git");
+    const before = await savedWithDraft(), [box] = t.boxes.keys(), june = join(await folder(), "june.txt");
+    await inOneFolder(async (first, second, on) => {
+      on(second);
+      await turn("Check June.");
+      await writeFile(join(await folder(), "june.txt"), "only in June\n");
+      await turn("Check July.");
+      const { snapshotId } = await authority(), newest = (await snapshots()).find(row => row.id === snapshotId)!;
+      expect(newest.id).not.toBe(before.saved.id);
+      await finish(second, "issue_terminal_done");
+      expect(second.boxes.size).toBe(0);
+      on(first);
+      // Lose the answer to the next command after the restore, before the workspace changes hands.
+      first.provider.around = async (_args, run) => {
+        if (!existsSync(june) || (await authority()).dirty) return run();
+        first.provider.around = undefined;
+        throw new Error("no answer");
+      };
+      await leaveBeforeRetry();
+      expect(first.provider.around).toBeUndefined();
+      expect(await readFile(june, "utf8")).toBe("only in June\n");
+      expect(await authority()).toMatchObject({ dirty: false, snapshotId: newest.id });
+      if (state === "lost") await lose(newest);
+      await answeredByItself("And August?");
+      expect(first.boxes.has(box!) && existsSync(june), "the restored file in the first box").toBe(true);
+      expect(await readFile(june, "utf8")).toBe("only in June\n");
+      if (state === "lost") {
+        expect(await folder()).not.toBe(first.boxes.get(box!)!.outside(before.folder));
+        await putBack({ saved: newest });
+      } else {
+        expect(await folder()).toBe(first.boxes.get(box!)!.outside(before.folder));
+        // A later save from the same box covers its files even if the interrupted restore's save disappears.
+        await writeFile(join(await folder(), "august.txt"), "another change\n");
+        await turn("Check the new file.");
+        expect((await authority()).snapshotId).not.toBe(newest.id);
+        await lose(newest);
+      }
+      await finish(first);
+      await dayPasses(box!);
+      expect(first.boxes.size).toBe(0);
+    });
+  }, 280_000);
+
+  boxIt.each(["immediately", "after another start"])("a restore interrupted by a lost reply in a new box, task ends %s", async when => {
+    const before = await savedWithDraft(), [old] = t.boxes.keys();
+    await image("second");
+    t.provider.around = async (args, run) => {
+      const answer = await run();
+      if (args[1]?.includes("remote_workspace_restore_failed") && args.at(-1) === "extract") {
+        t.provider.around = undefined;
+        throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "RPC call timed out after 90000ms" });
+      }
+      return answer;
+    };
+    await leaveBeforeRetry();
+    expect(t.provider.around).toBeUndefined();
+    expect(t.boxes.has(old!)).toBe(false);
+    const [box] = t.boxes.keys(), draft = t.boxes.get(box!)!.outside(join(before.folder, "draft.txt"));
+    expect(await readFile(draft, "utf8")).toBe("never committed\n");
+    await lose(before.saved);
+    if (when === "after another start") {
+      await image("third");
+      await turn("And June?");
+      expect((await authority()).snapshotId).not.toBe(before.saved.id);
+    }
+    await finish(t);
+    await serverWorks(2);
+    await dayPasses(box!);
+    expect(t.boxes.has(box!), "the box with the only copy").toBe(true);
+    expect(await readFile(draft, "utf8")).toBe("never committed\n");
+    await putBack(before);
+    await dayPasses(box!);
+    expect(t.boxes.has(box!)).toBe(false);
+  }, 280_000);
+
   boxIt("puts no older save over the only copy of a file after another task worked in the folder last, and nobody has noticed that the save is gone", async () => {
     await withRepositories("main.git");
     const before = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");

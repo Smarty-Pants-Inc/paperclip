@@ -551,7 +551,13 @@ require('node:module').syncBuiltinESMExports();`);
         expect(after!.metadata).not.toHaveProperty("reusableSandboxLease");
         expect(after!.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({ reason: "sandbox_disk_full", supersededByRunId: nextRun,
           reusableSandboxLease: { companyId: ids.company, environmentId: ids.environment } });
-      } else expect(after!.metadata).toEqual(newLease.metadata);
+      } else {
+        // No change to reuse on a fresh sandbox. Only the unfinished restore is recorded.
+        expect(after!.metadata).toEqual({ ...newLease.metadata, remoteWorkspaceRestore: {
+          leaseId: nextLease, workspaceId: reserved.id, snapshotId: saved.snapshotId,
+          epoch: readRemoteWorkspaceAuthority(reservedAgain.metadata)!.epoch,
+        } });
+      }
       expect(await fs.lstat(expectedRemoteRoot).catch(() => null)).toBeNull();
       vi.mocked(second.runner!.execute).mockRestore();
       if (reused) {
@@ -651,6 +657,7 @@ require('node:module').syncBuiltinESMExports();`);
     }
     const restored = await prepareRemoteWorkspace({ db, storage, workspace: reservedAgain, runId: nextRun, lease: newLease, target: second });
     expect(restored.remoteRoot).toBe(expectedRemoteRoot);
+    expect(restored.lease.metadata?.remoteWorkspaceRestore).toBeUndefined();
     if (mode !== "different root") expect(restored.remoteRoot).toBe(prepared.remoteRoot);
     expect(await fs.readFile(path.join(restored.remoteRoot, "report.md"), "utf8")).toBe("useful saved result\n");
     expect(await fs.readFile(path.join(restored.remoteRoot, "binary.bin"))).toEqual(Buffer.from([0, 1, 255]));
@@ -1203,7 +1210,12 @@ require('node:module').syncBuiltinESMExports();`);
     const expectedRemoteRoot = path.join(sandbox.remoteCwd, ".paperclip-workspaces", path.basename(prepared.remoteRoot));
     const execute = sandbox.runner!.execute.bind(sandbox.runner!);
     let failCleanup = true, cleanupAttempts = 0;
+    let beforeRestore: unknown;
     sandbox.runner!.execute = async input => {
+      if (input.args?.at(-1) === "reclaim") {
+        const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, nextLease));
+        beforeRestore = row?.metadata?.remoteWorkspaceRestore;
+      }
       const result = await execute(input);
       if (input.args?.[1]?.includes("remote_workspace_export_cleanup_failed") && result.exitCode === 0) {
         cleanupAttempts++;
@@ -1217,6 +1229,9 @@ require('node:module').syncBuiltinESMExports();`);
     expect(restored.remoteRoot).toBe(expectedRemoteRoot);
     const location = { environmentId: ids.environment, leaseId: nextLease, providerLeaseId, remoteCwd: restored.remoteRoot };
     expect(cleanupAttempts).toBeGreaterThan(0);
+    expect(beforeRestore).toMatchObject({ workspaceId: reserved.id, snapshotId: saved.snapshotId, leaseId: nextLease,
+      epoch: restored.reference.epoch });
+    expect(restored.lease.metadata?.remoteWorkspaceRestore).toBeUndefined();
     expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
       location, snapshotId: saved.snapshotId, writerRunId: nextRun, dirty: true,
     });

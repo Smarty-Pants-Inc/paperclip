@@ -137,18 +137,27 @@ export async function savedCopyTransaction<T>(db: Db, work: (tx: Transaction, sa
 
 type BoxLease = Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "provider" | "providerLeaseId">;
 
+// A provider may hand back a prior lease's metadata. Only count a restore on the lease that recorded it.
+type RestoreAttempt = { workspaceId: string; snapshotId: string; epoch: number };
+const restoreAttempt = sql<RestoreAttempt | null>`case when ${environmentLeases.metadata}#>>'{remoteWorkspaceRestore,leaseId}' = ${environmentLeases.id}::text
+  then ${environmentLeases.metadata}->'remoteWorkspaceRestore' end`;
+const preparedId = sql<string | null>`coalesce((${restoreAttempt})->>'workspaceId', ${environmentLeases.metadata}->>'remoteWorkspaceId')`;
+
 /**
- * The save whose files a workspace has in this box: the last one that a restore put there or that came out of it. A run that did
- * neither leaves it as it is. `continued`: the workspace's current save was made from that one, so nothing of it is only here.
+ * The last save that a restore may have put in this box or that came out of it.
+ * `continued`: the current save descends from it, so none of its files are only here.
  */
-async function saveInBox(db: ReadDb, lease: BoxLease, workspaceId: string, current: string | null) {
+async function saveInBox(db: ReadDb, lease: BoxLease, workspaceId: string, current: string | null, attempt?: RestoreAttempt) {
   const { companyId } = lease, save = executionWorkspaceSnapshots, work = workspaceOperations;
-  const [held] = await db.select({ id: save.id }).from(work).innerJoin(save, and(eq(save.companyId, work.companyId),
+  const epoch = sql<number>`(${work.metadata}->>'epoch')::int`;
+  const [recorded] = await db.select({ id: save.id, epoch }).from(work).innerJoin(save, and(eq(save.companyId, work.companyId),
     eq(save.executionWorkspaceId, work.executionWorkspaceId), sql`${save.id}::text = ${work.metadata}->>'snapshotId'`))
     .where(and(eq(work.companyId, companyId), eq(work.executionWorkspaceId, workspaceId), eq(work.status, "succeeded"),
       inArray(work.phase, ["remote_workspace_snapshot", "remote_workspace_restore"]),
       sql`${work.metadata}->'exportCleanup'->>'providerLeaseId' = ${lease.providerLeaseId}`))
-    .orderBy(desc(sql`(${work.metadata}->>'epoch')::int`), desc(save.generation)).limit(1);
+    .orderBy(desc(epoch), desc(save.generation)).limit(1);
+  // A restore may have published its files without a reply. A later save from this box supersedes it.
+  const held = attempt && (!recorded || attempt.epoch > recorded.epoch) ? { id: attempt.snapshotId } : recorded;
   if (!held) return null;
   const rows = await db.select({ id: save.id, parent: save.parentSnapshotId }).from(save)
     .where(and(eq(save.companyId, companyId), eq(save.executionWorkspaceId, workspaceId)));
@@ -163,10 +172,14 @@ async function savesBehindBox(db: ReadDb, lease: BoxLease): Promise<SavedCopyRef
   if (!lease.provider || !lease.providerLeaseId) return [];
   const holders = await db.select({
     workspaceId: environmentLeases.executionWorkspaceId, acquiredAt: environmentLeases.acquiredAt,
-    preparedId: sql<string | null>`${environmentLeases.metadata}->>'remoteWorkspaceId'` }).from(environmentLeases).where(and(
+    preparedId, restore: restoreAttempt }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider),
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId))).orderBy(desc(environmentLeases.acquiredAt));
-  // Since when each workspace was prepared here.
+  const attempts = new Map<string, RestoreAttempt>();
+  for (const { restore } of holders) {
+    if (restore && restore.epoch > (attempts.get(restore.workspaceId)?.epoch ?? 0)) attempts.set(restore.workspaceId, restore);
+  }
+  // Since when each workspace was prepared here, including a restore that never finished.
   const prepared = new Map(holders.flatMap(row => row.preparedId ? [[row.preparedId, row.acquiredAt.getTime()] as const] : []));
   const ids = [...new Set(holders.flatMap(row => [row.workspaceId, row.preparedId]).filter((id): id is string => Boolean(id)))];
   if (!ids.length) return [];
@@ -182,7 +195,7 @@ async function savesBehindBox(db: ReadDb, lease: BoxLease): Promise<SavedCopyRef
     // Only a workspace that has gone on without a save can have files here that its current save doesn't go back to.
     const missing = readMissingSaves(workspace.metadata);
     if (since === undefined || !missing.length) continue;
-    const held = await saveInBox(db, lease, workspace.id, current);
+    const held = await saveInBox(db, lease, workspace.id, current, attempts.get(workspace.id));
     // Without a record of a save here, the age decides.
     const onlyHere = held ? held.continued ? [] : [held.id]
       : missing.filter(save => since <= Date.parse(save.savedAt ?? save.foundAt)).map(save => save.snapshotId);
@@ -205,7 +218,7 @@ export async function leasesLeftBehind(db: Db, leases: ReadonlyArray<BoxLease & 
   const asked = await db.select({ id: environmentLeases.id, companyId: environmentLeases.companyId, provider: environmentLeases.provider,
     providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases).innerJoin(executionWorkspaces, and(
     eq(executionWorkspaces.companyId, environmentLeases.companyId),
-    sql`${executionWorkspaces.id} = coalesce((${environmentLeases.metadata}->>'remoteWorkspaceId')::uuid, ${environmentLeases.executionWorkspaceId})`))
+    sql`${executionWorkspaces.id} = coalesce((${preparedId})::uuid, ${environmentLeases.executionWorkspaceId})`))
     .where(and(inArray(environmentLeases.id, idle), sql`${executionWorkspaces.metadata} ? ${MISSING_SAVES}`));
   for (const lease of asked) if (await boxLeftBehind(db, lease)) left.add(lease.id);
   return left;

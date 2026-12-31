@@ -687,12 +687,16 @@ Saves from before the tag was recorded, and stores that report no tag, are
 compared by size: a damaged object of the same size is not noticed there.
 `remote-workspace-saved-copy.ts` owns the check.
 
-**A sandbox holds the only copy of a workspace's files when the save that was
-last restored into it or made from it (`workspace_operations`) can't be read
-back, and the workspace's current save doesn't descend from that one
-(`parent_snapshot_id`) or can't be read back either.** A restore counts once its
-start has recorded the prepared workspace, because the start writes the row then.
-If it ends before that, the server doesn't know that the sandbox has those files.
+**A sandbox holds the only copy of a workspace's files when the last save
+restored into it or made from it can't be read back, and the workspace's
+current save doesn't descend from that one
+(`parent_snapshot_id`) or can't be read back either.** Before the first restore
+command, the server records the workspace, save and writer epoch on the sandbox
+lease (`remoteWorkspaceRestore`). Even if the reply is lost or the server dies,
+the sandbox counts as holding that save. This record neither claims the
+workspace nor blocks a retry. Successful preparation replaces it with a
+receipt in `workspace_operations` in the same transaction. A later save from
+the sandbox takes precedence over an interrupted restore.
 
 Every place that takes a sandbox over, writes over its files or destroys it asks
 by that sentence (`savesBehindBox`), except where files are destroyed without
@@ -715,9 +719,10 @@ host isn't asked either. The others ask like this:
   workspace now uses another sandbox, or recovery set its files aside.
 
 The check keeps more than the sentence asks for: a sandbox also stays while the
-current save can't be read back and its own can. A run that restored nothing there
-and saved nothing changes nothing. The second half of the question costs two more
-queries, and is asked only for a workspace that has gone on without a save once.
+current save can't be read back and its own can. A run that started no restore
+there and saved nothing changes nothing. The second half of the question costs
+two more queries, and is asked only for a workspace that has gone on without a
+save once.
 If the server has no record of a save for that sandbox, it goes by age: was the
 workspace prepared there on a lease acquired by the time of a missing save (or its
 discovery if undated)? A reservation alone does not count. The existing export,
