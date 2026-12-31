@@ -7,6 +7,10 @@
 // Before the last other copy goes, that is before a sandbox is removed: the save is fetched once and opened. The row remembers
 // which version that was, and the same version is not fetched again.
 import { createHash } from "node:crypto";
+import { createWriteStream } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { eq, sql } from "drizzle-orm";
@@ -15,7 +19,7 @@ import { logger } from "../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import type { HeadObjectResult, PutFileResult, StorageService } from "../../storage/types.js";
-import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, fail, unwrapNativeHarnessObjectKey,
+import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, decodeNativeHarnessArchive, fail, unwrapNativeHarnessObjectKey,
   type NativeHarnessObjectReference } from "./native-harness-object.js";
 
 /** A store that has not answered by then has proved nothing. */
@@ -82,9 +86,13 @@ export async function readBeforeRemoval(db: Db, storage: StorageService, ref: Na
     if (head?.exists && head.versionId === ref.fullRead.versionId && head.contentLength === ref.byteSize) return;
   }
   const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read")), key = Buffer.from(wrapped.key, "base64");
+  let scratch: string | undefined;
   try {
     if (key.length !== 32) fail("key_invalid");
     const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key), object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
+    // A compressed save is unpacked only after its tag was checked over the whole file. So it waits for that on this server's disk.
+    if (ref.encoding) scratch = await mkdtemp(join(tmpdir(), "pc-harness-check-"));
+    const file = scratch && join(scratch, "opened"), count = () => new Writable({ write(bytes: Buffer, _encoding, callback) { plaintext.update(bytes); opened += bytes.length; callback(); } });
     const ciphertext = createHash("sha256"), plaintext = createHash("sha256");
     let received = 0, opened = 0;
     await pipeline(object.stream, new Transform({
@@ -95,12 +103,13 @@ export async function readBeforeRemoval(db: Db, storage: StorageService, ref: Na
       flush(callback) {
         callback(received === ref.byteSize && ciphertext.digest("hex") === ref.sha256 ? null : new Error("native_harness_storage_hash_mismatch"));
       },
-    }), decipher, new Writable({ write(bytes: Buffer, _encoding, callback) { plaintext.update(bytes); opened += bytes.length; callback(); } }), { signal });
+    }), decipher, file ? createWriteStream(file, { flags: "wx", mode: 0o600 }) : count(), { signal });
+    if (file) await decodeNativeHarnessArchive(ref, file, count(), signal);
     assertNativeHarnessPlaintext({ sha256: plaintext.digest("hex"), byteSize: opened }, wrapped);
     // Without a version nothing says later that it is still the same object.
     if (!object.versionId || object.versionId === "null") return;
     const fullRead = { versionId: object.versionId, byteSize: ref.byteSize, at: new Date().toISOString() };
     await db.update(nativeHarnessBackups).set({ reference: sql`${nativeHarnessBackups.reference} || ${JSON.stringify({ fullRead })}::jsonb` })
       .where(eq(nativeHarnessBackups.id, ref.id));
-  } finally { key.fill(0); }
+  } finally { key.fill(0); if (scratch) await rm(scratch, { recursive: true, force: true }); }
 }

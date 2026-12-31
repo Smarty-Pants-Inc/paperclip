@@ -13,6 +13,7 @@ import supertest from "supertest";
 import { afterAll, afterEach, beforeAll, expect, vi } from "vitest";
 import { environmentLeases, environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { compressedSave } from "../../__tests__/helpers/compressed-save.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -198,6 +199,15 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     expect(await t.db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, before!.id))).toHaveLength(1);
     expect(deleted.filter(url => url.includes(String(before!.reference.objectKey)))).toEqual([]);
   }
+  /** This server lets go of the session and has no copy of its own, as one that was replaced since. */
+  async function onlyTheStoreHasIt() {
+    expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ failed: 0 });
+    for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
+  }
+  /** The start itself finds that the sandbox is gone. */
+  async function endBoxes() {
+    for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
+  }
   async function sendWith(status: Fault | null, onlyThis = false, found?: "gone" | "expired" | "expired, own copy broken") {
     await firstTurn(found !== undefined);
     // The server has settled the loss before the next message, or the start itself finds that its idle sandbox is gone, or that it is said to be.
@@ -206,14 +216,10 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
       // This server still holds the session of the first turn, and its own copy is broken, after a full disk for example: the manifest is whole, and a file of it is not.
       if (found === "expired, own copy broken") {
         for (const name of await readdir(t.controller, { recursive: true })) if (name.includes("failover-backups") && name.endsWith("runner-state.json")) await writeFile(join(t.controller, name), "{}");
-      } else {
-        expect(await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" })).toMatchObject({ failed: 0 });
-        // A server that was replaced since has no copy of its own.
-        for (const session of await readdir(t.controller)) await rm(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
-      }
+      } else await onlyTheStoreHasIt();
       let asked = 0;
       if (found !== "gone") t.provider.resume = () => asked++ ? undefined as never : "expired";
-      else for (const [id, box] of t.boxes) { t.boxes.delete(id); await box.stop(); }
+      else await endBoxes();
     }
     const [old] = t.boxes.keys(), saved = await save();
     only = onlyThis ? String(saved!.reference.objectKey) : null;
@@ -263,6 +269,24 @@ describeEmbeddedPostgres("a start whose saved conversation can't be read", () =>
     await expectWaiting(reason);
     fault = null;
     await expectSameConversation();
+  }, 280_000);
+
+  // As after a way back from a server that compresses its saves: this one reads them and saves plain again.
+  boxIt("goes on from a compressed save in a new sandbox, and its next save is one to go on from as well", async () => {
+    await open();
+    await firstTurn(true);
+    await onlyTheStoreHasIt();
+    const plain = await save(), storage = getStorageService(), objectKey = String(plain!.reference.objectKey), chunks: Buffer[] = [];
+    for await (const chunk of (await storage.getObject(t.companyId, objectKey)).stream) chunks.push(chunk as Buffer);
+    const { body, reference } = compressedSave(plain!, Buffer.concat(chunks));
+    await storage.putFile({ companyId: t.companyId, namespace: "native-harness-backups", objectKey, originalFilename: null, contentType: "application/octet-stream", body });
+    await t.db.update(nativeHarnessBackups).set({ reference }).where(eq(nativeHarnessBackups.id, plain!.id));
+    await endBoxes();
+    await t.say(WORDS);
+    await t.drain();
+    await expectSameConversation();
+    await expect.poll(async () => (await save())!.runId, { timeout: 15_000 }).not.toBe(plain!.runId);
+    expect((await save())!.reference).not.toHaveProperty("encoding");
   }, 280_000);
 
   // A large save needs room that a small one doesn't. That the storage gives out the small ones says nothing against the large one.

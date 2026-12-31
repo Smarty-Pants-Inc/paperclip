@@ -6,10 +6,10 @@
 // member, fetches no provider artifacts, touches no restore cache and
 // publishes nothing to a harness. It only reads the database and the store.
 //
-// Plaintext is never written before authentication: the first pass deciphers
-// the privately held ciphertext into a hash and needs the GCM tag and the
-// recorded plaintext size and digest to pass. Only then does a second pass,
-// over the same unchanged ciphertext file, stage the one selected member.
+// Pass one verifies the held ciphertext and GCM tag without writing plaintext.
+// For v1 it also checks the archive size and digest. Pass two reads the same
+// file, decompresses v2 only now, and stages just the selected member. Both
+// formats must pass the archive size and digest checks before publication.
 //
 // Output is add-only. Every row is staged under the private output directory
 // first; collisions and binding drift are resolved before anything is
@@ -33,7 +33,8 @@ import { heartbeatRuns } from "@paperclipai/db/schema/heartbeat_runs";
 import { nativeHarnessBackups } from "@paperclipai/db/schema/native_harness_backups";
 import type { GetObjectResult, StorageService } from "../../storage/types.js";
 import { HttpError } from "../../errors.js";
-import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, receiveObject, reference, unwrapNativeHarnessObjectKey,
+import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, isNativeHarnessDecodeFailure, nativeHarnessArchiveDecoder,
+  receiveObject, reference, unwrapNativeHarnessObjectKey,
   type NativeHarnessObjectKeyRecord, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { MAX_NATIVE_HARNESS_BYTES, nativeHarnessArchiveGuard } from "./native-harness-backup-archive.js";
 import { canonicalProviderPackJson } from "./provider-pack-compatibility.js";
@@ -284,17 +285,28 @@ async function receivePinned(read: PinnedRead, ref: NativeHarnessObjectReference
 }
 
 /** Decipher a slice of the held ciphertext; `final()` must authenticate it or the read fails as `export_decrypt_failed`. */
-function decipherStage(decipher: ReturnType<typeof createNativeHarnessObjectDecipher>, observe: (plain: Buffer) => void) {
+function decipherStage(decipher: ReturnType<typeof createNativeHarnessObjectDecipher>, observe?: (plain: Buffer) => void) {
   return new Transform({
     transform(chunk: Buffer, _encoding, callback) {
-      const plain = decipher.update(chunk); observe(plain); callback(null, plain);
+      const plain = decipher.update(chunk); observe?.(plain); callback(null, plain);
     },
     flush(callback) {
       let tail: Buffer;
       try { tail = decipher.final(); } catch { callback(new NativeHarnessSessionExportError("export_decrypt_failed")); return; }
-      observe(tail); callback(null, tail);
+      observe?.(tail); callback(null, tail);
     },
   });
+}
+
+/**
+ * From held ciphertext to the archive the writer recorded, seen by `observe`.
+ * A compressed archive is decompressed here, so use it only once a first pass
+ * has checked the tag of the same held file.
+ */
+function archiveStages(ref: NativeHarnessObjectReference, decipher: ReturnType<typeof createNativeHarnessObjectDecipher>, observe: (plain: Buffer) => void) {
+  if (!ref.encoding) return [decipherStage(decipher, observe)];
+  return [decipherStage(decipher), ...nativeHarnessArchiveDecoder(ref),
+    new Transform({ transform(chunk: Buffer, _encoding, callback) { observe(chunk); callback(null, chunk); } })];
 }
 
 /** Read a held file from its start by position. FileHandle streams with autoClose off block a later close. */
@@ -314,12 +326,12 @@ function writeTo(handle: FileHandle) {
   return new Writable({ write(chunk: Buffer, _encoding, callback) { handle.write(chunk).then(() => callback(), callback); } });
 }
 
-async function readHeld(handle: FileHandle, ref: NativeHarnessObjectReference, sink: Writable, decipher: Transform, signal: AbortSignal) {
+async function readHeld(handle: FileHandle, ref: NativeHarnessObjectReference, sink: Writable, stages: Transform[], signal: AbortSignal) {
   const ciphertext = createHash("sha256"); let ciphertextBytes = 0;
   const observed = new Transform({ transform(chunk: Buffer, _encoding, callback) {
     ciphertext.update(chunk); ciphertextBytes += chunk.length; callback(null, chunk);
   } });
-  await pipeline(readFrom(handle), observed, decipher, sink, { signal });
+  await pipeline([readFrom(handle), observed, ...stages, sink], { signal });
   if (ciphertextBytes !== ref.byteSize || ciphertext.digest("hex") !== ref.sha256) refuse("export_scratch_changed");
 }
 
@@ -623,6 +635,7 @@ async function stageRow(input: {
       bytes: projected.bytes, sha256: projected.sha256, lastEntryAt: await lastEntryAt(staged, projected.last), entries: projected.entries };
   } catch (error) {
     if (signal.aborted && !(error instanceof NativeHarnessSessionExportError && error.code !== "export_failed")) return refuse("export_stopped");
+    if (isNativeHarnessDecodeFailure(error)) return refuse("export_plaintext_mismatch");
     throw error;
   } finally {
     key?.fill(0);
@@ -649,11 +662,13 @@ async function projectSession<T>(input: {
   const handle = await open(encrypted, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const held = await handle.stat();
-    // Pass 1: authenticate every byte and the recorded plaintext size and digest; keep nothing.
-    const plain = createHash("sha256"); let plainBytes = 0;
-    await readHeld(handle, ref, new Writable({ write(_chunk, _encoding, callback) { callback(); } }),
-      decipherStage(createNativeHarnessObjectDecipher(ref, wrapped, key), bytes => { plain.update(bytes); plainBytes += bytes.length; }), signal);
-    assertNativeHarnessPlaintext({ sha256: plain.digest("hex"), byteSize: plainBytes }, wrapped);
+    // Pass 1: authenticate before decoding. Only v1 yields archive bytes here.
+    const plain = ref.encoding ? null : createHash("sha256");
+    let plainBytes = 0;
+    const verify = decipherStage(createNativeHarnessObjectDecipher(ref, wrapped, key),
+      plain ? bytes => { plain.update(bytes); plainBytes += bytes.length; } : undefined);
+    await readHeld(handle, ref, new Writable({ write(_chunk, _encoding, callback) { callback(); } }), [verify], signal);
+    if (plain) assertNativeHarnessPlaintext({ sha256: plain.digest("hex"), byteSize: plainBytes }, wrapped);
     // Pass 2: the same, unchanged ciphertext again; project only the manifest (in memory) and the parent session.
     const again = createHash("sha256"); let againBytes = 0;
     const guard = nativeHarnessArchiveGuard(), extract = tar.extract();
@@ -693,7 +708,7 @@ async function projectSession<T>(input: {
         }
       })().then(() => next(), error => extract.destroy(error as Error));
     });
-    await readHeld(handle, ref, extract as unknown as Writable, decipherStage(createNativeHarnessObjectDecipher(ref, wrapped, key),
+    await readHeld(handle, ref, extract as unknown as Writable, archiveStages(ref, createNativeHarnessObjectDecipher(ref, wrapped, key),
       bytes => { again.update(bytes); againBytes += bytes.length; }), signal);
     const after = await handle.stat();
     if (after.ino !== held.ino || after.size !== held.size || after.mtimeMs !== held.mtimeMs) refuse("export_scratch_changed");
