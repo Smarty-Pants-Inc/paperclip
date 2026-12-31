@@ -63,6 +63,7 @@ import {
   type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
+import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
 
 const CLAIM_WAKE_EVENTS = new Set<BoardEventType>([
   "task.created",
@@ -1154,6 +1155,8 @@ export async function completeTaskClaim(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  /** Fork: the agent's run that asks. */
+  actorRunId?: string | null,
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.complete" });
   const input = TaskCompleteSchema.parse(rawInput ?? {});
@@ -1204,6 +1207,9 @@ export async function completeTaskClaim(
         status: issue.status,
       });
     }
+
+    // Fork: the task is locked here. Whoever has claimed the task is at work on it; this route also completes a task that nobody has claimed.
+    if (actor.principalType === "agent" && issue.claimTokenHash === null) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: "done" }, actorRunId ?? null);
 
     await assertRequiredQualityReviewComplete(tx as unknown as Db, issue, true);
     if (actor.agentId) {

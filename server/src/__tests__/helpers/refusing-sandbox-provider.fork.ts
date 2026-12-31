@@ -58,6 +58,9 @@ async function sealPack(root: string, shared: string, previous?: string) {
     return { path, sha256: sha(text) };
   };
   const nodeCommand = await artifact("node_modules/node/bin/node", `#!/bin/sh\nexec '${process.execPath}' "$@"\n`);
+  // The same model behind a Codex program, which the server copies into the box on its own.
+  await artifact("codex", `#!/bin/sh\n[ "$1" = --version ] && { echo "codex-cli 0.1.0"; exit 0; }\n`
+    + `exec '${process.execPath}' '${join(root, "dist/cli/pi-app-server-proxy.cjs")}'\n`);
   const productionLock = await artifact("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
@@ -67,7 +70,7 @@ const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFi
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
-const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transcript = home + "/session.jsonl";
+const home = process.env.PAPERCLIP_PI_RUNTIME_DIR ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model" : process.env.CODEX_HOME + "/sessions/model", transcript = home + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
@@ -89,6 +92,8 @@ createInterface({ input: child.stdout }).on("line", line => answer(JSON.parse(li
 function answer(frame) {
   if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
     error: { code: "provider_turn_lost_on_restore", recoverable: true } }];
+  // The program begins a turn for a new goal, also while one is running. Codex doesn't.
+  if (frame.method === "turn/started" && frame.params.turn.id === "provider-goal-turn-1") return;
   if (frame.method === "item/tool/call" && existsSync(shared + "/hold-answer")) {
     if (existsSync(shared + "/call.json")) {
       renameSync(shared + "/call.json", shared + "/called.json");
@@ -138,6 +143,12 @@ createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (modelCall && id === modelCall) { modelCall = undefined; return; }
   if (method === "thread/start" || method === "turn/start") lost = null;
+  if (method === "turn/steer") {
+    log({ event: "steer", thread, text: JSON.stringify(params.input) });
+    process.stdout.write(JSON.stringify({ id, ...(existsSync(shared + "/refuse-steer")
+      ? { error: { code: -32000, message: readFileSync(shared + "/refuse-steer", "utf8") } } : { result: { turnId: params.expectedTurnId } }) }) + "\\n");
+    return;
+  }
   if (method === "thread/start") {
     if (existsSync(shared + "/hold-next-start")) {
       renameSync(shared + "/hold-next-start", shared + "/start-held");
@@ -315,7 +326,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
 }
 
 export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: {
-  agentFiles?: boolean; ownCompany?: boolean;
+  agentFiles?: boolean; ownCompany?: boolean; codex?: boolean;
   /** Install the case's own workers instead of starting a second coordinator on the same database. */
   startServer?: typeof crossProcessServer;
 } = {}) {
@@ -341,6 +352,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "controller"));
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", pack);
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
+  vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_CODEX_PATH", options.codex ? join(pack, "codex") : "");
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
   let made = 0;
@@ -516,7 +528,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeFile(join(agentFiles, "AGENTS.md"), "Check the ledger.\n");
   }
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-    adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "warm", idleTimeoutMs: 600_000,
+    adapterConfig: { ...(options.codex ? { provider: "codex", model: "test-model" } : { provider: "pi_rpc", model: "example/first" }), lifecycleMode: "warm", idleTimeoutMs: 600_000,
       ...(options.agentFiles ? { instructionsBundleMode: "managed", instructionsRootPath: agentFiles, instructionsEntryFile: "AGENTS.md" } : {}) },
     runtimeConfig: {}, permissions: {}, defaultEnvironmentId: environmentId });
   if (options.agentFiles) {
@@ -577,18 +589,19 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       contextSnapshot: { issueId, taskId: issueId } });
     return drain();
   };
+  let task: string = issueId;
   const say = async (body: string, context: Record<string, unknown> = {}, wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => Promise<unknown> = heartbeat.wakeup) => {
     // The person's words reopen the finished task, as the board's own route does.
-    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
-    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner, body }).returning();
+    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, task));
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId: task, authorType: "user", authorUserId: owner, body }).returning();
     await wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", ...context } });
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId: task, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId: task, taskId: task, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", ...context } });
     return comment!;
   };
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "steer"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
@@ -596,6 +609,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: successor }));
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
+    /** Another task of the same agent: from now on a person writes there. */
+    workOn: (other: string) => { task = other; },
+    refuseSteer: (error = "pi_steer_not_delivered: no turn takes it") => writeFile(join(shared, "refuse-steer"), error),
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     finalAnswer: (text: string) => writeFile(join(shared, "final"), text),
     /** The model's program takes the next request to open a conversation and gives no answer. */
@@ -620,7 +636,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** When an endless turn was at work, every quarter of a second. */
     atWork: async () => existsSync(join(shared, "at-work")) ? (await readFile(join(shared, "at-work"), "utf8")).trim().split("\n").map(Number) : [],
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
-    opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
+    opens: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
     /** The conversation's own file in each box, in the order the boxes were made; also of a box that is gone. */
     histories: () => Promise.all(Array.from({ length: made }, async (_, n) => {

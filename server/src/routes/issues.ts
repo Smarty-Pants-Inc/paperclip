@@ -469,6 +469,7 @@ import {
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
 } from "../services/issues.js";
+import { assertNoPersonMessageWaits, isPersonMessageWaits } from "../services/person-message-waits.fork.js";
 import {
   loadParentChainWith,
   placeTaskParent,
@@ -6533,6 +6534,23 @@ export function issueRoutes(
     });
     return decision.allowed;
   }
+
+  /**
+   * Fork: asked early, so that a change that is going to be refused stops no run and takes no task. The answer that counts is given where the change is
+   * saved, with the task locked. So a reading that fails here refuses nothing.
+   */
+  const refuseEarlyWhilePersonWaits = async (issue: Parameters<typeof assertNoPersonMessageWaits>[1], change: Parameters<typeof assertNoPersonMessageWaits>[2], runId: string | null) => {
+    await assertNoPersonMessageWaits(db, issue, change, runId).catch((error: unknown) => {
+      if (isPersonMessageWaits(error)) throw error;
+      logger.warn({ err: error, issueId: issue.id }, "failed to ask early whether a person's message waits");
+    });
+  };
+  /**
+   * Fork: the task's own agent asks. The check of who may change a task can take the task for the run that asks. Whether a person's message waits there
+   * is asked before that: a refusal then leaves the task free, and the message needn't wait until that run is over.
+   */
+  const asksOwnAgent = (req: Request, issue: { assigneeAgentId: string | null }) =>
+    req.actor.type === "agent" && Boolean(req.actor.agentId) && req.actor.agentId === issue.assigneeAgentId;
 
   async function assertAgentIssueMutationAllowed(
     req: Request,
@@ -12649,6 +12667,8 @@ export function issueRoutes(
             }
           }
 
+          // Fork: the task is locked since the start of this transaction. The update below isn't told the run, so it can't ask this itself.
+          if (actor.agentId && actor.runId) await assertNoPersonMessageWaits(tx as unknown as Db, lockedIssue, updateFields, actor.runId);
           const issueUpdate = {
             ...updateFields,
             actorAgentId: actor.agentId ?? null,
@@ -15666,6 +15686,7 @@ export function issueRoutes(
         Boolean(executionPolicy?.monitor),
       );
       const issueId = randomUUID();
+      if (actor.agentId && createBody.blockParentUntilDone) await refuseEarlyWhilePersonWaits(parent, { blockedByIssueIds: [issueId] }, actor.runId);
       const sourceTrust = await sourceTrustForActorWrite(
         {
           id: issueId,
@@ -16781,6 +16802,8 @@ export function issueRoutes(
       }
       const commentOnlyUpdate = Boolean(req.body.comment || req.body.summary) && Object.keys(req.body).every(key =>
         ["comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
+      if (asksOwnAgent(req, existing)) await refuseEarlyWhilePersonWaits(existing, { status: req.body.status, blockedByIssueIds: req.body.blockedByIssueIds,
+        assigneeAgentId: req.body.assigneeAgentId === null || isUuidLike(req.body.assigneeAgentId) ? req.body.assigneeAgentId : undefined }, req.actor.runId ?? null);
       const issueMutationAccess = commentOnlyUpdate ? await assertAgentIssueCommentAllowed(req, res, existing) : await assertAgentIssueMutationAllowed(
         req,
         res,
@@ -17953,6 +17976,10 @@ export function issueRoutes(
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
+      // Fork: from here on this request can stop the task's own run and pause its goal. A change that is going to be refused must do neither, so
+      // it is asked here already. The answer that counts comes where the change is saved.
+      if (actor.agentId) await refuseEarlyWhilePersonWaits(existing, { status: updateFields.status, blockedByIssueIds: req.body.blockedByIssueIds,
+        assigneeAgentId: nextAssigneeAgentId }, actor.runId ?? null);
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
         await stopRunnerGoalForOwnershipChange({
           companyId: existing.companyId,
@@ -18201,6 +18228,8 @@ export function issueRoutes(
         ...(issueMutationAccess === "left_free" ? { expectedFreeTask: existing } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
+        // Fork: an agent without a run is asked like a run that works elsewhere, and the save knows it by the company.
+        ...(actor.agentId && !actor.runId ? { companyGuard: existing.companyId } : {}),
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
@@ -19758,10 +19787,11 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!existing) return;
+    if (asksOwnAgent(req, existing)) await refuseEarlyWhilePersonWaits(existing, { status: "cancelled" }, req.actor.runId ?? null);
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
 
-    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
+    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null, req.actor.type === "agent" ? req.actor.runId : null);
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });
       return;
@@ -20009,6 +20039,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!existing) return;
+    if (asksOwnAgent(req, existing) && !isClosedIssueStatus(existing.status)) await refuseEarlyWhilePersonWaits(existing, { givenBack: true }, req.actor.runId ?? null);
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const actorRunId = requireAgentRunId(req, res);
     if (req.actor.type === "agent" && !actorRunId) return;
