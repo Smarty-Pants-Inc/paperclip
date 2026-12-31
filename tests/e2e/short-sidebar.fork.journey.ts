@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { expect, test, type Browser, type BrowserContextOptions, type Frame, type Locator, type Page } from "@playwright/test";
 
 // Only throwaway people and their own data. The test instance keeps both
 // organizations throughout, including when the operator restores the full UI.
+// Each case goes on where the one before it left these people.
+test.describe.configure({ mode: "serial" });
 const pages = ["Inbox", "Projects", "Tasks", "Agents", "Routines", "Dashboard"];
 const paths = ["/decisions", "/projects", "/issues", "/agents/all", "/routines", "/dashboard"];
 const person = (name: string) => ({ name, email: `${randomUUID()}@example.test`, password: randomUUID() });
@@ -60,6 +63,13 @@ async function browserWithoutOrganization(browser: Browser): Promise<SavedBrowse
   }
 }
 
+async function join(newcomer: Page, admin: Page, company: Company) {
+  const invite = await api<{ token: string }>(admin, "POST", `${root(company)}/invites`, {
+    allowedJoinTypes: "human", humanRole: "operator",
+  });
+  await api(newcomer, "POST", `/api/invites/${invite.token}/accept`, { requestType: "human" });
+}
+
 async function setup(page: Page, browser: Browser) {
   await signIn(page, owner, true);
   await api(page, "POST", "/api/bootstrap/claim", {});
@@ -92,7 +102,10 @@ async function setup(page: Page, browser: Browser) {
   });
   // Confirm the setup created a main agent before exercising the first redirect.
   expect(await api(page, "GET", `${root(garden)}/primary-agent/me`)).toMatchObject({ primaryAgentId: juniper.id });
-  return { garden, river, original, withoutOrganization, taskPath: `/${river.issuePrefix}/issues/${task.identifier}` };
+  return {
+    garden, river, original, withoutOrganization, taskPath: `/${river.issuePrefix}/issues/${task.identifier}`,
+    home: `/${garden.issuePrefix}/chats/juniper`, otherHome: `/${river.issuePrefix}/chats/willow`,
+  };
 }
 
 async function picture(page: Page, name: string) {
@@ -136,7 +149,7 @@ async function menus(page: Page, who: typeof owner, device: string) {
   const panel = account(page);
   await expect(panel.getByText(who.name, { exact: true })).toBeVisible();
   await expect(panel.getByRole("link", { name: "Settings" })).toBeVisible();
-  await expect(panel.getByRole("button")).toHaveText([/Switch to (light|dark) mode/, "Sign out"]);
+  await expect(panel.getByRole("button")).toHaveText(["Appearance", "Sign out"]);
   await picture(page, `${device}-account`);
   await expect(panel.getByRole("link")).toHaveCount(1);
   await expect(panel.getByText(who.email)).toHaveCount(0);
@@ -152,6 +165,7 @@ async function openDrawer(page: Page) {
 async function destination(page: Page, target: string, action: () => Promise<unknown>) {
   // Observe actual browser history, including intermediate client-side redirects.
   const visited: string[] = [];
+  const from = new URL(page.url()).pathname;
   const track = (frame: Frame) => {
     if (frame === page.mainFrame()) visited.push(new URL(frame.url()).pathname);
   };
@@ -162,7 +176,7 @@ async function destination(page: Page, target: string, action: () => Promise<unk
     await expect(page.getByRole("main")).toBeVisible();
     const path = new URL(page.url()).pathname;
     const company = "/" + path.split("/")[1];
-    const allowed = new Set(["/auth", "/", company, company + "/", path]);
+    const allowed = new Set([from, "/auth", "/", company, company + "/", path]);
     const wrong = visited.filter(p => !allowed.has(p));
     expect(wrong, "no intermediate page before the destination").toEqual([]);
   } finally {
@@ -242,20 +256,20 @@ async function shortPages(page: Page, labels: string[]) {
   await expect(nav(page).getByRole("group", { name: "Pages", exact: true })).toBeVisible();
 }
 
-// A real local UI plug-in. The host supplies open/close and the selected
-// company. No replacement for discovery, module loading or the built-in menu.
-async function installSwitcher(page: Page) {
-  const folder = path.join(serverHome(), "test-switcher");
+// A real local UI plug-in. The host supplies its props. No replacement for
+// discovery, module loading or the built-in menus.
+async function installPlugin(page: Page, name: string, capability: string, slots: { type: string; exportName: string }[], ui: string) {
+  const folder = path.join(serverHome(), name);
   mkdirSync(path.join(folder, "dist/ui"), { recursive: true });
   const entrypoints = { worker: "./dist/worker.js", ui: "./dist/ui" };
   const manifest = {
-    id: "example.test-switcher", apiVersion: 1, version: "1.0.0", displayName: "Test switcher",
-    description: "Organization navigation", author: "Example", categories: ["ui"],
-    capabilities: ["ui.sidebar.register"], entrypoints,
-    ui: { slots: [{ type: "organizationSwitcher", id: "organizations", displayName: "Organizations", exportName: "Organizations" }] },
+    id: `example.${name}`, apiVersion: 1, version: "1.0.0", displayName: name,
+    description: "Made for this journey", author: "Example", categories: ["ui"],
+    capabilities: [capability], entrypoints,
+    ui: { slots: slots.map(slot => ({ ...slot, id: slot.exportName.toLowerCase(), displayName: slot.exportName })) },
   };
   writeFileSync(path.join(folder, "package.json"), JSON.stringify({
-    name: "test-switcher", version: manifest.version, type: "module", private: true,
+    name, version: manifest.version, type: "module", private: true,
     paperclipPlugin: { manifest: "./dist/manifest.js", ...entrypoints },
   }));
   writeFileSync(path.join(folder, "dist/manifest.js"), `export default ${JSON.stringify(manifest)};`);
@@ -266,19 +280,12 @@ async function installSwitcher(page: Page) {
     export default plugin;
     runWorker(plugin, import.meta.url);
   `);
-  writeFileSync(path.join(folder, "dist/ui/index.js"), `
-    import { createElement as h } from "react";
-    export function Organizations({ organizationSwitcher: menu }) {
-      return h("div", null,
-        h("button", { onClick: () => menu.onOpenChange(!menu.open) }, "All organizations"),
-        menu.open && h("div", null, menu.currentCompany.name, " · Second server"));
-    }
-  `);
+  writeFileSync(path.join(folder, "dist/ui/index.js"), `import { createElement as h } from "react";\n${ui}`);
   const installed = await api<{ id: string }>(page, "POST", "/api/plugins/install", { packageName: folder, isLocalPath: true });
   await expect.poll(async () => {
     const entries = await api<{ pluginId: string }[]>(page, "GET", "/api/plugins/ui-contributions");
     return entries.some(entry => entry.pluginId === installed.id);
-  }, { timeout: 30_000, message: "The server lists the installed switcher" }).toBe(true);
+  }, { timeout: 30_000, message: `The server lists ${name}` }).toBe(true);
 }
 
 // Delay just the real settings read. Both layouts must keep their saved
@@ -318,12 +325,18 @@ async function checkRestoredRows(page: Page, prefix: string) {
 }
 
 async function checkPageOrder(page: Page) {
-  // The interleaved task case is exercised in River Workshop above. These
-  // people have the old adjacent pair, or have explicitly reversed it.
+  const tasksFirst = ["/issues", "/decisions"];
+  // The interleaved task case is exercised in River Workshop above. Cedar and
+  // Pine have the old default pair of pages; the others arranged theirs.
   for (const [name, initial, expected] of [
     ["Cedar", ["/issues", "/decisions", "/apps", "task"], paths],
     ["Pine", ["/issues", "/decisions"], paths],
     ["Elm", ["/decisions", "/issues", "/apps"], ["/decisions", "/issues", "/projects", ...paths.slice(3)]],
+    // All six are there already, in an order of their own: nothing may move.
+    ["Birch", ["/dashboard", ...tasksFirst, "/projects", "/agents/all", "/routines"], ["/dashboard", ...tasksFirst, "/projects", "/agents/all", "/routines"]],
+    // One more page before or behind the pair, and it's an order of their own, too.
+    ["Rowan", ["/routines", ...tasksFirst], ["/routines", ...tasksFirst, "/projects", "/agents/all", "/dashboard"]],
+    ["Aspen", [...tasksFirst, "/apps", "/dashboard"], [...tasksFirst, "/dashboard", "/projects", "/agents/all", "/routines"]],
   ] as const) {
     const company = await api<Company>(page, "POST", "/api/companies", { name });
     const { userId } = await api<{ userId: string }>(page, "GET", prefs(company));
@@ -332,7 +345,7 @@ async function checkPageOrder(page: Page) {
       title: "Find a venue", status: "backlog",
     }) : null;
     const taskKey = task && `task:${company.id}:${task.id}`;
-    const original = ["new-task", ...initial.map(key => key === "task" ? taskKey! : key)];
+    const original: string[] = ["new-task", ...initial.map(key => key === "task" ? taskKey! : key)];
     await api(page, "PUT", prefs(company), {
       expectedUserId: userId, expectedPinnedNavigation: null, pinnedNavigation: original,
     });
@@ -351,10 +364,11 @@ async function checkPageOrder(page: Page) {
   }
 }
 
-test("Ava's pages, menus and home, Sam's first visit and the operator's rollback", async ({ page, browser }) => {
-  const { garden, river, original, withoutOrganization, taskPath } = await setup(page, browser);
-  const home = `/${garden.issuePrefix}/chats/juniper`;
-  const otherHome = `/${river.issuePrefix}/chats/willow`;
+let world: Awaited<ReturnType<typeof setup>>;
+
+test("Ava's first start, her pages, menus and home", async ({ page, browser }) => {
+  world = await setup(page, browser);
+  const { garden, river, original, withoutOrganization, taskPath, home, otherHome } = world;
   for (const phone of [false, true]) {
     await test.step(`First organization, its list comes last, ${phone ? "phone" : "computer"}: own chat, never the Dashboard`, () =>
       openFirstOrganization(browser, withoutOrganization, `/${garden.issuePrefix}`, home, { phone, listLast: true }));
@@ -449,6 +463,12 @@ test("Ava's pages, menus and home, Sam's first visit and the operator's rollback
     await expect(recents.getByText(/Plan the spring exhibition|Maple/)).toHaveCount(0);
     await picture(page, "desktop-recents");
   });
+});
+
+test("Signing out and in, old addresses, Sam's first visit and the operator's rollback", async ({ page, browser }) => {
+  const { garden, river, taskPath, home } = world;
+  await page.goto("/auth");
+  await signIn(page, owner);
 
   await test.step("Sign out leaves the task behind; an expired session and a signed-out link keep it", async () => {
     await page.goto(taskPath);
@@ -486,10 +506,7 @@ test("Ava's pages, menus and home, Sam's first visit and the operator's rollback
     const registration = await browser.newPage({ recordVideo: { dir: test.info().outputPath("registration") } });
     try {
       await signIn(registration, colleague, true);
-      const invite = await api<{ token: string }>(page, "POST", `${root(garden)}/invites`, {
-        allowedJoinTypes: "human", humanRole: "operator",
-      });
-      await api(registration, "POST", `/api/invites/${invite.token}/accept`, { requestType: "human" });
+      await join(registration, page, garden);
       expect(await api(registration, "GET", `${root(garden)}/primary-agent/me`)).toMatchObject({ primaryAgentId: null });
     } finally {
       await registration.close();
@@ -565,7 +582,8 @@ test("Ava's pages, menus and home, Sam's first visit and the operator's rollback
     for (const label of ["Plugins", "Audit", "Skills", "Artifacts", "Databases", "Search", "Settings"]) {
       await expect(button(nav(page), `Unpin ${label}`)).toBeVisible();
     }
-    await expect(more(page)).toBeVisible();
+    // Every page is pinned here, so nothing is left for "More".
+    await expect(more(page)).toHaveCount(0);
     await expect(nav(page).getByText("Smarts", { exact: true })).toBeVisible();
     expect(await pins(page, river)).toEqual(saved);
     await picture(page, "desktop-restored");
@@ -589,35 +607,222 @@ test("Ava's pages, menus and home, Sam's first visit and the operator's rollback
     await expect(nav(page).getByText("Smarts", { exact: true })).toHaveCount(0);
     expect(await pins(page, river)).toEqual(saved);
   });
+});
 
-  await test.step("Adjacent Tasks and Inbox keep the default order despite other pin edits", async () => {
-    await checkPageOrder(page);
-  });
+// A server that really can't answer one question: for a while its own database lacks a column which that needs.
+async function withoutColumn(table: string, column: string, work: (mend: () => Promise<void>) => Promise<void>) {
+  const { database } = JSON.parse(readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+  const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
+  const sql = postgres(database.connectionString, { max: 1, onnotice() {} });
+  let missing = false;
+  const rename = async (from: string, to: string) => {
+    await sql.unsafe(`alter table ${table} rename column ${from} to ${to}`);
+    missing = !missing;
+  };
+  const mend = async () => { if (missing) await rename("away", column); };
+  try {
+    await rename(column, "away");
+    await work(mend);
+  } finally {
+    await mend();
+    await sql.end();
+  }
+}
 
-  await test.step("An installed organization switcher wins in both modes", async () => {
-    await installSwitcher(page);
-    // Start with a fresh browser so it has no pre-install list of plug-ins.
-    await setMode(page, "regular");
-    const fresh = await browser.newPage({ recordVideo: { dir: test.info().outputPath("switcher") } });
+test("What can't be read says so, and every other way in ends at the right home", async ({ page, browser }) => {
+  await page.goto("/auth");
+  await signIn(page, owner);
+  const { garden, river, home, otherHome } = world;
+  const main = page.getByRole("main");
+
+  for (const phone of [false, true]) {
+    await test.step(`A new browser, and the organizations can't be read, ${phone ? "phone" : "computer"}: a message and Retry`, async () => {
+      const { cookies } = await page.context().storageState();
+      const context = await browser.newContext({ ...(phone ? phoneSize : {}), storageState: { cookies, origins: [] } });
+      try {
+        const visitor = await context.newPage();
+        let asked = 0;
+        visitor.on("request", request => { if (new URL(request.url()).pathname === "/api/companies") asked++; });
+        await withoutColumn("companies", "feedback_data_sharing_terms_version", async mend => {
+          await visitor.goto(`/${garden.issuePrefix}`);
+          const problem = visitor.getByRole("main").getByText(/Couldn[’']t load your organizations/);
+          await expect(problem).toBeVisible({ timeout: 30_000 });
+          if (phone) await openDrawer(visitor);
+          await visitor.getByRole("button", { name: /organization switcher$/ }).click();
+          const list = visitor.getByRole("menu");
+          await expect(list.getByText("Couldn't load organizations", { exact: true })).toBeVisible();
+          await expect(list.getByRole("menuitem", { name: "Try again" })).toBeVisible();
+          await picture(visitor, `no-organizations-${phone ? "phone" : "desktop"}`);
+          await visitor.keyboard.press("Escape");
+          await expect(problem).toBeVisible();
+          expect(asked, "The page doesn't ask over and over").toBeLessThan(10);
+          await mend();
+        });
+        if (phone) await visitor.goto(`/${garden.issuePrefix}`);
+        else await button(visitor, "Retry").click();
+        await expect(visitor).toHaveURL(home, { timeout: 30_000 });
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  await test.step("The main agent can't be read: neither an old “none” nor an old agent decides", async () => {
+    const context = await browser.newContext();
     try {
-      await fresh.goto("/auth");
-      await signIn(fresh, owner);
-      await fresh.goto(`/${garden.issuePrefix}/issues`);
-      const trigger = button(fresh, "All organizations");
-      const second = fresh.getByText("Garden Studio · Second server", { exact: true });
-      await trigger.click();
-      await expect(second).toBeVisible();
-      await picture(fresh, "regular-plugin");
-      await setMode(fresh, "short");
-      await fresh.reload();
-      await expect(nav(fresh).getByRole("group", { name: "Pages", exact: true })).toBeVisible();
-      await expect(trigger, "The short sidebar must not replace the installed organization switcher").toBeVisible();
-      await trigger.click();
-      await expect(second).toBeVisible();
-      await expect(fresh.getByRole("button", { name: /organization switcher$/ })).toHaveCount(0);
-      await picture(fresh, "short-plugin");
+      const sam = await context.newPage();
+      await sam.goto("/auth");
+      await destination(sam, `/${garden.issuePrefix}/dashboard`, () => signIn(sam, colleague));
+      const { userId } = await api<{ userId: string }>(sam, "GET", prefs(garden));
+      for (const name of ["Clover", "Fern"]) {
+        await sam.goto("about:blank"); // Leaving the app saves what it has read.
+        const agent = await api<{ id: string }>(page, "POST", `${root(garden)}/agents`, {
+          name, adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+          runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+        });
+        await api(page, "PUT", `${root(garden)}/primary-agents/${userId}`, { primaryAgentId: agent.id });
+        await withoutColumn("user_company_preferences", "primary_agent_id", async () => {
+          for (const address of [`/${garden.issuePrefix}`, "/"]) {
+            await sam.goto(address);
+            await expect(sam.getByText(/Couldn[’']t load your main agent/)).toBeVisible({ timeout: 30_000 });
+            expect(new URL(sam.url()).pathname).toBe(address);
+          }
+          await picture(sam, `no-answer-${name.toLowerCase()}`);
+        });
+        await destination(sam, `/${garden.issuePrefix}/chats/${name.toLowerCase()}`, () => button(sam, "Retry").click());
+      }
+
+      const barn = await api<Company>(page, "POST", "/api/companies", { name: "Old Barn" });
+      await join(sam, page, barn);
+      await api(page, "POST", `${root(barn)}/archive`, {});
+      await sam.goto(`/${barn.issuePrefix}/issues`);
+      await expect(sam.getByText("Old Barn is archived", { exact: true })).toBeVisible();
+      await expect(sam, "An archived organization's address leads to the chat, too").toHaveURL(`/${garden.issuePrefix}/chats/fern`, { timeout: 30_000 });
     } finally {
-      await fresh.close();
+      await context.close();
     }
   });
+
+  await test.step("Dashboard: approvals lead to the Inbox, and the runs that don't fit are only counted", async () => {
+    const agents = await Promise.all([1, 2, 3, 4, 5, 6].map(number => api<{ id: string }>(page, "POST", `${root(garden)}/agents`, {
+      name: `Runner ${number}`, adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "setTimeout(() => {}, 600_000)"], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    })));
+    const runs: { id: string }[] = [];
+    try {
+      for (const agent of agents) runs.push(await api(page, "POST", `/api/agents/${agent.id}/heartbeat/invoke`, {}));
+      const working = async () => (await api<{ status: string }[]>(page, "GET", `${root(garden)}/live-runs`)).filter(run => run.status === "running").length;
+      await expect.poll(working, { timeout: 60_000 }).toBe(6);
+      const rest = main.getByText("2 more active/recent runs", { exact: true });
+      await page.goto(`/${garden.issuePrefix}/dashboard`);
+      await expect(rest).toBeVisible({ timeout: 30_000 });
+      await expect(main.locator('a[href$="/dashboard/live"]')).toHaveCount(0);
+      await picture(page, "desktop-runs");
+      await main.getByRole("link", { name: /Pending Approvals/ }).click();
+      await expect(page).toHaveURL(`/${garden.issuePrefix}/decisions`);
+      await setMode(page, "regular");
+      await page.goto(`/${garden.issuePrefix}/dashboard`);
+      await expect(rest).toHaveAttribute("href", `/${garden.issuePrefix}/dashboard/live`);
+      await expect(main.getByRole("link", { name: /Pending Approvals/ })).toHaveAttribute("href", `/${garden.issuePrefix}/approvals`);
+    } finally {
+      await setMode(page, "short");
+      for (const run of runs) await api(page, "POST", `/api/heartbeat-runs/${run.id}/cancel`, {});
+    }
+  });
+
+  await test.step("Search opens the sidebar's Inbox", async () => {
+    await page.goto(`/${garden.issuePrefix}/issues`);
+    await button(page, "Global search").click();
+    await page.locator('[data-slot="command-list"]').getByText("Inbox", { exact: true }).click();
+    await expect(page).toHaveURL(`/${garden.issuePrefix}/decisions`);
+  });
+
+  await test.step("Changing the organization in the list of them leads to the person's own chat there", async () => {
+    await page.goto(`/${garden.issuePrefix}/companies`);
+    await destination(page, otherHome, () => main.getByRole("button", { name: /River Workshop/ }).click());
+  });
+
+  await test.step("Two tabs: signed out in one, whoever signs in next in the other starts at home", async () => {
+    const other = await page.context().newPage();
+    await page.goto(`/${river.issuePrefix}/issues`);
+    await other.goto(`/${river.issuePrefix}/projects`);
+    await expect(nav(other)).toBeVisible();
+    await button(page, "Open account menu").click();
+    await button(account(page), "Sign out").click();
+    await expect(page).toHaveURL("/auth");
+    await expect(button(other, "Sign In")).toBeVisible({ timeout: 30_000 });
+    await destination(other, home, () => signIn(other, owner));
+    // The same browser goes to Sam. Nothing of Ava's decides where he lands.
+    await button(other, "Open account menu").click();
+    await button(account(other), "Sign out").click();
+    await expect(other).toHaveURL("/auth");
+    await destination(other, `/${garden.issuePrefix}/chats/fern`, () => signIn(other, colleague));
+    await expect(button(other, "Open account menu")).toContainText("Sam Brook");
+    await other.close();
+  });
+});
+
+test("Plug-ins: the organization switcher stays, entries of the account menu go with the short menus", async ({ page, browser }) => {
+  await page.goto("/auth");
+  await signIn(page, owner);
+  const { garden } = world;
+  await installPlugin(page, "test-switcher", "ui.sidebar.register", [{ type: "organizationSwitcher", exportName: "Organizations" }], `
+    export function Organizations({ organizationSwitcher: menu }) {
+      return h("div", null,
+        h("button", { onClick: () => menu.onOpenChange(!menu.open) }, "All organizations"),
+        menu.open && h("div", null, menu.currentCompany.name, " · Second server"));
+    }
+  `);
+  await installPlugin(page, "test-entries", "ui.action.register", [
+    { type: "sidebarAccountMenuAction", exportName: "Entry" },
+    { type: "sidebarAccountMenuHeaderMeta", exportName: "Meta" },
+    { type: "sidebarFooterAction", exportName: "Footer" },
+  ], `
+    export const Entry = () => h("button", null, "Order a badge");
+    export const Meta = () => h("span", null, "Badge 12");
+    export const Footer = () => h("button", null, "Badge desk");
+  `);
+  // Start with a fresh browser so it has no pre-install list of plug-ins.
+  await setMode(page, "regular");
+  const fresh = await browser.newPage({ recordVideo: { dir: test.info().outputPath("plug-ins") } });
+  const entries = async (count: number) => {
+    await expect(button(fresh, "Badge desk")).toHaveCount(count);
+    await expect(fresh.getByRole("link", { name: "Share feedback" })).toHaveCount(count);
+    await button(fresh, "Open account menu").click();
+    await expect(account(fresh).getByRole("button", { name: "Sign out" })).toBeVisible();
+    await expect(button(account(fresh), "Order a badge")).toHaveCount(count);
+    await expect(account(fresh).getByText("Badge 12", { exact: true })).toHaveCount(count);
+    await fresh.keyboard.press("Escape");
+  };
+  try {
+    await fresh.goto("/auth");
+    await signIn(fresh, owner);
+    await fresh.goto(`/${garden.issuePrefix}/issues`);
+    const trigger = button(fresh, "All organizations");
+    const second = fresh.getByText("Garden Studio · Second server", { exact: true });
+    await trigger.click();
+    await expect(second).toBeVisible();
+    await picture(fresh, "regular-plugin");
+    await entries(1);
+    await setMode(fresh, "short");
+    await fresh.reload();
+    await expect(nav(fresh).getByRole("group", { name: "Pages", exact: true })).toBeVisible();
+    await expect(trigger, "The short sidebar must not replace the installed organization switcher").toBeVisible();
+    await trigger.click();
+    await expect(second).toBeVisible();
+    await expect(fresh.getByRole("button", { name: /organization switcher$/ })).toHaveCount(0);
+    await picture(fresh, "short-plugin");
+    await entries(0);
+  } finally {
+    await setMode(page, "short");
+    await fresh.close();
+  }
+});
+
+// Last, because its organizations would join the choice of the first one above.
+test("A first visit adds what's missing: the untouched default takes the new order, any other stays", async ({ page }) => {
+  await page.goto("/auth");
+  await signIn(page, owner);
+  await checkPageOrder(page);
 });
