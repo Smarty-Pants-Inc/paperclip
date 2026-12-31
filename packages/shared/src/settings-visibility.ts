@@ -117,8 +117,9 @@ export const HIDEABLE_PRIVACY_SECTIONS = ["tasks.privacy"] as const;
 
 /**
  * Hide the Legacy UI and Classic workspace cards and use the standard look
- * and workspace. Hide thumbs in chats, task threads and documents. UI only,
- * from the next page load: saved choices and votes are unchanged.
+ * and workspace, also in what agents are told about them. Hide thumbs in chats,
+ * task threads and documents. Pages follow from their next load; saved choices,
+ * votes and the API are unchanged.
  */
 export const HIDEABLE_NAVIGATION_SECTIONS = ["navigation.advanced"] as const;
 

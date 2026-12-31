@@ -245,8 +245,9 @@ Daytona snapshot for future leases.
   experimental isolation toggles separately when the operator manages them.
 - `navigation.advanced` hides the "Legacy UI" and "Classic workspace" cards in
   Experimental settings. The standard look and workspace apply without changing
-  saved choices. It also hides the thumbs in chats, task threads and documents
-  without deleting votes. This only changes the UI.
+  saved choices: agents, too, are told that people see the standard workspace. It
+  also hides the thumbs in chats, task threads and documents without deleting
+  votes. The API stays the same.
   The sidebar shows Inbox, Projects, Tasks, Agents, Routines and Dashboard, which
   each person can still move, unpin and pin again, and the organization and
   account menus are shorter. On a person's first visit the pages they lack are
