@@ -74,6 +74,9 @@ runWorker(definePlugin({
     const box = boxOf(config, lease.providerLeaseId);
     await appendFile(path.join(config.root, "commands.jsonl"), `${JSON.stringify({ box, command, args,
       env: Object.keys(env ?? {}).filter(name => env[name]) })}\n`);
+    // A command that has the text in `reject` in an argument fails at the provider, whose error repeats its settings.
+    const rejected = await readFile(path.join(config.root, "reject"), "utf8").catch(() => "");
+    if (rejected && args.some(arg => arg.includes(rejected))) throw new Error(`provider error for ${JSON.stringify(config)}`);
     return await run({ command, args, cwd: cwd ?? box, env: { ...environmentOf(config, box), ...env }, stdin, timeoutMs });
   },
   async onEnvironmentSyncIn({ config, lease, ...input }) { return transfer(input, environmentOf(config, boxOf(config, lease.providerLeaseId))); },

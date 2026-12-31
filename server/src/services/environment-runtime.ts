@@ -47,7 +47,7 @@ import {
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
-import { clonePredecessors, sandboxWasUsed, type ClonePredecessor } from "./unused-sandbox.js";
+import { clonePredecessors, onlyPreparationsRan, sandboxWasUsed, type ClonePredecessor } from "./unused-sandbox.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -2240,7 +2240,10 @@ function createSandboxEnvironmentDriver(
             if (used) {
               if (storedParsed.driver === "sandbox" && lease.provider === storedParsed.config.provider
                 && lease.providerLeaseId && lease.status !== "active") {
-                passedOver.push({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId });
+                // One in which earlier tries got no further than their clone has nothing to go back to.
+                if (await onlyPreparationsRan(db, lease)) await retireReplacedReusableSandboxLease({ db, lease,
+                  companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, turnsSaved: true });
+                else passedOver.push({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId });
               }
               return null;
             }

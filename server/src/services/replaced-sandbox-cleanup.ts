@@ -134,10 +134,8 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
   // A save that is written down here can be damaged or gone: the start that gave the sandbox up had tried to open it.
   if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { onlyCopy?: unknown }).onlyCopy === true) return true;
-  // A clone moved after checking the actual turns, including a per-turn save
-  // made before run completion. Check again in case the sandbox saw more work.
-  const marker = lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { turnsSaved?: boolean };
-  if (marker.turnsSaved === true) return sandboxHasUnsavedTurns(db, lease);
+  // A task left it for a clone, after the same question. It is asked again, in case the sandbox saw more work.
+  if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { turnsSaved?: unknown }).turnsSaved === true) return leftSandboxUnsaved(db, lease);
   const savedAt = Date.parse(readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId)?.completedAt ?? "");
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {
@@ -154,6 +152,15 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
       order by turn.seq desc limit 1) last_turn
     where date_trunc('milliseconds', last_turn.created_at) > ${new Date(savedAt).toISOString()}::timestamptz limit 1`);
   return Boolean(later) || await earlierConversationUnsaved(db, lease);
+}
+
+/**
+ * Whether a sandbox that a task leaves for a clone can hold the only copy of a conversation. The end of a run says nothing here: a
+ * Runner that lives for one turn saves before its run ends. All else is asked as of every replaced sandbox: each session's turns
+ * against its own save, whose save that is, a turn that a crash cut aside, and each conversation before the newest one.
+ */
+export async function leftSandboxUnsaved(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId">): Promise<boolean> {
+  return await sandboxHasUnsavedTurns(db, lease) || await turnsInSandbox(db, lease) === "only here" || earlierConversationUnsaved(db, lease);
 }
 
 /**
