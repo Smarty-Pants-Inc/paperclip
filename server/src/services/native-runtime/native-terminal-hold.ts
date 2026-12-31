@@ -114,10 +114,12 @@ export async function crashSourceStillSaved(tx: Pick<Db, "select">, binding: Run
  * run or a reset moves the saved pointer: neither is one. Nor is a start that was stopped, or one after which another
  * agent worked on the task. For the person's own next run, never the system's recovery. */
 export async function unansweredPiStart(db: Pick<Db, "select">, binding: RunBinding): Promise<CrashSession | null> {
-  const [row] = await db.select({ saved: sql<CrashSession>`${issueRecoveryActions.evidence}->'crashSession'` }).from(issueRecoveryActions)
+  const [row] = await db.select({ saved: sql<CrashSession>`${issueRecoveryActions.evidence}->'crashSession'`,
+    pin: sql<unknown>`${nativeRunFinalizations.failureDetail}->'unadmittedOpening'` }).from(issueRecoveryActions)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.runId, binding.runId),
       eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.phase, "terminal_failure"),
-      sql`${nativeRunFinalizations.failureDetail}#>>'{providerCrash,failedStage}' in ('initialize', 'thread_open')`,
+      sql`(${nativeRunFinalizations.failureDetail}#>>'{providerCrash,failedStage}' in ('initialize', 'thread_open')
+        or ${nativeRunFinalizations.failureDetail}->'unadmittedOpening' is not null)`,
       sql`${nativeRunFinalizations.failureDetail}->'providerEventsExist' = 'false'::jsonb`))
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
       sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)`,
@@ -130,6 +132,7 @@ export async function unansweredPiStart(db: Pick<Db, "select">, binding: RunBind
     .where(and(eq(issueRecoveryActions.companyId, binding.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, binding.agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
       eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'runId' = ${binding.runId}`)).limit(1);
+  if (row?.pin && !await (await import("./unadmitted-opening.fork.js")).stoppedOpening(db, binding, row.pin)) return null;
   return row?.saved ?? null;
 }
 
@@ -157,6 +160,8 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
     || fresh?.sourceRunId !== row.sourceRunId || fresh?.session !== "kept" || fresh.failureCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE
     || typeof saved?.nativeSessionId !== "string" || !saved.nativeSessionId || typeof saved.sessionId !== "string" || !saved.sessionId
     || typeof saved.providerSessionId !== "string" || !saved.providerSessionId) return null;
+  if (row.evidence.unadmittedOpening && !await (await import("./unadmitted-opening.fork.js")).stoppedOpening(db,
+    { ...binding, runId: row.sourceRunId }, row.evidence.unadmittedOpening)) return null;
   return { ...binding, sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
     sessionId: saved.sessionId, providerSessionId: saved.providerSessionId };
 }

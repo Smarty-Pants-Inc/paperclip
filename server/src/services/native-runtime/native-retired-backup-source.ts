@@ -93,6 +93,20 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     // final one. Only its own undelivered attach permits reading the direct
     // predecessor's current publication on that exact handoff.
     const previous = predecessors[0];
+    // A warm close can also finish after handoff to the timed-out opening. Only the pinned,
+    // stopped refusal may cross both empty starts to that exact writer's final stamp.
+    if (stamp && stamp.manifestSha256 !== input.manifestSha256 && lease.heartbeatRunId && lease.issueId &&
+        previous?.heartbeatRunId && predecessors[1]?.heartbeatRunId && await settledRestoreHoldRetiresSource(db, lease)) {
+      const [run] = await db.select({ agentId: heartbeatRuns.agentId, pin: sql<Record<string, string>>`${heartbeatRuns.resultJson}->'unadmittedOpening'` })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeIssueId, lease.issueId),
+          eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId)));
+      if (run?.pin?.writerId === predecessors[1].heartbeatRunId && run.pin.fallenId === previous.heartbeatRunId &&
+          run.pin.leaseId === lease.id && run.pin.manifestSha256 === input.manifestSha256 &&
+          await (await import("./unadmitted-opening.fork.js")).stoppedOpening(db,
+            { companyId: input.companyId, agentId: run.agentId, issueId: lease.issueId, runId: lease.heartbeatRunId }, run.pin)) {
+        stamp = readNativeHarnessBackupStamp(predecessors[1].metadata?.nativeHarnessBackup, lease.providerLeaseId!);
+      }
+    }
     if (stamp && stamp.manifestSha256 !== input.manifestSha256 && previous?.heartbeatRunId && lease.heartbeatRunId &&
         lease.issueId && previous.issueId === lease.issueId && stamp.normalizedSessionId === input.normalizedSessionId &&
         stamp.runnerInstanceId === input.manifest.runnerInstanceId

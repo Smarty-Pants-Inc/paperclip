@@ -18,7 +18,8 @@ const fields = ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSe
 const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdentity) =>
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
 
-type Run = { db: Db; execution: NativeExecutionInput };
+export type FallenOpening = { writer: DurableRecoveryIdentity; fallen: DurableRecoveryIdentity };
+type Run = { db: Db; execution: NativeExecutionInput; onFallenOpening?: (opening: FallenOpening) => void };
 
 /** Every state a Runner writes for itself. */
 const LIFECYCLES = ["connecting", "ready", "backpressure", "recoverable_failure", "unrecoverable", "suspended", "stopped", "revoked"];
@@ -254,5 +255,8 @@ export async function resolveRunnerAuthorityCollision(input: Collision): Promise
   const { execute, live, archived, failed } = pair;
   const destination = posix.join(posix.dirname(posix.dirname(input.archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination);
-  return answer === `archived:${live.hash}:${archived.hash}` ? archived.state : null;
+  if (answer !== `archived:${live.hash}:${archived.hash}`) return null;
+  // Only a completed rotation has proved the live failed attach against the suspended writer.
+  if (live.state.lastControllerCommandSeq !== 0) input.current?.onFallenOpening?.({ writer: input.priorIdentity, fallen: failed });
+  return archived.state;
 }

@@ -1270,6 +1270,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
   if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
   if (providerCrash) {
+    if (crash.evidence.unadmittedOpening && !await (await import("./native-runtime/unadmitted-opening.fork.js")).stoppedOpening(tx,
+      { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, crash.evidence.unadmittedOpening)) {
+      return pending("unadmitted_opening_stop", recheck) ?? { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
+    }
     const keep = await retrySessionDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId,
       adapterType: "paperclip_runner", sourceRunId: run.id });
     if (keep === "awaiting_publication") {

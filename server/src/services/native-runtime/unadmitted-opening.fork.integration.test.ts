@@ -1,0 +1,131 @@
+// A timed-out provider still occupies its process group at the next attach. Real queue, PostgreSQL,
+// Runner, object storage, sandbox namespaces and two server processes. Only the provider is scripted.
+import { dirname, join } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
+import { eq, sql } from "drizzle-orm";
+import { expect } from "vitest";
+import { environmentLeases, heartbeatRuns, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+
+describeEmbeddedPostgres("a provider still present after a failed opening", () => {
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const cases = ["task", "chat"].flatMap(where => ["alone", "message", "message before refusal"].map(next => ({ where, next })));
+  cases.push({ where: "task", next: "work recorded" }, { where: "task", next: "save withdrawn" });
+  boxIt.each(cases)("requires a stopped source and the last good turn: $where, $next", async ({ where, next }) => {
+    const t = await refusingSandboxTask(fixture);
+    const { db, issueId, companyId, agentId, owner, environmentId, heartbeat } = t;
+    try {
+      const other = await t.otherServer();
+      t.provider.reopenRecordedFolder = true;
+      const chat = where === "chat";
+      if (chat) await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" })
+        .where(eq(issues.id, issueId));
+      const say = (words: string) => t.say(words, { refreshTools: true, ...(chat ? { conversationSessionGeneration: 0 } : {}) });
+      await say("Check March.");
+      const [first] = await t.drain();
+      expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+      if (chat) await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
+      await expect.poll(async () => (await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id)))
+        .map(row => row.status), { timeout: 30_000 }).toContain("current");
+
+      const [old] = t.boxes.keys();
+      let stoppedBeforeAllocation = false, removed = false;
+      t.provider.before = async (method, id) => {
+        if (method === "environmentDestroyLease" && id === old) removed = true;
+        if (method !== "environmentAcquireLease") return;
+        const leases = await db.select().from(environmentLeases).where(eq(environmentLeases.issueId, issueId));
+        stoppedBeforeAllocation = leases.some(l => l.providerLeaseId === old && l.status === "released"
+          && l.leasePolicy === "retain_on_failure" && hasConfirmedSandboxStopAndRetain(l));
+      };
+      await t.holdNextResume();
+      await say("Check April too.");
+      const fallen = (await t.drain()).at(-1)!;
+      expect(fallen, fallen.error ?? "fallen start").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+      // Reproduce a failed startup whose process group is still present, without a hung disk.
+      // The provider fixture retains its failed launch using a live PID in that box. Leave the
+      // controller journal, Runner state, admission check and refusal completely untouched.
+      const failedJournal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: fallen.id });
+      const retired = [...failedJournal!.records.values()].map(value => JSON.parse(value).envelope?.payload?.payload)
+        .find(payload => payload?.code === "provider_startup_retired");
+      expect(retired?.startup).toMatchObject({ phase: "initialization_failed", failedStage: "thread_open", noReply: true });
+      t.provider.beforeArchive = async live => {
+        if (JSON.parse(await readFile(live, "utf8")).runId !== fallen.id) return;
+        t.provider.beforeArchive = undefined;
+        // Late evidence defeats the keep even if recovery already selected the right thread.
+        if (next === "work recorded") await db.update(heartbeatRuns).set({
+          resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted":true}'::jsonb`,
+        }).where(eq(heartbeatRuns.id, fallen.id));
+        if (next === "save withdrawn") await db.update(nativeHarnessBackups).set({ status: "superseded" })
+          .where(eq(nativeHarnessBackups.runId, first!.id));
+        const provider = join(dirname(live), "codex-provider-state.json"), pid = t.boxes.get(old!)!.pid;
+        const state = JSON.parse(await readFile(provider, "utf8"));
+        await writeFile(provider, JSON.stringify({ ...state, startupAttempt: { ...retired.startup, processId: pid, processGroupId: pid } }));
+      };
+
+      const files = async () => {
+        await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+        await heartbeat.drainActiveRunExecutions();
+        await Promise.all(await reconcileRetainedWorkspaces(db, environmentRuntimeService(db, { pluginWorkerManager: t.pluginWorkerManager }),
+          heartbeat.resumeRemoteStopComments, true) ?? []);
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+      };
+      const recover = async (wake: typeof heartbeat.wakeup) => {
+        await settleUnrecoverableExecutions(db, new Date(Date.now() + 60_000));
+        await deliverReconciledExecutions(db, wake);
+      };
+      if (next === "message before refusal") await say("And May.");
+      await expect.poll(async () => {
+        await files();
+        if ((await t.runs()).length < 3) await recover(other.wakeup as never);
+        return (await t.runs())[2]?.finishedAt != null;
+      }, { timeout: 180_000, interval: 1_000 }).toBe(true);
+      const refused = (await t.runs())[2]!;
+      const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId: refused.id });
+      expect(journal?.workCommandIds, refused.error ?? "one refused attach only").toHaveLength(1);
+      expect(JSON.parse(journal!.records.get("command:1")!)).toMatchObject({ type: "run.attach", status: "failed",
+        result: { result: { code: "command_execution_failed", message: "provider startup ownership remains unadmitted" } } });
+      // A message that already arrived can win delivery in the same pass that observes the refusal.
+      if (next !== "message before refusal") expect(await t.heard("Check April too.")).toBe(0);
+      if (next === "work recorded" || next === "save withdrawn") {
+        expect(refused.errorCode).toBe("native_checkpoint_resume_refused");
+        await files();
+        await Promise.all([recover(heartbeat.wakeup), other.recover()]);
+        expect(await t.drain()).toHaveLength(3);
+        expect((await t.holds()).some(h => h.cause === refused.errorCode && h.status === "active" && h.ownerType === "board")).toBe(true);
+        expect(t.boxes.size).toBe(1);
+        return;
+      }
+      if (next === "message") await say("And May.");
+
+      await expect.poll(async () => {
+        await files();
+        await Promise.all([recover(heartbeat.wakeup), other.recover()]);
+        const runs = await t.drain();
+        return runs[3]?.finishedAt != null || (await t.holds()).some(h => h.status === "active" && h.ownerType === "board");
+      }, { timeout: 180_000, interval: 1_000 }).toBe(true);
+      await Promise.all([recover(heartbeat.wakeup), other.recover()]);
+      const runs = await t.drain();
+      expect(runs.map(r => r.status), runs.at(-1)?.error ?? "recovery").toEqual(["succeeded", "failed", "failed", "succeeded"]);
+      expect(runs[3]!.nativeSessionId).toBe(first!.nativeSessionId);
+      const [opened] = await t.opens();
+      expect((await t.turns()).map(turn => [turn.thread, turn.before])).toEqual([[opened!.thread, 0], [opened!.thread, 1]]);
+      expect(await t.heard("Check April too.")).toBe(1);
+      expect(await t.heard("And May.")).toBe(next === "alone" ? 0 : 1);
+      expect(stoppedBeforeAllocation).toBe(true);
+      expect(removed).toBe(false);
+      expect(t.boxes.size).toBe(2);
+      expect(t.boxes.has(old!)).toBe(true);
+    } finally {
+      await t.close();
+    }
+  }, 400_000);
+});

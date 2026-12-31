@@ -50,7 +50,8 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { AUTHORITY_MOVE_LIMIT_MS, readFallenOpeningArchive, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { STARTUP_UNADMITTED, UnadmittedOpening, unadmittedOpening } from "./unadmitted-opening.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, readFallenOpeningArchive, resolveRunnerAuthorityCollision, type FallenOpening } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -129,7 +130,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { savedByFallenOpening, savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, unansweredPiStart, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, personsPiCrash, unansweredPiStart, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -11369,7 +11370,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     // A failed cold attach has already rotated the writer into its epoch. On another server
     // only the writer's journal was restored. Never reconcile it with the failed attach.
     const delivery = projected && state.runId !== prior.runId && !movedAllocation && !stoppedFollowerOwner
-      && input.execution.provider.kind === "pi_rpc" ? await readKeptPiCrash(input.db, binding) : null;
+      && input.execution.provider.kind === "pi_rpc"
+      ? await readKeptPiCrash(input.db, binding) ?? await personsPiCrash(input.db, binding, state.runId) : null;
     if (delivery && projected) {
       const { checkpoint, snapshot } = projected;
       const writer = inspectDurablePrpCheckpointHeader(checkpoint.records.get("header") ?? "");
@@ -20046,8 +20048,9 @@ async function executePaperclipNativeSessionAttempt(
       // A continuation submits a task opening. Never turn a maintenance control into task work.
       const crashSession = plannedPhase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
         && !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat
-        && input.execution.provider.kind === "pi_rpc" && !requireSameSession
-        ? await firstPiCrashSession(input.db, input.execution.binding) : null;
+        && input.execution.provider.kind === "pi_rpc" && (!requireSameSession || error instanceof UnadmittedOpening)
+        ? error instanceof UnadmittedOpening ? error.session : await firstPiCrashSession(input.db, input.execution.binding)
+        : null;
       const integrityFailure =
         sourceFailureCode === "native_event_replay_conflict";
       const originalMessage = redactOutputText(
@@ -20237,6 +20240,7 @@ async function executePaperclipNativeSessionAttempt(
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
                 ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
+                ...(error instanceof UnadmittedOpening ? { unadmittedOpening: error.pin } : {}),
                 ...(keptOnceRefused ? { nativeExactResumeRefusal: { originalFailureCode: classifiedStartupFailure, refusal: message } } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
@@ -20333,6 +20337,7 @@ async function executePaperclipNativeSessionAttempt(
               ...(recoveryProviderFailure ? { recoveryProviderFailure } : {}),
               ...(providerFailedStage ? { providerFailedStage } : {}),
               ...(providerCrash ? { providerCrash } : {}),
+              ...(error instanceof UnadmittedOpening ? { unadmittedOpening: error.pin } : {}),
               ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
               ...(pluginTaskError ? { pluginTaskError } : {}),
               ...(error instanceof NativeRunnerIngressAcquisitionError ? { runnerIngressFailure: error.failure } : {}),
@@ -20591,6 +20596,7 @@ async function executePaperclipNativeSessionAttempt(
             } } : {}),
             coordinatorAttempt: attempt,
             ...(piSignInWait ? { piSignInWait } : {}),
+            ...(error instanceof UnadmittedOpening ? { unadmittedOpening: error.pin } : {}),
             ...(crashSession ? { crashSession, crashStatusVersion: failureTask!.statusVersion,
               crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
             sourceFailureCode,
@@ -22889,7 +22895,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
   remoteSessionRoot: string;
   archiveKey: string;
   priorIdentity?: DurableRecoveryIdentity;
-  current?: { db: Db; execution: NativeExecutionInput };
+  current?: { db: Db; execution: NativeExecutionInput; onFallenOpening?: (opening: FallenOpening) => void };
   /** Fork: how long the move may take. */
   limitMs?: number;
 }): Promise<Record<string, unknown>> {
@@ -28221,6 +28227,7 @@ async function createRunnerdBackendWithinSessionClaim(
           await ensureRemoteRunner("none");
         }
       : undefined;
+  let rotatedOpening: FallenOpening | undefined;
   const archiveExternalRunnerState =
     remoteCommandRunner && remoteStateDirectory && remoteSessionRoot
       // Fork: the server, not the sandbox file, supplies the admitted run.
@@ -28236,7 +28243,7 @@ async function createRunnerdBackendWithinSessionClaim(
             remoteSessionRoot,
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
-            current: { db: input.db, execution: input.execution },
+            current: { db: input.db, execution: input.execution, onFallenOpening: opening => { rotatedOpening = opening; } },
             ...(newPackInKeptSandbox ? { limitMs: besideNewPackLimitMs(true) } : {}),
             ...(behindCutTurn ? { current: undefined } : {}), // Fork
           });
@@ -29311,6 +29318,15 @@ async function createRunnerdBackendWithinSessionClaim(
           && (durableNativeHarnessStorage() !== null || conversationsGoBack() && !!await readLastSavedTurnPin(input.db, input.execution.binding));
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
         if (result.recovered) openingSaved = false;
+        // A failed opening was rotated, but its provider still owns startup. Never replace the thread in place.
+        if (!result.recovered && rotatedOpening && openingSaved && sandboxLeaseAcquisition?.outcome === "resumed"
+          && result.reason?.includes(STARTUP_UNADMITTED)) {
+          const fenced = await unadmittedOpening(input.db, input.execution.binding, rotatedOpening, sandboxLeaseAcquisition.providerLeaseId)
+            .catch(err => { logger.warn({ err }, "Could not verify the saved opening"); return null; });
+          if (!fenced) throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", result.reason);
+          input.onProviderCrashSandboxStop?.();
+          throw fenced;
+        }
         // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail
         // the run here, before the runtime may archive the saved state and open a replacement.
         const checkpointRefusal = nativeCheckpointRefusalInRecovery(result as Parameters<typeof nativeCheckpointRefusalInRecovery>[0]);
