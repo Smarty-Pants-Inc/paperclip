@@ -70,7 +70,7 @@ async function missingRuntimeBundles(runner: CommandManagedRuntimeRunner, assets
   const identities = [];
   for (const asset of assets) identities.push({ targetPath: asset.targetPath, mode: asset.mode, modes, ...await runtimeBundleIdentity(asset.sourcePath, modes) });
   const result = await runner.execute({ command: "node", args: ["-e", checkRuntimeBundles, JSON.stringify(identities)],
-    bypassSession: true, timeoutMs: 30_000 });
+    bypassSession: true, timeoutMs: 30_000, repeatAfterMs: 30_000 });
   if (result.exitCode !== 0 || result.timedOut) {
     throw remoteStagingFailure("runner_remote_directory_staging_failed", result);
   }
