@@ -6,7 +6,7 @@ import { sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 
 // test-budget:allow-standalone-db: count actual planner calls in an isolated cluster.
-it("shares a plan across singleton deliveries and direct assigned-work checks", async () => {
+it("shares a point plan across singleton deliveries and direct checks and reuses short batch plans", async () => {
   const pg = await startEmbeddedPostgresTestDatabase("point-plans-", { trackPlanning: true });
   const db = createDb(pg.connectionString);
   try {
@@ -26,27 +26,33 @@ it("shares a plan across singleton deliveries and direct assigned-work checks", 
     const { stdout } = await promisify(execFile)(process.execPath, [
       "--import", "tsx", fixture, companyId, open!.id, done!.id, other!.id, design!.id,
     ], { cwd: import.meta.dirname, env: { ...process.env, POINT_TEST_DATABASE: pg.connectionString } });
-    const rows = JSON.parse(stdout.trim().split("\n").at(-1)!);
+    const { results, batches } = JSON.parse(stdout.trim().split("\n").at(-1)!);
     const cycle = [
       [{ id: open!.id, companyId, updatedAt: open!.updatedAt.toISOString() }],
       [], // Same open issue, wrong company on the same connection.
       [{ id: design!.id, companyId: other!.id, updatedAt: design!.updatedAt.toISOString() }],
       [], // Completed issue in the original company.
     ];
-    expect(rows).toEqual(Array.from({ length: 32 }, (_, i) => cycle[i % cycle.length]));
+    expect(results).toEqual(Array.from({ length: 32 }, (_, i) => cycle[i % cycle.length]));
+    expect(batches).toEqual(Array.from({ length: 24 }, (_, i) => cycle[i % 4 < 2 ? 0 : 2]));
 
     // A named statement alone does not guarantee plan reuse. Count both shapes
     // together even when PostgreSQL normalizes IN (one item) to equality.
-    const [stats] = await db.execute<{ calls: number; plans: number }>(sql`
+    const [stats, short] = await db.execute<{ calls: number; plans: number }>(sql`
       select sum(calls)::int as calls, sum(plans)::int as plans from pg_stat_statements
       where dbid = (select oid from pg_database where datname = current_database())
         and query like 'select %"id", "company_id", "updated_at" from "issues" where %'
-        and query like '%agent_wakeup_requests%' `);
+        and query like '%agent_wakeup_requests%'
+      group by query like '%paperclip:prepare-long%'
+      order by query like '%paperclip:prepare-long%' desc `);
     console.info("Assigned-work point checks", stats);
     expect(stats!.calls).toBe(32);
     // Automatic planning tries five custom plans and then a generic one.
     expect(stats!.plans).toBeGreaterThan(0);
     expect(stats!.plans).toBeLessThanOrEqual(6);
+    expect(short!.calls).toBe(24);
+    expect(short!.plans).toBeGreaterThan(0);
+    expect(short!.plans).toBeLessThanOrEqual(12);
   } finally {
     await pg.cleanup();
   }
