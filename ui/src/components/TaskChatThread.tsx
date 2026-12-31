@@ -6520,8 +6520,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     reportHeld(statusLineOwner, statusLineShown);
     return () => reportHeld(statusLineOwner, false);
   }, [reportHeld, statusLineOwner, statusLineShown]);
-  const interruptedRuns = useMemo(() => new Set(conversationMode ? (linkedRuns ?? []).flatMap(run =>
-    run.status === "cancelled" && isOperatorInterruptedRun(run.resultJson, run.errorCode) ? [run.runId] : []) : []), [conversationMode, linkedRuns]);
+  const interruptedRuns = useMemo(() => new Set((linkedRuns ?? []).flatMap(run =>
+    run.status === "cancelled" && isOperatorInterruptedRun(run.resultJson, run.errorCode) ? [run.runId] : [])), [linkedRuns]);
   const openAnswerRunId = statusLineGoesOn ? statusLineRun?.id : undefined, openAnswerAtMs = statusLineGoesOn?.answeredAtMs;
   const openAnswer = useMemo(() => openAnswerRunId && openAnswerAtMs != null ? { runId: openAnswerRunId, answeredAtMs: openAnswerAtMs } : null, [openAnswerRunId, openAnswerAtMs]);
 

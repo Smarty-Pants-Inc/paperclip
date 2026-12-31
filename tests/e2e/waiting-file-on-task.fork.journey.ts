@@ -95,6 +95,15 @@ for (const [device, use] of Object.entries(DEVICES)) {
       expect(await scene.openedWith(file), "runs that opened with the file").toHaveLength(1);
       expect((await scene.runs()).find((run) => run.id === first.id)!.status).toBe("cancelled");
       expect(scene.providerLog()).toContain("turn/interrupt");
+      // The person ended it: the reply says so in the words of a Stop, also after a reload.
+      for (const again of [false, true]) {
+        if (again) {
+          await page.reload();
+          await page.getByRole("button", { name: "More messages" }).click();
+        }
+        await expect(page.getByText(/^Stopped after \d+s$/)).toBeVisible({ timeout: 30_000 });
+        await expect(page.getByText(/^Run cancelled/)).toHaveCount(0);
+      }
       await expect(scene.row(file)).toHaveCount(0);
       await expectNeverSteered(scene, file);
       await shot(page, `${device}-next-run-done`);
