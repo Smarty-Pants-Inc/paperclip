@@ -205,8 +205,16 @@ function onlyForRetainedOrphans(
   return and(
     retainedOrphanCandidateCondition(),
     preFilter,
-    sql`not ${localAlwaysHeldSql()}`,
-    sql`(case when ${candidate} then ${condition} else false end)`,
+    // Except for failed and ephemeral leases, both warm paths require a moved task
+    // and no remaining binding. Reject bound workspaces before opening lease metadata.
+    // Keep the exact move, newest-row and hold checks (and the locked recheck) intact.
+    sql`case when ${environmentLeases.status} = 'failed' or ${environmentLeases.leasePolicy} = 'ephemeral'
+      or (${environmentLeases.executionWorkspaceId} is not null and
+        (${environmentLeases.companyId}, ${environmentLeases.executionWorkspaceId}) not in
+          (select company_id, execution_workspace_id from issues
+           where company_id is not null and execution_workspace_id is not null))
+      then not ${localAlwaysHeldSql()} and (case when ${candidate} then ${condition} else false end)
+      else false end`,
   );
 }
 
