@@ -8,6 +8,7 @@ import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { hasFolderWithoutItsBase } from "./remote-workspace-lost-base.fork.js";
 import { replacedSandboxUnsaved } from "./replaced-sandbox-cleanup.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
@@ -313,6 +314,7 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata.workspaceRecoveryCleanup !== undefined) return "workspace_recovery_cleanup";
   if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined && !reusableSandboxRetired(lease)) return "kept_after_replacement";
   if (await replacedSandboxUnsaved(tx, lease)) return "replaced_sandbox_unsaved";
+  if (await hasFolderWithoutItsBase(tx, lease)) return "folder_without_its_base";
   const shutdown = metadata.legacyShutdownWorkspaceSettlement as Record<string, unknown> | undefined;
   if (shutdown?.state === "pending") return "legacy_shutdown_fence";
   const [other] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
