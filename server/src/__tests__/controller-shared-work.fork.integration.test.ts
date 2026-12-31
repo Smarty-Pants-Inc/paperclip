@@ -137,7 +137,13 @@ async function controller(value?: string, crossProcess = true) {
       },
     }, () => !readTaskDrain(new Date()));
   }
-  return { db, heartbeat, start, hint, admit, schedule, coordinator, counts, collected, idleWorkSnapshot,
+  function reader(reads: string[]) {
+    return registerScopedDeadlineWork<{ id: string; companyId: string; dueAt: number }, string>(coordinator, {
+      queue: q.strandedAssignments, initialHint: "changed", decodeScope: hint => hint === "*" ? undefined : hint, matches: () => true,
+      load: async scope => { reads.push(scope ?? "*"); return []; }, check: async () => null,
+    }, () => !readTaskDrain(new Date()));
+  }
+  return { db, heartbeat, start, hint, admit, reader, schedule, coordinator, counts, collected, idleWorkSnapshot,
     probe, crash: async () => { await leases.stop(); await coordinator.stop(); }, startTaskDrain, stopTaskDrain,
     databaseWorkPending, publishDatabaseWorkSettled, warnings };
 }
@@ -234,6 +240,24 @@ describe("controllers sharing a database", () => {
       expect(next.collected.size).toBe(0);
     }
   }, 90_000);
+
+  it("starts with its ordinary first look and reads everything only as a carrier", async () => {
+    const servers: { server: Awaited<ReturnType<typeof controller>>; reads: string[] }[] = [];
+    for (let i = 0; i < 2; i++) {
+      const server = await controller("1"), reads: string[] = [];
+      await server.reader(reads).ready;
+      expect(reads, "before its lease").toEqual(["changed"]);
+      await server.admit();
+      servers.push({ server, reads });
+    }
+    const [older, newer] = servers as [typeof servers[number], typeof servers[number]];
+    await vi.waitFor(() => expect(older.reads).toEqual(["changed", "*"]), { timeout: 5_000 });
+    await new Promise(resolve => setTimeout(resolve, 7_000));
+    expect(newer.reads, "behind an older one").toEqual(["changed"]);
+    older.server.startTaskDrain();
+    await vi.waitFor(() => expect(newer.reads).toEqual(["changed", "*"]), { timeout: 7_000 });
+    expect(older.reads).toEqual(["changed", "*"]);
+  }, 60_000);
 
   it("does not start a scope collector, schedule a wake or take an idle hold for 100,000 hints", async () => {
     const oldest = await controller("1");
