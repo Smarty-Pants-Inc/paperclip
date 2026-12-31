@@ -14,7 +14,7 @@ const runTag = process.env.PAPERCLIP_E2E_PORT ?? "3199";
 const ann = { name: "Ann Archer", email: `ann-retry-${runTag}@example.test`, password: "retry-ann-password" };
 const bea = { name: "Bea Burns", email: `bea-retry-${runTag}@example.test`, password: "retry-bea-password" };
 
-const SENTENCE = "This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a chat. The work that follows runs in that person's name or in that of somebody else on the task.";
+const SENTENCE = "This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a chat. The work that follows runs in the name of that person or of somebody else on the task, and can use the connected apps of whoever that is.";
 
 let annContext: BrowserContext;
 let beaContext: BrowserContext;
