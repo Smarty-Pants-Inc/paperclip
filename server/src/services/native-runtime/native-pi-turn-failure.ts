@@ -96,8 +96,8 @@ export function describeNativePiTurnFailure(evidence: unknown, { during, check }
   const { kind, reason, driver } = record(evidence);
   if (kind === "history") {
     const why = matching(reason, HISTORY_REASON);
-    return `${HISTORY_UNVERIFIED}${why ? ` (${why})` : ""}. `
-      + "The conversation was kept, but the turn did not finish. Check what its last step left behind, then go on from there.";
+    return `${HISTORY_UNVERIFIED}${why ? ` (${why})` : ""}${during}. `
+      + `The conversation was kept, but the turn did not finish. C${check.slice(1)}, then go on from there.`;
   }
   if (kind !== "ended") return null;
   const how = howEnded(reason);

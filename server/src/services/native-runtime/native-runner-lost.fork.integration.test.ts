@@ -406,9 +406,9 @@ describeEmbeddedPostgres("a Runner lost in the middle of a turn", () => {
     ["Pi ends", "command", 'Pi, the program that runs the agent, ended in the middle of the turn (exit code 1), during the tool call "bash". '],
     ["Pi ends", "runner alive", "Pi, the program that runs the agent, ended in the middle of the turn (exit code 1). "],
     ...cases.map(([variant, during]) => ["Pi crashes", variant, `Pi, the program that runs the agent, ended in the middle of the turn (SIGSEGV)${during}`] as const),
-    ["history late", "command", `The history store did not confirm this turn, so the turn was ended (seal_tool_call:deadline_7500ms). ${kept}`],
-    ["other check", "command", `The history store did not confirm this turn, so the turn was ended (example_check:part). ${kept}`],
-    ["history without a reason", "command", `The history store did not confirm this turn, so the turn was ended. ${kept}`],
+    ["history late", "command", `The history store did not confirm this turn, so the turn was ended (seal_tool_call:deadline_7500ms), during the tool call "bash". ${kept}`],
+    ["other check", "command", `The history store did not confirm this turn, so the turn was ended (example_check:part), during the tool call "bash". ${kept}`],
+    ["history without a reason", "command", `The history store did not confirm this turn, so the turn was ended, during the tool call "bash". ${kept}`],
   ] as const)("says why a turn failed with its Runner alive, in the run and in the next one's prompt: %s, %s", async (fails, variant, said) => {
     const { failed, retry, prompts, short, afterFailedStart, afterTurn } = await lose(variant, false, false, fails);
     expect(failed.status).toBe("failed");
