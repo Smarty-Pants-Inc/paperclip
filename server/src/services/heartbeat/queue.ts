@@ -41,12 +41,12 @@ import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaiti
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
 import type { processRunDispatch } from "./process-run-dispatch.js";
 import { agentRowIsFree } from "./run-slot-admission.js";
-import type { RunDispatchScope } from "../run-dispatch-notifications.js";
+import { notifyQueuedRunCommitted, type RunDispatchScope } from "../run-dispatch-notifications.js";
 import { deliveredQueuedCommentIds, undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
-import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import { createHeartbeatTimerPolicy, isHeartbeatConcurrencyConfigurable } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { askedByPersonSql, queuedRunDispatchFacts } from "./queued-run-line.js";
@@ -275,7 +275,7 @@ import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
 import { chooseCodingProvider, readCoders } from "./coding-provider-choice.js";
 import type { ModelSlots } from "./run-slot-settings.js";
-import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, readPersonStartIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -4479,7 +4479,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (runningCountResult.status === "rejected") throw runningCountResult.reason;
       const policy = parseHeartbeatPolicy(agent);
       const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCountResult.value);
-      if (availableSlots <= 0) return [];
+      if (!availableSlots && !isHeartbeatConcurrencyConfigurable(agent)) return [];
 
       if (queuedRunsResult.status === "rejected") throw queuedRunsResult.reason;
       const candidates = queuedRunsResult.value;
@@ -4489,6 +4489,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
 
+      // Only direct input on the task passes a full agent. A personal agent's
+      // unrelated work and automatic chat turns keep their ordinary ceiling.
+      let personStarts = queuedRuns.length > availableSlots && isHeartbeatConcurrencyConfigurable(agent)
+        ? await readPersonStartIds(db, queuedRuns.map(run => run.id)) : null;
+      if (!availableSlots && !personStarts?.size) return [];
       const readPassReservedRunIds = () => readReservedRunIds(db, queuedRuns.map(run => run.id));
       let reservedRunIds: Set<string> | null = null;
       if (reservedOnly || await serverRunAtCapacity(db)) {
@@ -4564,7 +4569,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let claimAttempts = 0, full = false, modelFull = false;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
-        if (claimedRuns.length >= availableSlots || isRunAdmissionClosed(agentId) || signal.aborted) break;
+        if (isRunAdmissionClosed(agentId) || signal.aborted) break;
+        if (claimedRuns.length >= availableSlots && !personStarts?.has(candidate.id)) continue;
         if (reservedRunIds && !reservedRunIds.has(candidate.id)) continue;
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
@@ -4644,7 +4650,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await start.release();
           if (slots.refused === "agent") {
             askAgainSoon(agentId);
-            break;
+            if (!isHeartbeatConcurrencyConfigurable(agent)) break;
+            slots.refused = null;
+            personStarts ??= await readPersonStartIds(db, queuedRuns.map(run => run.id));
+            if (!personStarts.size) break;
+            continue;
           }
           if (slots.refused === "model") {
             // The place went to another server. Neither the task nor the agent should back off.
@@ -7595,6 +7605,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               };
             }
             if (admission.kind === "deferred") {
+              // No dispatch effect follows a separate receipt. Offer its queued
+              // predecessor again now; the claim verifies who actually wrote.
+              if (holder.status === "queued" && holder.agentId === agentId && issue.assigneeAgentId === agentId &&
+                  opts.requestedByActorType === "user" && (wakeCommentId || payload?.interactionId)) {
+                await notifyQueuedRunCommitted(tx, { companyId: issue.companyId, agentId });
+                afterTransactionCommit(() => void startNextQueuedRunForAgent(agentId)
+                  .catch(err => logger.warn({ err, agentId }, "could not recheck the turn ahead of saved input")));
+              }
               if (replyUser) await recheckDeferredQuota();
               onReceiptSaved?.();
               return { kind: "deferred" as const, admitted: true };

@@ -5,7 +5,8 @@
 // real finalizer, arbiter and committer. The relayed-comment test uses a scripted provider for the next turn.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { onTestFinished, afterAll, beforeAll, describe, expect, it } from "vitest";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns, issueRelations,
   agentTaskSessions, issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
 import { createFreshIssueRunAdmission } from "../modules/wake-queue/application/fresh-issue-run.js";
@@ -679,8 +680,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   }
 
   async function occupy(worker: string) {
+    // A full agent no longer holds direct input. Stop at the real process gate.
+    closeProcessRunAdmission();
+    onTestFinished(resetProcessRunAdmissionForTests);
     const [slot] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, status: "running", startedAt: new Date(), contextSnapshot: {} }).returning();
-    return () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slot!.id));
+    return async () => {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slot!.id));
+      resetProcessRunAdmissionForTests();
+    };
   }
 
   async function runSaved(task: Awaited<ReturnType<typeof pendingCap>>, ids: string[]) {

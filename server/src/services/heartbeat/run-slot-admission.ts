@@ -9,6 +9,7 @@ import {
   type ExternalAdmissionTransaction,
 } from "../../modules/external-agents/index.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
+import { personTaskRunSql } from "../person-task-input.js";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { runModelMakerSql } from "./run-model.js";
 import { hasModelRoom, modelLimitsSql, modelSlotWatchSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
@@ -128,8 +129,29 @@ export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
 // answer, a retry, a continuation, and the run of the person's message). A conversation is one person's chat with
 // one agent (issues_conversation_identity_idx), assigned to that agent, so this lets through at most that agent's
 // own concurrency per live conversation, never any other issue's run.
+export function personStartSql() {
+  const r = heartbeatRuns;
+  // A task's current assignee only. The normal locked execution claim still
+  // serializes this task; neither a mention nor a stale binding owns a place.
+  return sql<boolean>`(${r.status} = 'queued' and ${r.issueId} is not null
+    and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${r.issueId})
+    and ${r.contextSnapshot}->>'issueId' = ${r.issueId}::text
+    and coalesce(${r.resultJson} #>> '{configurationSupersession,state}', 'ready') = 'ready'
+    and exists (select 1 from issues task where task.id = ${r.issueId} and task.company_id = ${r.companyId}
+      and task.assignee_agent_id = ${r.agentId} and task.status <> 'cancelled')
+    and not exists (select 1 from heartbeat_runs active where active.company_id = ${r.companyId}
+      and active.issue_id = ${r.issueId} and active.status = 'running')
+    and ${personTaskRunSql()})`;
+}
+
+export async function readPersonStartIds(db: Pick<Db, "select">, ids: string[]) {
+  const r = heartbeatRuns;
+  const rows = await db.select({ id: r.id }).from(r).where(and(inArray(r.id, ids), personStartSql()));
+  return new Set(rows.map(row => row.id));
+}
+
 export function reservedRunSql() {
-  return sql<boolean>`(${heartbeatRuns.status} = 'queued' and ${reservedWorkSql()})`;
+  return sql<boolean>`(${heartbeatRuns.status} = 'queued' and (${reservedWorkSql()} or ${personStartSql()}))`;
 }
 
 // The same exemptions count on the other side of a claim for the model limit.
@@ -265,7 +287,8 @@ export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: C
   if (!row) return null;
   const count = Number(row.count ?? 0);
   const limit = Number(row.limit);
-  if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+  if (count >= limit && !(await readPersonStartIds(tx, [run.id])).has(run.id))
+    throw new AgentRunSlotsFull(run.agentId, count, limit);
   return row;
 }
 
@@ -295,6 +318,9 @@ export async function assertNoExternalOverlapAndRunSlotFree(
     SELECT
       ${externalOverlapSubqueriesSql(run.companyId, run.agentId)},
       ${checkModelsSql()} AS "checkModels",
+      exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.id}
+        and ${heartbeatRuns.companyId} = ${run.companyId} and ${heartbeatRuns.agentId} = ${run.agentId}
+        and ${personStartSql()}) AS "directTaskInput",
       (
         SELECT count(*)::int FROM ${heartbeatRuns}
         WHERE ${runningCountWhereSql(run)}
@@ -306,6 +332,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
       ) AS "agentLimit"
   `);
   const row = extractSingleSqlRow<{
+    directTaskInput: boolean;
     checkModels: boolean;
     hasHold: boolean;
     hasMuse: boolean;
@@ -323,7 +350,8 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   if (row.agentLimit == null) throw new AgentRowHeld(run.agentId);
   const count = Number(row.runningCount ?? 0);
   const limit = Number(row.agentLimit);
-  if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+  if (count >= limit && !row.directTaskInput)
+    throw new AgentRunSlotsFull(run.agentId, count, limit);
   // The combined read cannot see claims committed while waiting for the server lock.
   if (!localOnly) await assertServerRunSlotFree(tx, run, row.checkModels);
 }

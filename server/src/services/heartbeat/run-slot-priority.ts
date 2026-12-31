@@ -6,7 +6,7 @@ import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-sessio
 import { codingProviderChoice, movableCodingRunSql, type CodingRefusals } from "./coding-provider-choice.js";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { runModelMakerSql } from "./run-model.js";
-import { engineerRoleSql, modelRoomSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { engineerRoleSql, modelRoomSql, personStartSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
@@ -50,8 +50,8 @@ export async function readRunForSlot(db: Db, runId: string): Promise<"free" | "h
     free_run as materialized (select ${r.id} from ${r} where ${ofRun} for update skip locked),
     free_task as materialized (${task} for update of issues skip locked),
     free_requests as materialized (${requests} for update of wake skip locked)
-    select case when not exists (select 1 from ${r} join ${agents} on ${agents.id} = ${r.agentId} where ${ofRun} and ${maxConcurrentRunsSql()} >
-        (select count(*) from heartbeat_runs busy where busy.agent_id = ${r.agentId} and busy.status = 'running')) then 'gone' when (select count(*) from free_run) = 0
+    select case when not exists (select 1 from ${r} join ${agents} on ${agents.id} = ${r.agentId} where ${ofRun} and (${personStartSql()} or ${maxConcurrentRunsSql()} >
+        (select count(*) from heartbeat_runs busy where busy.agent_id = ${r.agentId} and busy.status = 'running'))) then 'gone' when (select count(*) from free_run) = 0
       or (select count(*) from free_task) < (select count(*) from (${task}) every_task)
       or (select count(*) from free_requests) < (select count(*) from (${requests}) every_request)
       -- The lock of modules/external-agents/admission.ts, shared, so that two servers that ask do not hold each other up.
@@ -93,8 +93,8 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     reserved: reservedRunSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
     // How many more runs its agent can take now; none while the agent may not work.
     agentRoom: sql<number>`(case when ${agents.lifecycleState} = 'ready'
-        and ${agents.status} not in ('paused', 'terminated', 'pending_approval') then ${maxConcurrentRunsSql()}
-      - coalesce(${work.runs}, 0) else 0 end)::int`,
+        and ${agents.status} not in ('paused', 'terminated', 'pending_approval') then
+      case when ${personStartSql()} then 1 else ${maxConcurrentRunsSql()} - coalesce(${work.runs}, 0) end else 0 end)::int`,
     cutOff: cutOffSql(),
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))

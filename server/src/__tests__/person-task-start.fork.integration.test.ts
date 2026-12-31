@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
@@ -54,6 +57,61 @@ describe("a person writes on a task", () => {
     };
     return { issue, post, comment, runs, work, fill };
   }
+
+  it("starts one turn for forty writers on one task within ten seconds with both limits full", async () => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
+    // Keep the real command at work until every comment has landed. No two commands may be started together.
+    const release = Promise.withResolvers<void>();
+    let commands = 0;
+    const server = createServer(async (_, res) => { commands++; await release.promise; res.end(); }).listen(0, "127.0.0.1");
+    try {
+      await once(server, "listening");
+      const port = (server.address() as { port: number }).port;
+      const t = await setup(40, {}, { command: process.execPath, args: ["-e", `fetch("http://127.0.0.1:${port}/")`] });
+      await t.fill();
+      const { id } = await t.issue();
+      const start = Date.now();
+      await Promise.all(Array.from({ length: 40 }, (_, n) => t.comment(id, n)));
+      console.info("40 saved; runs", (await t.runs(id)).map(r => [r.id, r.status]));
+      await expect.poll(() => commands, { timeout: Math.max(1, 10_000 - (Date.now() - start)) }).toBe(1);
+      const started = (await t.runs(id)).filter(run => run.startedAt);
+      expect(started).toHaveLength(1);
+      console.info("40 writers", started[0]!.id, "start ms", started[0]!.startedAt!.getTime() - start);
+      expect(started[0]!.startedAt!.getTime() - start).toBeLessThan(10_000);
+    } finally {
+      release.resolve();
+      await heartbeatService(db).drainActiveRunExecutions();
+      server.close();
+    }
+  }, 60_000);
+
+  it("admits a turn on each of two tasks of one full agent", async () => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
+    const t = await setup();
+    await t.fill();
+    const tasks = await Promise.all([t.issue(), t.issue()]);
+    await Promise.all(tasks.map(task => t.comment(task.id)));
+    await expect.poll(async () => Promise.all(tasks.map(async task =>
+      (await t.runs(task.id)).filter(run => run.startedAt).length)), { timeout: 10_000 }).toEqual([1, 1]);
+  }, 30_000);
+
+  it.each([false, true])("starts a card answer on a full server and agent (already queued: %s)", async queued => {
+    const t = await setup();
+    await t.fill();
+    const item = await t.issue("in_progress");
+    if (queued) {
+      const [run] = await db.insert(heartbeatRuns).values({ ...t.work, issueId: item.id, scopeKind: "issue",
+        status: "queued", contextSnapshot: { issueId: item.id, wakeReason: "issue_assigned" } }).returning();
+      await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, item.id));
+    }
+    const card = await issueThreadInteractionService(db).create(item, { kind: "ask_user_questions", resolverPolicy: "anyone",
+      continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "scope", prompt: "Which?",
+        selectionMode: "single", required: true, options: [{ id: "one", label: "One" }, { id: "all", label: "All" }] }] } },
+      { agentId: t.work.agentId });
+    await t.post(item.id + "/interactions/" + card.id + "/respond").send({ answers: [{ questionId: "scope", optionIds: ["one"] }] }).expect(200);
+    console.info("card", card.id, "runs", (await t.runs(item.id)).map(r => [r.id, r.status]));
+    await expect.poll(async () => (await t.runs(item.id)).some(r => r.startedAt), { timeout: 10_000 }).toBe(true);
+  }, 30_000);
 
   it("keeps a service account in line even when it posts through the board", async () => {
     const t = await setup();
