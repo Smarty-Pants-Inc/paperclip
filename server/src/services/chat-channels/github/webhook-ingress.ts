@@ -37,6 +37,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { stageGitHubWakeEvent } from "../../github-wake-event.fork.js";
 import { stageGitHubReleaseDelivery } from "./release-ledger.js";
 
 import type { Db } from "@paperclipai/db";
@@ -589,6 +590,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           .returning({ id: chatActions.id });
         if (inserted[0]?.id) {
           await stageGitHubReleaseDelivery(tx, currentEndpoint, eventType, parsedPayload, providerDeliveryId);
+          await stageGitHubWakeEvent(tx, currentEndpoint.companyId, eventType, parsedPayload);
           return { actionId: inserted[0].id, kind: "staged" } as const;
         }
 

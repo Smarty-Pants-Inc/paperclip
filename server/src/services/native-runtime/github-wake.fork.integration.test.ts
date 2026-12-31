@@ -1,10 +1,11 @@
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, connectionGrants, createDb,
-  heartbeatRuns, issueComments, issues, toolApplications, toolConnectionInstalls, toolConnections,
+  agents, agentWakeupRequests, authUsers, chatActions, chatEndpointResources, chatEndpoints, companies, companyMemberships, companySecretBindings, connectionGrants, createDb,
+  heartbeatRuns, issueComments, issues, issueTreeHolds, toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
+import { DATABASE_WORK_CHANNEL, enableRegisteredDatabaseWorkNotifications, receiveDatabaseWorkNotification } from "@paperclipai/db/work-signals";
 import type { IssueExecutionMonitorState } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRemoteMcpToolFixture } from "../../__tests__/helpers/tool-gateway-service-harness.js";
@@ -13,6 +14,10 @@ import { heartbeatService } from "../heartbeat.js";
 import { lineUpForSlots, readRunsWaitingForSlot, runSlotMemory } from "../heartbeat/run-slot-priority.js";
 import { issueService } from "../issues.js";
 import { startMonitorWorker } from "../../__tests__/helpers/monitor-process.fork.js";
+import { chatChannelService } from "../chat-channels.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { registerScheduledWork } from "../scheduled-work.js";
+import { routineService } from "../routines.js";
 import { registerGitHubWatches } from "../github-wake.fork.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -989,6 +994,221 @@ describe("GitHub events on native one-shot monitors", () => {
       processWorker.close();
     }
   }, 30_000);
+
+  describe("signed pull request deliveries", () => {
+    let chat: ReturnType<typeof chatChannelService>;
+    let secret: string, publicId: string;
+    const coordinators: ReturnType<typeof createDeliveryWorkCoordinator>[] = [];
+    const errors: unknown[] = [];
+    const slot = () => now + 100;
+
+    beforeEach(async () => {
+      secret = randomUUID();
+      publicId = randomUUID();
+      const signing = await secretService(db).create(companyId, { name: randomUUID(), provider: "local_encrypted", value: secret });
+      const [app] = await db.insert(toolApplications).values({ companyId, name: "Reviews", type: "chat" }).returning();
+      const [channel] = await db.insert(toolConnections).values({ companyId, applicationId: app!.id, name: "Reviews",
+        uid: randomUUID(), transport: "chat_sdk", connectionPurpose: "channel",
+        credentialSecretRefs: [{ secretId: signing.id, configPath: "credentials.webhookSecret" }] }).returning();
+      await db.insert(companySecretBindings).values({ companyId, secretId: signing.id, targetType: "tool_connection",
+        targetId: channel!.id, configPath: "credentials.webhookSecret", versionSelector: "latest", required: true });
+      const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: channel!.id,
+        assignedAgentId: agentId, publicId, provider: "github", status: "active" }).returning();
+      await db.insert(chatEndpointResources).values({ companyId, endpointId: endpoint!.id,
+        type: "repository", providerResourceId: "acme/widget", label: "Acme/Widget", enabled: true });
+      // Stop at the durable receipt. Chat processing is independent of the watch.
+      chat = chatChannelService(db, { heartbeat: heartbeatService(db), deferWebhookProcessing: true, scheduleDeferredWork() {} });
+    });
+
+    afterEach(async () => {
+      for (const coordinator of coordinators.splice(0)) await coordinator.stop();
+      await chat.shutdown();
+      expect(errors.splice(0)).toEqual([]);
+    });
+
+    function deliver({ delivery = randomUUID(), action = "closed", number = 7, key = secret, type = "pull_request" } = {}) {
+      const body = JSON.stringify({ action, number, repository: { id: 42, full_name: "Acme/Widget" },
+        pull_request: { number, merged: false } });
+      return chat.handleWebhook(publicId, "github", new Request("https://example.test/hook", { method: "POST", body,
+        headers: { "content-type": "application/json", "x-github-event": type, "x-github-delivery": delivery,
+          "x-hub-signature-256": "sha256=" + createHmac("sha256", key).update(body).digest("hex") } }));
+    }
+
+    function server(owner = db) {
+      const work = createDeliveryWorkCoordinator({ owner, crossProcessQueues: true, canRun: () => true, onError: error => errors.push(error) });
+      coordinators.push(work);
+      return work;
+    }
+
+    it("wakes the agent within seconds of a signed close just after a look, using the agent's answer", async () => {
+      const w = await waiter();
+      await w.book(["WiDgEt#7"]);
+      await w.release();
+      const worker = await startMonitorWorker(db);
+      const disconnect = [db, peer].map(owner => enableRegisteredDatabaseWorkNotifications(owner, () => "controller"));
+      const listener = await db.$client.listen(DATABASE_WORK_CHANNEL, payload => {
+        for (const owner of [db, peer]) receiveDatabaseWorkNotification(owner, payload);
+      });
+      let remoteSignals = 0;
+      const stop = subscribeDeliveryWork(peer, DELIVERY_QUEUES.githubMonitors, () => { remoteSignals++; });
+      try {
+        const userId = randomUUID();
+        await db.insert(authUsers).values({ id: userId, name: "Owner", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner" });
+        await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+        await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", worker.worker], cwd: process.cwd() },
+          runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }).where(eq(agents.id, agentId));
+        const scheduler = heartbeatService(db);
+        const work = server();
+        vi.setSystemTime(slot());
+        await registerGitHubWatches(db, work, () => true).ready;
+        expect(requests).toHaveLength(2); // booking and the shared look
+        expect(work.nextWakeAt()).toBe(slot() + 120_000);
+        await registerGitHubWatches(peer, server(peer), () => true).ready;
+        const routines = routineService(db);
+        const scheduled = registerScheduledWork(work, {
+          canRun: () => true, retryMs: 30_000,
+          tickIssueMonitors: () => scheduler.tickIssueMonitors(new Date()),
+          nextIssueMonitorAt: () => scheduler.nextIssueMonitorAt(),
+          tickAgentTimers: () => scheduler.tickAgentTimers(new Date()),
+          nextAgentTimerAt: () => scheduler.nextAgentTimerAt(),
+          tickRoutines: () => routines.tickScheduledTriggers(new Date()),
+          nextRoutineRunAt: () => routines.nextScheduledTriggerAt(),
+        });
+        await scheduled.monitors.ready;
+        vi.setSystemTime(slot() + 1_000);
+        pulls.set(7, "MERGED"); // The delivery itself says not merged.
+        const delivery = randomUUID();
+        expect((await deliver({ delivery })).status).toBe(202);
+        expect((await deliver({ delivery })).status).toBe(202);
+        await expect.poll(async () => (await w.read()).status, { timeout: 5_000 }).toBe("done");
+        await scheduler.drainActiveRunExecutions();
+        expect(remoteSignals).toBe(1);
+        expect(requests).toHaveLength(3);
+        const wakes = await db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_monitor_due")));
+        expect(wakes).toHaveLength(1);
+        expect(wakes[0]?.payload).toMatchObject({ monitorEvent: "WiDgEt#7 was merged", monitorBookedFor: w.date.toISOString() });
+      } finally {
+        stop();
+        await listener.unlisten();
+        for (const close of disconnect) close();
+        worker.close();
+      }
+    }, 20_000);
+
+    it("only advances exact names in the receiving company, and leaves agent access and task holds in force", async () => {
+      const short = await waiter(), full = await waiter(), other = await waiter(), held = await waiter();
+      for (const [w, name] of [[short, "widget#7"], [full, "ACME/WiDgEt#7"], [other, "widget#70"], [held, "widget#7"]] as const) {
+        await w.book([name]); await w.release();
+      }
+      await db.insert(issueTreeHolds).values({ companyId, rootIssueId: held.issueId, mode: "pause", status: "active" });
+      const foreign = randomUUID();
+      await db.insert(companies).values({ id: foreign, name: "Other", issuePrefix: "F" + foreign.slice(0, 7) });
+      const timer = await short.read();
+      const [copy] = await db.insert(issues).values({ companyId: foreign, title: "Other", status: "in_progress",
+        executionPolicy: timer.executionPolicy, executionState: timer.executionState, monitorNextCheckAt: short.date }).returning();
+      const pollAt = (row: typeof issues.$inferSelect) => (row.executionState?.monitor as IssueExecutionMonitorState).github!.nextPollAt;
+      const before = calls;
+      expect((await deliver({ key: randomUUID() })).status).toBe(401);
+      expect((await deliver({ type: "issues" })).status).toBe(202);
+      expect((await deliver({ action: "opened" })).status).toBe(202);
+      expect((await deliver({ number: 77 })).status).toBe(202);
+      expect(pollAt(await short.read())).toBe(slot());
+      const delivery = randomUUID();
+      expect((await deliver({ delivery })).status).toBe(202);
+      expect(calls).toBe(before); // No worker yet. Ingress never asked GitHub.
+      expect(pollAt(await short.read())).toBe(now);
+      expect(pollAt(await full.read())).toBe(now);
+      expect(pollAt(await other.read())).toBe(slot());
+      expect(pollAt((await db.select().from(issues).where(eq(issues.id, copy!.id)))[0]!)).toBe(slot());
+
+      requests = [];
+      const work = server();
+      await registerGitHubWatches(db, work, () => true).ready;
+      expect(requests).toHaveLength(1);
+      expect(event(await short.read())).toBeUndefined(); // GitHub still says open.
+      expect((await deliver({ delivery })).status).toBe(202);
+      expect(pollAt(await short.read())).toBe(slot()); // no re-arm on replay
+      pulls.set(7, "CLOSED");
+      expect((await deliver()).status).toBe(202);
+      await expect.poll(async () => event(await full.read())).toBe("ACME/WiDgEt#7 was closed");
+      await expect.poll(async () => event(await short.read())).toBe("widget#7 was closed");
+      expect((await held.read()).monitorNextCheckAt).toEqual(held.date);
+      expect((await other.read()).monitorNextCheckAt).toEqual(other.date);
+    });
+
+    it("does not wake on a signed close after the waiting agent loses access", async () => {
+      const w = await waiter();
+      await w.book(["widget#7"]); await w.release();
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.connectionId, connectionId));
+      pulls.set(7, "MERGED");
+      const before = calls;
+      expect((await deliver()).status).toBe(202);
+      await registerGitHubWatches(db, server(), () => true).ready;
+      expect(calls).toBe(before);
+      expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+    });
+
+    it("takes another look when the delivery commits during a running look on the same server", async () => {
+      const w = await waiter();
+      await w.book(["widget#7"]); await w.release();
+      vi.setSystemTime(slot());
+      let accepted = 0;
+      answer = async () => {
+        answer = undefined;
+        pulls.set(7, "CLOSED");
+        accepted = (await deliver()).status;
+        return Response.json({ data: { w0: { pullRequest: { state: "OPEN" } } } });
+      };
+      await registerGitHubWatches(db, server(), () => true).ready;
+      expect(accepted).toBe(202);
+      await expect.poll(async () => event(await w.read())).toBe("widget#7 was closed");
+      expect(requests).toHaveLength(3);
+    });
+
+    it("rejects a stale reply even when another server has reserved the very same slot", async () => {
+      const w = await waiter();
+      await w.book(["widget#7"]); await w.release();
+      vi.setSystemTime(slot());
+      let reply!: (value: Response) => void;
+      answer = () => new Promise<Response>(resolve => { reply = resolve; });
+      const first = registerGitHubWatches(peer, server(peer), () => true);
+      try {
+        await expect.poll(() => requests.length).toBe(2);
+        answer = undefined;
+        await registerGitHubWatches(db, server(), () => true).ready;
+        expect((await deliver()).status).toBe(202);
+        await expect.poll(() => requests.length).toBe(3); // the second server reads OPEN
+      } finally {
+        reply?.(Response.json({ data: { w0: { pullRequest: { state: "CLOSED" } } } }));
+        await first.ready;
+      }
+      expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+      pulls.set(7, "MERGED");
+      await tick(4);
+      expect(event(await w.read())).toBe("widget#7 was merged");
+    });
+
+    it("keeps the signed receipt and the fallback look when the optional update fails", async () => {
+      const w = await waiter();
+      await w.book(["widget#7"]); await w.release();
+      const delivery = randomUUID();
+      await refuseWrite(w.issueId, async () => {
+        expect((await deliver({ delivery })).status).toBe(202);
+      }, "claim");
+      const [receipt] = await db.select().from(chatActions)
+        .where(eq(chatActions.providerActionId, "github_webhook_ingress:" + delivery));
+      expect(receipt?.status).toBe("received");
+      pulls.set(7, "MERGED");
+      const work = server();
+      await registerGitHubWatches(db, work, () => true).ready;
+      expect(work.nextWakeAt()).toBe(slot());
+      expect(event(await w.read())).toBeUndefined();
+      vi.setSystemTime(slot());
+      await expect.poll(async () => event(await w.read())).toBe("widget#7 was merged");
+    });
+  });
 
   it.each([true, false])("wakes the resting reader on every server for the next slot (immediate lookup: %s)", async immediate => {
     type Work = { run: (signal: AbortSignal) => Promise<unknown>; nextRunAt: () => number | null };

@@ -1,7 +1,7 @@
 import { readTaskDrain } from "./task-admission.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
-import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, PULL_CLOSED } from "./delivery-work-notifications.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { readRunControllerReadiness, subscribeRunControllerReadiness } from "./run-start-handover.js";
 
@@ -37,6 +37,7 @@ export function registerScheduledWork(
       : null;
   const monitors = registerDeadlineWork(coordinator, DELIVERY_QUEUES.issueMonitors, {
     run: options.tickIssueMonitors,
+    immediateHint: PULL_CLOSED,
     next: options.nextIssueMonitorAt,
     canRun: () => options.canRun() && readTaskDrain(new Date()) === null,
     retryMs: options.retryMs,
