@@ -34,4 +34,5 @@ jobs:
           node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir
       - name: The flows
         working-directory: tests/fast-flows
-        run: node run.ts here "$RUNNER_TEMP/out" --workers 2 --only '^(goal: add one|settings: approval for new hires)'
+        run: |
+          node run.ts here "$RUNNER_TEMP/out" --workers 2 --only '^(goal: add one|settings: approval for new hires)'
