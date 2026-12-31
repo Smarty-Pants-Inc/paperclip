@@ -73,6 +73,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     agentRoom: sql<number>`(case when ${agents.lifecycleState} = 'ready'
         and ${agents.status} not in ('paused', 'terminated', 'pending_approval') then ${maxConcurrentRunsSql()}
       - coalesce(${work.runs}, 0) else 0 end)::int`,
+    agentIdle: sql<boolean>`coalesce(${work.runs}, 0) = 0`,
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
@@ -88,12 +89,20 @@ type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[numb
 
 const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
 
-/** The line at a free place: what a person asked for, then by the task's priority, and in each the longest wait. But an
+/** The line at a free place: what a person asked for, then by the task's priority. Within one priority, first one run of each
+ * agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the longest wait. An
  * agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile. `waiting` comes
  * longest wait first. */
 export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlySet<string>) {
-  return waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : priorityRank(run.priority) }))
+  const line = waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : priorityRank(run.priority), lift: 0 }))
     .sort((a, b) => a.rank - b.rank || (a.person ? Number(agentIds.has(b.agentId)) - Number(agentIds.has(a.agentId)) : 0) || a.age - b.age);
+  // Only its best run, whatever the rest of its queue: with that one it is at work.
+  const served = new Set<string>();
+  for (const run of line) {
+    if (run.agentIdle && run.agentRoom > 0 && !served.has(run.agentId) && !run.person) run.lift = 1;
+    served.add(run.agentId);
+  }
+  return line.sort((a, b) => a.rank - b.rank || b.lift - a.lift || (a.rank === 0 ? 0 : a.age - b.age));
 }
 type SlotLine = ReturnType<typeof lineUpForSlots>;
 
