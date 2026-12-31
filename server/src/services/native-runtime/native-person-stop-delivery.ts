@@ -95,6 +95,12 @@ export function effectivePersonStopPresses(run: Pick<Run, "id" | "resultJson">) 
   const lastUser = mark?.lastUserId;
   if (last && typeof lastUser === "string" && !effective.some(p => p.userId === lastUser && p.pressedAt === last))
     effective.push({ userId: lastUser, pressedAt: last });
+  // Local repeats after the run settled have no routed attempt. The first
+  // and last users can be the same person, with another Stop in between.
+  for (const [userId, pressedAt] of Object.entries(object(mark?.byUser))) {
+    if (userId && typeof pressedAt === "string" && Number.isFinite(Date.parse(pressedAt))
+        && !effective.some(p => p.userId === userId && p.pressedAt === pressedAt)) effective.push({ userId, pressedAt });
+  }
   return effective.map(press => press.userId === mark?.userId && mark?.requestedAt && !Number.isFinite(Date.parse(press.pressedAt))
     ? { userId: press.userId, pressedAt: mark.requestedAt } : press);
 }
