@@ -67,6 +67,10 @@
       "journeys": true
     },
     {
+      "config": "playwright-no-computer-wait.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,
@@ -94,10 +98,6 @@
     },
     {
       "config": "playwright-agent-retry-switch.config.ts",
-      "mode": "strict"
-    },
-    {
-      "config": "playwright-no-computer-wait.config.ts",
       "mode": "strict"
     },
     {
