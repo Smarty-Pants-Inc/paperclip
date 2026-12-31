@@ -1888,16 +1888,22 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return () => props.onFailureNoticeChange?.(null);
   }, [props.onFailureNoticeChange, noticeOwnedRunId]);
 
-  const replyCommentsByRun = useMemo(() => {
+  const { replyCommentsByRun, proseBeforeCardByRun } = useMemo(() => {
     const byRun = new Map<string, typeof projectedComments>();
+    const notes = new Map<string, (typeof projectedComments)[number]>();
     for (const comment of projectedComments) {
       const runId = replyRunId(comment);
       if (!runId || comment.deletedAt || comment.authorType !== "agent" || comment.presentation?.kind === "system_notice") continue;
+      // This display-only comment belongs in the timeline, never in a steering slot as its final.
+      if (comment.clientRequestId?.startsWith(`native-prose-before-card:${runId}:`)) {
+        notes.set(runId, comment);
+        continue;
+      }
       const owned = byRun.get(runId) ?? [];
       owned.push(comment);
       byRun.set(runId, owned);
     }
-    return byRun;
+    return { replyCommentsByRun: byRun, proseBeforeCardByRun: notes };
   }, [projectedComments]);
   // Every comment a run saved, deleted ones too, in saved order: the answer
   // matcher's input. A deleted comment still carries its final, so that final
@@ -1917,8 +1923,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Ours: the server saves the text a run wrote before its own card as a reply. That bubble owns it, so the turn does not repeat it.
   // Both sides are compared as saved: a made-up-host link made relative, and the space around blank lines ignored.
   const withoutProseBeforeCard = (segments: readonly (readonly TaskChatItem[])[], runId: string | null) => {
-    const saved = replyCommentsByRun.get(runId ?? "")?.find(comment =>
-      comment.clientRequestId?.startsWith(`native-prose-before-card:${runId}:`));
+    const saved = proseBeforeCardByRun.get(runId ?? "");
     if (!saved) return segments;
     const asSaved = (text: string) => relativizeInventedHostLinks(text, { companyPrefix, ownOrigin: null })
       .trim().replace(/\s*\n\s*\n\s*/g, "\n\n");
@@ -2210,8 +2215,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     props.compactHistory && (conversationMode || props.onExpandHistory) && !scrollNavigation.hash,
   );
   const visibleAgentCommentIdsByRun = useMemo(() => indexVisibleAgentCommentIdsByRun(
-    projectedComments.filter(comment => comment.origin !== "fast_response"),
-  ), [projectedComments]);
+    projectedComments.filter(comment => comment.origin !== "fast_response" &&
+      proseBeforeCardByRun.get(replyRunId(comment) ?? "") !== comment),
+  ), [projectedComments, proseBeforeCardByRun]);
   const nativeTaskCardsByRun = useMemo(() => {
     const byRun = new Map(runs.filter(isNativePaperclipRunnerRun).map(run => [run.id, [] as typeof createdTaskItems] as const));
     for (const card of createdTaskItems) if (card.originRunId) byRun.get(card.originRunId)?.push(card);
@@ -3526,9 +3532,33 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const visibleComments = projectedComments.filter(
       (comment) => !comment.deletedAt,
     );
+    // The note is saved *after* the card. Use persisted input and request times, not transcript
+    // availability or the later decision time. At a tie comments precede interactions (order 2).
+    const noteAt = new Map<string, number>();
+    if (proseBeforeCardByRun.size) {
+      const lastInput = new Map<string, number>();
+      for (const input of visibleComments) {
+        const runId = input.steeredIntoRunId ?? input.consumedByRunId;
+        const note = runId && proseBeforeCardByRun.get(runId);
+        const sent = toMs(input.serverCreatedAt ?? input.createdAt);
+        if (runId && note && sent <= toMs(note.createdAt)) {
+          lastInput.set(runId, Math.max(sent, lastInput.get(runId) ?? 0));
+        }
+      }
+      for (const card of interactions ?? []) {
+        if (!card.sourceRunId || isSuppressedThreadInteraction(card)) continue;
+        const note = proseBeforeCardByRun.get(card.sourceRunId);
+        const asked = toMs(card.createdAt);
+        if (note && asked >= (lastInput.get(card.sourceRunId) ?? 0) && asked <= toMs(note.createdAt)) {
+          noteAt.set(note.id, Math.min(asked, noteAt.get(note.id) ?? Infinity));
+        }
+      }
+    }
     // One placement rule for a comment, used by its own entry and by its fast-response receipt, so the
     // receipt always sits directly after its message (#26328). Person input keeps send order (J87).
     const commentAnchor = (comment: (typeof visibleComments)[number], item: (typeof commentItems)[number] | undefined) => {
+      const asked = noteAt.get(comment.id);
+      if (asked !== undefined) return { ms: asked, rank: 0, order: 2 - FAST_RESPONSE_ORDER_OFFSET };
       const isInput = comment.authorType === "user" || steeringAnchorByCommentId.has(comment.id);
       const useSavedAnchor = (item?.kind === "marker" && item.variant === "session_start") ||
         (conversationMode && comment.followUpRequested && comment.consumedByRunId && !comment.steeredIntoRunId);
@@ -3793,6 +3823,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hasOlderComments,
     comments,
     projectedComments,
+    proseBeforeCardByRun,
     commentItems,
     interactions,
     documents,
@@ -5307,6 +5338,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     nativeReplyKeysByCommentId,
     messageItemsById,
     replyCommentsByRun,
+    proseBeforeCardByRun,
     commentsById,
     legacyTimelineAnchorsByRun,
     hasBrief,
