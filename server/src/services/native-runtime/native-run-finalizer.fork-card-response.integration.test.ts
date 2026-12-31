@@ -15,7 +15,7 @@ import { filterZombieCoalesceTarget } from "../heartbeat.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../heartbeat/queue.js";
 import { mergeCoalescedContextSnapshot } from "../heartbeat/run-preparation.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
-import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { nativeGovernedWaitResult } from "./native-session-executor.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 
@@ -32,7 +32,7 @@ describe("a card resolved after the result but before native finalization", () =
   }, 120_000);
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
 
-  async function park(followUp: boolean, confirmation = false, mismatch?: string) {
+  async function park(followUp: boolean, confirmation = false, mismatch?: string, final?: string) {
     const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID();
     const contractId = randomUUID(), runnerId = randomUUID(), sourceWakeId = randomUUID();
     const identity = { companyId, issueId, runId, agentId, sessionId };
@@ -43,16 +43,21 @@ describe("a card resolved after the result but before native finalization", () =
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1",
       policyVersion: "v1", risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
       contractJson: contract, canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
+    const [question] = final ? await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
+      authorUserId: userId, body: "Is the report ready?" }).returning() : [];
     await db.insert(agentWakeupRequests).values({ id: sourceWakeId, companyId, agentId, runId, source: "automation", status: "claimed",
-      reason: followUp ? "issue_status_changed" : "issue_assigned",
-      payload: { issueId, ...(followUp ? { continuationIdempotencyKey: "native-completion-incomplete" } : {}) } });
+      reason: question ? "issue_commented" : followUp ? "issue_status_changed" : "issue_assigned",
+      ...(question && { requestedByActorType: "user", requestedByActorId: userId }),
+      payload: { issueId, ...(question && { commentId: question.id }),
+        ...(followUp ? { continuationIdempotencyKey: "native-completion-incomplete" } : {}) } });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, status: "running", startedAt: new Date(),
       runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId,
       completionContractId: contractId, completionContractSha256: contractId, wakeupRequestId: sourceWakeId,
       responsibleUserId: userId, contextSnapshot: { issueId, taskId: issueId } });
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const controlPlaneSourceInstanceId = randomUUID();
     const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: contractId,
-      completionContractSha256: contractId, sourceInstanceId: runnerId, controlPlaneSourceInstanceId: randomUUID() });
+      completionContractSha256: contractId, sourceInstanceId: runnerId, controlPlaneSourceInstanceId });
     await port.openRun({ identity, backendKind: "mock", sourceInstanceId: runnerId });
     const sourceRunId = mismatch === "other run" ? randomUUID() : runId;
     if (sourceRunId !== runId) await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, issueId, status: "succeeded", finishedAt: new Date() });
@@ -63,7 +68,16 @@ describe("a card resolved after the result but before native finalization", () =
         selectionMode: "single", required: true, options: [{ id: "text", label: "Text" }, { id: "pdf", label: "PDF" }] }] } }).returning();
     const result = nativeGovernedWaitResult({ interaction: card!, completionContract: contract });
     if (mismatch === "other card") result.continuation!.idempotencyKey = `interaction-response:${randomUUID()}`;
-    await port.completeRun({ result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: randomUUID() });
+    if (final) {
+      const shared = { schema: "paperclip.prp.event.v1", schemaVersion: 1, runId, normalizedSessionId: sessionId,
+        turnId: runId, sourceSeq: 1, priority: 0, emittedAt: new Date().toISOString() } as const;
+      await port.appendEvent({ ...shared, sourceEventId: "final", sourceInstanceId: runnerId, sourceKind: "runner",
+        eventType: "item.completed", payload: { kind: "agentMessage", channel: "final", text: final } });
+      await port.appendEvent({ ...shared, sourceEventId: "accepted", sourceInstanceId: controlPlaneSourceInstanceId,
+        sourceKind: "control_plane", eventType: "run.result.accepted", payload: { result } });
+    }
+    await port.completeRun({ result, ...(final && { turnId: runId }),
+      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: randomUUID() });
     const finish = async () => {
       await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       const [saved] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
@@ -123,6 +137,19 @@ describe("a card resolved after the result but before native finalization", () =
     expect(next).toMatchObject([{ status: "queued", wakeupRequestId: wakeId, contextSnapshot: {
       issueId: f.issueId, interactionId: f.cardId, interactionStatus: status } }]);
     expect(await f.wakes()).toMatchObject([{ id: wakeId, runId: next[0]!.id }]);
+  });
+
+  it("keeps the final and exactly one answer wake when the card is answered before status commit", async () => {
+    const final = "The report is ready.";
+    const f = await park(false, false, undefined, final);
+    const wakeId = await f.resolve("answered");
+    const { decision } = await f.finish();
+    expect(decision?.reasonCode).toBe("governance_response_continuation_queued");
+    await recoverCommittedNativeChatResponse(db, f);
+    await recoverCommittedNativeChatResponse(db, f);
+    expect(await f.wakes()).toMatchObject([{ id: wakeId }]);
+    const replies = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, f.runId));
+    expect(replies.map(row => row.body)).toEqual([final]);
   });
 
   it("keeps the same task status when the answer comes after commit", async () => {
