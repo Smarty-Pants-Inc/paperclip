@@ -761,6 +761,39 @@ test("What can't be read says so, and every other way in ends at the right home"
     await leave();
     await choose(juniper);
     await back("Juniper");
+
+    // The answer of an earlier visit is still on its way, and names the agent from before. It's the
+    // server's own, only delivered late: nobody may land in that chat, and the sidebar may not go back to it.
+    let deliver = () => {};
+    const late = new Promise<void>(resolve => { deliver = resolve; });
+    let asked = 0;
+    const question = `**${root(garden)}/primary-agent/me`;
+    await page.route(question, async route => {
+      if (++asked > 1) return route.continue();
+      const response = await route.fetch();
+      expect((await response.json()).primaryAgentId).toBe(juniper);
+      await late;
+      await route.fulfill({ response });
+    });
+    try {
+      await page.goto(`/${garden.issuePrefix}/issues`);
+      await expect.poll(() => asked).toBe(1);
+      await leave();
+      await choose(poppy.id);
+      await back("Poppy");
+      const delivered = page.waitForResponse(question);
+      deliver();
+      await (await delivered).finished();
+      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+      await expect(nav(page).getByRole("link", { name: "Poppy", exact: true })).toBeVisible();
+      await expect(page).toHaveURL(`/${garden.issuePrefix}/chats/poppy`);
+    } finally {
+      deliver();
+      await page.unrouteAll({ behavior: "wait" });
+    }
+    await leave();
+    await choose(juniper);
+    await back("Juniper");
   });
 
   await test.step("Changing the organization in the list of them leads to the person's own chat there", async () => {
