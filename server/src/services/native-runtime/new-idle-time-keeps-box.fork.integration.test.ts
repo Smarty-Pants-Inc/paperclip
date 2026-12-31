@@ -65,6 +65,29 @@ describeEmbeddedPostgres("a new idle time for the Runners of an environment", ()
     expect(await warmTurn("Check April.", 240_000)).toBe(box);
   });
 
+  taskIt("saves the new idle time, and none once it is removed, although the provider returns the lease's old settings", async (task) => {
+    // CreateOS answers a resume with all metadata of the lease as it was. Do the same here.
+    const call = task.pluginWorkerManager.call.bind(task.pluginWorkerManager) as (...args: unknown[]) => Promise<{ metadata?: object }>;
+    task.pluginWorkerManager.call = (async (...args: unknown[]) => {
+      const answer = await call(...args);
+      const old = (args[2] as { leaseMetadata?: object } | undefined)?.leaseMetadata;
+      return args[1] === "environmentResumeLease" ? { ...answer, metadata: { ...old, ...answer.metadata } } : answer;
+    }) as typeof task.pluginWorkerManager.call;
+    const saved = async (words: string, settings: Record<string, unknown>) => {
+      const { box, run } = await ask(task, words, settings);
+      const [lease] = await task.db.select().from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, task.companyId),
+        eq(environmentLeases.heartbeatRunId, run.id),
+      ));
+      return { box, idle: lease!.metadata!.runnerIdleTimeoutMs, mode: lease!.metadata!.runnerLifecycleMode };
+    };
+    const warm = { runnerLifecycleMode: "warm" };
+    const first = await saved("Check March.", { ...warm, runnerIdleTimeoutMs: 420_000 });
+    expect(first).toMatchObject({ idle: 420_000, mode: "warm" });
+    expect(await saved("Check April.", { ...warm, runnerIdleTimeoutMs: 240_000 })).toEqual({ box: first.box, idle: 240_000, mode: "warm" });
+    expect(await saved("Check May.", {})).toEqual({ box: first.box, idle: undefined, mode: undefined });
+  });
+
   taskIt("gets another box when the image changes along with the idle time", async (task) => {
     const { box } = await ask(task, "Check March.", { runnerIdleTimeoutMs: 300_000 });
     const next = await ask(task, "Check April.", { runnerIdleTimeoutMs: 600_000, image: "second" });
