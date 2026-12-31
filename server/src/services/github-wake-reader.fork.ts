@@ -1,26 +1,29 @@
-import { and, eq, sql } from "drizzle-orm";
-import { type Db, type issues, toolConnections } from "@paperclipai/db";
+import { and, eq, gt, sql } from "drizzle-orm";
+import { type Db, type issues, toolConnections, toolGatewayRateLimitCounters as counters } from "@paperclipai/db";
 import { z } from "zod";
 import { resolveManagedGitHubCredential, resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { isGitHubAppConnection } from "./github-app-credentials.js";
+import { createConcurrencyLimiter } from "./attention-summary-enrichment.js";
+import { providerRetryAt } from "./provider-retry-after.js";
+import { mapWithConcurrency } from "./tool-access/github-access-discovery.js";
 import { secretService } from "./secrets.js";
 import type { Watch } from "./github-wake-name.fork.js";
 
 type Principal = Pick<typeof issues.$inferSelect, "companyId" | "assigneeAgentId" | "responsibleUserId" | "id">;
-export type GitHubWait = { issue: Principal; watch: Watch };
-type Login = { token: string; grantId: string; repository: string; connectionId: string };
-type Observation =
+export type GitHubWait = { issue: Principal; watch: Watch; booking: string; started?: boolean; seen?: boolean; missingTooLong?: boolean };
+type Login = { token: string; grantId: string; repository: string; connectionId: string; budget: string };
+export type Observation =
   | { kind: "merged" | "closed" | "open" | "absent" | "running" | "unreadable" }
   | { kind: "done"; conclusion: string }
   | { kind: "retry"; after?: number };
 const retry = { kind: "retry" } as const;
 const unreadable = { kind: "unreadable" } as const;
 
-export function eventLine(watch: Watch, observation: Observation, missingTooLong: boolean) {
+export function eventLine({ watch, missingTooLong }: GitHubWait, observation: Observation) {
   if (observation.kind === "merged" || observation.kind === "closed") return `${watch.name} was ${observation.kind}`;
   const label = `${watch.check} on ${watch.sha?.slice(0, 7)}`;
   if (observation.kind === "done") return `${label} is done: ${observation.conclusion}`;
-  if (observation.kind === "absent" && missingTooLong) return `${label} didn't appear within 30 minutes`;
+  if (observation.kind === "absent" && missingTooLong) return `GitHub doesn't show ${label} after 30 minutes`;
   return null;
 }
 
@@ -28,9 +31,11 @@ export function eventLine(watch: Watch, observation: Observation, missingTooLong
 // candidate as git does, scoped to the waiting assignee and responsible user.
 // A short name must be unambiguous among *that principal's* installations.
 async function loginFor(db: Db, issue: Principal, repository: string, signal: AbortSignal): Promise<Login | Observation> {
-  const { companyId, assigneeAgentId: agentId, responsibleUserId, id: issueId } = issue;
+  const { companyId, assigneeAgentId: agentId, responsibleUserId } = issue;
   if (!agentId) return unreadable;
-  const context = { agentId, responsibleUserId, issueId };
+  // Without the task: a signed-in account's use is recorded with a reference to
+  // it, and that record would wait for the lock this very booking holds.
+  const context = { agentId, responsibleUserId };
   const qualified = repository.includes("/");
   const candidates = new Set<string>();
   if (qualified) candidates.add(repository);
@@ -52,7 +57,10 @@ async function loginFor(db: Db, issue: Principal, repository: string, signal: Ab
       if (!savedRepositories(identity.connection).includes(full)) continue;
     }
     if (selected) return unreadable;
-    selected = { repository: full, grantId: identity.grant.id, connectionId: identity.connection.id };
+    const config = identity.connection.config.methodConfig as Record<string, unknown> | undefined;
+    const budget = isGitHubAppConnection(identity.connection)
+      ? "installation:" + config?.installationId : "grant:" + identity.grant.id;
+    selected = { repository: full, grantId: identity.grant.id, connectionId: identity.connection.id, budget };
   }
   if (!selected) return unreadable;
   signal.throwIfAborted();
@@ -70,99 +78,26 @@ function savedRepositories(row: Pick<typeof toolConnections.$inferSelect, "confi
     .filter(s => /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/.test(s)) : [];
 }
 
-type Question = { repository: string; watch: Watch; waits: GitHubWait[] };
-// GitHub limits each question to 500,000 possible nodes, not the
-// number of matches we expect. Bound the two nested connections together.
-const suitesPerCommit = 100;
-const runsPerSuite = 10;
-const maxNodes = 500_000;
-const maxAliases = 100;
-// Far below that limit GitHub stops working on a question by itself: every run
-// of every commit then comes back as RESOURCE_LIMITS_EXCEEDED. Asked on
-// December 31, 2026, it answered 5 commits with 100 suites each and 30 with
-// about 16, and refused 8 and 40. So 500 suites a question, however full.
-const maxSuites = 500;
+type Question = { login: Login; waits: GitHubWait[]; watch: Watch; key: string };
+type Deliver = (wait: GitHubWait, answer: Observation) => Promise<void>;
 
-function* batches(questions: Iterable<Question>) {
-  let batch: Question[] = [];
-  let nodes = 0;
-  let suites = 0;
-  for (const question of questions) {
-    // Repository and pull/commit, then suites and the runs below each suite.
-    const own = question.watch.number ? 0 : suitesPerCommit;
-    const cost = 2 + own * (1 + runsPerSuite);
-    if (batch.length >= maxAliases || nodes + cost > maxNodes || suites + own > maxSuites) {
-      yield batch;
-      batch = [];
-      nodes = 0;
-      suites = 0;
-    }
-    batch.push(question);
-    nodes += cost;
-    suites += own;
-  }
-  if (batch.length) yield batch;
+function field({ login, watch }: Question, i: number) {
+  const [owner, repo] = login.repository.split("/");
+  return `w${i}:repository(owner:"${owner}",name:"${repo}"){pullRequest(number:${watch.number}){state}}`;
 }
 
-function field({ repository, watch }: Question, i: number) {
-  const [owner, repo] = repository.split("/");
-  const check = JSON.stringify(watch.check);
-  // GitHub can return no suites at all when checkName is supplied at
-  // suite level, even for a commit with matching runs from multiple apps.
-  const selection = watch.number ? `pullRequest(number:${watch.number}){state}`
-    : `object(oid:"${watch.sha}"){... on Commit {oid checkSuites(first:${suitesPerCommit}){
-      pageInfo{hasNextPage} nodes{checkRuns(first:${runsPerSuite},filterBy:{checkName:${check},checkType:LATEST}){
-        pageInfo{hasNextPage} nodes{name status conclusion}
-      }}
-    }}}`;
-  return `w${i}:repository(owner:"${owner}",name:"${repo}"){${selection}}`;
-}
-
-const page = z.object({ hasNextPage: z.boolean() });
-const commitResult = z.object({ object: z.object({
-  oid: z.string(),
-  checkSuites: z.object({
-    pageInfo: page,
-    nodes: z.array(z.object({ checkRuns: z.object({
-      pageInfo: page,
-      nodes: z.array(z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullish() })),
-    }) })),
-  }),
-}) });
-
-function interpret(watch: Watch, raw: unknown): Observation {
+function pullResult(raw: unknown): Observation {
   if (raw === null) return unreadable;
-  if (watch.number) {
-    const result = z.object({ pullRequest: z.object({ state: z.enum(["OPEN", "MERGED", "CLOSED"]) }).nullable() }).safeParse(raw);
-    if (!result.success) return retry;
-    const state = result.data.pullRequest?.state;
-    return !state ? unreadable : { kind: state === "MERGED" ? "merged" : state === "CLOSED" ? "closed" : "open" };
-  }
-  if (raw && typeof raw === "object" && "object" in raw && raw.object === null) return unreadable;
-  const result = commitResult.safeParse(raw);
-  if (!result.success || result.data.object.oid !== watch.sha) return retry;
-  const suites = result.data.object.checkSuites;
-  const runs = suites.nodes.flatMap(s => s.checkRuns.nodes).filter(r => r.name === watch.check);
-  // A partial page can hide a running job, even when a visible job
-  // succeeded. Remember sightings, but prove neither completion nor absence.
-  if (suites.pageInfo.hasNextPage || suites.nodes.some(s => s.checkRuns.pageInfo.hasNextPage)) {
-    return runs.length ? { kind: "running" } : retry;
-  }
-  if (!runs.length) return { kind: "absent" };
-  if (runs.some(r => r.status !== "COMPLETED")) return { kind: "running" };
-
-  const conclusions = [...new Set(runs.map(({ conclusion }) =>
-    conclusion && /^[A-Z_]+$/.test(conclusion) ? conclusion.toLowerCase() : "unknown"))];
-  const primary = conclusions.find(c => !["success", "neutral", "skipped"].includes(c)) ?? conclusions[0]!;
-  const other = conclusions.find(c => c !== primary);
-  return { kind: "done", conclusion: other ? `${primary} (another run of it: ${other})` : primary };
+  const result = z.object({ pullRequest: z.object({ state: z.enum(["OPEN", "MERGED", "CLOSED"]) }).nullable() }).safeParse(raw);
+  if (!result.success) return retry;
+  const state = result.data.pullRequest?.state;
+  return !state ? unreadable : { kind: state === "MERGED" ? "merged" : state === "CLOSED" ? "closed" : "open" };
 }
 
 function rateReset(headers: Headers, now: number) {
-  const retryAfter = headers.get("retry-after");
-  const delay = retryAfter && /^\d+$/.test(retryAfter) ? now + Number(retryAfter) * 1000 : Date.parse(retryAfter ?? "");
-  const reset = headers.get("x-ratelimit-remaining") === "0" ? Number(headers.get("x-ratelimit-reset")) * 1000 : 0;
-  return Math.max(Number.isFinite(delay) ? delay : 0, reset || 0);
+  const remaining = headers.get("x-ratelimit-remaining");
+  const reset = remaining === "0" ? Number(headers.get("x-ratelimit-reset")) * 1000 : 0;
+  return Math.max(providerRetryAt(headers.get("retry-after"), now) ?? 0, reset || 0);
 }
 
 async function query(token: string, batch: Question[], signal: AbortSignal, now: number): Promise<Observation[]> {
@@ -178,66 +113,222 @@ async function query(token: string, batch: Question[], signal: AbortSignal, now:
       ? { kind: "retry", after } : unreadable);
   }
   const body = await response.json() as { data?: Record<string, unknown>; errors?: { type?: string; path?: unknown[] }[] };
-  return batch.map(({ watch }, index) => {
+  return batch.map((_, index) => {
     const alias = "w" + index;
     const errors = body.errors?.filter(e => !e.path?.length || e.path[0] === alias) ?? [];
     if (errors.length) return errors.every(e => e.type === "NOT_FOUND" || e.type === "FORBIDDEN")
       ? unreadable : { kind: "retry", after };
-    return interpret(watch, body.data?.[alias]);
+    return pullResult(body.data?.[alias]);
   });
 }
 
-// Authorize before deduplicating. No credentials, provider errors or response
-// text leave this pass; the only durable outputs are states and dates.
-export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, signal: AbortSignal) {
-  const principalKey = ({ issue, watch }: GitHubWait) =>
-    JSON.stringify([issue.companyId, issue.assigneeAgentId, issue.responsibleUserId, watch.repository]);
-  const answers = new Map<GitHubWait, Observation>();
-  const principals = new Map<string, Login | Observation>();
-  const groups = new Map<string, { token: string; questions: Map<string, Question> }>();
-  for (const wait of waits) {
-    if (signal.aborted) break;
-    const { issue, watch } = wait;
-    const key = principalKey(wait);
-    const login = principals.get(key) ?? await loginFor(db, issue, watch.repository, signal).catch(() => retry);
-    principals.set(key, login);
-    if ("kind" in login) { answers.set(wait, login); continue; }
-    const group = groups.get(login.grantId) ?? { token: login.token, questions: new Map<string, Question>() };
-    groups.set(login.grantId, group);
-    const id = JSON.stringify([login.repository, watch.number, watch.sha, watch.check]);
-    const question = group.questions.get(id) ?? { repository: login.repository, watch, waits: [] };
-    question.waits.push(wait);
-    group.questions.set(id, question);
+const checkPage = z.object({
+  total_count: z.number().int().nonnegative(),
+  check_runs: z.array(z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullish() })),
+});
+
+function checkResult(watch: Watch, raw: unknown): Observation {
+  const page = checkPage.safeParse(raw);
+  if (!page.success) return retry;
+  const { check_runs: runs, total_count: count } = page.data;
+  if (runs.some(r => r.name !== watch.check)) return retry;
+  // A partial page confirms a sighting but can hide an unfinished run.
+  if (count > 100 || runs.length !== count) return runs.length ? { kind: "running" } : retry;
+  if (!runs.length) return { kind: "absent" };
+  if (runs.some(r => r.status !== "completed")) return { kind: "running" };
+
+  const conclusions = [...new Set(runs.map(({ conclusion }) =>
+    conclusion && /^[a-z_]+$/.test(conclusion) ? conclusion : "unknown"))];
+  const primary = conclusions.find(c => !["success", "neutral", "skipped"].includes(c)) ?? conclusions[0]!;
+  const other = conclusions.find(c => c !== primary);
+  return { kind: "done", conclusion: other ? `${primary} (another run of it: ${other})` : primary };
+}
+
+// A server may be restarted or the next slot claimed by a peer. A validator
+// is useful only together with its answer, for a still-live booking on this
+// login. Never persist either, a credential, or a GitHub response body.
+type Cached = { etag: string; answer: Observation };
+const caches = new WeakMap<Db, Map<string, Map<string, Cached>>>();
+function cacheFor(db: Db) {
+  let cache = caches.get(db);
+  if (!cache) caches.set(db, cache = new Map());
+  return cache;
+}
+
+export function pruneGitHubChecks(db: Db, bookings: Set<string>) {
+  const cache = cacheFor(db);
+  for (const id of cache.keys()) if (!bookings.has(id)) cache.delete(id);
+}
+
+// The REST reserve applies to new bookings and to other polling servers too.
+// Use a separate namespace in the gateway's expiring rate-limit windows;
+// never put it on a task timer (which would silence its pulls as well).
+// Admit checks in queue order. Otherwise a slower database connection can
+// let later names jump ahead of work deferred from the last look.
+const admit = createConcurrencyLimiter(1);
+async function paused(db: Db, companyId: string, counterKey: string, now: number) {
+  const rows = await db.select({ id: counters.id }).from(counters).where(and(
+    eq(counters.companyId, companyId), eq(counters.counterKey, counterKey), gt(counters.resetAt, new Date(now)),
+  )).limit(1);
+  return rows.length > 0;
+}
+
+async function check(db: Db, q: Question, signal: AbortSignal, now: number): Promise<Observation> {
+  const { login, waits, watch, key } = q;
+  const { companyId } = waits[0]!.issue;
+  const counterKey = "github-monitor:" + login.budget;
+  if (await admit(() => paused(db, companyId, counterKey, now))) return retry;
+  signal.throwIfAborted();
+  const cache = cacheFor(db);
+  const previous = waits.map(w => cache.get(w.booking)?.get(key)).find(c => c !== undefined);
+  const params = new URLSearchParams({ check_name: watch.check!, filter: "latest", per_page: "100" });
+  const url = `https://api.github.com/repos/${login.repository}/commits/${watch.sha}/check-runs?${params}`;
+  for (const wait of waits) wait.started = true;
+  const response = await fetch(url, {
+    method: "GET", redirect: "error", signal,
+    headers: { authorization: `Bearer ${login.token}`, accept: "application/vnd.github+json",
+      ...(previous ? { "If-None-Match": previous.etag } : {}) },
+  });
+  const remaining = response.headers.get("x-ratelimit-remaining");
+  const after = remaining !== null && Number(remaining) < 3_000
+    ? Number(response.headers.get("x-ratelimit-reset")) * 1000 : 0;
+  if (after > now && after - now <= 86_400_000) {
+    await db.insert(counters).values({
+      companyId, counterKey, windowStartAt: new Date(now), windowMs: after - now,
+      limit: 1, count: 1, resetAt: new Date(after),
+    }).onConflictDoUpdate({
+      target: [counters.companyId, counters.counterKey, counters.windowStartAt],
+      set: { resetAt: sql`greatest(${counters.resetAt}, excluded.reset_at)` },
+    });
   }
-  for (const { token, questions } of groups.values()) {
-    let pause = 0;
-    for (const batch of batches(questions.values())) {
+  if (response.status === 304) return previous?.answer ?? retry;
+  if (!response.ok) {
+    await response.body?.cancel();
+    const delay = providerRetryAt(response.headers.get("retry-after"), now);
+    if (delay) return { kind: "retry", after: delay };
+    return after > now || response.status === 429 || response.status >= 500 ? retry : unreadable;
+  }
+  const answer = checkResult(watch, await response.json());
+  signal.throwIfAborted();
+  const etag = response.headers.get("etag");
+  for (const { booking } of waits) {
+    if (etag && (answer.kind === "running" || answer.kind === "absent")) {
+      let entries = cache.get(booking);
+      if (!entries) cache.set(booking, entries = new Map());
+      entries.set(key, { etag, answer });
+    } else cache.get(booking)?.delete(key);
+  }
+  return answer;
+}
+
+// Share the cap with concurrent bookings. Start the ten seconds when the
+// request gets a slot, not while it is queued. Bound even a stalled body.
+const limit = 5;
+const limited = createConcurrencyLimiter(limit);
+async function request<T>(outer: AbortSignal, run: (signal: AbortSignal) => Promise<T>) {
+  return limited(async () => {
+    outer.throwIfAborted();
+    const signal = AbortSignal.any([outer, AbortSignal.timeout(10_000)]);
+    const stopped = new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    return Promise.race([run(signal), stopped]);
+  });
+}
+
+function principalKey({ issue, watch }: GitHubWait) {
+  return JSON.stringify([issue.companyId, issue.assigneeAgentId, issue.responsibleUserId, watch.repository]);
+}
+
+// Recheck each audience after its response, not once at the end of the
+// look. A grant may be revoked while other checks are still in flight.
+async function authorized(db: Db, issue: Principal, login: Login) {
+  const current = await resolveManagedGitHubIdentitySelection(db, issue.companyId, {
+    agentId: issue.assigneeAgentId, responsibleUserId: issue.responsibleUserId, repository: login.repository,
+  }).catch(() => null);
+  return current?.grant?.id === login.grantId && current.connection?.id === login.connectionId
+    && (!isGitHubAppConnection(current.connection) || savedRepositories(current.connection).includes(login.repository));
+}
+
+export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, signal: AbortSignal, deliver: Deliver) {
+  const principals = new Map<string, Promise<Login | Observation>>();
+
+  // Enqueue the whole response before awaiting any one grantee. A later
+  // check cannot overtake a merge for the last waiter in a large group.
+  // Serialize writes to the same timer, not to unrelated tasks.
+  const tails = new Map<string, Promise<void>>();
+  const verify = createConcurrencyLimiter(limit);
+  async function report(batch: Question[], answers: Observation[]) {
+    const verified = new Map<string, Promise<boolean>>();
+    const writes: Promise<void>[] = [];
+    for (const [i, question] of batch.entries()) {
+      const answer = answers[i]!;
+      for (const wait of question.waits) {
+        const write = (tails.get(wait.booking) ?? Promise.resolve()).then(async () => {
+          // Recheck before sharing a result or recording a first sighting.
+          // Unchanged polls have no effect and need no second login lookup.
+          if (eventLine(wait, answer) || (answer.kind === "running" && !wait.seen)) {
+            const key = principalKey(wait);
+            if (!verified.has(key)) verified.set(key, verify(() => authorized(db, wait.issue, question.login)));
+            if (!await verified.get(key)) return deliver(wait, unreadable);
+          }
+          return deliver(wait, answer);
+        });
+        tails.set(wait.booking, write);
+        writes.push(write);
+      }
+    }
+    await Promise.all(writes);
+  }
+
+  // Authorize before deduplicating. Short and qualified names may denote
+  // the same repository, but only for agents with the same login.
+  async function questions(selected: GitHubWait[]) {
+    const logins = await mapWithConcurrency(selected, limit, async wait => {
+      if (signal.aborted) return retry;
+      const key = principalKey(wait);
+      if (!principals.has(key)) principals.set(key,
+        request(signal, s => loginFor(db, wait.issue, wait.watch.repository, s)).catch(() => retry));
+      return principals.get(key)!;
+    });
+    const groups = new Map<string, Question>();
+    for (const [i, wait] of selected.entries()) {
       if (signal.aborted) break;
-      const results = pause > now ? [] : await query(token, batch, signal, now).catch(() => []);
-      batch.forEach((question, i) => {
-        const observation = results[i] ?? { kind: "retry", after: pause } as const;
-        if (observation.kind === "retry") pause = Math.max(pause, observation.after ?? 0);
-        for (const wait of question.waits) answers.set(wait, observation);
-      });
+      const login = logins[i]!;
+      if ("kind" in login) { await deliver(wait, login); continue; }
+      const { watch } = wait;
+      const key = JSON.stringify([login.grantId, login.repository, watch.number, watch.sha, watch.check]);
+      const q = groups.get(key) ?? { login, watch, key, waits: [] as GitHubWait[] };
+      q.waits.push(wait);
+      groups.set(key, q);
     }
+    return [...groups.values()];
   }
-  // A grant or its repository selection may have changed during the request.
-  // Recheck each distinct audience, not just the first agent in the batch.
-  const verified = new Map<string, boolean>();
-  for (const [wait, result] of answers) {
-    if (result.kind === "unreadable" || result.kind === "retry") continue;
-    const key = principalKey(wait);
-    const login = principals.get(key);
-    if (!login || "kind" in login) continue;
-    if (!verified.has(key)) {
-      const issue = wait.issue;
-      const current = await resolveManagedGitHubIdentitySelection(db, issue.companyId, {
-        agentId: issue.assigneeAgentId, responsibleUserId: issue.responsibleUserId, repository: login.repository,
-      }).catch(() => null);
-      verified.set(key, current?.grant?.id === login.grantId && current.connection?.id === login.connectionId
-        && (!isGitHubAppConnection(current.connection) || savedRepositories(current.connection).includes(login.repository)));
-    }
-    if (!verified.get(key)) answers.set(wait, unreadable);
+
+  const pulls = await questions(waits.filter(w => w.watch.number));
+  const byLogin = new Map<string, Question[][]>();
+  for (const q of pulls) {
+    const batches = byLogin.get(q.login.grantId) ?? [];
+    if (!batches.length || batches.at(-1)!.length === 100) batches.push([]);
+    batches.at(-1)!.push(q);
+    byLogin.set(q.login.grantId, batches);
   }
-  return answers;
+
+  // Put pulls on the wire first. Neither a slow pull nor a slow check
+  // holds up delivery of another request that has already answered.
+  const readingPulls = mapWithConcurrency([...byLogin.values()].flat(), limit, async batch => {
+    if (signal.aborted) return;
+    const results = await request(signal, s => {
+      for (const q of batch) for (const wait of q.waits) wait.started = true;
+      return query(batch[0]!.login.token, batch, s, now);
+    }).catch(() => null);
+    if (results) await report(batch, results);
+  });
+  // Attach both handlers immediately, even while resolving check logins.
+  const readingChecks = questions(waits.filter(w => !w.watch.number)).then(checks =>
+    mapWithConcurrency(checks, limit, async q => {
+      if (signal.aborted) return;
+      const answer = await request(signal, s => check(db, q, s, now)).catch(() => retry);
+      await report([q], [answer]);
+    }));
+  await Promise.all([readingPulls, readingChecks]);
 }

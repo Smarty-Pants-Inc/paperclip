@@ -6,6 +6,7 @@ import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
 import { unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import { timerLeadership } from "./scheduled-work.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -13,7 +14,7 @@ import { advanceIssueMonitors } from "./issue-monitor-wake-when.fork.js";
 import { taskAndAbove } from "./task-ancestors.fork.js";
 import type { IssueExecutionMonitorState } from "@paperclipai/shared";
 import { eligibleDeferredMonitorCondition } from "./heartbeat/issue-monitor-deferral.js";
-import { eventLine, lookAtGitHub, type GitHubWait } from "./github-wake-reader.fork.js";
+import { eventLine, lookAtGitHub, pruneGitHubChecks, type GitHubWait, type Observation } from "./github-wake-reader.fork.js";
 import { parseGitHubWatch } from "./github-wake-name.fork.js";
 import { eligibleIssueMonitorWait } from "./issue-monitors.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -23,10 +24,10 @@ const nextSlot = (now: number) => (Math.floor(now / interval) + 1) * interval;
 type Issue = typeof issues.$inferSelect;
 type WatchState = NonNullable<IssueExecutionMonitorState["github"]>;
 
-function watches(issue: Issue, names: string[]): GitHubWait[] {
+function watches(issue: Issue, names: string[], booking: string): GitHubWait[] {
   return names.flatMap(name => {
     const watch = parseGitHubWatch(name);
-    return watch ? [{ issue, watch }] : [];
+    return watch ? [{ issue, watch, booking }] : [];
   });
 }
 
@@ -34,29 +35,33 @@ function watches(issue: Issue, names: string[]): GitHubWait[] {
 // Use the pool, not the mutation transaction, for credential work. A slow
 // installation lookup may outlive the deadline but cannot use a released tx.
 export async function bookGitHubWatches(db: Db, issue: Issue, names: string[], trusted: boolean) {
-  const waits = watches(issue, names);
+  const booking = randomUUID();
+  const waits = watches(issue, names, booking);
   if (waits.length !== names.length) throw unprocessable("Use repo#number or repo@<40-hex commit>:check name, optionally prefixed by owner/.");
   const notices: string[] = [], pending: string[] = [], unreadable: string[] = [];
   const bookedAt = Date.now();
-  const state: WatchState = { booking: randomUUID(), agentId: issue.assigneeAgentId!, responsibleUserId: issue.responsibleUserId,
+  const state: WatchState = { booking, agentId: issue.assigneeAgentId!, responsibleUserId: issue.responsibleUserId,
     bookedAt, nextPollAt: nextSlot(bookedAt), seen: [] };
   if (!waits.length) return { notices, names: [], state: null };
   const signal = AbortSignal.timeout(4_500);
-  const answers = trusted ? await Promise.race([
-    lookAtGitHub(db, waits, bookedAt, signal),
-    new Promise<null>(resolve => signal.addEventListener("abort", () => resolve(null), { once: true })),
-  ]) : null;
+  const answers = new Map<GitHubWait, Observation>();
+  if (trusted) await Promise.race([
+    lookAtGitHub(db, waits, bookedAt, signal, async (wait, result) => {
+      if (!signal.aborted) answers.set(wait, result);
+    }),
+    new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })),
+  ]);
   for (const wait of waits) {
     const { name } = wait.watch;
-    const observation = answers?.get(wait);
-    const line = observation && eventLine(wait.watch, observation, false);
+    const observation = answers.get(wait);
+    const line = observation && eventLine(wait, observation);
     if (line) { notices.push(line); continue; }
     if (!trusted || observation?.kind === "unreadable") {
       unreadable.push(name);
       continue;
     }
     if (observation?.kind === "running") state.seen.push(name);
-    if (observation?.kind === "retry") state.nextPollAt = Math.max(state.nextPollAt, observation.after ?? 0);
+    if (observation?.kind === "retry" && observation.after) (state.retryAt ??= {})[name] = observation.after;
     pending.push(name);
   }
   if (unreadable.length) notices.push(`Cannot read ${unreadable.join(", ")}; only the date counts for these references.`);
@@ -119,63 +124,121 @@ async function canStart(db: Pick<Db, "execute">, { issue, agent, project }: Cand
 async function claim(db: Db, now: Date) {
   return db.transaction(async tx => {
     const [lock] = await tx.execute<{ held: boolean }>(sql`select pg_try_advisory_xact_lock(hashtext('github-monitor-look')) as held`);
-    if (!lock?.held) return [];
+    if (!lock?.held) return null;
     const rows = await candidates(tx, now, sql`${watchState}->'nextPollAt' <= to_jsonb(${now.getTime()}::bigint)`);
     const selected = [];
     for (const row of rows) {
       if (!await canStart(tx, row, now)) continue;
       const state = (row.issue.executionState?.monitor as { github: WatchState }).github;
       const names = (row.issue.executionPolicy?.monitor as { wakeWhen: string[] }).wakeWhen;
-      const waits = watches(row.issue, names);
+      const waits = watches(row.issue, names, state.booking);
+      for (const wait of waits) {
+        wait.seen = state.seen.includes(wait.watch.name);
+        wait.missingTooLong = !wait.seen && now.getTime() - state.bookedAt >= 30 * 60_000;
+      }
       if (waits.length) selected.push({ issue: row.issue, state, waits });
     }
-    if (selected.length) await tx.update(issues).set({
+    if (!selected.length) return selected;
+    // Keep the common path batched. If a row refuses even the claim,
+    // roll back just that statement and isolate the rows under the same lock.
+    const reserve = (ids: string[]) => tx.transaction(async savepoint => savepoint.update(issues).set({
       executionState: sql`jsonb_set(${issues.executionState}, '{monitor,github,nextPollAt}', to_jsonb(${nextSlot(now.getTime())}::bigint))`,
-    }).where(inArray(issues.id, selected.map(row => row.issue.id)));
-    return selected;
+    }).where(inArray(issues.id, ids)));
+    try {
+      await reserve(selected.map(row => row.issue.id));
+      return selected;
+    } catch {
+      const claimed = [];
+      for (const row of selected) {
+        try {
+          await reserve([row.issue.id]);
+          claimed.push(row);
+        } catch {
+          logger.warn({ issueId: row.issue.id }, "Could not claim a GitHub monitor; will retry next look");
+        }
+      }
+      return claimed;
+    }
   });
 }
 
 export async function pollGitHubWatches(db: Db, now = new Date(), signal = AbortSignal.timeout(90_000)) {
   const rows = await claim(db, now);
+  if (!rows) return;
+  const active = new Set(rows.map(row => row.state.booking));
+  pruneGitHubChecks(db, active);
   if (!rows.length || signal.aborted) return;
-  const answers = await lookAtGitHub(db, rows.flatMap(row => row.waits), now.getTime(), signal);
-  for (const { issue, state, waits } of rows) {
-    if (signal.aborted) break;
-    let event: { name: string; message: string } | undefined;
-    const seen = new Set(state.seen);
-    let next = nextSlot(now.getTime());
-    for (const wait of waits) {
-      const result = answers.get(wait);
-      if (!result) continue;
-      if (result.kind === "retry") next = Math.max(next, result.after ?? 0);
-      if (result.kind === "running") seen.add(wait.watch.name);
-      const message = eventLine(wait.watch, result, !seen.has(wait.watch.name) && now.getTime() - state.bookedAt >= 30 * 60_000);
-      if (message) { event = { name: wait.watch.name, message }; break; }
-    }
-    if (!event && seen.size === state.seen.length && next === nextSlot(now.getTime())) continue;
-    await db.transaction(async tx => {
+
+  const slot = nextSlot(now.getTime());
+  const byIssue = new Map(rows.map(row => [row.issue.id, row]));
+  const waits = rows.flatMap(({ waits, state }) => waits.filter(w => (state.retryAt?.[w.watch.name] ?? 0) <= now.getTime()));
+  const priority = (w: GitHubWait) => byIssue.get(w.issue.id)!.state.deferredSince?.[w.watch.name] ?? Number.MAX_SAFE_INTEGER;
+  waits.sort((a, b) => priority(a) - priority(b));
+
+  type Row = (typeof rows)[number];
+  async function save({ issue, state }: Row, event?: { name: string; message: string }) {
+    return db.transaction(async tx => {
       // Neither a canceled/replaced timer nor an older server's delayed
       // response can consume the new booking. Recheck holds after the HTTP call.
       const [current] = await candidates(tx, now, sql`${issues.id} = ${issue.id}
         and ${watchState}->>'booking' = ${state.booking}
-        and ${watchState}->'nextPollAt' = to_jsonb(${nextSlot(now.getTime())}::bigint)
+        and ${watchState}->'nextPollAt' = to_jsonb(${slot}::bigint)
         and ${issues.executionPolicy}->'monitor' = ${JSON.stringify(issue.executionPolicy?.monitor)}::jsonb`);
-      if (!current || !await canStart(tx, current, now)) return;
+      if (!current || !await canStart(tx, current, now)) return false;
       if (!event) {
         await tx.update(issues).set({
           executionState: sql`jsonb_set(${issues.executionState}, '{monitor,github}',
-            ${JSON.stringify({ ...state, nextPollAt: next, seen: [...seen] })}::jsonb)`,
+            ${JSON.stringify({ ...state, nextPollAt: slot })}::jsonb)`,
         }).where(eq(issues.id, issue.id));
         return;
       }
-      // The same short name may belong to different logins or even owners.
-      // Only this locked, authorized booking may consume this answer.
-      await advanceIssueMonitors(tx, {
+      return (await advanceIssueMonitors(tx, {
         companyId: issue.companyId, waitingIssueId: issue.id, names: [event.name], message: event.message,
-      });
+      })) > 0;
+    }).catch(() => {
+      // A rejected event, sighting or queue update belongs to this timer
+      // alone. Keep the committed next slot; do not log SQL or response data.
+      logger.warn({ issueId: issue.id }, "Could not save a GitHub monitor result; will retry next look");
+      return false;
     });
   }
+
+  await lookAtGitHub(db, waits, now.getTime(), signal, async (wait, answer) => {
+    const row = byIssue.get(wait.issue.id)!;
+    const { state } = row;
+    if (!active.has(state.booking)) return;
+    const { name } = wait.watch;
+    const message = eventLine(wait, answer);
+    if (message) {
+      if (await save(row, { name, message })) active.delete(state.booking);
+    } else if (answer.kind === "running" && !wait.seen) {
+      state.seen.push(name);
+      await save(row);
+    } else if (answer.kind === "retry" && answer.after) {
+      (state.retryAt ??= {})[name] = answer.after;
+      await save(row);
+    }
+  });
+
+  // Preserve queue order even if the next look is claimed by a peer.
+  // Age only work that did not get a turn; a hanging request did get one.
+  for (const row of rows) {
+    const { state } = row;
+    if (!active.has(state.booking)) continue;
+    let changed = false;
+    for (const wait of row.waits) {
+      const name = wait.watch.name;
+      if (wait.started && state.deferredSince?.[name]) {
+        delete state.deferredSince[name];
+        changed = true;
+      } else if (!wait.started && signal.aborted && !state.deferredSince?.[name]) {
+        (state.deferredSince ??= {})[name] = now.getTime();
+        changed = true;
+      }
+    }
+    if (changed) await save(row);
+  }
+  pruneGitHubChecks(db, active);
 }
 
 export function registerGitHubWatches(
