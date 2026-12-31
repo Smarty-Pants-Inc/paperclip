@@ -144,7 +144,8 @@ describe("what a person put into a turn that was cut", () => {
         const heard = await f.heard();
         console.info(`after Resume: ${kind}, ${by}`, JSON.stringify(heard));
         expect(heard).toMatchObject({ turns: 1, by: f.person });
-        expect(heard.all).toEqual(kind === "chat" ? [f.messages[0]!.id, f.opening.id] : [f.messages[0]!.id]);
+        // On this line one start carries both, in the order in which she wrote them.
+        expect(heard.all).toEqual(kind === "chat" ? [f.opening.id, f.messages[0]!.id] : [f.messages[0]!.id]);
       } finally { await f.work.stop(); }
     }, 180_000);
 
@@ -163,7 +164,7 @@ describe("what a person put into a turn that was cut", () => {
       await f.passes();
       const heard = await f.heard();
       expect(heard).toMatchObject({ turns: 1, by: f.person });
-      expect(heard.all).toEqual(kind === "chat" ? [message, f.opening.id] : [message]);
+      expect(heard.all).toEqual(kind === "chat" ? [f.opening.id, message] : [message]);
       const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system")));
       expect(notices.filter(row => row.body.includes("send the files again"))).toEqual([]);
     } finally { await f.work.stop(); }

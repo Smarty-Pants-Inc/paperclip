@@ -125,11 +125,12 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
         for (;;) {
           const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"))).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
           if (!run) return order;
-          const name = names.get(String(run.contextSnapshot?.wakeCommentId))!;
-          order.push(name);
+          // This line gives messages that come back together to one start: all that it carries, in their order.
+          const carried = run.contextSnapshot?.wakeCommentIds, had = (Array.isArray(carried) && carried.length ? carried : [run.contextSnapshot?.wakeCommentId]).map(id => names.get(String(id))!);
+          order.push(...had);
           await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date(), nativeIssueId: issueId, runtimeMode: "native", contextSnapshot: {
             ...run.contextSnapshot, conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, run.id));
-          await saves(run.id, [name]);
+          await saves(run.id, had);
           await release(db, run.id);
         }
       } };
@@ -233,7 +234,8 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
         resume: scope => turn.queue.resumeDeferredExecutionReceipts(scope),
       }, () => true);
       await worker.ready;
-      await vi.waitFor(async () => expect((await turn.leeks()).status).not.toBe("cancelled"), { timeout: 5_000 });
+      // They come back together on this line, in the first one's wake.
+      await vi.waitFor(async () => expect((await turn.result()).steeredWakeReleases).toHaveProperty(turn.names.get("leeks")!), { timeout: 5_000 });
     } finally { await coordinator.stop(); }
     expect(errors).toEqual([]);
     expect(await turn.done()).toEqual(["peas", "leeks"]);
