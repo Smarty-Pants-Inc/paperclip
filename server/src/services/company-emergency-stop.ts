@@ -216,12 +216,19 @@ async function lateStarts(db: Db, companyId: string, stoppedAt: Date, known: Rea
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.status, "active")));
     return { runs: runs.filter(({ id }) => !known.has(id)), leases: leases.filter(({ id }) => !known.has(id)) };
   };
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`set local lock_timeout = '5s'`);
-    const [company] = await tx.select({ pauseReason: companies.pauseReason, stoppedAt: companies.stoppedAt })
-      .from(companies).where(eq(companies.id, companyId)).for("update");
+  const look = async (tx: Pick<Db, "select">, waitForWriters: boolean) => {
+    const row = tx.select({ pauseReason: companies.pauseReason, stoppedAt: companies.stoppedAt }).from(companies).where(eq(companies.id, companyId));
+    const [company] = await (waitForWriters ? row.for("update") : row);
     // Somebody has resumed already: what runs now is meant to.
     return company?.pauseReason === "emergency_stop" && company.stoppedAt?.getTime() === stoppedAt.getTime() ? read(tx) : null;
+  };
+  return db.transaction(async (tx) => {
+    // Not lock_timeout: that begins anew with each writer it waits for, and writers without a gap between them never let it end.
+    await tx.execute(sql`set local statement_timeout = '5s'`);
+    return look(tx, true);
+  }).catch((err: unknown) => {
+    logger.warn({ err, companyId }, "Emergency STOP could not wait for every write; it looks at what is written");
+    return look(db, false);
   });
 }
 

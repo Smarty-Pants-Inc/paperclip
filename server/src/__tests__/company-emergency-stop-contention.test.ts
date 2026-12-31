@@ -102,4 +102,34 @@ describe.skipIf(!support.supported)("Emergency STOP while agents write", () => {
     await start;
     expect(cancelled).toEqual([runId]);
   }, 30_000);
+
+  it("answers although others write without a gap, and still ends a start that was being written", async () => {
+    const { companyId } = await company("SCD");
+    const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+    const runId = randomUUID(), cancelled: string[] = [], until = Date.now() + 20_000;
+    let answered = false;
+    const write = (work: (tx: Pick<typeof db, "insert">) => PromiseLike<unknown>) => db.transaction(async tx => {
+      await work(tx);
+      await new Promise(resolve => setTimeout(resolve, 300));
+    });
+    // Each write refers to the company and overlaps the next one, so there is no moment without one.
+    const writers = Array.from({ length: 4 }, async (_, index) => {
+      await new Promise(resolve => setTimeout(resolve, index * 75));
+      while (!answered && Date.now() < until) await write(tx => tx.insert(activityLog)
+        .values({ companyId, actorType: "system", actorId: "writer", action: "test.write", entityType: "company", entityId: companyId }));
+    });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const start = write(tx => tx.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent!.id, status: "queued", contextSnapshot: {} }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const pressed = Date.now();
+    await expect(emergencyStopCompany(db, companyId, { reason: null, actor }, { cancelRun: async id => {
+      cancelled.push(id);
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
+    } })).resolves.toMatchObject({ emergencyStopped: true, activeRuns: 0, queuedRuns: 0 });
+    const took = Date.now() - pressed;
+    answered = true;
+    await Promise.all([start, ...writers]);
+    expect(took).toBeLessThan(9_000);
+    expect(cancelled).toEqual([runId]);
+  }, 40_000);
 });
