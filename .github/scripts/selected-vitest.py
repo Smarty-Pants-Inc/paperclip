@@ -1,0 +1,146 @@
+"""Run the approved selection, without passing workflow commands or credentials to it."""
+
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import subprocess
+import tempfile
+import time
+
+# Reserve two minutes for the runner to deliver its result before the hard stop.
+START = int(os.environ["START"])
+DEADLINE = START + 348 * 60
+SILENCE = 30 * 60
+request = json.loads(os.environ["REQUEST"])
+side = os.environ["SIDE"]
+files = list(dict.fromkeys(request["files"]))
+root = Path.cwd() / "source"
+root.mkdir()
+child_env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "PNPM_HOME") if k in os.environ}
+child_env.update(CI="true", NO_COLOR="1", MAX_WORKERS="2", PAPERCLIP_CI_NATIVE_RUNNER_LANE="1",
+                 DO_NOT_TRACK="1", E2E_TELEMETRY_DISABLED="1")
+tail = collections.deque(maxlen=200)
+failures = []
+
+
+def record(line):
+    text = re.sub(r"\x1b\[[0-9;]*m", "", line.decode(errors="replace")).rstrip("\r")
+    tail.append(text[:2048])
+    print("| " + text[:2048], flush=True)
+
+
+def run(*argv, cwd=root):
+    record(("Running " + " ".join(argv)).encode())
+    proc = subprocess.Popen(argv, cwd=cwd, env=child_env, start_new_session=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    pending = b""
+    quiet = time.time() + SILENCE
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                now = time.time()
+                if now >= DEADLINE:
+                    raise TimeoutError("Total time limit reached")
+                if now >= quiet:
+                    raise TimeoutError(f"No line of output for {SILENCE} seconds")
+                wait = min(DEADLINE, quiet) - now
+                if not selector.get_map():
+                    try:
+                        return proc.wait(timeout=wait)
+                    except subprocess.TimeoutExpired:
+                        continue
+                if not selector.select(wait):
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    selector.unregister(proc.stdout)
+                    continue
+                *lines, pending = (pending + chunk).split(b"\n")
+                pending = pending[:8192]
+                if lines:
+                    quiet = time.time() + SILENCE
+                    for line in lines:
+                        record(line)
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        if pending:
+            record(pending)
+
+
+def require(*argv):
+    if run(*argv):
+        raise RuntimeError("Failed: " + " ".join(argv[:3]))
+
+
+def checkout():
+    head = request["sha"]
+    commit = request["base"] if side == "base" else head
+    url = os.environ["GITHUB_SERVER_URL"] + "/" + os.environ["GITHUB_REPOSITORY"] + ".git"
+    require("git", "init", "-q")
+    require("git", "remote", "add", "origin", url)
+    require("git", "fetch", "-q", "--no-tags", "--depth=1", "origin", *dict.fromkeys([head, commit]))
+    # Validate every entry against the head tree before running any install hook.
+    tree = subprocess.check_output(["git", "ls-tree", "-z", head, "--", *files], cwd=root, env=child_env)
+    regular = {entry.split(b"\t", 1)[1].decode() for entry in tree.split(b"\0") if entry.startswith(b"100")}
+    if set(files) != regular:
+        raise RuntimeError("Not regular files on the head: " + ", ".join(sorted(set(files) - regular)))
+    require("git", "checkout", "--detach", "-q", commit)
+    if side == "base":
+        require("git", "restore", "--source", head, "--", *files)
+
+
+def test():
+    if os.environ.get("GITHUB_RUN_ATTEMPT", "1") != "1":
+        raise RuntimeError("Send a new dispatch instead of rerunning")
+    checkout()
+    require("pnpm", "install", "--frozen-lockfile")
+    require("node", "scripts/ensure-plugin-build-deps.mjs")
+    if any(f.startswith(("server/", "packages/paperclip-runner/")) for f in files):
+        for task in ("ensure:eval-build-deps", "build:rust"):
+            require("pnpm", "--filter", "@paperclipai/paperclip-runner", "run", task)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for index, path in enumerate(files):
+            package = (root / path).parent
+            while package != root and not (package / "package.json").is_file():
+                package = package.parent
+            report = Path(tmp) / f"{index}.json"
+            code = run("pnpm", "exec", "vitest", "run", "--maxWorkers=2", "--reporter=verbose",
+                       "--reporter=json", f"--outputFile.json={report}", str(root / path), cwd=package)
+            try:
+                suites = json.loads(report.read_text())["testResults"]
+                tests = [t for suite in suites if Path(suite["name"]) == root / path for t in suite["assertionResults"]]
+            except (OSError, ValueError, KeyError):
+                tests = []
+            failed = [t["fullName"] for t in tests if t["status"] == "failed"]
+            if failed:
+                failures.extend(f"{path}: {name}" for name in failed)
+            elif code or not any(t["status"] == "passed" for t in tests):
+                failures.append(f"{path}: Vitest failed or no tests ran")
+    return "Failed" if failures else "Passed"
+
+
+try:
+    status = test()
+except Exception as error:
+    status = str(error)[:1000]
+
+# A check's text field holds 64 KiB across both machines. Retain the last
+# 200 lines, shortening wide lines when needed to fit the available space.
+width = 2048
+while len("\n".join(line[:width] for line in tail).encode()) > 29000:
+    width //= 2
+result = {"status": f"{status} in {int(time.time()) - START}s",
+          "failed": "\n".join(failures).encode()[:12000].decode(errors="ignore"), "tail": "\n".join(line[:width] for line in tail)}
+with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+    print(f"{side}=" + json.dumps(result, ensure_ascii=False), file=out)

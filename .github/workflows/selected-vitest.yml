@@ -1,0 +1,282 @@
+name: Selected Vitest
+# client_payload: { id, branch, sha, files: [...], base?: <ancestor sha> }
+# Reserve both sides even before a comparison starts its first machine.
+run-name: Selected Vitest / ${{ github.event.client_payload.base && 'pair' || 'single' }}
+on:
+  repository_dispatch:
+    types: [selected-vitest]
+
+permissions: {}
+env:
+  REQUEST: ${{ toJSON(github.event.client_payload) }}
+
+jobs:
+  # Two short control visits, before allocating test machines and after
+  # they finish (even on runner loss). Neither checks out any code.
+  admit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      checks: write
+    outputs:
+      check_id: ${{ steps.admit.outputs.check_id }}
+      sides: ${{ steps.admit.outputs.sides }}
+      message: ${{ steps.admit.outputs.message }}
+    steps:
+      - id: admit
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, re, subprocess, time
+          from datetime import datetime
+          from urllib.parse import quote
+
+          NORMAL, BUSY = 40, 10
+          env = os.environ
+          repo = "repos/" + env["GITHUB_REPOSITORY"]
+
+          def get(path):
+              return json.loads(subprocess.check_output(["gh", "api", repo + "/" + path]))
+
+          def pages(path, key):
+              sep = "&" if "?" in path else "?"
+              for page in range(1, 101):
+                  rows = get(f"{path}{sep}per_page=100&page={page}")[key]
+                  yield from rows
+                  if len(rows) < 100:
+                      return
+              raise ValueError("Too many records to establish capacity")
+
+          def epoch(value):
+              return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+          def capacity():
+              runs = pages("actions/workflows/fix-line-ci.yml/runs?event=workflow_dispatch", "workflow_runs")
+              latest = next((r for r in runs if r["head_branch"].startswith("ci/count/")), None)
+              if not latest:
+                  return NORMAL, "No count run found"
+              delayed = 0
+              now = time.time()
+              for job in pages(f"actions/runs/{latest['id']}/jobs", "jobs"):
+                  # Queued jobs can have a placeholder start equal to creation.
+                  if job["status"] == "queued":
+                      start = now
+                  elif job["started_at"]:
+                      start = epoch(job["started_at"])
+                  else:
+                      continue
+                  if start - epoch(job["created_at"]) > 300:
+                      delayed += 1
+              # A single staggered shard is not evidence of runner contention.
+              limit = BUSY if delayed >= 3 else NORMAL
+              return limit, f"Count run {latest['id']}: {delayed} jobs waited over five minutes"
+
+          def reserve(weight):
+              # Run numbers give older requests priority, including those still
+              # waiting for admission. No replaceable concurrency group and no
+              # read/then-write race on a shared counter.
+              if env["GITHUB_RUN_ATTEMPT"] != "1":
+                  raise ValueError("Please send a new dispatch instead of rerunning")
+              limit, pressure = capacity()
+              number = int(env["GITHUB_RUN_NUMBER"])
+              older = {}
+              # Hosted jobs can wait 24h and run for up to 6h.
+              cutoff = time.time() - 31 * 3600
+              for run in pages("actions/workflows/selected-vitest.yml/runs", "workflow_runs"):
+                  if epoch(run["created_at"]) < cutoff:
+                      break
+                  if run["run_number"] <= number:
+                      older[run["run_number"]] = run
+              if number not in older or len(older) != number - min(older) + 1:
+                  raise ValueError("Cannot account for earlier requests yet; please dispatch again")
+              del older[number]
+              active = [r for r in older.values() if r["status"] != "completed"]
+              def slots(run):
+                  return 1 if run["display_title"].endswith("/ single") else 2
+              used = sum(map(slots, active))
+              # At the boundary discount finished sides and report-only runs.
+              if used + weight > limit:
+                  used = 0
+                  for run in active:
+                      jobs = list(pages(f"actions/runs/{run['id']}/jobs", "jobs"))
+                      if not any(j["name"] == "report" and j["status"] in ("in_progress", "completed") for j in jobs):
+                          finished = sum(j["status"] == "completed" and j["name"].startswith("test / ") for j in jobs)
+                          used += max(0, slots(run) - finished)
+                      if used + weight > limit:
+                          raise ValueError(f"Busy: at least {used} of {limit} slots reserved; need {weight}")
+              return f"{pressure}. {used} already reserved; requesting {weight}; limit {limit}"
+
+          def require_ancestor(commit, tip):
+              if commit != tip and get(f"compare/{commit}...{tip}?per_page=1")["status"] != "ahead":
+                  raise ValueError("Commit is not on the requested branch or base is not an ancestor")
+
+          def admit(p):
+              if not isinstance(p, dict) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", p.get("id") or ""):
+                  raise ValueError("Invalid request id")
+              branch = p.get("branch") or ""
+              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,239}", branch) or ".." in branch:
+                  raise ValueError("Invalid branch")
+              for key in ["sha"] + (["base"] if "base" in p else []):
+                  if not re.fullmatch("[0-9a-f]{40}", p.get(key) or ""):
+                      raise ValueError("Expected a full lowercase commit SHA")
+              files = p.get("files")
+              if not isinstance(files, list) or not 1 <= len(files) <= 40:
+                  raise ValueError("Specify 1 to 40 Vitest files")
+              for path in files:
+                  if not re.fullmatch(r"(?:[A-Za-z0-9_@-][A-Za-z0-9_.@-]*/)*[A-Za-z0-9_@-][A-Za-z0-9_.@-]*\.(?:test|spec)\.[cm]?[jt]sx?", path):
+                      raise ValueError("Invalid Vitest path")
+              ref = get("git/ref/heads/" + quote(branch, safe="/"))
+              if ref["ref"] != "refs/heads/" + branch:
+                  raise ValueError("Unknown local branch")
+              require_ancestor(p["sha"], ref["object"]["sha"])
+              sides = ["head"]
+              if "base" in p:
+                  require_ancestor(p["base"], p["sha"])
+                  sides.append("base")
+              return sides, reserve(len(sides))
+
+          request = json.loads(env["REQUEST"])
+          try:
+              sides, message = admit(request)
+          except ValueError as exc:
+              sides, message = [], str(exc).splitlines()[0]
+          except (TypeError, AttributeError):
+              sides, message = [], "Invalid request field type"
+          except subprocess.CalledProcessError:
+              sides, message = [], "Cannot verify branch, ancestry or capacity through GitHub"
+          # Do not start any tests until their check exists on the target SHA.
+          # Refusals fall straight through to a completed check in report.
+          with open(env["GITHUB_OUTPUT"], "a") as out:
+              if sides:
+                  payload = {
+                      "name": "Vitest / " + request["id"], "head_sha": request["sha"],
+                      "status": "in_progress",
+                      "details_url": f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}",
+                      "output": {"title": "Running selected tests", "summary": message}
+                  }
+                  try:
+                      response = subprocess.check_output(["gh", "api", repo + "/check-runs", "--input", "-"],
+                                                         input=json.dumps(payload), text=True)
+                      check_id = int(json.loads(response)["id"])
+                      print("check_id=" + str(check_id), file=out)
+                      print("sides=" + json.dumps(sides), file=out)
+                  except (subprocess.CalledProcessError, KeyError, ValueError, TypeError):
+                      message = "Could not open the check; tests were not started"
+              print("message=" + message, file=out)
+
+  test:
+    name: test / ${{ matrix.side }}
+    needs: admit
+    if: needs.admit.outputs.sides != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        side: ${{ fromJSON(needs.admit.outputs.sides) }}
+    outputs:
+      head: ${{ steps.run.outputs.head }}
+      base: ${{ steps.run.outputs.base }}
+    steps:
+      - run: echo "START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          path: control
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+          cache: false
+      - id: run
+        env:
+          SIDE: ${{ matrix.side }}
+        run: |
+          marker=$(uuidgen)
+          echo "::stop-commands::$marker"
+          python3 -I control/.github/scripts/selected-vitest.py
+          echo "::$marker::"
+
+  report:
+    if: always()
+    needs: [admit, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      checks: write
+    steps:
+      - shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_ID: ${{ needs.admit.outputs.check_id }}
+          MESSAGE: ${{ needs.admit.outputs.message }}
+          SIDES: ${{ needs.admit.outputs.sides }}
+          HEAD_RESULT: ${{ needs.test.outputs.head }}
+          BASE_RESULT: ${{ needs.test.outputs.base }}
+          JOB_STATUS: ${{ needs.test.result }}
+        run: |
+          import json, os, re, subprocess
+          env = os.environ
+          p = json.loads(env["REQUEST"])
+          if not isinstance(p, dict):
+              p = {}
+          label = p.get("id")
+          if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", label):
+              label = "invalid-" + env["GITHUB_RUN_ID"]
+          sha = p.get("sha")
+          if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+              sha = env["GITHUB_SHA"]
+          sides = json.loads(env["SIDES"] or "[]")
+          summary = [env["MESSAGE"] or "Admission runner did not return a decision"]
+          logs = []
+          ok = bool(sides) and env["JOB_STATUS"] == "success"
+          for side in sides:
+              # Only display bounded strings as indented text; never interpret
+              # runner output as commands, Markdown, a check name or a target.
+              try:
+                  result = json.loads(env[side.upper() + "_RESULT"])
+                  status, failed, tail = (result[k] for k in ("status", "failed", "tail"))
+                  if not all(isinstance(v, str) for v in (status, failed, tail)):
+                      raise TypeError()
+                  ok = ok and status.startswith("Passed in ")
+              except (ValueError, TypeError, KeyError):
+                  status = "No result (runner lost, setup failed or job timed out): " + env["JOB_STATUS"]
+                  failed = tail = ""
+                  ok = False
+              commit = p["sha" if side == "head" else "base"]
+              summary.append(f"### {side} {commit}\n\n" + "\n".join("    " + line for line in (status + "\n" + failed).splitlines()))
+              logs.append(f"### {side}: last 200 lines\n\n" + "\n".join("    " + line for line in tail.splitlines()))
+
+          def finish(target):
+              endpoint = "repos/" + env["GITHUB_REPOSITORY"] + "/check-runs"
+              payload = {
+                  "status": "completed",
+                  "conclusion": "success" if ok else "failure",
+                  "details_url": f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}",
+                  "output": {"title": "Passed" if ok else ("Tests incomplete or failed" if sides else "Refused"),
+                             "summary": "\n\n".join(summary)[:32000], "text": "\n\n".join(logs)[:64000]}
+              }
+              if env["CHECK_ID"]:
+                  method = "PATCH"
+                  endpoint += "/" + str(int(env["CHECK_ID"]))
+              else:
+                  method = "POST"
+                  payload.update(name="Vitest / " + label, head_sha=target)
+              return subprocess.run(["gh", "api", "--silent", "--method", method, endpoint,
+                                     "--input", "-"], input=json.dumps(payload), text=True).returncode
+
+          if finish(sha):
+              if env["CHECK_ID"] or sha == env["GITHUB_SHA"]:
+                  raise SystemExit(1)
+              ok = False
+              summary.insert(0, "Could not attach a check to " + sha)
+              raise SystemExit(finish(env["GITHUB_SHA"]))
