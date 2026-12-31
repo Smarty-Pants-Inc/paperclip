@@ -460,6 +460,9 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
     .concat(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []);
   await holdStoppedAnswers(target, wakes, { runId, userId, received, pressedAt });
   received.push(...wakes.filter(isAnswerWake).flatMap(wake => wakeIds(wake.payload)));
+  // The queued read precedes the wake locks. The question's original message isn't being sent again.
+  if (context?.source === "issue.interaction.respond" && context.interactionKind === "ask_user_questions" &&
+      typeof context.sourceCommentId === "string") received.push(context.sourceCommentId);
   // Keep UUID lock order; the stable sort retains it for equal request times.
   const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
   const ids = [...new Set([...contextIds(context), ...orderedWakes.flatMap(wake => wakeIds(wake.payload))])].filter(id => !received.includes(id));

@@ -91,7 +91,7 @@ import {
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { retryDeadlockVictim } from "../../../services/transient-lock-contention.js";
-import { isRetiredExternalChatQuestionSource, takeHeldAnswers } from "../../../services/question-response-delivery.js";
+import { isRetiredExternalChatQuestionSource, returnUnheardAnswers, takeHeldAnswers } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
@@ -2288,6 +2288,15 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
 
         const issueRow =
           (contextIssueId ? candidateIssues.find((candidate) => candidate.id === contextIssueId) : candidateIssues[0]) ?? null;
+
+        // Hand back before looking for work, not after promoting a successor. The regular
+        // drain and its ownership, pause and recovery gates decide whether it can start.
+        if (issueRow?.assigneeAgentId === run.agentId && !issueRow.assigneeUserId && !issueRow.hiddenAt &&
+            issueRow.originKind !== "chat_channel" && !["done", "cancelled"].includes(issueRow.status) &&
+            ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) {
+          const returned = await returnUnheardAnswers(tx, { companyId: input.companyId, agentId: run.agentId, issueId: issueRow.id, runId: run.id });
+          if (returned) runSnapshot.automaticRecoveryRefused = true;
+        }
 
         // A stale-lock sweep or another server may have moved the issue on to a different run.
         // Releasing this lock is safe, but no drain may pass the unfinished handback.

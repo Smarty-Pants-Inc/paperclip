@@ -11,7 +11,12 @@ import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
-import { heartbeatService } from "../services/heartbeat.js";
+import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
+import { createWakeQueue, readBoardQueuedComments } from "../modules/wake-queue/index.js";
+import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
+import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
+import { stopQueuedRun } from "../services/person-stop-before-turn.js";
+import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { activeNativeExecutionRunIds } from "../services/native-runtime/native-active-runs.js";
@@ -57,17 +62,18 @@ describe("an answer given to a card just before the person's Stop", () => {
     const event = (seq: number, eventType: string, payload: Record<string, unknown> = { prpEvent: { turnId: "turn-1" } }) =>
       db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq, eventType, payload });
     await event(1, "turn.started");
-    await db.insert(issueThreadInteractions).values({ id: cardId, companyId, issueId, sourceRunId: runId, sourceCommentId: opening, createdByAgentId: agentId,
+    const ask = (id: string) => db.insert(issueThreadInteractions).values({ id, companyId, issueId, sourceRunId: runId, sourceCommentId: opening, createdByAgentId: agentId,
       kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "tree", prompt: "Which tree?",
         selectionMode: "single", required: true, options: [{ id: "cedar", label: "Cedar" }, { id: "pine", label: "Pine" }] }] } });
+    await ask(cardId);
     const app = (userId: string) => express().use(express.json(), (req, _res, next) => {
       req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
         memberships: [{ companyId, status: "active", membershipRole: "owner" }] } as never;
       next();
     }).use("/api", issueRoutes(db, {} as never, {}), agentRoutes(db)).use(errorHandler);
-    const answer = async (userId = ann) => {
-      await issueThreadInteractionService(db).answerQuestions({ id: issueId, companyId }, cardId, { answers: [{ questionId: "tree", optionIds: ["cedar"] }] }, { userId });
-      await questionResponseDeliveryService(db, { heartbeat }).deliver(cardId);
+    const answer = async (userId = ann, id = cardId) => {
+      await issueThreadInteractionService(db).answerQuestions({ id: issueId, companyId }, id, { answers: [{ questionId: "tree", optionIds: ["cedar"] }] }, { userId });
+      await questionResponseDeliveryService(db, { heartbeat }).deliver(id);
     };
     const run = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
     /** The person's Stop route; this server's turn is interrupted, and the run ends as a stopped Pi turn does. */
@@ -93,6 +99,7 @@ describe("an answer given to a card just before the person's Stop", () => {
       // A task's message is admitted after the route has answered, with its run in the same transaction; a chat's before.
       await expect.poll(async () => (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
         sql`${agentWakeupRequests.payload}->>'commentId' = ${response.body.id}`))).length, { timeout: 15_000, interval: 20 }).toBeGreaterThan(0);
+      return response.body.id as string;
     };
     const retry = async () => {
       const response = await request(app(ann)).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId });
@@ -116,8 +123,150 @@ describe("an answer given to a card just before the person's Stop", () => {
     };
     const waiting = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.idempotencyKey, `question-response:${cardId}`), eq(agentWakeupRequests.status, "deferred_issue_execution")));
-    return { ann, bob, opening, runId, cardId, event, answer, run, stop, passes, say, retry, next, heard, finishNext, waiting, app };
+    return { companyId, issueId, agentId, ann, bob, opening, runId, cardId, event, ask, answer, run, stop, passes, say, retry, next, heard, finishNext, waiting, app };
   }
+
+  // Here the asking turn has already finished: the answer gets a start of its own, not a place behind that turn.
+  async function ownStart(kind: string) {
+    const f = await turnWithCard(kind);
+    const { companyId, agentId, issueId } = f;
+    await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, f.runId));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    await f.answer();
+    const [first] = await f.next();
+    expect(first).toMatchObject({ status: "queued", contextSnapshot: { interactionId: f.cardId } });
+    const queue = createWakeQueue(db, {
+      resolveResponsibleUserId: async () => f.ann, resolveSessionBeforeForWakeup: async () => null,
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot,
+        shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
+      recovery: { escalateStrandedAssignedIssue: async () => { throw new Error("unexpected escalation"); },
+        escalateStrandedRecoveryIssueInPlace: async () => { throw new Error("unexpected escalation"); } },
+    });
+    const release = async (runId: string) => {
+      await requeueNativePreDispatchInput(db, { id: runId, companyId });
+      return queue.releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+    };
+    const end = async (runId: string, cause: "refusal" | "fall" | "stop", eventType?: string) => {
+      const now = new Date(), status = cause === "stop" ? "cancelled" : "failed";
+      if (eventType) await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, eventType, seq: 1 });
+      await db.update(heartbeatRuns).set({ status, startedAt: now, finishedAt: now, runtimeMode: "native", runtimeModeResolvedAt: now,
+        nativeIssueId: issueId, errorCode: cause === "refusal" ? "native_turn_start_refused" : cause === "stop" ? "cancelled" : "startup_failed",
+        resultJson: cause === "stop" ? { cancelledByActorType: "user", cancelledByUserId: f.ann }
+          : cause === "refusal" ? { firstTurnDispatchCommitted: true }
+          : eventType ? {} : { nativePreDispatchFailure: { version: 1, providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, runId));
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "committed" });
+      await db.update(agentWakeupRequests).set({ status, finishedAt: now }).where(eq(agentWakeupRequests.runId, runId));
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+    };
+    const wake = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.idempotencyKey, `question-response:${f.cardId}`))))[0]!;
+    return { ...f, first: first!, end, release, wake };
+  }
+
+  for (const kind of ["task", "chat"]) {
+    it(`${kind}: refusal gets one automatic start, then waits visibly for the next message`, async () => {
+      const f = await ownStart(kind);
+      await f.end(f.first.id, "refusal", "turn.submitted");
+      await Promise.all([f.release(f.first.id), f.release(f.first.id)]);
+      await f.passes();
+      expect((await f.next()).map(r => r.status)).toEqual(["failed", "queued"]);
+      const again = (await f.next())[1]!;
+      expect(again.wakeupRequestId).toBe(f.first.wakeupRequestId);
+      expect(again.contextSnapshot?.wakeCommentIds ?? []).toEqual([]);
+      expect((await f.heard())[1]!.answers).toEqual([[f.cardId, true]]);
+      await f.end(again.id, "refusal");
+      await f.release(again.id);
+      await f.passes();
+      expect(await f.next()).toHaveLength(2);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: null,
+        actor: { actorType: "user", actorId: f.ann, agentId: null, agentApiKeyId: null, runId: null } });
+      expect(board.executionWait?.message).toMatch(/answer.*saved/i);
+      expect(board.entries.map(entry => entry.comment.id)).toEqual([f.cardId]);
+      await f.say("Try now");
+      expect((await f.heard())[2]!.answers).toEqual([[f.cardId, true]]);
+      await f.finishNext();
+      await f.say("What else?");
+      expect((await f.heard())[3]!.answers).toEqual([]);
+    }, 120_000);
+
+    it(`${kind}: a fall gives the answer to an earlier waiting system wake`, async () => {
+      const f = await ownStart(kind);
+      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation", triggerDetail: "system",
+        reason: "issue_execution_deferred", requestedByActorType: "system", requestedByActorId: "monitor", status: "deferred_issue_execution",
+        requestedAt: new Date(+f.first.createdAt - 1000), payload: { issueId: f.issueId, mutation: "monitor",
+          _paperclipWakeContext: { issueId: f.issueId, source: "issue.monitor", wakeReason: "issue_monitor_due" } } });
+      await f.end(f.first.id, "fall");
+      await f.release(f.first.id);
+      expect((await f.next())[1]?.contextSnapshot?.wakeReason).toBe("issue_monitor_due");
+      expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${f.first.id}`)))).toEqual([]);
+      expect((await f.heard())[1]!.answers).toEqual([[f.cardId, true]]);
+      await f.finishNext();
+      await f.passes();
+      expect(await f.next()).toHaveLength(2);
+    }, 120_000);
+
+    it(`${kind}: Stop read queued, found running and left the answer bound`, async () => {
+      const f = await ownStart(kind);
+      // Selection hasn't finished; the process stamp rules out a generic startup handback at the second lock.
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), processStartedAt: new Date() }).where(eq(heartbeatRuns.id, f.first.id));
+      await stopQueuedRun(db, f.first, { userId: f.ann, pressedAt: new Date().toISOString() });
+      await f.end(f.first.id, "stop");
+      expect((await f.wake()).runId).toBe(f.first.id);
+      expect((await f.wake()).payload).not.toHaveProperty("heldByPersonStop");
+      await f.release(f.first.id);
+      await f.passes();
+      expect(await f.next()).toHaveLength(1);
+      const message = await f.say("And plant it tomorrow");
+      const next = (await f.next())[1]!;
+      expect(next.contextSnapshot).toMatchObject({ savedInteractionIds: [f.cardId], wakeCommentIds: [message], wakeCommentId: message });
+      expect((await f.heard())[1]!.answers).toEqual([[f.cardId, true]]);
+      expect((await f.wake()).runId).toBe(next.id);
+      await f.finishNext();
+      await f.say("What else?");
+      expect((await f.heard())[2]!.answers).toEqual([]);
+    }, 120_000);
+  }
+
+  it("Stop while still queued does not return the message the card came from", async () => {
+    const f = await ownStart("chat");
+    expect((await request(f.app(f.ann)).post(`/api/heartbeat-runs/${f.first.id}/cancel`).send({})).status).toBe(200);
+    const stopped = (await f.next())[0]!;
+    const stop = stopped.resultJson?.personStop as { returned?: string[] } | undefined;
+    expect(stop?.returned ?? []).not.toContain(f.opening);
+    await f.passes();
+    expect(await f.next()).toHaveLength(1);
+    await f.say("Tomorrow, please");
+    expect((await f.heard())[1]!.answers).toEqual([[f.cardId, true]]);
+  }, 120_000);
+
+  it.each(["turn.accepted", "provider.event"])("%s keeps a failed start's answer from being repeated", async event => {
+    const f = await ownStart("chat");
+    await f.end(f.first.id, "fall", event);
+    await f.release(f.first.id);
+    await f.passes();
+    expect(await f.next()).toHaveLength(1);
+    await f.say("What else?");
+    expect((await f.heard())[1]!.answers).toEqual([]);
+  }, 120_000);
+
+  it("two cards: the second answer wins admission before release, both travel once", async () => {
+    const f = await ownStart("task"), second = randomUUID();
+    await f.end(f.first.id, "fall");
+    await f.ask(second);
+    await f.answer(f.ann, second);
+    await f.release(f.first.id);
+    const next = (await f.next())[1]!;
+    expect(next.contextSnapshot?.interactionIds).toEqual([f.cardId, second]);
+    expect((await f.heard())[1]!.answers.sort()).toEqual([[f.cardId, true], [second, true]].sort());
+    await f.finishNext();
+    await f.passes();
+    await f.say("What else?");
+    expect((await f.heard()).slice(2).map(r => r.answers)).toEqual([[]]);
+  }, 120_000);
 
   it.each([["chat", "message"], ["chat", "Retry"], ["task", "message"], ["task", "Retry"]])("%s, Stop, then %s: the agent gets it once, and not before", async (kind, step) => {
     const f = await turnWithCard(kind);

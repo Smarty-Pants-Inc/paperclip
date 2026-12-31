@@ -275,7 +275,12 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const externalChatSkillDescription = configuredGitHubSkills.length > 0
     ? `Configured GitHub instruction skills:\n${configuredGitHubSkills.map((skill) => `/${skill.runtimeName}`).join("\n")}`
     : null;
+  const saved = Array.isArray(wake?.savedInteractionIds) ? wake.savedInteractionIds : [];
   const renderTaskPrompt = ({ taskContextNote, wakePrompt }: ReturnType<typeof selectPaperclipPromptSections>) => [
+    // Give the order, not another copy of the answer. Only refer to answers that survived masking.
+    wake?.latestCommentId && interactionResponses.some(answer => saved.includes(answer.interactionId))
+      ? "Read the saved question answers in interactionResponses first. The new message came afterwards."
+      : "",
     wakePrompt,
     // Fork: the restored copy can predate the interrupted opening even on
     // the same thread. Preserve its input, but warn against acting twice.
