@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { providerInputRedactor } from "./provider-input-redaction.js";
-import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { queuedFileLines, queuedMessageFiles, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
 import {
@@ -215,20 +215,19 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
   };
 }
 
-/** Steering is text only. Keep the wake for the normal file handoff, or if either registry cannot be read. */
+/** Steering is text only: one line per file says how the agent copies it. Keep the wake for the normal file handoff when it can't, or if either registry cannot be read. */
 async function steerableCopy(executor: Pick<Db, "select">, input: {
   companyId: string; runId: string; messageId: string; message: string;
 }): Promise<string> {
   try {
-    const [file] = await executor.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
-      eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueCommentId, input.messageId),
-    )).limit(1);
-    if (file) {
-      throw new NativeSessionSteeringError("steering_unsupported", "A message with files is sent with the next turn, not into this one.");
+    const files = (await queuedMessageFiles(executor, { ...input, commentIds: [input.messageId] })).get(input.messageId);
+    if (files === null) {
+      throw new NativeSessionSteeringError("steering_unsupported", "This message's files are sent with the next turn, not into this one.");
     }
     // Use the caller's transaction for every read, including the issue and live run registries.
     const mask = await providerInputRedactor(executor as Db, { companyId: input.companyId, runId: input.runId });
-    return mask(input.message);
+    const copy = mask({ body: input.message, files });
+    return [copy.body, ...queuedFileLines(copy.files)].join("\n\n");
   } catch (error) {
     if (error instanceof NativeSessionSteeringError) throw error;
     throw new NativeSessionSteeringError("steering_temporarily_unavailable",
