@@ -1,5 +1,6 @@
 import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
-import { committedRemoteWorkspaceFinalSave, readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
+import { committedRemoteWorkspaceFinalSave, readRemoteWorkspaceAuthority } from "../remote-workspaces.js";
+import { saveWorkspaceAtTurnEnd } from "./turn-end-workspace-save.fork.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { remoteWorkspaceFailureCause, remoteWorkspaceSaveMetFullDisk } from "../remote-workspace-transport.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
@@ -266,10 +267,8 @@ export async function attemptNativeWorkspaceFinalization(input: {
         });
         if (!target) return unrecoverable();
         try {
-          const saved = await saveRemoteWorkspace({
-            db: input.db, workspace, runId: input.runId, lease, target,
-            assertOwned: ownership.assertHeld, ordinaryRunEnd: true,
-          });
+          const saved = await saveWorkspaceAtTurnEnd({ db: input.db, companyId: bound.companyId, agentId: bound.agentId, runId: input.runId },
+            { workspace, lease, target, assertOwned: ownership.assertHeld, ordinaryRunEnd: true });
           await ownership.assertHeld();
           return { status: "succeeded", exitCode: 0,
             system: "Native workspace files were saved to durable storage.\n",
