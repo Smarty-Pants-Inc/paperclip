@@ -287,6 +287,8 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   projectName?: string;
 }) {
   const continuation = useContinuationPlacement(presentation?.observedRunId, scheduledRetry, presentation);
+  const companyResume = presentation?.companyStopContinuation;
+  const resumeWindowPassed = useRecoveryWindowPassed(companyResume !== "planned" ? companyResume?.until : undefined);
   const repairWait = queuedMessageWait?.reason === "workspace_repair_required" ? queuedMessageWait
     : presentation?.retryWait?.reason === "workspace_repair_required" ? presentation.retryWait : null;
   const workspaceRepairRequired = blocker?.workspaceRepairRequired || Boolean(repairWait);
@@ -433,6 +435,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     !presentation?.recoveryStep && !hourlyBackoff && !savedMessageBlocked &&
     (presentation?.state === "retry_scheduled" || presentation?.state === "working")) return null;
   if (recovery && presentation) {
+    if (!conversationMode && companyResume && !resumeWindowPassed && !personStopped && !retryRefused
+        && !presentation.retryWait && !blocker?.nextAction && !queueRecovery && !optimistic && !takingLonger) {
+      const text = "Work is resuming. Your agent will continue automatically.";
+      return statusCopy(text, <p role="status" aria-label="Task status" className={cn("text-sm text-muted-foreground", className)}>{text}</p>);
+    }
     // A discarded delivery is not a failed reply. Keep independent recovery instructions and saved input.
     if (conversationMode && isSupersededChatCompletion(observedStatus, observedErrorCode)
       && presentation.state === "failed" && !presentation.retryWait && !presentation.providerFailure

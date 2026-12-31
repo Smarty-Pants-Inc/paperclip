@@ -44,6 +44,7 @@ import {
   isNativeRunPayloadTooLarge,
 } from "./native-runtime/native-run-payload-too-large.js";
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
+import { isCompanyEmergencyStop, isRunCutByPause } from "./governance-pause-stop.js";
 import {
   GITHUB_REVIEW_REQUESTER_MISMATCH,
   GITHUB_REVIEW_SOURCE_UNAVAILABLE,
@@ -182,7 +183,7 @@ type ProjectionState = {
   projectAccessProjectId?: string | null;
   workspaceSelectionAvailable?: boolean;
   project?: Pick<typeof projects.$inferSelect, "pausedAt" | "pauseReason">;
-  company?: Pick<typeof companies.$inferSelect, "status" | "pauseReason">;
+  company?: Pick<typeof companies.$inferSelect, "status" | "pauseReason"> & { lastResumedAt?: Date | null };
   paused: boolean;
   /** The paused subtree's hold on this task, named for a Retry refusal. */
   treeHold?: TaskRetryHold;
@@ -404,6 +405,20 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
     presentation = { ...presentation, canRetry: false, retryRefusal: { code: TASK_RETRY_HELD_CODE, message: taskRetryHoldMessage(hold) } };
+  // The assigned-work sweep can take time to pick up a cut task. Keep its Retry capability intact.
+  const { run, company, freshContinuation } = input;
+  if (!issue.conversationAgentId && company?.status === "active" && run && run.agentId === issue.assigneeAgentId
+      && presentation?.observedRunId === run.id && presentation.responsibility === "system" && presentation.state !== "resolved"
+      && !presentation.retryRefusal && !presentation.retryWait && !run.resultJson?.personStopped
+      && isCompanyEmergencyStop(run) && isRunCutByPause(run)) {
+    if (freshContinuation?.state === "continuing" || (freshContinuation?.state === "scheduled" && freshContinuation.nextCheckAt > now)) {
+      presentation.companyStopContinuation = "planned";
+    } else if (company.lastResumedAt && (presentation.state !== "failed" || presentation.canRetry)) {
+      const resumed = company.lastResumedAt.getTime();
+      const until = resumed + 120_000;
+      if (resumed <= now && now < until) presentation.companyStopContinuation = { until: new Date(until).toISOString() };
+    }
+  }
   return presentation;
 }
 

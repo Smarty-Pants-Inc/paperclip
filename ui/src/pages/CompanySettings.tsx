@@ -21,8 +21,9 @@ import { navigateTopLevel } from "@/lib/browserNavigation";
 import { companiesApi } from "../api/companies";
 import { accessApi } from "../api/access";
 import { assetsApi } from "../api/assets";
-import { describeError } from "@/api/errors";
+import { describeError, errorStatus } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
+import { usePageVisibility } from "../lib/page-visibility";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/select";
 import { SlidersHorizontal } from "lucide-react";
@@ -143,10 +144,16 @@ export function CompanySettings() {
     },
   });
 
+  const { visible } = usePageVisibility();
   const stopStatusQuery = useQuery({
     queryKey: ["companies", selectedCompanyId, "stop-status"],
     queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && visible,
+    refetchInterval: ({ state: { data } }) => {
+      if (data?.emergencyStopped) return data.verifiedStopped ? false : 5_000;
+      return data?.companyStatus === "active" ? 30_000 : false;
+    },
+    refetchIntervalInBackground: false,
     staleTime: (query) =>
       query.state.data?.emergencyStopped && !query.state.data.verifiedStopped ? 0 : 60_000,
     refetchOnWindowFocus: false,
@@ -160,9 +167,27 @@ export function CompanySettings() {
   });
 
   const emergencyResumeMutation = useMutation({
-    mutationFn: () => companiesApi.emergencyResume(selectedCompanyId!),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
+    mutationKey: ["companies", selectedCompanyId, "emergency-resume"],
+    mutationFn: async () => {
+      try {
+        await companiesApi.emergencyResume(selectedCompanyId!);
+        return null;
+      } catch (error) {
+        // The same refusal covers other pauses and archives. Never infer success from a cached badge.
+        if (errorStatus(error) !== 422) throw error;
+        const check = await stopStatusQuery.refetch({ throwOnError: true }).catch(() => null);
+        const status = check?.isSuccess ? check.data : null;
+        if (!status || status.companyId !== selectedCompanyId || status.companyStatus !== "active"
+            || status.emergencyStopped !== false || status.admissionBlocked !== false) throw error;
+        return status;
+      }
+    },
+    onSuccess: (checked) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.companies.all,
+        // Keep the notice with the exact proof we just read, until the next update.
+        predicate: (query) => !checked || query.state.data !== checked,
+      });
     },
   });
 
@@ -594,8 +619,15 @@ export function CompanySettings() {
         <CompanyEmergencyStopCard
           companyName={selectedCompany.name}
           status={stopStatusQuery.data}
-          onEmergencyStop={(reason) => emergencyStopMutation.mutate(reason)}
-          onResume={() => emergencyResumeMutation.mutate()}
+          onEmergencyStop={(reason) => {
+            emergencyResumeMutation.reset();
+            emergencyStopMutation.mutate(reason);
+          }}
+          onResume={() => {
+            emergencyStopMutation.reset();
+            emergencyResumeMutation.mutate();
+          }}
+          alreadyResumed={stopStatusQuery.isSuccess && emergencyResumeMutation.data === stopStatusQuery.data}
           onRefresh={() => stopStatusQuery.refetch()}
           isStopping={emergencyStopMutation.isPending}
           isResuming={emergencyResumeMutation.isPending}

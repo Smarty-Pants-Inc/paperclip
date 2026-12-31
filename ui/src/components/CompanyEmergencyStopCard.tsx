@@ -25,6 +25,7 @@ export interface CompanyEmergencyStopCardProps {
   onRefresh?: () => void;
   isStopping?: boolean;
   isResuming?: boolean;
+  alreadyResumed?: boolean;
   isRefreshing?: boolean;
   error?: string | null;
 }
@@ -80,6 +81,7 @@ export function CompanyEmergencyStopCard({
   onRefresh,
   isStopping = false,
   isResuming = false,
+  alreadyResumed = false,
   isRefreshing = false,
   error = null,
 }: CompanyEmergencyStopCardProps) {
@@ -125,7 +127,9 @@ export function CompanyEmergencyStopCard({
                   ? "Company stopped — no active runs, leases, or sandboxes on record"
                   : isDraining
                     ? "Emergency STOP in progress — cancelling runs and stopping sandboxes..."
-                    : `Company stopped — ${unconfirmedLeaseCount} provider sandbox termination ${unconfirmedLeaseCount === 1 ? "receipt" : "receipts"} still unconfirmed`}
+                    : unconfirmedLeaseCount === 1
+                      ? "New work is stopped. One computer hasn't confirmed it stopped. You can still resume."
+                      : `New work is stopped. ${unconfirmedLeaseCount} computers haven't confirmed they stopped. You can still resume.`}
               </div>
               {isVerified && olderRequests > 0 && (
                 <p className="mt-1 text-sm">
@@ -235,6 +239,12 @@ export function CompanyEmergencyStopCard({
                 </Button>
               </div>
             </div>
+          )}
+
+          {alreadyResumed && !status.admissionBlocked && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Someone already resumed the company. You don't need to do anything.
+            </p>
           )}
 
           {error && (
