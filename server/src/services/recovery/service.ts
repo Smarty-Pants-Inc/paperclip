@@ -307,6 +307,10 @@ function supportsPreparedStatements(db: Db): boolean {
   return typeof db === "object" && db !== null && typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
 }
 
+// A check that its agent settled from another turn never started. It says nothing
+// about the task's last turn, so recovery judges the task by the run before it.
+const notSettledCheck = sql`${heartbeatRuns.errorCode} is distinct from 'issue_monitor_settled'`;
+
 const latestIssueRunStatement = preparedStatement((db: Db) =>
   db
     .select(issueRunColumns)
@@ -315,6 +319,7 @@ const latestIssueRunStatement = preparedStatement((db: Db) =>
       and(
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        notSettledCheck,
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -350,6 +355,7 @@ const latestIssueRunForAgentStatement = preparedStatement((db: Db) =>
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         eq(heartbeatRuns.agentId, sql.placeholder("agentId")),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        notSettledCheck,
       ),
     )
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -378,6 +384,7 @@ const latestIssueRunSinceStatement = preparedStatement((db: Db) =>
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         eq(heartbeatRuns.agentId, sql.placeholder("agentId")),
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${sql.placeholder("issueId")}`,
+        notSettledCheck,
         or(
           gte(heartbeatRuns.createdAt, columnPlaceholder("since", heartbeatRuns.createdAt)),
           gte(heartbeatRuns.finishedAt, columnPlaceholder("since", heartbeatRuns.finishedAt)),
@@ -1541,6 +1548,7 @@ export function recoveryService(
         and(
           eq(heartbeatRuns.companyId, companyId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notSettledCheck,
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -1566,6 +1574,7 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notSettledCheck,
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -2621,6 +2630,7 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notSettledCheck,
           or(
             gte(heartbeatRuns.createdAt, since),
             gte(heartbeatRuns.finishedAt, since),

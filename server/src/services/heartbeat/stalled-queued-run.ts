@@ -1,3 +1,4 @@
+import { availableMonitor } from "./monitor-offers.js";
 import { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
 import type { HeartbeatQueueDependencies } from "./queue.js";
@@ -20,7 +21,7 @@ export function stalledRunServerLimitClause(runId: SQLWrapper) {
 }
 
 export function stalledRunUnchangedCondition(fence: { version: string; attachedWakes: number }) {
-  return sql`"heartbeat_runs".xmin::text = ${fence.version}
+  return sql`${availableMonitor} and "heartbeat_runs".xmin::text = ${fence.version}
     and (select count(*)::int from agent_wakeup_requests attached where attached.company_id = "heartbeat_runs".company_id
       and (attached.run_id = "heartbeat_runs".id or attached.id = "heartbeat_runs".wakeup_request_id)) = ${fence.attachedWakes}${stalledRunServerLimitClause(sql`"heartbeat_runs".id`)}`;
 }

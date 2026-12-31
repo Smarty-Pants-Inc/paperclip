@@ -48,6 +48,7 @@ import { createCostEventInTransaction } from "../costs.js";
 import { withOperationAccountingTransaction } from "../accounting-transaction.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { nativeRunKeyScope, nativeSkillTestToolAllowed, assertNativeSkillTestTool } from "./native-skill-test-scope.js";
+import { settleWaitingMonitor } from "../queued-issue-completion.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { requiredQualityReviewSchema, type RequestCheckboxConfirmationOption } from "@paperclipai/shared";
 import { commentWordsDigest, priorRecoveryApiReceipt, runnerApiTarget } from "../recovery-effect-receipts.js";
@@ -4551,6 +4552,7 @@ export class PaperclipRunnerToolAuthority {
     let replayed = false;
     let replayStatus: string | null = null;
     let replayMonitor: ReturnType<typeof summarizeIssueMonitor> | null = null;
+    let effects: Awaited<ReturnType<typeof settleWaitingMonitor>> = [];
     const authorizeTarget = async (tx: Db, context: { run: LockedMutationRun; actor: typeof agents.$inferSelect }) => {
       // A second owned task may itself be writing another task: fail on lock
       // contention instead of taking opposite issue/run locks and deadlocking.
@@ -4618,6 +4620,7 @@ export class PaperclipRunnerToolAuthority {
         names => bookGitHubWatches(this.db, target, names, trusted, look?.signal));
       const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor);
       attachGitHubWatches(target, patch, booking.github ?? null);
+      effects = await settleWaitingMonitor(tx, target);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       if (booking.github) await notifyDeliveryWork(tx, DELIVERY_QUEUES.githubMonitors);
       await notifyStatusCardIssueChange(tx, this.binding.companyId);
@@ -4644,6 +4647,10 @@ export class PaperclipRunnerToolAuthority {
       replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
     } }).finally(look?.release);
     if (result === undefined) return undefined;
+    if (effects.length) {
+      const { heartbeatService } = await import("../heartbeat.js");
+      heartbeatService(this.db).applyRunDispatchPostCommitEffects(effects);
+    }
     if (publication) publishActivity(publication);
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
   }

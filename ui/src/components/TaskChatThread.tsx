@@ -4118,14 +4118,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // model response or a completed-run notice.
       if (meta?.resultJson?.conversationReset === true) { settledRunIds.add(source.id); continue; }
       // A queued continuation can become unnecessary while another turn finishes
-      // the task. Keep that cancellation in the run log, not the conversation.
+      // the task or settles its check. Keep that cancellation in the run log, not the conversation.
       // Apply this before native stop markers are assembled as well.
       if (
         source.status === "cancelled" &&
         entries.length === 0 &&
         (meta?.errorCode === "issue_not_in_progress" ||
           meta?.errorCode === "chat_completion_superseded" ||
-          (meta?.errorCode === "issue_terminal_status" && !meta.startedAt))
+          ((meta?.errorCode === "issue_terminal_status" || meta?.errorCode === "issue_monitor_settled") && !meta.startedAt))
       ) {
         settledRunIds.add(source.id);
         continue;

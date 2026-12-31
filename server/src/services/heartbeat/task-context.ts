@@ -85,6 +85,10 @@ async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId:
     .where(and(eq(issuesTable.companyId, input.companyId), eq(heartbeatRunsTable.companyId, input.companyId),
       eq(heartbeatRunsTable.agentId, input.agentId), ne(heartbeatRunsTable.id, input.runId),
       inArray(heartbeatRunsTable.status, ["queued", "running"]),
+      sql`${heartbeatRunsTable.resultJson}->>'monitorOfferBy' is distinct from ${input.runId}`,
+      sql`(${issuesTable.visibility} = 'open' or exists (select 1 from issues current_task
+        where current_task.id = ${input.issueId} and current_task.company_id = ${input.companyId} and current_task.visibility = 'private'
+          and coalesce(current_task.privacy_root_issue_id, current_task.id) = coalesce(${issuesTable.privacyRootIssueId}, ${issuesTable.id})))`,
       input.issueId ? ne(issuesTable.id, input.issueId) : sql`true`))
     .orderBy(issuesTable.id).limit(5);
   if (!rows.length) return null;

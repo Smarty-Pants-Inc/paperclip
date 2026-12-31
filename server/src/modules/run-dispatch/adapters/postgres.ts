@@ -300,7 +300,7 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 export function createPostgresRunDispatchAdapter(
   db: Db,
 ): ScheduledRetryReader & RunDispatchWriter & {
-  cancelOnIssueCompletion(run: HeartbeatRun, issueId: string): Promise<CancelStaleQueuedRunOutcome>;
+  cancelOnIssueCompletion(run: HeartbeatRun, issueId: string, monitorSettled?: boolean): Promise<CancelStaleQueuedRunOutcome>;
 } {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -2180,7 +2180,10 @@ export function createPostgresRunDispatchAdapter(
     listDueRetries,
     cancelStaleQueuedRun,
     // The caller owns the issue, wake and unstarted run locks in this transaction.
-    cancelOnIssueCompletion: (run, issueId) => cancelStaleRunInTx(db, run, issueId, {
+    cancelOnIssueCompletion: (run, issueId, monitorSettled) => cancelStaleRunInTx(db, run, issueId, monitorSettled ? {
+      stale: true, errorCode: "issue_monitor_settled", details: { issueId },
+      reason: "The task monitor was handled before this check started.",
+    } : {
       stale: true, errorCode: "issue_terminal_status", details: { issueId, currentStatus: "done" },
       reason: "The assignee completed the issue before the queued run started.",
     }, "queued", new Date(), false, undefined, { byAssignee: true }),

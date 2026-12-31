@@ -27,6 +27,7 @@ import { connectionIntentService } from "../connection-intents.js";
 import { redirectRefusal, refusalIntent } from "../recovery/continuation-refusal-relay.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
+import { availableMonitor, monitorCanStart, offerWaitingMonitors } from "./monitor-offers.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { activeNativeMonitorRun, monitorHeldByAnotherTask } from "./issue-monitor-deferral.js";
 import { pendingHeldReview } from "../held-github-review.js";
@@ -71,7 +72,7 @@ import { chatReplyDueUntil } from "../steered-wake-release.js";
 import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql, notifyDeferredExecutionWork, notifyNativeStatusWakeWork, systemWaitSql, notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
-import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -1976,7 +1977,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-  slots?: { refused: "agent" | "server" | "model" | null; guaranteed?: boolean; atWork?: number /* Fork: assertStillItsTurn. */ },
+    slots?: { offered?: Set<string>; refused: "agent" | "server" | "model" | null; guaranteed?: boolean; atWork?: number /* Fork: assertStillItsTurn. */ },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
       loaded?: LoadedRun | null;
@@ -2733,6 +2734,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
         return { ownsIssue, blocked: true };
       };
+      if (context.wakeReason === "issue_monitor_due" && !await monitorCanStart(tx, run.id)) {
+        slots?.offered?.add(run.id);
+        return declined("monitor_offered");
+      }
       // A retry or an older controller can have queued this run outside fresh admission.
       if (issueId && owner?.conversationAgentId && await steeredReleaseHoldsChat(tx, run.companyId, issueId)) {
         return declined("steered_release_pending");
@@ -3134,6 +3139,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
                 // Ours: the first claim's read-tracking stamp, in this claim's transaction, from the locked row.
                 if (claimedRun && !lockedRun.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
+                if (claimedRun) await offerWaitingMonitors(tx as unknown as Db, claimedRun, slots?.offered);
                 if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
                 confirmRunAdmissionStillOpen(claimedRun, run.agentId);
                 return claimedRun
@@ -3262,6 +3268,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (claimsWakeupInTx) wakeupAlreadyClaimedInTx = true;
               if (bindIssueExecution) issueExecutionBoundInClaimTx = true;
               if (!lockedRun.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
+              await offerWaitingMonitors(tx as unknown as Db, claimedRun, slots?.offered);
               if (localDispatch) await confirmSharedAdmission(tx);
               confirmRunAdmissionStillOpen(claimedRun, run.agentId);
               return { kind: "claimed" as const, run: claimedRun };
@@ -3433,6 +3440,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (claimWakeId) wakeupAlreadyClaimedInTx = true;
               // Fork: this also pins the saved session for the server's own retry, so it needs the claimed row.
               await bindClaimedIssueExecution(claimDb, issueClaim.ownsIssue, claimedRun);
+              await offerWaitingMonitors(claimDb, claimedRun, slots?.offered);
               if (!lockedRun.startedAt) await stampReadTrackedRun(claimDb, { companyId: run.companyId, runId: run.id });
               if (localDispatch) await confirmSharedAdmission(claimTx);
               confirmRunAdmissionStillOpen(claimedRun, run.agentId);
@@ -3651,6 +3659,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(issues.executionRunId, released.id),
             ),
           );
+      }
+      // This is not a terminal transition: the same run ID can be claimed
+      // again. Drop its old offers before that claim can see it as running.
+      if (context.wakeReason === "issue_monitor_due") {
+        await tx.update(heartbeatRuns).set({
+          resultJson: sql`${heartbeatRuns.resultJson} - 'monitorOfferBy'`,
+        }).where(and(eq(heartbeatRuns.companyId, released.companyId), eq(heartbeatRuns.agentId, released.agentId),
+          eq(heartbeatRuns.status, "queued"), sql`${heartbeatRuns.resultJson}->>'monitorOfferBy' = ${released.id}`));
       }
       return released;
     });
@@ -5335,12 +5351,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       };
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      const slots: NonNullable<Parameters<typeof claimQueuedRun>[4]> = { refused: null, atWork: turn && Number.isFinite(turn.running) ? turn.running : undefined };
+      const slots: NonNullable<Parameters<typeof claimQueuedRun>[4]> = { offered: new Set(), refused: null, atWork: turn && Number.isFinite(turn.running) ? turn.running : undefined };
       let claimAttempts = 0, serverFull = false, modelFull = false;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
         if (claimedRuns.length >= availableSlots || isRunAdmissionClosed(agentId) || signal.aborted) break;
         if (reservedRunIds && !reservedRunIds.has(candidate.id) && reservedPlaces <= 0) continue;
+        if (slots.offered?.has(candidate.id)) continue;
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
@@ -5430,6 +5447,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         if (!claimed) {
           await start.release();
+          if (slots.offered?.has(candidate.id)) continue;
           if (slots.refused === "agent" && turn) { turn.running += 1; turn.again = true; } // Fork
           if (slots.refused === "agent") {
             askAgainSoon(agentId);
@@ -5495,7 +5513,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.agentId, agentId),
       // Written into the text, like the running count above.
-      sql`${heartbeatRuns.status} = 'queued'`,
+      sql`${heartbeatRuns.status} = 'queued'`, availableMonitor,
       cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
     )).orderBy(asc(heartbeatRuns.createdAt));
     return rows.map(({ orderContext, ...run }) => ({
@@ -8591,6 +8609,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               };
             }
             if (admission.kind === "deferred") {
+              // No dispatch effect follows a separate receipt. What now waits behind a
+              // check held for another turn frees it, so look at the line again at once.
+              if (holder.status === "queued" && holder.agentId === agentId && holder.resultJson?.monitorOfferBy) {
+                await notifyQueuedRunCommitted(tx, { companyId: issue.companyId, agentId });
+                afterTransactionCommit(() => void startNextQueuedRunForAgent(agentId)
+                  .catch(err => logger.warn({ err, agentId }, "could not recheck the check ahead of saved input")));
+              }
               if (replyUser) await recheckDeferredQuota();
               onReceiptSaved?.();
               return { kind: "deferred" as const, admitted: true };

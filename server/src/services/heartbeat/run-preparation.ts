@@ -1,4 +1,5 @@
 import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
+import { readMonitorOffer } from "./monitor-offers.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { mergeFreshSession } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -3258,6 +3259,8 @@ export async function buildPaperclipWakePayload(input: {
   const summary = safeContinuationSummary ? providerExcerpt(excerpts, safeContinuationSummary.body, 4_000) : null;
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
+    ...(input.contextSnapshot.wakeReason === "issue_monitor_due"
+      ? { monitorOffer: await readMonitorOffer(input.db, input) } : {}),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
     ...(input.contextSnapshot.source === "issue.monitor" && input.contextSnapshot.monitorEvent

@@ -37,7 +37,7 @@ export async function undeliveredPersonCommentIds(
 }
 
 /** A person wrote the comment: signed in, or from a chat channel without an account of theirs here. */
-export function personAuthorSql(companyId: string, issueId: string) {
+export function personAuthorSql(companyId: string | SQL, issueId: string | SQL) {
   return sql`(${signedInAuthorSql()}
     or (${issueComments.authorType} = 'system' and exists (select 1 from chat_actions inbound
       where inbound.company_id = ${companyId} and inbound.kind = 'inbound_wakeup'

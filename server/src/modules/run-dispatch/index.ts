@@ -64,9 +64,9 @@ export { RunDispatchApplicationError } from "./application/types.js";
 export type { WorkspaceBusyWait } from "./domain/wake-context.js";
 export { wakeWorkspaceBusyWaitersInTx } from "./adapters/workspace-busy-wait.js";
 
-/** Use only inside the issue completion transaction, with the queued run locked. */
-export function cancelOnIssueCompletion(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
-  return createPostgresRunDispatchAdapter(tx).cancelOnIssueCompletion(run, issueId);
+/** Use only inside the task transaction, with the queued run locked. */
+export function cancelOnIssueCompletion(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, monitorSettled = false) {
+  return createPostgresRunDispatchAdapter(tx).cancelOnIssueCompletion(run, issueId, monitorSettled);
 }
 
 export type RunDispatchDeps = {

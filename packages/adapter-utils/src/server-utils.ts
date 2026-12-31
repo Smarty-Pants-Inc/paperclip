@@ -836,6 +836,7 @@ function normalizePaperclipWakeAddressedInteraction(
 }
 
 type PaperclipWakePayload = {
+  monitorOffer?: string | null;
   addressedInteraction: PaperclipWakeAddressedInteraction | null;
   githubReviewConfigurations: Array<{ key: string; instructions: string }>;
   executionContinuation: ExecutionContinuationEnvelope | null;
@@ -1938,6 +1939,7 @@ export function normalizePaperclipWakePayload(
 
   return {
     reason: asString(payload.reason, "").trim() || null,
+    monitorOffer: asString(payload.monitorOffer, "").trim() || null,
     // Server-owned delivery snapshots also restore instructions for board wakes.
     // This field does not authenticate an external-chat turn or grant tools.
     githubReviewConfigurations: Array.isArray(payload.githubReviewConfigurations)
@@ -2678,6 +2680,7 @@ function renderPaperclipWakePromptBody(
   ];
   const wakeSummaryLines = [
     `- reason: ${normalized.reason ?? "unknown"}`,
+    ...(normalized.monitorOffer ? [normalized.monitorOffer] : []),
     ...(normalized.executionContinuation?.trigger?.retriedReason
       ? [`- retried wake: ${normalized.executionContinuation.trigger.retriedReason} (this Retry re-delivers the wake the failed run did not finish; handle it as that wake)`]
       : []),

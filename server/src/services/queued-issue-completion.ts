@@ -2,13 +2,15 @@ import { and, asc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
-import { conflict } from "../errors.js";
+import { conflict, HttpError } from "../errors.js";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { deliveredQueuedCommentIds, personAuthorSql } from "./queued-comment-delivery.js";
+import { cancelOnIssueCompletion, type PostCommitEffect } from "../modules/run-dispatch/index.js";
+import { monitorStandsAlone } from "./heartbeat/monitor-offers.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 
 type Task = Pick<typeof issues.$inferSelect, "companyId" | "id" | "assigneeAgentId" | "executionRunId" | "checkoutRunId" | "status">;
-type Candidate = { runId: string; agentId: string; wakeId: string | null };
+type Candidate = { runId: string; agentId: string; wakeId: string | null; unlocked?: boolean };
 
 function unstarted(task: Task, runId: string, agentId: string) {
   return and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.agentId, agentId),
@@ -18,6 +20,16 @@ function unstarted(task: Task, runId: string, agentId: string) {
 // A hint only. Never adopt this checkout for the caller: a rejected PATCH must leave it untouched.
 export async function queuedCompletion(db: Db, task: Task, agentId: string, actorRunId?: string | null): Promise<Candidate | null> {
   const runId = task.executionRunId ?? task.checkoutRunId;
+  // Ordinary enqueue uses lazy execution locking. An offered timer may
+  // therefore have no execution lock at all. Fence it just like a bound one.
+  if (!runId && actorRunId && task.assigneeAgentId === agentId && ["in_progress", "in_review"].includes(task.status)) {
+    const [timer] = await db.select({ runId: heartbeatRuns.id, wakeId: heartbeatRuns.wakeupRequestId })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.agentId, agentId),
+        eq(boundRunIssueIdSql(), task.id), eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt),
+        sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'issue_monitor_due'`,
+        sql`${heartbeatRuns.resultJson}->>'monitorOfferBy' = ${actorRunId}`)).limit(1);
+    return timer ? { ...timer, agentId, unlocked: true } : null;
+  }
   if (!runId || runId === actorRunId || task.assigneeAgentId !== agentId || ["done", "cancelled"].includes(task.status) ||
       (task.checkoutRunId && task.checkoutRunId !== runId)) return null;
   const [run] = await db.select({ wakeId: heartbeatRuns.wakeupRequestId }).from(heartbeatRuns).where(unstarted(task, runId, agentId));
@@ -53,7 +65,7 @@ async function assertNoWaitingComments(tx: Db, task: Task, agentId: string, queu
 // issue service has checked pending human input and accepted the entire write in this transaction.
 export async function lockQueuedCompletion(tx: Db, task: Task, candidate: Candidate) {
   const { agentId, runId, wakeId } = candidate;
-  if (task.assigneeAgentId !== agentId || (task.executionRunId ?? task.checkoutRunId) !== runId ||
+  if (task.assigneeAgentId !== agentId || (task.executionRunId ?? task.checkoutRunId) !== (candidate.unlocked ? null : runId) ||
       (task.checkoutRunId && task.checkoutRunId !== runId)) throw completionConflict();
   const wakes = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.agentId, agentId),
@@ -68,4 +80,33 @@ export async function lockQueuedCompletion(tx: Db, task: Task, candidate: Candid
   await assertNoWaitingComments(tx, task, agentId, run.createdAt, contexts.flatMap(context =>
     [...queuedCommentIdsFromRunContext(context), context?.commentId, context?.wakeCommentId]));
   return run;
+}
+
+// Called with the issue locked. Replacing a schedule is still useful when an
+// unread message or another request needs a turn; then leave the entire start intact.
+export async function settleWaitingMonitor(tx: Db, task: Task, offeredBy?: string): Promise<PostCommitEffect[]> {
+  const agentId = task.assigneeAgentId;
+  if (!agentId) return [];
+  const lock = task.executionRunId ?? task.checkoutRunId;
+  const [waiting] = await tx.select({ runId: heartbeatRuns.id, wakeId: heartbeatRuns.wakeupRequestId })
+    .from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.agentId, agentId),
+      eq(boundRunIssueIdSql(), task.id), eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt),
+      isNull(heartbeatRuns.finishedAt), isNull(heartbeatRuns.retryOfRunId),
+      lock ? eq(heartbeatRuns.id, lock) : undefined,
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'issue_monitor_due'`,
+      offeredBy ? sql`${heartbeatRuns.resultJson}->>'monitorOfferBy' = ${offeredBy}` : undefined,
+    )).limit(1);
+  if (!waiting || (task.checkoutRunId && task.checkoutRunId !== waiting.runId)) return [];
+  const run = await lockQueuedCompletion(tx, task, { ...waiting, agentId, unlocked: !lock }).catch(error => {
+    if (error instanceof HttpError && ["person_message_waits", "agent_message_waits"].includes(String(parseObject(error.details).code))) return null;
+    throw error;
+  });
+  if (!run || run.contextSnapshot?.wakeReason !== "issue_monitor_due" || run.retryOfRunId ||
+      (offeredBy && run.resultJson?.monitorOfferBy !== offeredBy) || !await monitorStandsAlone(tx, run.id)) return [];
+  const result = await cancelOnIssueCompletion(tx, run, task.id, true);
+  if (result.outcome !== "cancelled") throw completionConflict();
+  if (task.checkoutRunId === run.id) await tx.update(issues).set({ checkoutRunId: null })
+    .where(and(eq(issues.id, task.id), eq(issues.checkoutRunId, run.id)));
+  return result.postCommitEffects;
 }

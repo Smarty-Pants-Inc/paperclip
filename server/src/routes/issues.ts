@@ -445,7 +445,8 @@ import { sanitizeSvgBuffer } from "./assets.js";
 import { streamStoredContent } from "./stream-stored-content.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { cancelOnIssueCompletion, type PostCommitEffect } from "../modules/run-dispatch/index.js";
-import { completionConflict, lockQueuedCompletion, queuedCompletion } from "../services/queued-issue-completion.js";
+import { completionConflict, lockQueuedCompletion, queuedCompletion, settleWaitingMonitor } from "../services/queued-issue-completion.js";
+import { monitorStandsAlone } from "../services/heartbeat/monitor-offers.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { taskSettingsRefusal } from "../services/main-agent-task-settings.fork.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "../services/issue-responsible-user.js";
@@ -17264,7 +17265,7 @@ export function issueRoutes(
       const run = await heartbeat.getRun(runId, { stateOnly: true });
       if (!run || run.companyId !== issue.companyId || run.id === actorRunId) continue;
       if (run.status !== "running" && run.status !== "queued") continue;
-      if (change.completingRunId === runId && requestedStatus === "done") {
+      if (change.completingRunId === runId && (requestedStatus === "done" || requestedStatus === "blocked")) {
         if (run.status === "queued") continue;
         throw completionConflict();
       }
@@ -17386,7 +17387,8 @@ export function issueRoutes(
         ["comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
       if (asksOwnAgent(req, existing)) await refuseEarlyWhilePersonWaits(existing, { status: req.body.status, blockedByIssueIds: req.body.blockedByIssueIds,
         assigneeAgentId: req.body.assigneeAgentId === null || isUuidLike(req.body.assigneeAgentId) ? req.body.assigneeAgentId : undefined }, req.actor.runId ?? null);
-      const queued = req.actor.type === "agent" && req.actor.agentId && req.body.status === "done" &&
+      const blockingMonitor = req.body.status === "blocked" && !!req.actor.runId && req.body.blockedByIssueIds?.length > 0;
+      const queued = req.actor.type === "agent" && req.actor.agentId && (req.body.status === "done" || blockingMonitor) &&
         (req.body.assigneeAgentId === undefined || req.body.assigneeAgentId === existing.assigneeAgentId) &&
         (req.body.assigneeUserId === undefined || req.body.assigneeUserId === existing.assigneeUserId)
         ? await queuedCompletion(db, existing, req.actor.agentId, req.actor.runId) : null;
@@ -18445,7 +18447,7 @@ export function issueRoutes(
       const assigneeWillChange =
         nextAssigneeAgentId !== existing.assigneeAgentId ||
         nextAssigneeUserId !== existing.assigneeUserId;
-      if (queued && (assigneeWillChange || updateFields.status !== "done")) throw completionConflict();
+      if (queued && (assigneeWillChange || updateFields.status !== (blockingMonitor ? "blocked" : "done"))) throw completionConflict();
       const checkedExecutionLock = await assertAgentStatusChangeKeepsLiveRunBound(req, existing, {
         requestedStatus: updateFields.status,
         assigneeWillChange,
@@ -19120,8 +19122,9 @@ export function issueRoutes(
         : undefined;
       const dispatchEffects: PostCommitEffect[] = [];
       const closingRun = terminalizingIssue && !assigneeWillChange && req.actor.type === "board" ? interruptedRunId : null;
+      const replacingMonitor = !queued && req.body.executionPolicy !== undefined && (monitorChanged || monitorPresentInBody);
       const shouldUseTransactionalIssueUpdate =
-        !!queued ||
+        replacingMonitor || !!queued ||
         Boolean(closingRun) ||
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
@@ -19157,14 +19160,17 @@ export function issueRoutes(
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
-            const locked = queued ? await svc.getByIdForUpdate(id, tx) : null;
+            const locked = queued || replacingMonitor ? await svc.getByIdForUpdate(id, tx) : null;
             if (queued && (!locked || locked.status !== existing.status)) throw completionConflict();
             const retiring = queued && locked ? await lockQueuedCompletion(tx as unknown as Db, locked, queued) : null;
+            if (retiring && (blockingMonitor || queued?.unlocked) && (retiring.contextSnapshot?.wakeReason !== "issue_monitor_due" ||
+                retiring.resultJson?.monitorOfferBy !== actor.runId || !await monitorStandsAlone(tx as unknown as Db, retiring.id))) throw completionConflict();
             const updated = await updateIssue(tx);
             if (!updated) return null;
+            if (replacingMonitor && locked) dispatchEffects.push(...await settleWaitingMonitor(tx as unknown as Db, locked));
             if (retiring) {
-              if (updated.status !== "done" || updated.assigneeAgentId !== retiring.agentId) throw completionConflict();
-              const result = await cancelOnIssueCompletion(tx as unknown as Db, retiring, id);
+              if (updated.status !== (blockingMonitor ? "blocked" : "done") || updated.assigneeAgentId !== retiring.agentId) throw completionConflict();
+              const result = await cancelOnIssueCompletion(tx as unknown as Db, retiring, id, blockingMonitor);
               if (result.outcome !== "cancelled") throw completionConflict();
               dispatchEffects.push(...result.postCommitEffects);
             }
@@ -24542,9 +24548,18 @@ export function issueRoutes(
             dbOrTx,
           );
         const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
-        comment = needsFastResponse || swarmRequested ? await retryDeadlockVictim(() => db.transaction(async tx => { // Fork: as above.
+        const offeringRun = actor.actorType === "agent" && actor.agentId === currentIssue.assigneeAgentId &&
+          !req.body.resume && actor.runId !== currentIssue.executionRunId ? actor.runId : null;
+        let monitorEffects: PostCommitEffect[] = [];
+        comment = needsFastResponse || swarmRequested || offeringRun ? await retryDeadlockVictim(() => db.transaction(async tx => { // Fork: as above.
           fastResponseEnqueued = false;
           const saved = await add(tx as unknown as Db);
+          if (offeringRun) {
+            const locked = await svc.getByIdForUpdate(id, tx);
+            if (locked?.assigneeAgentId === actor.agentId) {
+              monitorEffects = await settleWaitingMonitor(tx as unknown as Db, locked, offeringRun);
+            }
+          }
           // The swarm request commits with its comment or not at all.
           if (swarmRequested && actor.actorType === "user") {
             await recordAntigravitySwarmRequest(tx as unknown as Db, {
@@ -24558,6 +24573,7 @@ export function issueRoutes(
           }
           return saved;
         })) : await add();
+        if (monitorEffects.length) heartbeat.applyRunDispatchPostCommitEffects(monitorEffects);
       }
 
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {

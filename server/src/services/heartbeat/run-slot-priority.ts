@@ -4,6 +4,7 @@ import { RESTART_CLASS_FAILURE_CODES } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { codingProviderChoice, movableCodingRunSql, smallCodingTaskSql, type CodingRefusals } from "./coding-provider-choice.js";
+import { availableMonitor } from "./monitor-offers.js";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { fallenStartsSql, type NextRun } from "./fallen-starts.js";
 import { runModelMakerSql } from "./run-model.js";
@@ -117,7 +118,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
     .leftJoin(i, runTaskSql())
     .leftJoin(work, eq(work.agentId, r.agentId))
-    .where(and(sql`${r.status} = 'queued'`, eq(companies.status, "active"), cutoff ? gte(r.createdAt, cutoff) : undefined,
+    .where(and(sql`${r.status} = 'queued'`, availableMonitor, eq(companies.status, "active"), cutoff ? gte(r.createdAt, cutoff) : undefined,
       limit === null ? undefined : or(serverRunHasRoomSql(limit), reservedPlaceFreeSql(), reserved ? reservedRunSql() : undefined)))
     .orderBy(waitsSinceSql(r, i.id), r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.

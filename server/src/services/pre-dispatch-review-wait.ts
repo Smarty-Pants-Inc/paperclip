@@ -23,6 +23,7 @@ const staleDispatchReconciliationExemptions = {
   pi_tool_call_limit_start_refused: true,
   issue_execution_lock_changed: true,
   issue_terminal_status: true,
+  issue_monitor_settled: true,
   issue_review_participant_changed: true,
   issue_in_backlog: true,
   interaction_addressee_cannot_run: true,

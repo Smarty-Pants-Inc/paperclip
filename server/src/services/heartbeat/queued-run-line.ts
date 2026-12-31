@@ -3,6 +3,7 @@ import { inUuidArray } from "../../database-id-filter.js";
 import { fellBeforeWorkSql, nobodyWorkedSinceSql, startsBeforeSql } from "./fallen-starts.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
+import { availableMonitor } from "./monitor-offers.js";
 import { parseObject } from "../../adapters/utils.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import {
@@ -464,7 +465,7 @@ async function batchAgentQueuedRunLines(
     .where(and(
       eq(heartbeatRuns.companyId, companyId),
       inUuidArray(heartbeatRuns.agentId, agentIds),
-      sql`${heartbeatRuns.status} = 'queued'`,
+      sql`${heartbeatRuns.status} = 'queued'`, availableMonitor,
       cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
     ))
     .orderBy(asc(heartbeatRuns.createdAt));
