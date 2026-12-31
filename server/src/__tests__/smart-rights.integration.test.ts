@@ -599,17 +599,17 @@ describe("nothing happens, nothing is asked", () => {
 });
 
 describe("the list of what a right is read from", () => {
-  /** Read together with what decides, and decides nothing about a person: keys that never change, names, times, and what only counts for agents. */
+  /** Read together with what decides, and decides nothing about a person: keys that never change, the company something was made in, names, times, and what only counts for agents. */
   const DECIDES_NOTHING: Record<string, string[]> = {
     channels: ["id"],
     company_memberships: ["id", "created_at", "updated_at"],
-    documents: ["id", "title"],
+    documents: ["id", "company_id", "title"],
     instance_settings: ["singleton_key"],
-    issue_documents: ["key"],
+    issue_documents: ["company_id", "key"],
     issues: ["id", "identifier", "parent_id", "status", "status_version", "last_status_decision_id", "assignee_agent_id", "privacy_root_issue_id", "execution_policy", "execution_workspace_id", "updated_at"],
     projects: ["id"],
     session: ["created_at", "updated_at", "ip_address", "user_agent"],
-    smart_documents: ["document_id"],
+    smart_documents: ["document_id", "company_id"],
     // When a person is deleted, their sign-ins go with them, and those send a message.
     user: ["id", "name", "email", "email_verified", "image", "created_at", "updated_at"],
   };

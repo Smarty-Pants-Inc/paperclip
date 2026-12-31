@@ -168,6 +168,41 @@ describe("a version is finished", () => {
     await reads(key, "In the middle of a\n");
   }, 60_000);
 
+  it("not when a connection breaks while the first words are still on their way, whoever else goes", async () => {
+    const { id, key } = await newSmart("Broken off");
+    const [a, b] = [await ada.open(id), await ben.open(id)];
+    // Paperclip can't say yet whether she may write, so her words wait for that. Not for long: an answer that comes too late doesn't count.
+    const arrived = async () => (await ada.ok("GET", "/api/instance/smarts/metrics")).pushesReceived as number, before = await arrived();
+    const db = await holding("lock table smart_documents in access exclusive mode");
+    void line(a, "In the middle of a").catch(() => undefined);
+    await until("her words have arrived", async () => (await arrived()) > before);
+    a.ws.terminate();
+    await a.gone();
+    await go(b); // he only looked
+    await db.release();
+    await until("her words are saved", async () => (await sql("select 1 from smart_updates where document_id = $1 and seq > (select finished_seq from smart_documents where document_id = $1)", [id])).length);
+    // Whoever leaves another document now is finished later than these words would have been.
+    const other = await newSmart("Meanwhile"), c = await ben.open(other.id);
+    await line(c, "Finished meanwhile");
+    await go(c);
+    await reads(other.key, "Finished meanwhile\n");
+    expect((await agentReads(key)).body).toBe("");
+    // She comes back, ends her sentence and goes.
+    const again = await ada.open(id);
+    await line(again, "sentence");
+    await go(again);
+    await reads(key, "In the middle of a\n\nsentence\n");
+  }, 60_000);
+
+  it("although the connection of somebody who only looked on breaks last", async () => {
+    const { id, key } = await newSmart("Looked on");
+    const [a, b] = [await ada.open(id), await ben.open(id)];
+    await line(a, "All that Ada had to say");
+    await go(a);
+    b.ws.terminate();
+    await reads(key, "All that Ada had to say\n");
+  }, 60_000);
+
   it("after half an hour of steady typing, at the next pause", async () => {
     const { id, key } = await newSmart("Half an hour");
     const a = await ada.open(id);
@@ -198,6 +233,80 @@ describe("a version is finished", () => {
     await ada.ok("PATCH", "/api/instance/settings/experimental", { enableSmarts: true });
     await server.smartsAre("ready");
   }, 200_000);
+});
+
+describe("a document is locked, and what was typed last can't be finished just then", () => {
+  const lock = (key: string) => ben.ask("POST", `/api/issues/${task}/documents/${key}/lock`);
+  const doc = (key: string) => ada.ok("GET", `/api/issues/${task}/documents/${key}`);
+
+  it("the process is away, and no version has these words yet: it isn't locked, and whoever wanted to is told; once the process is back it is, with them", async () => {
+    const { id, key } = await newSmart("Too early");
+    const a = await ada.open(id);
+    await line(a, "Saved, but not finished");
+    process.kill(server.process()!.pid, "SIGKILL");
+    await a.gone();
+    const early = await lock(key);
+    expect([early.status, early.body]).toEqual([503, { code: "not-finished", error: "This document isn't locked yet: what was typed last isn't finished. Try again in a moment." }]);
+    expect(early.headers.get("retry-after")).toBe("2");
+    expect([(await doc(key)).lockedAt, (await agentReads(key)).body]).toEqual([null, ""]);
+    await server.smartsAre("ready");
+    expect((await lock(key)).status).toBe(200);
+    expect([typeof (await doc(key)).lockedAt, (await agentReads(key)).body]).toEqual(["string", "Saved, but not finished\n"]);
+  }, 90_000);
+
+  it("the process is away, but nothing is unfinished: it is locked at once", async () => {
+    const { id, key } = await newSmart("All finished");
+    const a = await ada.open(id);
+    await line(a, "Everything is in here");
+    await go(a);
+    await reads(key, "Everything is in here\n");
+    process.kill(server.process()!.pid, "SIGKILL");
+    await until("it has ended", () => server.process() === null);
+    expect((await lock(key)).status).toBe(200);
+    expect((await agentReads(key)).body).toBe("Everything is in here\n");
+    await server.smartsAre("ready");
+  }, 90_000);
+
+  it("it takes too long: it isn't locked", async () => {
+    const { id, key } = await newSmart("Takes long");
+    const a = await ada.open(id);
+    await line(a, "Slowly finished");
+    const db = await holding("lock table smart_versions in exclusive mode"); // it can be read, but no version can be made
+    expect((await lock(key)).status).toBe(503);
+    await db.release();
+    expect((await doc(key)).lockedAt).toBeNull();
+    await until("it can be locked", async () => (await lock(key)).status === 200);
+    expect((await agentReads(key)).body).toBe("Slowly finished\n");
+  }, 60_000);
+
+  it("the database refuses the text: it isn't locked, and the log says why without the text", async () => {
+    const { id, key } = await newSmart("Refused");
+    const a = await ada.open(id);
+    await line(a, "Words for nobody's log");
+    await sql("alter table documents add constraint made_up_refusal check (latest_body not like 'Words for nobody%') not valid");
+    try {
+      expect((await lock(key)).status).toBe(503);
+      expect([(await doc(key)).lockedAt, (await agentReads(key)).body]).toEqual([null, ""]);
+      const said = await until("the log says so", () => readFileSync(server.log, "utf8").split("\n").find((l) => l.includes("made_up_refusal")));
+      expect(said).toContain("a finished version of a Smart was not saved");
+      expect(readFileSync(server.log, "utf8")).not.toContain("Words for nobody");
+    } finally {
+      await sql("alter table documents drop constraint made_up_refusal");
+    }
+    expect((await lock(key)).status).toBe(200);
+    expect((await agentReads(key)).body).toBe("Words for nobody's log\n");
+  }, 60_000);
+
+  it("its page can't be made into a text at all: it is locked all the same, or it could never be", async () => {
+    const { id, key } = await newSmart("Too many pieces");
+    const a = await ada.open(id);
+    const text = await line(a, "x");
+    const answer = await a.request(a.edit(() => { for (let n = 0; n < 150_000; n++) prop(a, text, "prop:text").insert(0, "x"); }));
+    expect(answer.t).toBe("ack");
+    expect((await lock(key)).status).toBe(200);
+    expect(typeof (await doc(key)).lockedAt).toBe("string");
+    a.ws.terminate();
+  }, 90_000);
 });
 
 describe("no version is made", () => {

@@ -3,6 +3,7 @@ import { desc } from "drizzle-orm";
 import { smartUpdates, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { kindOf } from "./service/kind-of.js";
 
 /** `smart` says that a document opens in the editor. With the switch off none does: then it is shown as any other. */
 export async function smartsAsSwitched<T extends { smart?: true }>(db: Db, docs: T[]): Promise<T[]> {
@@ -19,7 +20,7 @@ export async function lastTyped(db: Db): Promise<{ smartsLastTypedAt?: string | 
     const [row] = await db.select({ at: smartUpdates.receivedAt }).from(smartUpdates).orderBy(desc(smartUpdates.seq)).limit(1);
     return { smartsLastTypedAt: row?.at.toISOString() ?? null };
   } catch (err) {
-    logger.warn({ err }, "could not read when somebody last typed in a Smart");
+    logger.warn({ why: kindOf(err) }, "could not read when somebody last typed in a Smart");
     return {};
   }
 }

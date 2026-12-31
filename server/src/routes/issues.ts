@@ -418,7 +418,7 @@ import {
 import { decideIssueAccess as decideIssueAccessWith, type DecidedIssue } from "./issue-access.js";
 import { smartsAsSwitched } from "../smarts/documents.js";
 import type { SmartsSupervisor } from "../smarts/supervisor.js";
-import { createSmartVersionSaver } from "../smarts/versions.js";
+import { createSmartVersionSaver, isFinished, lastEditOf } from "../smarts/versions.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
@@ -13858,9 +13858,15 @@ export function issueRoutes(
     });
   }
 
-  async function finishSmart(issueId: string, key: string) {
-    const doc = opts.smarts ? await documentsSvc.getIssueDocumentByKey(issueId, key) : null;
-    if (doc?.smart) await opts.smarts!.finish(doc.id);
+  /**
+   * Before a Smart is locked: what people have in front of them becomes the text that agents read, too. False if that didn't work,
+   * and may in a moment. A page that can't be made into a text at all is locked with the text it has, or it could never be.
+   */
+  async function finishSmart(issueId: string, key: string): Promise<boolean> {
+    const doc = await documentsSvc.getIssueDocumentByKey(issueId, key);
+    if (!doc?.smart || doc.lockedAt || !(await smartsAsSwitched(db, [doc]))[0]!.smart) return true;
+    const typed = await lastEditOf(db, doc.id);
+    return (await opts.smarts?.finish(doc.id)) || isFinished(db, doc.id, typed);
   }
 
   opts.smarts?.saveVersionsBy(createSmartVersionSaver(db, async ({ issueId, userId }, write) => {
@@ -13958,7 +13964,11 @@ export function issueRoutes(
     }
 
     // Locked is what people have in front of them, not the last finished version.
-    await finishSmart(issue.id, keyParsed.data);
+    if (!(await finishSmart(issue.id, keyParsed.data))) {
+      res.setHeader("Retry-After", "2");
+      res.status(503).json({ code: "not-finished", error: "This document isn't locked yet: what was typed last isn't finished. Try again in a moment." });
+      return;
+    }
     const actor = getActorInfo(req);
     const result = await documentsSvc.lockIssueDocument({
       issueId: issue.id,

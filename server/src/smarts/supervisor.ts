@@ -12,7 +12,9 @@ import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { DeploymentMode } from "@paperclipai/shared";
+import { redactSensitiveText } from "../redaction.js";
 import type { FromService, ToService } from "./messages.js";
+import { kindOf } from "./service/kind-of.js";
 
 export type SmartsState = "off" | "starting" | "ready" | "failed";
 /** Where the process answers, and the proof that a request comes from this server. */
@@ -56,7 +58,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: 
   let again: NodeJS.Timeout | null = null;
   let turn: Promise<void> = Promise.resolve();
   let saveVersions: () => Promise<void> = async () => undefined;
-  const asked = new Map<number, () => void>();
+  const asked = new Map<number, (never: boolean) => void>();
   let lastAsked = 0;
 
   function launch() {
@@ -89,13 +91,13 @@ export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: 
     });
     child = started;
     let ready = false;
-    createInterface({ input: started.stdout! }).on("line", (line) => log.info({ process: "smarts" }, line));
-    createInterface({ input: started.stderr! }).on("line", (line) => log.warn({ process: "smarts" }, line));
+    createInterface({ input: started.stdout! }).on("line", (line) => log.info({ process: "smarts" }, redactSensitiveText(line)));
+    createInterface({ input: started.stderr! }).on("line", (line) => log.warn({ process: "smarts" }, redactSensitiveText(line)));
     started.on("message", (msg: FromService) => {
       if (child !== started) return;
       if (msg.t === "listening") address = { port: msg.port, secret };
       if (msg.t === "version" || msg.t === "ready") void saveVersions();
-      if (msg.t === "finished") asked.get(msg.id)?.();
+      if (msg.t === "finished") asked.get(msg.id)?.(msg.never);
       if (msg.t === "failed") log.error({ why: msg.why }, "Smarts could not start");
       if (msg.t !== "ready") return;
       ready = true;
@@ -110,7 +112,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: 
       if (child === started) {
         child = null;
         address = null;
-        for (const go of asked.values()) go();
+        for (const go of asked.values()) go(false);
       }
       if (ended || !wanted) return;
       failures = ready ? 0 : failures + 1;
@@ -157,7 +159,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: 
       failures = 0;
       await shut({ t: "switched-off" });
       await saveVersions();
-    }).catch((err) => log.error({ err }, "the switch for Smarts could not be read"));
+    }).catch((err) => log.error({ why: kindOf(err) }, "the switch for Smarts could not be read"));
     return turn;
   }
 
@@ -169,18 +171,23 @@ export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: 
     saveVersionsBy(save: () => Promise<void>) {
       saveVersions = save;
     },
-    /** What is in this document's draft now is its last finished version when this returns: at most FINISH_MS later, or without it if the process doesn't answer. */
-    async finish(documentId: string) {
+    /**
+     * Has a finished version made of what is in this document's draft now, and saves it. At most FINISH_MS later it returns also
+     * without that, and at once if the process isn't there: whether it was done is read from the database (versions.ts).
+     * True if it can't ever be done.
+     */
+    async finish(documentId: string): Promise<boolean> {
       const running = child;
-      if (!running?.connected || state !== "ready") return;
+      if (!running?.connected || state !== "ready") return false;
       const id = ++lastAsked;
-      await new Promise<void>((resolve) => {
-        const patience = setTimeout(resolve, FINISH_MS);
-        asked.set(id, () => (clearTimeout(patience), resolve()));
+      const never = await new Promise<boolean>((resolve) => {
+        const patience = setTimeout(() => resolve(false), FINISH_MS);
+        asked.set(id, (never) => (clearTimeout(patience), resolve(never)));
         running.send({ t: "finish", id, documentId } satisfies ToService, () => undefined);
       });
       asked.delete(id);
       await saveVersions();
+      return never;
     },
     /** Everything that has arrived is saved; then the process ends, after at most 5 seconds. What it has finished is saved too, with all that follows. */
     async stop() {
