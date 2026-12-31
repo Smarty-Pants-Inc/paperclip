@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -132,4 +132,41 @@ describe.skipIf(!support.supported)("Emergency STOP while agents write", () => {
     expect(took).toBeLessThan(9_000);
     expect(cancelled).toEqual([runId]);
   }, 40_000);
+
+  it("stops the company at once while starts pour in that hold their request and then ask for the company", async () => {
+    const { companyId } = await company("SCE");
+    const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+    const requests = await db.insert(agentWakeupRequests).values(Array.from({ length: 8 },
+      () => ({ companyId, agentId: agent!.id, source: "on_demand" as const, status: "queued" }))).returning({ id: agentWakeupRequests.id });
+    // As a dispatch does: its own request first, then a share of the company, which says whether the company is at work.
+    let admitted = 0;
+    const starts = requests.map(async ({ id }, index) => {
+      await new Promise(resolve => setTimeout(resolve, index * 30));
+      for (let open = true, until = Date.now() + 15_000; open && Date.now() < until;) {
+        await db.transaction(async tx => {
+          await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)).for("update");
+          await new Promise(resolve => setTimeout(resolve, 60));
+          const [row] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId)).for("share");
+          open = row?.status === "active";
+          if (open) admitted += 1;
+        }).catch(() => undefined); // One of the two can be given up by the database.
+      }
+    });
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const pressed = Date.now(), stop = emergencyStopCompany(db, companyId, { reason: null, actor });
+    let stoppedAfter = 0;
+    while (!stoppedAfter && Date.now() - pressed < 15_000) {
+      const [row] = await db.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
+      if (row?.status === "paused") stoppedAfter = Date.now() - pressed;
+      else await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    expect(admitted).toBeGreaterThan(8);
+    expect(stoppedAfter).toBeGreaterThan(0);
+    expect(stoppedAfter).toBeLessThan(900); // The database looks for a deadlock only after a second.
+    await expect(stop).resolves.toMatchObject({ emergencyStopped: true });
+    await Promise.all(starts);
+    const left = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), ne(agentWakeupRequests.status, "cancelled")));
+    expect(left).toEqual([]);
+  }, 60_000);
 });
