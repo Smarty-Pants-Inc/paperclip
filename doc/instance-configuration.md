@@ -26,6 +26,26 @@ broker hostname is resolved once and the request is pinned to the approved
 address; IPv4 and IPv6 link-local destinations remain denied even when their
 host is allowlisted.
 
+## Private MCP Servers
+
+On a public instance, MCP connections reach public addresses only. Server owners
+can open a trusted private MCP server that runs beside the instance, with a
+comma-separated list of exact origins:
+
+```sh
+PAPERCLIP_MCP_PRIVATE_ENDPOINT_ALLOWLIST=http://memory:8888
+```
+
+The list follows the rules of the HTTP adapter's list below: only scheme,
+hostname, and optional port, matched exactly. Link-local destinations remain
+denied. Only the server's environment can set it. No connection, company
+setting, or agent can add an origin. Without the variable, nothing changes.
+
+The list counts only for a connection's own address. Sign-in lookups, redirects,
+and the built-in Google Workspace connector never use it. A server on the list
+can ask for a key. It can also ask for an OAuth sign-in, but only one that runs
+on public addresses, not on the private server itself.
+
 ## HTTP Adapter Private Endpoints
 
 HTTP adapters can call public HTTP(S) endpoints by default. Requests use the
