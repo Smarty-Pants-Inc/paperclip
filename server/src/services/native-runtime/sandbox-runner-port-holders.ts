@@ -509,13 +509,13 @@ export async function retireSandboxRunnerPortHolders(input: {
       new Error("runner_port_holder_unverifiable: the holder check did not report every holder"));
   }
   // Another caller may have stopped a Runner since our list and lost contact before its tools: its marker is only in a list read after the probe.
-  const after = probes.includes("gone")
-    ? (await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot)).holders : [];
+  const again = async () => (await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot)).holders;
+  const after = probes.includes("gone") ? await again() ?? await again() : [];
   for (const [index, holder] of candidates.entries()) {
     const initial = probes[index];
     if (initial === "gone" && !holder.reaping) {
       if (after?.every(other => other.nonce !== holder.nonce || !other.reaping)) continue;
-      throw new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId, new Error("runner_port_holder_reap_pending"));
+      throw new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId, new Error(`runner_port_holder_${after ? "reap_pending" : "recheck_unanswered"}`));
     }
     const unproven = (reason: string) => new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId,
       new Error(`runner_port_holder_${reason}`));
