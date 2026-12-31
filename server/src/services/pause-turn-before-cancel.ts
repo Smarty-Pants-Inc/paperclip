@@ -6,6 +6,7 @@ import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./defe
 import { personMessageWakeRequestSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
+import { COMMENT_AGAIN_KEY } from "../lib/queued-comment-context.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { readActiveNativeTurn } from "./native-runtime/native-command-delivery.js";
 import { interruptNativeTurn } from "./native-runtime/native-session-executor.js";
@@ -209,6 +210,15 @@ export const pauseKeepsPersonMessageSql = sql`(${keptPersonPauseMessageSql} or (
   and (${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql}) and ${agentsOwnTaskSql}))`;
 
 /**
+ * Fork: a comment that comes back after a crash (native-runtime/comment-after-crash.fork.ts), saved and without a run yet. Nobody has heard it, and
+ * the crash's own card is gone, so a temporary pause keeps it as it is, an agent's too: a paused agent's saved requests start nothing, and the pass
+ * that would have started it does so once the pause lifts.
+ */
+export const pauseKeepsCommentAgainSql = sql`(${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
+  and ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>${sql.raw(`'${COMMENT_AGAIN_KEY}'`)} is not null
+  and (${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql}) and ${agentsOwnTaskSql})`;
+
+/**
  * A pause of any cause but an archived company is temporary, and an accepted message is
  * not a terminal outcome (work-intent-outbox.ts). A person's comment saved behind the run this pause
  * stops, or behind a hold of its own, can lose its release to the pause: the release drain never
@@ -302,6 +312,13 @@ function neverStarted(run: QueuedRun) {
     && run.processPid == null && !run.executionStage;
 }
 
+/** Fork: the waiting run of a comment that comes back after a crash, on a task that is still open and the agent's own. */
+const commentAgainRunSql = sql.raw(`(heartbeat_runs.context_snapshot->>'${COMMENT_AGAIN_KEY}' is not null
+  and exists (select 1 from agent_wakeup_requests back join issues task on task.company_id = back.company_id and task.id::text = back.payload->>'issueId'
+    and task.assignee_agent_id = back.agent_id
+    where back.company_id = heartbeat_runs.company_id and back.agent_id = heartbeat_runs.agent_id and back.run_id = heartbeat_runs.id and back.status = 'queued'
+      and task.hidden_at is null and task.status not in ('done', 'cancelled')))`);
+
 /** The lifecycle stamp and the cancellation pass must agree: a kept comment is not
  * work stopped by this pause. Older promotions can prove the same link from the
  * stopped run's provider handback instead of the promotion's predecessor id. */
@@ -310,7 +327,7 @@ export const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
   and heartbeat_runs.controller_lease_expires_at is null and heartbeat_runs.process_pid is null
   and heartbeat_runs.execution_stage is null
   and not exists (select 1 from environment_leases l where l.company_id = heartbeat_runs.company_id and l.heartbeat_run_id = heartbeat_runs.id)
-  and exists (select 1 from agent_wakeup_requests w
+  and (${commentAgainRunSql} or exists (select 1 from agent_wakeup_requests w
     join issues task on task.company_id = w.company_id and task.execution_run_id = w.run_id and task.assignee_agent_id = w.agent_id
     join issue_comments message on message.company_id = task.company_id and message.issue_id = task.id
     join heartbeat_runs prior on prior.company_id = task.company_id and prior.native_issue_id = task.id and prior.agent_id = w.agent_id
@@ -323,11 +340,11 @@ export const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
       and prior.result_json#>>'{personStop,requestedAt}' is not null
       and prior.result_json#>>'{personStop,userId}' <> message.author_user_id
       and (prior.id::text = w.payload->>'promotedAfterPersonStopRunId'
-        or prior.result_json->'personStopReadmitted'->>(message.id::text) = w.id::text))`;
+        or prior.result_json->'personStopReadmitted'->>(message.id::text) = w.id::text)))`;
 
 /**
  * An ordinary company pause keeps unstarted runs. A manual pause keeps only another person's promoted
- * message after Stop. Neither takes a leased run. The ready step dispatches the same run on Resume.
+ * message after Stop, and a comment that comes back after a crash. Neither takes a leased run. The ready step dispatches the same run on Resume.
  */
 async function queuedRunsKeptForPause(db: Db, runs: QueuedRun[], stop: StopInvocationOptions, direct = false): Promise<Set<string>> {
   if (!direct && !stop.preservePauseDeferred) return new Set();

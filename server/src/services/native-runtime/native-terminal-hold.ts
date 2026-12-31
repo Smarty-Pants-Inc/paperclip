@@ -6,6 +6,7 @@ import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-d
 import { savedDecision } from "../saved-receipt-authority.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-recovery-wait-codes.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
+import { COMMENT_AGAIN_KEY } from "../../lib/queued-comment-context.js";
 
 /**
  * A native run that stops before it finishes on its assignee's open task leaves a terminal hold. The system owns
@@ -156,7 +157,10 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
       eq(agentTaskSessions.lastRunId, heartbeatRuns.retryOfRunId),
       sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${issueRecoveryActions.evidence}#>>'{crashSession,nativeSessionId}'`,
     )).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, namedRunId),
-      eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`));
+      eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`,
+      // Fork: the run of a comment that came back can still turn out to be another person's while it is prepared. Then it is not given this conversation.
+      sql`(${heartbeatRuns.contextSnapshot}->${sql.raw(`'${COMMENT_AGAIN_KEY}'`)} is null or exists (select 1 from heartbeat_runs fallen where fallen.company_id = ${heartbeatRuns.companyId}
+        and fallen.id = ${heartbeatRuns.retryOfRunId} and fallen.responsible_user_id is not distinct from ${heartbeatRuns.responsibleUserId}))`));
   const fresh = row?.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;
   const saved = row?.evidence.crashSession as Partial<CrashSession> | undefined;
   if (!row?.sourceRunId || row.evidence.runId !== row.sourceRunId || row.evidence.continuationDelivery !== "delivered"
@@ -165,6 +169,27 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
     || typeof saved.providerSessionId !== "string" || !saved.providerSessionId) return null;
   return { ...binding, sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
     sessionId: saved.sessionId, providerSessionId: saved.providerSessionId };
+}
+
+/** Fork: whether a run that goes on after a crash need not have the saved conversation: it brings a comment back (comment-after-crash.fork.ts). When the
+ * server itself refuses that conversation before Pi is asked for it, for example because the agent has another provider's model since, such a run
+ * begins a new one. After any other crash the refusal stands, and a person is asked. */
+async function mayBeginAnew(db: Db, binding: RunBinding, context: Record<string, unknown> | null): Promise<boolean> {
+  if (context?.requireSameSession !== true || typeof context.recoveryActionId !== "string") return false;
+  const [record] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, binding.companyId),
+    eq(issueRecoveryActions.sourceIssueId, binding.issueId), eq(issueRecoveryActions.returnOwnerAgentId, binding.agentId), eq(issueRecoveryActions.status, "resolved"),
+    sql`${issueRecoveryActions.id}::text = ${context.recoveryActionId}`, sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${await namedCrashRun(db, binding)}`,
+    sql`${issueRecoveryActions.evidence}#>'{freshContinuation,commentAgain}' is not null`)).limit(1);
+  return record !== undefined;
+}
+
+/** Takes the demand for the saved conversation off such a run. The selection that follows is an ordinary one. */
+export async function withdrawKeptPiCrash(db: Db, binding: RunBinding, context: Record<string, unknown>): Promise<boolean> {
+  if (!await mayBeginAnew(db, binding, context)) return false;
+  delete context.requireSameSession;
+  await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} - 'requireSameSession'` })
+    .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId)));
+  return true;
 }
 
 /**

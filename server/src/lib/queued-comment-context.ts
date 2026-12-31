@@ -2,6 +2,8 @@ export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
 /** Fork: why a message waits while the server still owes the task a start after a crash (native-runtime/crash-start-owed.fork.ts). */
 export const CRASH_START_WAIT = "crash_continuation_pending";
+/** Fork: names the fallen run, in the context of a comment that goes the ordinary way once more after it (native-runtime/comment-after-crash.fork.ts). */
+export const COMMENT_AGAIN_KEY = "commentAgainAfter";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
@@ -11,6 +13,9 @@ function parseObject(value: unknown): Record<string, unknown> {
     ? (value as Record<string, unknown>)
     : {};
 }
+
+/** Fork: whether this saved request is the one of a comment that goes the ordinary way once more after a crash. */
+export const commentComesBack = (payload: unknown): boolean => parseObject(parseObject(payload)[DEFERRED_WAKE_CONTEXT_KEY])[COMMENT_AGAIN_KEY] != null;
 
 export function readWakeChatConversationId(contextSnapshot: unknown): string | null {
   const id = parseObject(contextSnapshot)[CHAT_CONVERSATION_ID_KEY];

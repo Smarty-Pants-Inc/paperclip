@@ -1,5 +1,5 @@
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
+import { COMMENT_AGAIN_KEY, DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
 import {
@@ -639,7 +639,8 @@ async function promoteDeferredWake(
     requestedByActorId: workingCandidate.requestedByActorId,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
-    existingRunResponsibleUserId: run.responsibleUserId,
+    // Fork: a comment that comes back after a crash is a request of its own. It takes over nobody from the run that fell.
+    existingRunResponsibleUserId: promotedContextSeed[COMMENT_AGAIN_KEY] != null ? null : run.responsibleUserId,
   });
   if (!responsibleUserId) {
     throw new WakeQueueApplicationError(

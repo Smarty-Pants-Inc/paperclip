@@ -4,7 +4,7 @@ import { and, desc, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { CRASH_START_WAIT } from "../../lib/queued-comment-context.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
-import { crashDecisionCurrent, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "./native-terminal-hold.js";
+import { crashDecisionCurrent, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS, systemHeldProviderCrashCondition } from "./native-terminal-hold.js";
 
 export const CRASH_START_OWED = CRASH_START_WAIT;
 export { CRASH_START_OWED_TEXT } from "./crash-start-waiting.fork.js";
@@ -36,14 +36,24 @@ export async function crashStartOwed(db: Db, input: { companyId: string; issueId
           sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
           sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,session}' = 'kept'`)))).orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
   const runId = held?.evidence.runId;
-  if (!held || typeof runId !== "string" || !held.evidence.crashSession || !crashDecisionCurrent(held, held.evidence)) return false;
-  const [latest] = await db.select({ id: heartbeatRuns.id, late: sql<boolean>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) <= now() - ${CRASH_START_LIMIT_MS} * interval '1 millisecond'`,
+  // On a task in review the server saves the fallen run's comment again (comment-after-crash.fork.ts). Until then others wait here too.
+  const inReview = held?.status === "in_review";
+  if (!held || typeof runId !== "string" || !held.evidence.crashSession || !crashDecisionCurrent(inReview ? { ...held, status: "in_progress" } : held, held.evidence)) return false;
+  // On a task in review the comment can come back until a person is asked, so others wait as long: whoever went first would end that way, and nobody would hear it.
+  const limit = inReview ? NATIVE_TERMINAL_HOLD_HANDOFF_MS : CRASH_START_LIMIT_MS;
+  const [latest] = await db.select({ id: heartbeatRuns.id, late: sql<boolean>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) <= now() - ${limit} * interval '1 millisecond'`,
     resultJson: personStopRecords }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   // A person's Stop while that run fell ends the start as well.
   if (latest?.id !== runId || latest.late || await stoppedAt(latest) !== null) return false;
+  if (inReview) {
+    // The server has looked, and an approval is open: the comment does not come back then.
+    if ((held.evidence.freshContinuationCheck as { reason?: unknown } | undefined)?.reason === "approval_pending") return false;
+    const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, runId)));
+    if (!run || !await (await import("./comment-after-crash.fork.js")).commentsOfFallenOpening(db, run, input.issueId)) return false;
+  }
   // Loaded when it is asked: this file is read early, and that one reads much of the server.
   const { retrySessionDecision } = await import("./retry-keeps-session.js");
   return await retrySessionDecision(db, { ...input, adapterType: "paperclip_runner", sourceRunId: runId }) !== false;

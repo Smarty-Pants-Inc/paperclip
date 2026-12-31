@@ -1,7 +1,8 @@
 import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
-import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsCommentAgainSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
+import { COMMENT_AGAIN_KEY } from "../../lib/queued-comment-context.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
 import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
@@ -909,7 +910,7 @@ const releaseSourceRunStatement = preparedStatement((db: Db) =>
       livenessState: heartbeatRuns.livenessState,
       // Fork: the server's own start after a crash did not end well (native-runtime/crash-start-returned.fork.ts).
       fallenCrashStart: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')
-        and (${heartbeatRuns.contextSnapshot}->>'crashStartKept' is not null
+        and (${heartbeatRuns.contextSnapshot}->>'crashStartKept' is not null or ${heartbeatRuns.contextSnapshot}->>'${sql.raw(COMMENT_AGAIN_KEY)}' is not null
           or (${heartbeatRuns.retryOfRunId} is not null and ${heartbeatRuns.contextSnapshot}->>'recoveryActionId' is not null))`,
       resultJson: sql<Record<string, unknown>>`jsonb_build_object(
         'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
@@ -2105,6 +2106,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // A person's message a temporary pause of its agent keeps is the pause's to send once it lifts
       // (pause-turn-before-cancel.ts), which still refuses it while this budget hold stands.
       sql`not ${pauseKeepsPersonMessageSql}`,
+      sql`not ${pauseKeepsCommentAgainSql}`,
     );
     // A routed Stop locks a task's queued wakes in id order (then the run): take them in that order too.
     // Lock only the wakes this pause cancels, and write only those: a wake past the cutoff is not waited for.
@@ -3079,6 +3081,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           // A person's chat receipt or Interrupt queue waiting when any temporary pause stops the agent resumes
           // through its own path once the pause lifts (pause-turn-before-cancel.ts).
           options.preservePauseDeferred ? sql`not ${keptPersonPauseMessageSql}` : undefined,
+          options.preservePauseDeferred ? sql`not ${pauseKeepsCommentAgainSql}` : undefined,
         ));
       if (!wakeups.length) return 0;
       for (const companyId of new Set(wakeups.map(row => row.companyId))) {

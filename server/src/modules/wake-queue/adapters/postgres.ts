@@ -113,6 +113,7 @@ import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
+  commentComesBack,
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
@@ -530,7 +531,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               continue;
             }
             return null;
-          } else if (row.requestedByActorType === "user" && wait.reason === "execution_recovery" && wait.recoveryActionId &&
+          // Fork: also an agent's comment that comes back after a crash. Somebody can set the task aside while it waits.
+          } else if ((row.requestedByActorType === "user" || commentComesBack(row.payload)) && wait.reason === "execution_recovery" && wait.recoveryActionId &&
               !row.idempotencyKey?.startsWith("chat-inbound:") && candidate.wakeReason === "issue_commented") {
             decision = await heldPersonDecision(tx, task, row);
             if (!decision) return null;
