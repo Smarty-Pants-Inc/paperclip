@@ -72,6 +72,7 @@ import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInT
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { returnAnswerRefusedByBlock } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
 import { startsLikeMessage } from "../../../services/person-answer-start.fork.js";
 import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
@@ -1516,7 +1517,10 @@ export function createPostgresRunDispatchAdapter(
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));
         await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: restored });
       }
-      const deferredWakeRequestId = restored ?? (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
+      const deferredWakeRequestId = restored ??
+        (expectedStatus === "queued" || providerDispatchNotStarted
+          ? await returnAnswerRefusedByBlock(tx, row, issueId, decision.errorCode, now) : null) ??
+        (expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required"
         // Fork: or the comment by which another agent broke the last turn off.
         ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await saveRefusedAgentDirection(tx, row, issueId, now) : null);
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
