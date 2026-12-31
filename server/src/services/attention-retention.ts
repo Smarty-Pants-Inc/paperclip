@@ -29,9 +29,11 @@ const pageIssueColumns = { id: issues.id, companyId: issues.companyId, parentId:
   executionRunId: issues.executionRunId, unblockDescriptor: issues.unblockDescriptor, blockedTransitionAt: issues.blockedTransitionAt };
 const contextSnapshot = heartbeatRuns.contextSnapshot;
 const runProbeColumns = { id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, createdAt: heartbeatRuns.createdAt,
-  issueId: sql<string | null>`case when jsonb_typeof(${contextSnapshot}->'issueId') is not null and jsonb_typeof(${contextSnapshot}->'issueId') <> 'null'
-    then case when jsonb_typeof(${contextSnapshot}->'issueId') = 'string' then nullif(${contextSnapshot}->>'issueId', '') end
-    else case when jsonb_typeof(${contextSnapshot}->'taskId') = 'string' then nullif(${contextSnapshot}->>'taskId', '') end end` };
+  // Fork: extract the selected JSON value once before checking its type and reading its text.
+  // Only a missing or JSON-null issueId falls back to taskId, not an empty or malformed one.
+  issueId: sql<string | null>`(select case when jsonb_typeof(binding.value) = 'string'
+      then nullif(binding.value #>> '{}', '') end
+    from (select coalesce(nullif(${contextSnapshot}->'issueId', 'null'::jsonb), ${contextSnapshot}->'taskId') as value offset 0) binding)` };
 type VisibleIssue = { [K in keyof typeof pageIssueColumns]: (typeof issues.$inferSelect)[K] };
 type PageIssue = VisibleIssue & { activityAt: string; deadlineAt: number;
   blockedActivityAt: string | null; blockedDeadlineAt: number | null };
