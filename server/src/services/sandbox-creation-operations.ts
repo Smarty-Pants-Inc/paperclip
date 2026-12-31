@@ -1,9 +1,12 @@
 import { collectSecretRefPaths, isUuidSecretRef, parseSecretRefBindingObject, readConfigValueAtPath } from "./json-schema-secret-refs.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, lte, or, sql } from "drizzle-orm";
+import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { currentControllerProcess } from "./controller-process-identity.js";
 import { companies, environmentLeases, environments, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
-import { readEnvironmentCreationCleanupError, type PluginEnvironmentLease, type PluginEnvironmentLeaseObservation } from "@paperclipai/plugin-sdk";
+import {
+  JsonRpcCallError, readEnvironmentCreationCleanupError, readEnvironmentCreationSettlement,
+  type PluginEnvironmentLease, type PluginEnvironmentLeaseObservation,
+} from "@paperclipai/plugin-sdk";
 import { assertEnvironmentCompanyBinding, environmentService } from "./environments.js";
 import { ENVIRONMENT_CLEANUP_RETRY_MS, recoverableSandboxCreationCondition } from "./environment-cleanup-state.js";
 import { logger } from "../middleware/logger.js";
@@ -146,6 +149,25 @@ export async function createOwnedSandbox(
       } catch {
         logger.warn({ errorKind: "task_creation_recovery_wakeup_failed", operationId: id, companyId: operation.companyId },
           "Task creation recovery retains its saved deadline");
+      }
+    } else if (operation.pluginId && operation.metadata.sandboxProviderPlugin === true && error instanceof JsonRpcCallError) {
+      // One refused box being off is not enough: a replacement may still
+      // arrive under the same intent. Only settle an unanswered creation
+      // with an explicit final receipt for this exact acquisition.
+      const receipt = readEnvironmentCreationSettlement(error);
+      if (receipt && receipt.attemptId === id && receipt.runId === runId &&
+          receipt.companyId === operation.companyId && receipt.environmentId === operation.originalEnvironmentId) {
+        try {
+          await writeEnvironmentCleanup(db, tx => tx.update(sandboxCreationOperations)
+            .set({ state: "resolved", updatedAt: new Date() })
+            .where(and(eq(sandboxCreationOperations.id, id), eq(sandboxCreationOperations.state, "pending"),
+              isNull(sandboxCreationOperations.leaseId),
+              sql`${sandboxCreationOperations.metadata}->>'creationProviderLeaseId' is null`)),
+          { companyId: operation.companyId, runId: owner.heartbeatRunId ?? undefined });
+        } catch {
+          logger.warn({ errorKind: "sandbox_creation_settlement_failed", operationId: id, companyId: operation.companyId },
+            "Sandbox creation retains its saved recovery deadline");
+        }
       }
     }
     throw error;

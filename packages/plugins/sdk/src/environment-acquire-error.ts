@@ -3,6 +3,7 @@ import {
   ENVIRONMENT_CREATION_CLEANUP_SCHEMA,
   PluginEnvironmentAcquisitionError,
   PluginEnvironmentCreationCleanupError,
+  type PluginEnvironmentCreationSettlement,
   environmentCreationCleanupErrorData,
   readEnvironmentAcquisitionDiagnostic,
 } from "./environment-creation-cleanup.js";
@@ -30,6 +31,25 @@ function field(value: unknown, key: string): unknown {
   catch { return undefined; }
 }
 
+// Copy only the receipt fields, both when sending and when reading the RPC.
+function settlement(value: unknown): PluginEnvironmentCreationSettlement | null {
+  if (field(value, "outcome") !== "all_stopped") return null;
+  const companyId = field(value, "companyId"), environmentId = field(value, "environmentId");
+  const runId = field(value, "runId"), attemptId = field(value, "attemptId");
+  const providerLeaseId = field(value, "providerLeaseId");
+  const identifier = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0-9_-]{1,200}$/.test(v);
+  if (!identifier(companyId) || !identifier(environmentId) || !identifier(runId) ||
+      !identifier(attemptId) || !identifier(providerLeaseId)) return null;
+  return { outcome: "all_stopped", companyId, environmentId, runId, attemptId, providerLeaseId };
+}
+
+/** Cleanup still owed is never evidence of a settled creation. */
+export function readEnvironmentCreationSettlement(error: unknown): PluginEnvironmentCreationSettlement | null {
+  const data = field(error, "data");
+  if (field(data, "schema") !== SCHEMA || field(data, "cleanup") !== undefined) return null;
+  return settlement(field(data, "creationSettlement"));
+}
+
 /**
  * Worker side: the RPC error data for a failed acquisition. A creation whose
  * cleanup could not be confirmed keeps its ownership envelope and adds the
@@ -44,9 +64,12 @@ export function environmentAcquireErrorData(error: unknown): unknown {
   }
   const acquisitionDiagnostic = error instanceof PluginEnvironmentAcquisitionError
     ? readEnvironmentAcquisitionDiagnostic(error) : null;
-  if (!providerDiagnostic && !acquisitionDiagnostic) return undefined;
+  const creationSettlement = error instanceof PluginEnvironmentAcquisitionError
+    ? settlement(field(error, "creationSettlement")) : null;
+  if (!providerDiagnostic && !acquisitionDiagnostic && !creationSettlement) return undefined;
   return {
     schema: SCHEMA,
+    ...(creationSettlement ? { creationSettlement } : {}),
     ...(providerDiagnostic ? { providerDiagnostic } : {}),
     ...(acquisitionDiagnostic ? { acquisitionDiagnostic } : {}),
   };

@@ -80,13 +80,31 @@ export class PluginEnvironmentCreationCleanupError extends AggregateError {
   }
 }
 
+/**
+ * A terminal receipt for the whole creationOperationId (attemptId), not just
+ * a stop request or an observation that one rejected allocation is off.
+ * All allocations must be confirmed stopped and no outstanding request,
+ * including a retry or concurrent acquisition, may still produce a lease.
+ */
+export interface PluginEnvironmentCreationSettlement {
+  outcome: "all_stopped";
+  companyId: string;
+  environmentId: string;
+  runId: string;
+  attemptId: string;
+  providerLeaseId: string;
+}
+
 export class PluginEnvironmentAcquisitionError extends Error {
   readonly acquisitionDiagnostic: PluginEnvironmentAcquisitionDiagnostic;
+  readonly creationSettlement?: PluginEnvironmentCreationSettlement;
 
-  constructor(message: string, acquisitionDiagnostic: PluginEnvironmentAcquisitionDiagnostic, cause?: unknown) {
+  constructor(message: string, acquisitionDiagnostic: PluginEnvironmentAcquisitionDiagnostic, cause?: unknown,
+    creationSettlement?: PluginEnvironmentCreationSettlement) {
     super(message, { cause });
     this.name = "PluginEnvironmentAcquisitionError";
     this.acquisitionDiagnostic = acquisitionDiagnostic;
+    this.creationSettlement = creationSettlement;
   }
 }
 
