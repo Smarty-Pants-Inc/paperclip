@@ -164,6 +164,7 @@ import {
 import { AgentDirectoryOperationBusyError } from "../agent-directory-working-copies.js";
 import { agentDirectoryBusyRetryDelayMs } from "../heartbeat/agent-directory-busy.js";
 import { runPreparationSignal } from "../adapter-execution-control.js";
+import { readStartupStopFrom } from "../repeatable-sandbox-command.fork.js";
 import { waitForPredecessorClose, type WarmPreparationClose } from "./warm-close-admission.fork.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
@@ -2350,6 +2351,8 @@ function predecessorWaitStop(runId: string): AbortSignal | undefined {
   const signals = [runPreparationSignal(runId), nativeSessionStartups.get(runId)?.providerPackSourceAbort.signal].filter(signal => signal !== undefined);
   return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 }
+
+readStartupStopFrom(runId => nativeSessionStartups.get(runId)?.providerPackSourceAbort.signal);
 
 /** True when the signal came first. Failures of the work itself pass through. */
 async function stoppedBefore(work: Promise<void>, stop: AbortSignal | undefined): Promise<boolean> {
@@ -24613,6 +24616,8 @@ export async function readRemoteRunnerState(input: {
   stall?: RemoteRunnerPluginStall;
   /** Fork: how long the read may take. */
   limitMs?: number;
+  /** Fork: without an answer the sandbox's runner asks once more. For a caller that doesn't do so itself. */
+  askAgain?: boolean;
 }): Promise<Record<string, unknown>> {
   const statePath = posix.join(input.stateDirectory, "runner-state.json");
   const escapedPath = statePath.replaceAll("'", "'\\''");
@@ -24623,7 +24628,7 @@ export async function readRemoteRunnerState(input: {
     timeoutMs: input.limitMs ?? 10_000,
   };
   const result = input.recoveryDeadline === undefined
-    ? await input.runner.execute(request)
+    ? await input.runner.execute({ ...request, ...(input.askAgain ? { repeatAfterMs: request.timeoutMs } : {}) })
     : await readRemoteRunnerRecoveryProbe({
         runner: input.runner, request, stage: "runner_state",
         deadline: input.recoveryDeadline, readOnly: true, stall: input.stall,
@@ -28653,6 +28658,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const escapedProviderState = posix
         .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
         .replaceAll("'", "'\\''");
+      const limitMs = besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox); // Fork
       const inspect = () => activeRemoteCommandRunner.execute({
         command: "sh",
         args: [
@@ -28662,7 +28668,9 @@ async function createRunnerdBackendWithinSessionClaim(
             : `base64 < '${escapedRunnerState}'`),
         ],
         bypassSession: true,
-        timeoutMs: besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
+        timeoutMs: limitMs,
+        // Fork: it only reads. While a start prepares, the sandbox's runner asks once more without an answer, whatever is known about the first asking.
+        ...(source === "host_preparation" ? { repeatAfterMs: limitMs } : {}),
       });
       try {
         return await inspect();
@@ -31454,6 +31462,7 @@ async function createRunnerdBackendWithinSessionClaim(
                         runner: remoteCommandRunner,
                         stateDirectory: remoteStateDirectory,
                         limitMs: besideNewPackLimitMs(newPackInKeptSandbox),
+                        askAgain: true,
                       });
                     } catch (error) {
                       const fallback = archivedRotationRunnerStatePath;
@@ -32012,6 +32021,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       cwd: remoteTarget.remoteCwd,
       bypassSession: true,
       timeoutMs: 30_000,
+      repeatAfterMs: 30_000,
     });
     if (inspectProviderPacks && input.providerPackRoots?.length && metadataResult.exitCode !== null
       && metadataResult.exitCode !== 0 && !metadataResult.timedOut && !metadataResult.signal) {
