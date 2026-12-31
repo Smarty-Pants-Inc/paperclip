@@ -121,17 +121,22 @@ export async function startServer() {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const secret = () => randomBytes(24).toString("hex");
+  // Substitute the external package only: keep the server's real command resolver and launch path.
+  const manifest = path.join(providerDir, "package.json");
+  writeProviderCommand(providerDir);
+  writeFileSync(manifest, JSON.stringify({ name: "@openai/codex", bin: "codex" }));
   const env = { ...process.env, NODE_ENV: "test", TMPDIR: tmp, PORT: String(port), PAPERCLIP_E2E_PORT: String(port), PAPERCLIP_HOME: home,
     PAPERCLIP_INSTANCE_ID: instanceId, PAPERCLIP_CONFIG: config,
     PAPERCLIP_E2E_BUILD_UI: "0", SERVE_UI: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_OPEN_ON_LISTEN: "false",
     PAPERCLIP_API_URL: base, PAPERCLIP_DEPLOYMENT_MODE: "authenticated", PAPERCLIP_DEPLOYMENT_EXPOSURE: "private",
     PAPERCLIP_BIND: "loopback", BETTER_AUTH_SECRET: secret(), PAPERCLIP_AGENT_JWT_SECRET: secret(),
     PAPERCLIP_DECISION_SIGNING_SECRET: secret(), PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: secret(), PAPERCLIP_TELEMETRY_DISABLED: "1",
-    HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", PAPERCLIP_STOP_CODEX_COMMAND: writeProviderCommand(providerDir), CODEX_HOME: codexHome,
+    HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", CODEX_HOME: codexHome,
     OPENAI_API_KEY: "made-up-fixture-key", PAPERCLIP_RUNNER_BINARY: defaultCapabilityRunnerdBinary(),
-    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.join(repoRoot, "tests/e2e/fixtures/composer-stop-codex-loader.mjs")}` };
+    RESTART_CHAOS_CODEX_PACKAGE_JSON: manifest };
   const serverLog = path.join(work, "server.log");
-  const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"],
+  const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs",
+    "--import=./tests/restart-chaos/provider-shim/codex-resolve-hook.mjs", "tests/e2e/start-e2e-server.ts"],
     { cwd: repoRoot, detached: true, stdio: ["ignore", openSync(serverLog, "a"), openSync(serverLog, "a")], env });
   // Recorded from the spawn on, so teardown never waits for an exit that already happened (a server that failed to start).
   const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));

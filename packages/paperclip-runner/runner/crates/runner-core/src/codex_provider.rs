@@ -3138,17 +3138,13 @@ impl CodexProvider {
         }))
     }
 
-    /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
-    /// The provider's own stderr buffer is the one this provider fills; after an
-    /// exit, read the lines still queued (bounded wait, ends at stderr close).
-    pub(crate) fn recent_stderr_tail(&mut self) -> String {
-        self.drain_provider_diagnostics(Duration::from_millis(200));
-        let joined = self.stderr_tail.snapshot().lines.join("\n");
-        let mut start = joined.len().saturating_sub(4096);
-        while !joined.is_char_boundary(start) {
-            start += 1;
-        }
-        joined[start..].to_owned()
+    /// Diagnostic only: the name of the ending that our Pi driver wrote on stderr, and the number of stderr lines. The
+    /// lines still queued after the exit are read first.
+    pub(crate) fn last_words(&self) -> (&'static str, u64) {
+        self.process.read_last_stderr();
+        self.process
+            .last_words()
+            .report(self.config.provider == "pi_rpc")
     }
 
     /// Diagnostic only: milliseconds since the provider last wrote a stdout line.

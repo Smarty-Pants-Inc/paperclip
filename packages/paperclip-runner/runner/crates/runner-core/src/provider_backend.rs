@@ -7105,10 +7105,12 @@ impl CodexCommandExecutor {
                         .as_ref()
                         .map(|provider| provider.recent_rpc_frames())
                         .unwrap_or_default();
-                    let stderr_tail = self
+                    let (name, lines) = self
                         .provider
-                        .as_mut()
-                        .map(|provider| provider.recent_stderr_tail());
+                        .as_ref()
+                        .filter(|_| !success)
+                        .map(CodexProvider::last_words)
+                        .unwrap_or(("other", 0));
                     let exit_path = self
                         .provider
                         .as_ref()
@@ -7131,7 +7133,13 @@ impl CodexCommandExecutor {
                                 "exitCode": exit_code,
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
-                                "stderrTail": stderr_tail,
+                                "lastWords": {"name": name, "lines": lines, "exitCode": exit_code},
+                                "message": if name == "other" {
+                                    let code = exit_code.map_or_else(|| "none".to_owned(), |code| code.to_string());
+                                    format!("provider_process_exited ({lines} lines on stderr, exit code {code})")
+                                } else {
+                                    format!("provider_process_exited ({name})")
+                                },
                                 "lastRpcFrames": last_rpc_frames,
                                 "exitPath": exit_path,
                                 "processGeneration": process_generation,
