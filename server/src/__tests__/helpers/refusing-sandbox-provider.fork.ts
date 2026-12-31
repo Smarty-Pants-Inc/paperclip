@@ -63,7 +63,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -72,7 +72,12 @@ mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 const endless = existsSync(shared + "/hold-reply"); if (endless) renameSync(shared + "/hold-reply", shared + "/reply-held");
-const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
+// As in cut-line-refusing-sandbox-provider: a new Pi process inherits the conversation, not the running turn.
+const state = home + "/provider.json";
+const saved = existsSync(state) ? JSON.parse(readFileSync(state, "utf8")) : null;
+let lost = saved?.activeTurnId;
+if (lost) writeFileSync(state, JSON.stringify({ ...saved, activeTurnId: null }));
+const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", state,
   ...(endless ? ["--hold-turn"] : ["--terminal-result-file", shared + "/result.json"]), "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
 let thread = lines()[0]?.id, cut = false, atWork = false, stopping = false;
@@ -82,6 +87,8 @@ setInterval(() => { if (atWork) appendFileSync(shared + "/at-work", Date.now() +
 let modelCall;
 createInterface({ input: child.stdout }).on("line", line => answer(JSON.parse(line)));
 function answer(frame) {
+  if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
+    error: { code: "provider_turn_lost_on_restore", recoverable: true } }];
   if (frame.method === "item/tool/call" && existsSync(shared + "/hold-answer")) {
     if (existsSync(shared + "/call.json")) {
       renameSync(shared + "/call.json", shared + "/called.json");
@@ -130,6 +137,7 @@ function answer(frame) {
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (modelCall && id === modelCall) { modelCall = undefined; return; }
+  if (method === "thread/start" || method === "turn/start") lost = null;
   if (method === "thread/start") {
     if (existsSync(shared + "/hold-next-start")) {
       renameSync(shared + "/hold-next-start", shared + "/start-held");
