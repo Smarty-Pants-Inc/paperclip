@@ -3,7 +3,7 @@ import { retryDeadlockedTransactionOnce } from "./transient-lock-contention.js";
 import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
-import { notifyRunDispatch } from "./run-dispatch-notifications.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifySkillVersionRetentionReconstruction } from "./skill-version-retention-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
@@ -244,6 +244,7 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
       // Fork: absent => Inline; only carry through an explicit default.
       ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
+      ...(parsed.data.runSlotsByModel ? { runSlotsByModel: parsed.data.runSlotsByModel } : {}),
     };
   }
   return {
@@ -688,6 +689,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         operatorDefaults,
       );
       const switchesBefore = Object.hasOwn(patch, "primaryAgentLinksStopped") ? await readLinkSwitches(runner, true) : null;
+      // Raising or removing a model limit can free a place without a run ending.
+      if (Object.hasOwn(patch, "runSlotsByModel")) await notifyQueuedRunDispatch(runner);
       const now = new Date();
       const [updated] = await runner
         .update(instanceSettings)
@@ -724,7 +727,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       // Only a real change of the links' kill switch is passed on, after the commit; saving its value again is not.
       let linkSwitch: { kind: "kill_switch"; on: boolean } | null = null;
       // Execution-policy writes commit with held-turn retirement; the links' kill switch with the links' stop history.
-      const saved = await (Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped")
+      const saved = await (Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped") || Object.hasOwn(patch, "runSlotsByModel")
         ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db));
       const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
       if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);

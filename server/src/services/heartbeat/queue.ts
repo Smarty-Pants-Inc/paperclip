@@ -260,8 +260,9 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, type RunSlotAsks } from "./run-slot-priority.js";
-import { AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
+import type { ModelMaker } from "./run-slot-settings.js";
+import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -807,7 +808,7 @@ type QueuedDispatchRequest = {
   onlyRunIds?: ReadonlySet<string>;
 };
 // What a dispatch pass returns when it did not run (another server has the agent's), when no place was free, and for a run that waits no more.
-const NOT_ASKED: Array<typeof heartbeatRuns.$inferSelect> = [], NO_PLACE: typeof NOT_ASKED = [], GONE: typeof NOT_ASKED = [];
+const NOT_ASKED: Array<typeof heartbeatRuns.$inferSelect> = [], NO_PLACE: typeof NOT_ASKED = [], MODEL_FULL: typeof NOT_ASKED = [], GONE: typeof NOT_ASKED = [];
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 
@@ -1747,7 +1748,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-    slots?: { refused: "agent" | "server" | null },
+    slots?: { refused: "agent" | "server" | "model" | null },
     prefetched?: {
       agent?: typeof agents.$inferSelect;
     },
@@ -2845,7 +2846,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (error instanceof StaleClaimRollback || isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
               if (error instanceof AgentRunSlotsFull || error instanceof ServerRunSlotsFull) {
-                if (slots) slots.refused = error instanceof AgentRunSlotsFull ? "agent" : "server";
+                if (slots) slots.refused = error instanceof AgentRunSlotsFull ? "agent" : error instanceof ModelRunSlotsFull ? "model" : "server";
                 return { kind: "stale" as const, run: null };
               }
               throw error;
@@ -2940,7 +2941,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull || error instanceof ServerRunSlotsFull) {
-            if (slots) slots.refused = error instanceof AgentRunSlotsFull ? "agent" : "server";
+            if (slots) slots.refused = error instanceof AgentRunSlotsFull ? "agent" : error instanceof ModelRunSlotsFull ? "model" : "server";
             return null;
           }
           throw error;
@@ -4011,6 +4012,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     for (const id of new Set(reserved.map(run => run.agentId)))
       await offer(id, new Set(reserved.filter(run => run.agentId === id).map(run => run.id)));
     const line = lineUpForSlots(canStart.filter(run => !run.reserved), asks.agentIds);
+    const startedByMaker = new Map<ModelMaker, number>();
     while (line.length > 0 && !isRunAdmissionClosed() && memory.open.size < RUN_SLOT_OPEN_STARTS) {
       // After a refusal the next one is first asked whether its budget lets it start, a small part of a whole try; the more
       // of them it stops, the more are asked at once.
@@ -4026,6 +4028,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const claimed = await offer(run.agentId, new Set([run.id]), answer => { if (answer.some(isRun)) gaveSlot(memory, run); });
       if (claimed === NO_PLACE) return;
       const started = claimed.some(isRun);
+      if (started || claimed === MODEL_FULL) usedModelSlot(line, startedByMaker, run, claimed === MODEL_FULL);
+      if (claimed === MODEL_FULL) continue;
       if (started) refused = 0;
       if (await serverRunAtCapacity(db) || (await getSchedulingSuppression()).suppressed) return;
       // Somebody asked meanwhile, perhaps a person with a new request: the next place goes by the line as it is now.
@@ -4406,7 +4410,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       const slots: NonNullable<Parameters<typeof claimQueuedRun>[4]> = { refused: null };
-      let claimAttempts = 0, full = false;
+      let claimAttempts = 0, full = false, modelFull = false;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
         if (claimedRuns.length >= availableSlots || isRunAdmissionClosed(agentId) || signal.aborted) break;
@@ -4488,6 +4492,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (!claimed) {
           await start.release();
           if (slots.refused === "agent") break;
+          if (slots.refused === "model") {
+            // The place went to another server. Neither the task nor the agent should back off.
+            slots.refused = null;
+            modelFull = true;
+            continue;
+          }
           if (slots.refused === "server") {
             // A capacity miss is not a declined claim; keep looking for a reserved run.
             slots.refused = null;
@@ -4509,7 +4519,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // for the rest of a slow batch to be claimed let that lease lapse.
         startClaimedRun(claimed, agent);
       }
-      return full && claimedRuns.length === 0 ? NO_PLACE : claimedRuns;
+      if (!claimedRuns.length && full) return NO_PLACE;
+      return !claimedRuns.length && modelFull ? MODEL_FULL : claimedRuns;
     }
 
     function startClaimedRun(
