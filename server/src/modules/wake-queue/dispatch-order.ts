@@ -4,6 +4,9 @@ import { asc, sql } from "drizzle-orm";
 // This server-authored key moves dispatch slots, not receipt identities or
 // chronology. Stop and reset boundaries continue to use the original times.
 export const WAKE_DISPATCH_SLOT = "_paperclipDispatchSlot";
+// Fork: when a person last changed the receipt's place. Only a chat queue's revision reads it: an order can come back,
+// but a page that still holds the revision it had then must not take it for the current one.
+export const WAKE_PLACE_CHANGED_AT = "_paperclipPlaceChangedAt";
 const savedSlot = sql`${agentWakeupRequests.payload}->(${WAKE_DISPATCH_SLOT}::text)`;
 const slotAt = sql`${savedSlot}->>0`;
 const slotId = sql`${savedSlot}->>1`;
