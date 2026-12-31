@@ -643,13 +643,15 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
     await kill();
     killRunnerOf(cut);
     await hold.release();
-    // The provider can open it again.
+    // The provider can open it again. The next server opens a conversation of its own all the same. The message goes there, once, as the
+    // whole first message, and the kept conversation hears nothing more.
     await writeFile(thread, saved);
+    const atCut = (await seen()).length;
     await start();
-    await c.ended(issueId, 3, ["succeeded", "failed"]);
-    const heard = inputs((await seen()).slice(from)).filter(entry => entry.threadId === kept);
-    expect(heard.map(entry => copies(entry.text!, HANDOFF)).filter(Boolean)).toEqual([1]);
-    expect(heard.map(entry => copies(entry.text!, marker)).filter(Boolean)).toEqual([1]);
+    const run = await c.ended(issueId, 3), later = inputs((await seen()).slice(atCut));
+    expect(run.id).toBe(cut.id);
+    expect(later.map(entry => ({ kept: entry.threadId === kept, here: entry.threadId === conversation(run), message: copies(read(entry), "Now the third span."),
+      ...parts(entry, marker, guidanceOf(run)) }))).toEqual([{ kept: false, here: true, message: 1, ...FIRST_OPEN }]);
   }, CASE_MS);
 
   /** The whole first message, only without the history: nobody could read that. */
