@@ -94,7 +94,7 @@ describe("a task on hold after a failed setup", () => {
         if (!machines.workspace) throw new Error("mount: /srv/internal: wrong fs type");
         return local.realizeWorkspace!(input);
       } }] }) });
-    const app = (runId?: string, actorId = agentId) => {
+    const app = (runId?: string, actorId = agentId, database = db) => {
       const server = express();
       server.use(express.json());
       server.use((req, _res, next) => {
@@ -103,7 +103,7 @@ describe("a task on hold after a failed setup", () => {
             memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
         next();
       });
-      server.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
+      server.use("/api", issueRoutes(database, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
       server.use(errorHandler);
       return server;
     };
@@ -121,18 +121,19 @@ describe("a task on hold after a failed setup", () => {
     };
 
     /** The held task's recovery action is closed as blocked, as the command line does it: the status stays. */
-    const closeHoldAsBlocked = async (runId?: string, actorId = agentId) => {
-      const response = await request(app(runId, actorId)).post(`/api/issues/${issueId}/recovery-actions/resolve`)
+    const closeHoldAsBlocked = async (runId?: string, actorId = agentId, database = db) => {
+      const [hold] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.status, "active")));
+      const response = await request(app(runId, actorId, database)).post(`/api/issues/${issueId}/recovery-actions/resolve`)
         .send({ outcome: "blocked", sourceIssueStatus: "blocked", resolutionNote: "Leave it blocked." });
       expect(response.status, JSON.stringify(response.body)).toBe(200);
-      expect(await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
-        eq(issueRecoveryActions.status, "active")))).toEqual([]);
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))
+        .toMatchObject([{ status: "resolved", outcome: "blocked" }]);
     };
-
     /** The same by the lead whom the task's agent reports to, from a run of the lead's own. */
-    const closeHoldAsManager = async () => {
+    const closeHoldAsManager = async (database = db) => {
       await db.update(agents).set({ reportsTo: otherAgentId }).where(eq(agents.id, agentId));
-      await asAgent(runId => closeHoldAsBlocked(runId, otherAgentId), otherAgentId);
+      await asAgent(runId => closeHoldAsBlocked(runId, otherAgentId, database), otherAgentId);
     };
 
     /** A run of the task that reports it done, or blocked for a reason, through the real control-plane port and finalizer. */
@@ -289,6 +290,33 @@ describe("a task on hold after a failed setup", () => {
     const [record] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
       eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION)));
     expect(record?.details).toMatchObject({ outcome: "queued", status: "in_progress", previousStatus: "blocked" });
+  }, 120_000);
+
+  it.each([
+    { who: "a person", close: (f: Held, database: typeof db) => f.closeHoldAsBlocked(undefined, undefined, database) },
+    { who: "the agent's manager", close: (f: Held, database: typeof db) => f.closeHoldAsManager(database) },
+  ])("is left alone when the sweep comes just as $who closes the hold as blocked", async ({ close }) => {
+    const f = await heldTask();
+    await f.age(20);
+    f.machines.available = true;
+    let swept = false;
+    // The sweep looks right after each commit of the request, before the server does anything else for it.
+    const transaction = db.transaction.bind(db);
+    const watched = new Proxy(db, { get: (target, key, receiver) => key !== "transaction" ? Reflect.get(target, key, receiver)
+      : async (...args: Parameters<typeof transaction>) => {
+        const result = await transaction(...args);
+        const open = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+          .where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId), eq(issueRecoveryActions.status, "active")));
+        if (!swept && !open.length) {
+          swept = true;
+          await f.sweep(0);
+        }
+        return result;
+      } });
+    await close(f, watched);
+    expect(swept).toBe(true);
+    expect((await f.continuations()).map(run => run.status)).toEqual([]);
+    expect((await f.task()).status).toBe("blocked");
   }, 120_000);
 
   it("goes on although an agent repeats the status without a word", async () => {
