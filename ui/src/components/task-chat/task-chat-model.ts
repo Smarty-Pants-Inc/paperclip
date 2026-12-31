@@ -270,8 +270,41 @@ export interface TaskChatAutoReview {
   rationale?: string;
 }
 
+/** Ours: what a call says about a saved answer's file (lookups.ts). */
+export interface TaskChatFileCall {
+  tool: "save_api_response" | "call_api" | "download_artifact";
+  /** The API operation that was read. */
+  operation?: string;
+  /** File ID an answer was saved under. */
+  saved?: string;
+  /** File ID a download asked for. */
+  fetched?: string;
+  /** The API refused the request. */
+  refused?: true;
+  /** The request hands out a stored file: its answer is that file, not something that was looked up. */
+  ofFile?: true;
+  httpStatus?: number;
+}
+
+/** Ours: a row that shows one look-up, a saved answer together with its download. */
+export interface TaskChatLookup {
+  /** `started`: a finished reply's earlier line, for a look-up whose row stands further down. It says no outcome. */
+  state: "running" | "done" | "failed" | "stopped" | "started";
+  operation?: string;
+  httpStatus?: number;
+  /** Shown inside an opened run of look-ups, where the operation tells the rows apart. */
+  named?: true;
+}
+
+export interface TaskChatFileCallFacts {
+  fileCall?: TaskChatFileCall;
+  lookup?: TaskChatLookup;
+  /** This call draws no row of its own: it is part of the look-up shown at this item. It carries that look-up too. */
+  partOfLookup?: string;
+}
+
 /** A tool invocation row (ACP tool_call / tool_call_update). */
-export interface TaskChatToolItem {
+export interface TaskChatToolItem extends TaskChatFileCallFacts {
   id: string;
   kind: "tool";
   /** First invocation, not its later result/update time. */
@@ -481,7 +514,7 @@ export interface TaskChatProtocolChild {
   result?: string;
 }
 
-export interface TaskChatProviderActivityItem {
+export interface TaskChatProviderActivityItem extends TaskChatFileCallFacts {
   id: string;
   kind: "protocol";
   surface: "provider_activity";
