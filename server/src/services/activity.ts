@@ -56,6 +56,8 @@ export interface ActivityFilters {
   readCondition?: SQL<boolean>;
   skillCondition?: SQL;
   dashboardUserId?: string | null;
+  /** Fork: the reader is a person's key or assistant connection, which reads no link thread. See `actsForThePerson`. */
+  actsForPerson?: boolean;
 }
 
 const DEFAULT_ACTIVITY_LIMIT = 100;
@@ -558,7 +560,7 @@ export function activityService(db: Db) {
       eq(activityLog.companyId, filters.companyId),
       skillCondition,
       ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
-      ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
+      ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues, actsForPerson: filters.actsForPerson })] : []),
       // Connection content deletion case rows (content-deletion-case.ts) carry a connection's full id and its case
       // task; like case rows, they are not company activity.
       ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`] : []),

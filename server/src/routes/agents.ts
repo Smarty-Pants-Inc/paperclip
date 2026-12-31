@@ -7,7 +7,7 @@ import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun,
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
-import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
+import { actsForThePerson, dashboardConversationReadable } from "../services/responsibility-privacy.js";
 import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
 import { composeConnectionInstructions } from "../services/connection-instructions.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -5223,6 +5223,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       readCondition,
       skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
+      ...(actsForThePerson(req.actor) ? { actsForPerson: true } : {}),
     });
     res.json(summary);
   });

@@ -288,6 +288,7 @@ export function activityRoutes(db: Db) {
       readCondition,
       skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
+      ...(actsForThePerson(req.actor) ? { actsForPerson: true } : {}),
     };
     const listed = await svc.listWithActorNames(filters);
     if (listed.length === 0) {
