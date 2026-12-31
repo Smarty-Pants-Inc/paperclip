@@ -63,6 +63,7 @@ import {
 import { unescapeBlockquoteMarkers } from "../lib/blockquote-markdown";
 import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
+import { createExportCleaner } from "../lib/harmless-escapes";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { isSafeMarkdownLinkUrl, markdownEditorPlugins } from "../lib/markdown-editor-plugins";
 import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, readPlainCaret } from "../lib/plain-text-editor";
@@ -807,7 +808,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   const plainTextRef = useRef(plainText);
   plainTextRef.current = plainText;
   const toEditorForm = useCallback((text: string) => plainTextRef.current ? text : prepareMarkdownForEditor(text), []);
-  const toStoredForm = useCallback((text: string) => plainTextRef.current ? text : toStoredMarkdown(text), []);
+  // Compare the Markdown the reader sees, after restoring brackets and quotes.
+  const cleanExport = useMemo(createExportCleaner, []);
+  const toStoredForm = useCallback((text: string) => plainTextRef.current ? text : cleanExport(toStoredMarkdown(text)), [cleanExport]);
   const lastExport = useRef<{ stored: string; prepared: string } | null>(null);
   const editorValue = useMemo(() => {
     if (plainText) return value;
