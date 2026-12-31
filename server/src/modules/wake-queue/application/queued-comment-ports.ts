@@ -208,6 +208,8 @@ export interface QueuedCommentSteeringTransaction<Identity> {
     turnId: string;
     combinedOpeningId?: string;
     remainingIds: string[];
+    /** Fork: when and where the run recorded that the model read the message, for a send whose receipt never came. */
+    read?: { at: Date; afterEventSeq: number };
   }): Promise<QueuedCommentQueueSnapshot | null>;
 }
 

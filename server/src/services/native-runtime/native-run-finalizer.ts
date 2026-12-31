@@ -147,6 +147,7 @@ import {
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
+import { settleReadSteers } from "../../modules/wake-queue/index.js";
 import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
 import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -1204,6 +1205,8 @@ export async function recoverCommittedNativeChatResponse(
   db: Db,
   input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean },
 ): Promise<boolean> {
+  // Fork: a message sent without a receipt that the model read counts before the replies are told apart.
+  await settleReadSteers(db, input);
   return withRunResponsePresentationTiming(input.runId, () => recoverCommittedNativeChatResponseInScope(db, input));
 }
 

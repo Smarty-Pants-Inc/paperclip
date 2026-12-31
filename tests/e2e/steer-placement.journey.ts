@@ -89,6 +89,35 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
   return { dir, waitFor, send, stop, editor, expectSteered, conversation };
 }
 
+test("a message read without a receipt gets one reply, also after reload", async ({ page }) => {
+  const chat = await openChat(page, { text });
+  try {
+    writeFileSync(join(chat.dir, "lose-receipt"), "");
+    await chat.send("Check this week's plan.");
+    await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+    await chat.send(text);
+    await chat.waitFor("steered");
+    const { id } = await chat.conversation();
+    const comments = await json(await page.request.get(`/api/issues/${id}/comments`));
+    const message = comments.find((row: { body: string }) => row.body === text);
+    // Give the scripted provider the input id. It ends the turn without acknowledging or answering that input.
+    writeFileSync(join(chat.dir, "comment"), message.id);
+    writeFileSync(join(chat.dir, "finish"), "");
+    const history = page.getByTestId("task-chat-history-content");
+    const answer = history.getByText("Last week's plan was shorter.", { exact: true });
+    await expect(answer).toBeVisible({ timeout: 60_000 });
+    await expect.poll(async () => (await chat.conversation()).conversationState).toBe("waiting");
+    await page.reload();
+    await expect(answer).toBeVisible();
+    await expect(history.getByText(text, { exact: true })).toBeVisible();
+    const saved = await json(await page.request.get(`/api/issues/${id}/comments`));
+    expect(saved.filter((row: { authorAgentId: string }) => row.authorAgentId).map((row: { body: string }) => row.body).sort())
+      .toEqual(["Last week's plan was shorter.", "This week's plan is ready."]);
+  } finally {
+    await chat.stop();
+  }
+});
+
 test("a text sent while the reply starts stays in the feed until steered", async ({ page }) => {
   const chat = await openChat(page, { text });
   const hold = join(chat.dir, "hold");

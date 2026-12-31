@@ -58,7 +58,9 @@ export function isTerminalRunStatus(
 const HEARD_INPUT_DRIVER_START_MS = Date.parse("2026-11-30T21:20:21Z");
 
 /** ACK identifies an input; only a session read can open its output slot. */
-export function steeringDeliveryPoints(entries: readonly TranscriptEntry[], startedAtMs?: number) {
+export function steeringDeliveryPoints(entries: readonly TranscriptEntry[], startedAtMs?: number,
+  /** Fork: messages the server has on record as steered into this run. The log has no receipt when the provider's answer was lost. */
+  wasSteered?: (id: string) => boolean) {
   type Point = { atMs: number; afterEventSeq?: number };
   type Turn = {
     inputSeen: boolean;
@@ -123,7 +125,7 @@ export function steeringDeliveryPoints(entries: readonly TranscriptEntry[], star
     if (identity !== undefined) {
       turn.inputSeen = true;
       if (identity === "opening") opening ??= point;
-      else if (ackIds.get(event.turnId)?.has(identity) && !byQuestion.has(identity)) byQuestion.set(identity, point);
+      else if ((ackIds.get(event.turnId)?.has(identity) || wasSteered?.(identity)) && !byQuestion.has(identity)) byQuestion.set(identity, point);
       // An identified but unacknowledged input is not another question's read.
       continue;
     }
