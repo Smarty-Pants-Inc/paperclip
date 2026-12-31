@@ -196,6 +196,15 @@ export const keptPersonPauseMessageSql = sql`(${personWaitingWakeSql} and (${ord
   and (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
     or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))`;
 
+// Keep the original, unadmitted press, not a dispatch wake or an automatic Retry.
+// The Retry sweep rechecks authority and blockers; replay as a message would lose its identity.
+export const keptPauseRetrySql = sql`coalesce((${agentWakeupRequests.status} = 'deferred_issue_execution'
+  and ${agentWakeupRequests.reason} = 'task_retry'
+  and ${agentWakeupRequests.payload}#>>'{taskRetry,generationId}' = ${agentWakeupRequests.id}::text
+  and ${agentWakeupRequests.payload}#>'{taskRetry,initiatedBy}' is null
+  and ${agentWakeupRequests.payload}#>>'{taskRetry,pressedBy,kind}' in ('person', 'agent')
+  and (${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql})), false)`;
+
 /** The lifted pause sends only the task assignee's saved messages. */
 const agentsOwnTaskSql = sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
   and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'

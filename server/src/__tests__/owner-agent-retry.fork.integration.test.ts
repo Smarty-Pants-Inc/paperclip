@@ -358,7 +358,7 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
         const answer = await press(who === "P" ? byP : asAgent(w, w.SP, await w.pressingRun(w.SP, w.P), w.P), task.issueId, task.runId);
         expect(answer.status, JSON.stringify(answer.body)).toBe(202);
       };
-      // A pause that still settles cancels a Retry that waits (a known limit, older than this change), so wait until it has.
+      // Settle the pause first so only the order of the message and the press varies here.
       await until(async () => (await db.select({ state: agents.lifecycleState }).from(agents).where(eq(agents.id, w.B)))[0]?.state === "paused" || undefined,
         "the builder's pause did not settle");
       if (order === "written before the press") { await write(); await pressIt(); } else { await pressIt(); await write(); }
@@ -645,8 +645,7 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     const board = await asPerson(w.P);
     const paused = await call("POST", `/agents/${w.B}/pause`, board, {});
     expect(paused.status, JSON.stringify(paused.body)).toBeLessThan(300);
-    // The pause's own stop settles before the press: while the builder is still "pausing", its lifecycle stop cancels
-    // the agent's queued work, a press made meanwhile included.
+    // Exercise a settled pause here. Presses during the stop are covered in retry-while-pausing.
     let settledPause = false;
     for (let step = 0; step < 300 && !settledPause; step++) {
       const [builder] = await server.db.select({ state: agents.lifecycleState }).from(agents).where(eq(agents.id, w.B));

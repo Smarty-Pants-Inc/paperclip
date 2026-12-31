@@ -31,9 +31,10 @@ records who pressed it, and every reader of a Retry reads that record.
 - It presses only from its own live run, with that run's own token. An API key of the agent does not count, also when it
   names a live run. A main agent on an adapter that gives its runs no token cannot press for you: `acpx_local`,
   `cursor_cloud`, `headless`, `hermes_gateway`, `http` and `openclaw_gateway`.
-- "Accepted" is not "started". A Retry that waits (a paused agent, a busy task) is accepted and starts later. It is
-  declined if the switch, the binding or the grant it was pressed by has gone by then. It ends if a newer run on the
-  task has replaced it.
+- "Accepted" is not "started". If you or your main agent press Retry before or during a pause, a waiting Retry
+  stays saved. It starts once after the agent resumes and any tasks it depends on finish. You need not press again.
+  Your main agent's Retry is declined if the switch, the binding or the grant it used has gone by then. A newer run
+  on the task replaces a waiting Retry.
 - It does not send your answers that a Stop gave back. If you answered a card and then stopped the work, that answer stays
   saved until you write on the task or press Retry yourself. When the server counts such answers, the result of its press
   names their number (`answersWaiting`, with one sentence, never their text), so that it can tell you. A result without a
