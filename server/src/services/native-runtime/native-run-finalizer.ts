@@ -34,7 +34,9 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { answerCustody } from "../question-response-delivery.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, pendingNativeGovernance, POSTED_BEFORE_FILES, WAITING_TASK_REASONS, waitingTurnPresentsAnswer } from "./native-governance.js";
+import { addLateAnswerNotice, LATE_ANSWER_WINDOW_MS, postUnsavedAnswer } from "./late-answer.fork.js";
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -911,6 +913,9 @@ async function recordRetryableFailure(input: {
     await emitAgentTaskRun(input.db, terminalRunToEmit);
     void reportRunFailure(input.db, terminalRunToEmit);
   }
+  // Fork: the answer doesn't wait for the files. A failure here never changes what was just recorded; the next failed copy or the next start tries again.
+  if (input.failureScope === "workspace") await postUnsavedAnswer(input.db, { companyId: input.run.companyId, issueId: input.coordinator.issueId, runId: input.run.id })
+    .catch(error => logger.warn({ runId: input.run.id, error }, "The answer of a turn with unsaved files could not be posted"));
   return {
     ...input.coordinator,
     ...outcome,
@@ -1320,8 +1325,12 @@ async function recoverCommittedNativeChatResponseInScope(
         typeof recordedPresentation.commentId === "string" ||
         (recordedPresentation.commentAction !== undefined && recordedPresentation.commentAction !== "create") ||
         record(run.contextSnapshot).skipIssueComment === true
-      )
+      ) {
+        // Fork: its answer went on the task before its files were saved. Now that its status is decided, a chat's turn can close.
+        settledWithoutReply = isConversation(issue) && !input.steeredRepliesOnly && Array.isArray(recordedPresentation.reasonCodes)
+          && recordedPresentation.reasonCodes.includes(POSTED_BEFORE_FILES);
         return false;
+      }
       // Asked only where an answer that isn't in the thread yet is about to be posted.
       const tooLateToPost = async () => !input.steeredRepliesOnly && await leavesOldReopenedAnswer(tx, run);
       if (input.onlyWhenDue) {
@@ -1394,6 +1403,7 @@ async function recoverCommittedNativeChatResponseInScope(
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
+        if (!isExternalChatPresentationContext(run.contextSnapshot)) await addLateAnswerNotice(db, tx, { ...input, writtenAt: accepted.createdAt, under: comment });
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             presentationDecision: { ...resolved.decision, commentId: comment.id,
@@ -1438,7 +1448,16 @@ async function recoverCommittedNativeChatResponseInScope(
           finalizationPhase: coordinator.phase,
           finalizationReasonCode: decision.reasonCode,
         });
-      const ordinaryTaskReply = (!conversation || (currentConversation && !externalChatContext)) &&
+      // Fork: after a day an answer would read as said today, so it stays in the run's record.
+      const young = run.finishedAt.getTime() > Date.now() - LATE_ANSWER_WINDOW_MS;
+      // Fork: the live path's rule for a task's turn that ended waiting, for one that the server didn't get to post.
+      const waitingTask = !conversation && !externalChatContext && !boardResponseTaskReply && result.reportedWorkDisposition === "yielded" &&
+        terminal.reportedWorkDisposition === "yielded" && WAITING_TASK_REASONS.includes(String(decision.reasonCode)) && young;
+      const waitingTurnFinished = waitingTask && !nativeRunTurnStopRequested(run.resultJson) &&
+        await waitingTurnPresentsAnswer({ db: tx, ...input, agentId: run.agentId, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode });
+      // Fork: a finished task's turn without a closing message shows its summary, as on the live path.
+      const summaryAnswers = waitingTask || !conversation && !externalChatContext && result.reportedWorkDisposition === "done" && young;
+      const ordinaryTaskReply = waitingTask || (!conversation || (currentConversation && !externalChatContext)) &&
         ((result.reportedWorkDisposition === "done" && terminal.reportedWorkDisposition === "done") ||
           (!conversation && result.reportedWorkDisposition === "needs_review" && terminal.reportedWorkDisposition === "needs_review") ||
           boardResponseTaskReply ||
@@ -1492,7 +1511,7 @@ async function recoverCommittedNativeChatResponseInScope(
             turnId: accepted.turnId, resultJson: run.resultJson,
           });
         }
-        if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
+        if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply && !summaryAnswers) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
           .from(issueComments).where(and(
@@ -1515,6 +1534,9 @@ async function recoverCommittedNativeChatResponseInScope(
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
           }),
           boardResponseTurnFinished: boardResponseTaskReply,
+          waitingTurnFinished,
+          finalTextAsSaved: waitingTurnFinished && finalAgentMessage && mayContainInventedHostLink(finalAgentMessage.text)
+            ? relativizeInventedHostLinks(finalAgentMessage.text, { companyPrefix: issue.identifier?.split("-")[0] ?? null, ownOrigin: instancePublicOrigin() }) : null,
           interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
           existingComment,
           finalAgentMessage,
@@ -1603,17 +1625,17 @@ async function recoverCommittedNativeChatResponseInScope(
           }).where(eq(heartbeatRuns.id, run.id));
           return false;
         }
-        if (conversation && resolved.decision.commentAction === "none") {
+        if ((conversation || waitingTask) && resolved.decision.commentAction === "none") {
           // The turn's own question or confirmation card presents it, as on
           // the live path. Record that decision once so the turn settles and
           // leaves the pending presentation set.
           await tx.update(heartbeatRuns).set({
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
               presentationDecision: { ...resolved.decision,
-                reasonCodes: [...resolved.decision.reasonCodes, "committed_conversation_interaction_presented"] },
+                reasonCodes: [...resolved.decision.reasonCodes, conversation ? "committed_conversation_interaction_presented" : "committed_task_wait"] },
             })}::jsonb`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
-          settledWithoutReply = true;
+          settledWithoutReply = conversation;
           return false;
         }
         if (!resolved.text || resolved.decision.commentAction !== "create" || await tooLateToPost()) return false;
@@ -1625,6 +1647,7 @@ async function recoverCommittedNativeChatResponseInScope(
             ? { authorizationReason: replyAuthorization, clientRequestId: finalAgentMessage.replyKey }
             : { authorizationReason: replyAuthorization, completionReply: true }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
+        if (!externalChatContext) await addLateAnswerNotice(db, tx, { ...input, writtenAt: accepted.createdAt, under: comment });
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
             presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : { ...resolved.decision, commentId: comment.id }),

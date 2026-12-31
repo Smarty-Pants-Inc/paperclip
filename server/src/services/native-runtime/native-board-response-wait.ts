@@ -184,6 +184,11 @@ export async function readNativeBoardResponseWaitOrigin(
   };
 }
 
+/** What a person's question gets as its reply: the closing message, and the summary under it if it says something else. */
+export function boardReplyText(closing: string | null | undefined, summary: string): string {
+  return !closing ? summary.trim() : flat(closing).includes(flat(summary)) ? closing : `${closing}\n\n${summary.trim()}`;
+}
+
 /**
  * Only an unchanged, directly admitted Board comment can make response_wake a
  * passive wait. Context snapshots, model prose and automatic retry ancestry do
@@ -367,8 +372,7 @@ export async function readNativeBoardResponseWaitSource(
   const finalAgentMessage = await readBoundBoardFinal(db, binding, run.nativeSessionId, accepted.result.turnId);
   // The final carries the answer; a question asked only in the summary must not be lost. The reply is posted masked
   // as the run's events are (replyText); it is compared with the run's comments as written (sourceReplyText).
-  const sourceReplyText = !finalAgentMessage ? result.summary.trim() : flat(finalAgentMessage.text).includes(flat(result.summary))
-    ? finalAgentMessage.text : `${finalAgentMessage.text}\n\n${result.summary.trim()}`;
+  const sourceReplyText = boardReplyText(finalAgentMessage?.text, result.summary);
   return {
     source: {
       schema: "paperclip.native_board_response_wait.v1",

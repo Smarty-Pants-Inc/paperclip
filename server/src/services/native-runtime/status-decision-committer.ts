@@ -39,7 +39,7 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 import { computeMaterializedIssueSchemaBlocks } from "../issue-structured-fields.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
+import { lockNativeGovernanceSources, pendingNativeGovernance, POSTED_BEFORE_FILES } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
@@ -2720,7 +2720,10 @@ export async function commitNativeStatusDecision(input: {
       ))).some(comment => boardReplyForComparison(comment.body) === storedAnswer);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
-      if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
+      // Fork: nor does an answer come again that went on the task before the turn's files were saved, also if somebody took it away since.
+      const [early] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId),
+        eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.resultJson} #> '{presentationDecision,reasonCodes}' ? ${POSTED_BEFORE_FILES}::text`));
+      if (!postedAsWritten && !early) await issueService(tx as unknown as Db).addComment(
         input.issueId,
         boardReply.replyText,
         { agentId: boardReply.source.agentId, runId: input.runId },
