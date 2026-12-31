@@ -5570,6 +5570,9 @@ export function recoveryService(
     const candidateIssueIds = candidates.map((issue) => issue.id);
     const unfinishedGoalBindings = new Set<string>();
     if (candidateIssueIds.length > 0) {
+      // The session index begins with the company, so name the candidates' companies. A binding is looked up below
+      // by the task's own company, so another company's row never counted.
+      const candidateCompanyIds = [...new Set(candidates.map((issue) => issue.companyId))];
       const pausedGoals = await db
         .select({
           companyId: agentTaskSessions.companyId,
@@ -5579,6 +5582,7 @@ export function recoveryService(
         .from(agentTaskSessions)
         .where(
           and(
+            inArray(agentTaskSessions.companyId, candidateCompanyIds),
             inArray(agentTaskSessions.taskKey, candidateIssueIds),
             sql`${agentTaskSessions.goalStatus} is not null`,
             sql`${agentTaskSessions.goalStatus} <> 'complete'`,
