@@ -46,7 +46,6 @@ describeEmbeddedPostgres("instance settings service", () => {
       enableStreamlinedUi: true,
       enableApps: true,
       enableMcpAggregators: true,
-      enablePrimaryAgentLinks: false,
       enableAgentChat: true,
       enablePublicMcp: true,
       enableOpenAiDot: false,
