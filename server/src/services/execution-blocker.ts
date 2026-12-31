@@ -657,8 +657,8 @@ function projectExecutionBlocker(input: {
     }
   } else if (!restoreHold && run?.status === "cancelled" && !eligibleContinuation && !canRetry && action.cause === "legacy_execution_requires_reconciliation") {
     if (input.startAfterStop === "running") nextAction = "The agent is working on this task.";
-    else if (input.startAfterStop === "message") nextAction = "Your message is waiting. The agent starts automatically.";
-    else if (input.startAfterStop === "planned") nextAction = "The task continues automatically.";
+    else if (input.startAfterStop === "message") nextAction = "A message is waiting. The agent starts as soon as it can.";
+    else if (input.startAfterStop === "planned") nextAction = "The task continues as soon as it can.";
     else nextAction += " Inspect the run before sending a new message to request continuation.";
   }
   if (withoutWorkspace && (restoreHold || run?.status === "cancelled") && !run?.resultJson?.externalWorkspaceInspection) {

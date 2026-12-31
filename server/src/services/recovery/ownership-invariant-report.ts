@@ -462,7 +462,7 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
   // hash every wake request of the company and read each payload.
   const rows = await db.execute<{ id: string; company_id: string; issue_id: string; agent_id: string }>(sql`
     with dropped as materialized (
-      select c.id, c.company_id, c.issue_id, c.created_at, i.assignee_agent_id as agent_id from issue_comments c
+      select c.id, c.company_id, c.issue_id, c.created_at, c.author_user_id, i.assignee_agent_id as agent_id from issue_comments c
       join issues i on i.id = c.issue_id and i.company_id = c.company_id
       where c.author_user_id is not null and c.deleted_at is null
         and c.author_agent_id is null and c.created_by_run_id is null and c.created_at >= ${since}::timestamptz
@@ -481,7 +481,7 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
     )
     select c.id, c.company_id, c.issue_id, c.agent_id from dropped c
     where ${taskRuns("closing", sql`closing.agent_id = c.agent_id and closing.status = 'succeeded'
-        and closing.started_at < c.created_at and closing.finished_at >= c.created_at`)}
+        and (closing.started_at < c.created_at or ${anotherPersonsRetrySql("closing")}) and closing.finished_at >= c.created_at`)}
       and not ${taskRuns("r", sql`r.status in ('queued', 'running', 'scheduled_retry')`)}
     order by c.created_at limit ${Math.min(limit, MAX_RECORDS_PER_KIND)}`);
   // Consumption is per comment: a later run counts only if it received this
@@ -539,11 +539,19 @@ export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: num
 
 /** After taking the issue lock, repeat the scan for just the reported comment. */
 export async function userCommentStillWithoutWake(tx: Db, companyId: string, issueId: string, commentId: string) {
-  const rows = await findUnwokenComments(tx, sql`c.company_id = ${companyId} and c.issue_id = ${issueId} and c.id = ${commentId}`, 1);
+  const rows = await findUnwokenComments(tx, sql`c.company_id = ${companyId} and c.issue_id = ${issueId} and c.id = ${commentId}`, 1, true);
   return rows.length > 0;
 }
 
-function findUnwokenComments(db: Db, scope: SQL, limit: number) {
+/** Fork, SQL: a retry planned before the comment for somebody else. It opens without the comment
+ * (messagesKeptForTheirOwnRun), so its later start doesn't show that the comment was read. */
+function anotherPersonsRetrySql(run: "closing" | "r") {
+  const r = sql.raw(run);
+  return sql`(${r}.retry_of_run_id is not null and ${r}.created_at <= c.created_at and ${r}.responsible_user_id is distinct from c.author_user_id)`;
+}
+
+/** `recheck`: only what the comment itself still owes. A start that came since the first look says nothing about it. */
+function findUnwokenComments(db: Db, scope: SQL, limit: number, recheck = false) {
   // Run lookups are taskRuns probes. `offset 0` also keeps the steer check's
   // event lookup a per-row index lookup; without it PostgreSQL can build a
   // hash join over all events of the company.
@@ -552,7 +560,7 @@ function findUnwokenComments(db: Db, scope: SQL, limit: number) {
   // check, which reads run event payloads.
   return db.execute<{ id: string; company_id: string; issue_id: string; created_at: string }>(sql`
     with unwoken as materialized (
-      select c.id, c.company_id, c.issue_id, c.created_at from issue_comments c
+      select c.id, c.company_id, c.issue_id, c.created_at, c.author_user_id from issue_comments c
       join issues i on i.id = c.issue_id and i.company_id = c.company_id
       where c.author_user_id is not null and c.deleted_at is null
         and c.author_agent_id is null and c.created_by_run_id is null
@@ -560,15 +568,15 @@ function findUnwokenComments(db: Db, scope: SQL, limit: number) {
         and i.assignee_agent_id is not null and i.conversation_agent_id is null
         and (i.status in ('todo', 'in_progress') or (i.status = 'blocked' and ${commentWasForWorkSql(sql`c`)})
           or (i.status = 'done' and ${taskClosedByAgentSql(sql`c.company_id`, sql`c.issue_id`)}))
-        and i.execution_run_id is null
+        and (${recheck} or i.execution_run_id is null)
         and not exists (select 1 from agent_wakeup_requests w where w.company_id = c.company_id
           and w.payload->>'issueId' = c.issue_id::text
           and (w.payload->>'commentId' = c.id::text
             or coalesce(w.payload#>'{_paperclipWakeContext,wakeCommentIds}', '[]'::jsonb) ? c.id::text))
     ), candidate as materialized (
       select c.id, c.company_id, c.issue_id, c.created_at from unwoken c
-      where not ${taskRuns("r", sql`(r.status in ('queued', 'running', 'scheduled_retry')
-          or coalesce(r.started_at, r.created_at) >= c.created_at)`)}
+      where (${recheck} or not ${taskRuns("r", sql`(r.status in ('queued', 'running', 'scheduled_retry')
+          or (coalesce(r.started_at, r.created_at) >= c.created_at and not ${anotherPersonsRetrySql("r")}))`)})
         and ${taskRuns("prior", sql`true`)}
     )
     select c.id, c.company_id, c.issue_id, c.created_at::text as created_at from candidate c

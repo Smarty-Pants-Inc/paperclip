@@ -40,11 +40,12 @@ export async function messagesKeptForTheirOwnRun(db: Pick<Db, "select">, input: 
   const rows = await db.select({ id: issueComments.id }).from(heartbeatRuns)
     .innerJoin(issueComments, and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId)))
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId),
-      or(isNotNull(heartbeatRuns.retryOfRunId), sql`${heartbeatRuns.contextSnapshot}->>'retryOfRunId' is not null`),
       writtenByAnother(heartbeatRuns.responsibleUserId),
       // A different server can start the retry between the comment commit and its wake.
       // Both creation times come from the database; older history still needs a waiting receipt.
-      or(gte(issueComments.createdAt, heartbeatRuns.createdAt),
+      // An ordinary run can take in anybody's message, but not one that already waits for a run of its own.
+      or(and(or(isNotNull(heartbeatRuns.retryOfRunId), sql`${heartbeatRuns.contextSnapshot}->>'retryOfRunId' is not null`),
+          gte(issueComments.createdAt, heartbeatRuns.createdAt)),
         sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${input.companyId}
           and ${agentWakeupRequests.agentId} = ${input.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'
           and ${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}

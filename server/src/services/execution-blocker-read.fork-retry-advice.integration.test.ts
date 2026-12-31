@@ -75,11 +75,11 @@ describe.skipIf(!support.supported)("execution blocker Retry advice and recovery
     expect((await blockerOf(await held("running", stored))).nextAction).toBe(shown);
   });
 
-  const wait = "Your message is waiting. The agent starts automatically.";
+  const wait = "A message is waiting. The agent starts as soon as it can.";
   const inspect = "Automatic recovery stopped. Inspect the run before sending a new message to request continuation.";
   it.each([
     ["queued", 0, wait], ["scheduled_retry", 0, wait], ["running", 0, "The agent is working on this task."],
-    ["queued wake", 0, wait], ["deferred", 1, wait], ["settling", 1, wait], ["automatic", 0, "The task continues automatically."],
+    ["queued wake", 0, wait], ["deferred", 1, wait], ["settling", 1, wait], ["automatic", 0, "The task continues as soon as it can."],
     ["before Stop", 1, inspect], ["input only", 1, inspect], ["unverified", 1, inspect], ["none", 0, inspect],
   ] as const)("after Stop, asks for a message only without a start: %s", async (plan, savedMessageCount, expected) => {
     const stopped = new Date("2020-01-01T00:01:00Z");

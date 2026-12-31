@@ -3537,7 +3537,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
           if (!pending) return;
           const retryRefused = issue.conversationAgentId && blocker.recoveryActionId === current.id && blocker.runStatus === "cancelled"
-            && blocker.workspaceRecovery?.status === "recovered" && !blocker.workspaceRepairRequired && blocker.canRetry === false;
+            && blocker.canRetry !== true;
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
             body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved"
               + (retryRefused ? "." : "; press Retry to continue."),
