@@ -17710,8 +17710,10 @@ async function executePaperclipNativeSessionAttempt(
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
     };
+    let currentLaunchRequestSeq: number | undefined;
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
+      currentLaunchRequestSeq: () => currentLaunchRequestSeq,
       toolCatalogStartup,
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
@@ -18642,7 +18644,7 @@ async function executePaperclipNativeSessionAttempt(
                 }
               }
               // Invalidate prior stop evidence before a backend can spawn.
-              await appendHeartbeatRunEvent(input.db, {
+              const requested = await appendHeartbeatRunEvent(input.db, {
                 companyId: input.execution.binding.companyId,
                 runId: input.execution.binding.runId,
                 agentId: input.execution.binding.agentId,
@@ -18655,6 +18657,7 @@ async function executePaperclipNativeSessionAttempt(
                 // the work-based budget (provider-attempt-outcome.ts).
                 payload: { hostname: hostname(), providerAttempt: attempt, requestedAt: new Date().toISOString() },
               });
+              currentLaunchRequestSeq = requested.row.seq;
               // Fail mode (restart chaos only) is a runnerd start that failed before the process existed.
               crashPoint("native.process_start.after_requested_before_spawn", { fail: () => Object.assign(
                 new Error("spawn paperclip-runnerd EAGAIN"), { code: "EAGAIN", syscall: "spawn paperclip-runnerd" }) });
@@ -24148,6 +24151,8 @@ export function remoteCheckpointIncompleteFailure(
 
 /** Production runnerd backend seam, exported so provider wiring can be regression tested. */
 export async function createRunnerdBackend(input: {
+  /** Admission records this request before the backend restores state and launches the Runner. */
+  currentLaunchRequestSeq?: () => number | undefined;
   toolCatalogStartup?: NativeToolCatalogStartup;
   takeWarmAppTools?: ReturnType<typeof warmAppCatalog>["take"];
   executionContext?: NativeExecutionContext;
@@ -26672,6 +26677,7 @@ async function createRunnerdBackendWithinSessionClaim(
       normalizedSessionId: sessionId, manifest: backup.manifest,
       manifestSha256: nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json"))),
       targetProviderLeaseId: sandboxLeaseAcquisition?.providerLeaseId ?? null,
+      currentLaunchRequestSeq: input.currentLaunchRequestSeq?.(),
     });
   };
 
