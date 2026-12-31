@@ -64,9 +64,11 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
   const runIds = pin.missingRunIds.filter(id => !pin.rememberedRunIds?.includes(id));
   const missing = run?.issueId && runIds.length ? await db.select({ context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.id, runIds))) : [];
+  const { continuationOriginCommentIds } = await import("../execution-continuation.js");
   const said = run?.issueId && missing.length ? await saidInTurns(db, { db, companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, before: run.createdAt,
     // The messages of this run are in its own text.
     excludeCommentIds: messagesOf(run.context),
+    openingRun: { id: runId, takenIn: () => continuationOriginCommentIds(run.context) },
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: await replayThrough(run.context ?? {}) },
   { runIds, delivered: run.delivered ?? null, commentIds: missing.flatMap(turn => messagesOf(turn.context)), cardIds: missing.flatMap(turn => cardsOf(turn.context)),
