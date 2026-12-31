@@ -17,6 +17,8 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { agentmailMessageSchema } from "../services/agentmail-api.js";
 import { emailChannelService } from "../services/email-channels.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { createReassignmentStop } from "../services/heartbeat/runtime-execution.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { checkedWith, openQueue, taskWritesDatabase } from "./helpers/task-writes.fork.js";
 import { waitingMessages } from "./helpers/waiting-messages.fork.js";
@@ -352,7 +354,7 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     }, 120_000);
   });
 
-  const short = (actor: object, way: "cancel" | "claim" | "claim/complete" | "reopen" | "ask" | "confirm" | "dependencies", body: object) => {
+  const short = (actor: object, way: "cancel" | "claim" | "claim/complete" | "reopen" | "assign" | "handoff" | "ask" | "confirm" | "dependencies", body: object) => {
     const server = express();
     server.use(express.json());
     server.use((req, _res, next) => { req.actor = { companyId: t.companyId, ...actor } as Express.Request["actor"]; next(); });
@@ -627,6 +629,96 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       const second = await short(herself(), way, await ways[way]());
       expect(second.status, JSON.stringify(second.body).slice(0, 300)).toBe(200);
     }, 60_000);
+  });
+
+  // A task that goes to somebody else leaves the start behind that is to bring her words to the agent it had.
+  describe("and to hand the task on", () => {
+    const to = { "another agent": () => ({ assigneeAgentId: t.colleague }), "another agent, as something to do": () => ({ assigneeAgentId: t.colleague, status: "todo" }), "a person": () => ({ assigneeAgentId: null, assigneeUserId: t.person }), "nobody": () => ({ assigneeAgentId: null }) };
+    it.each(Object.keys(to) as (keyof typeof to)[])("to %s is refused, and she is heard afterwards by the task's own agent", async whom => {
+      const hers = await t.personWrites();
+      await isRefused(() => request(t.as(t.yRun)).patch(`/api/issues/${t.x}`).send(to[whom]()));
+      expect(await t.heard(hers)).toBe(true);
+      expect(await t.hearers(hers), "once, by the agent that has the task").toEqual([t.worker]);
+    }, 60_000);
+    it("is refused also while the agent has no free place for her run", async () => {
+      await t.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.worker));
+      const close = await openQueue(database, t.heartbeat);
+      try {
+        const hers = await t.personWrites();
+        await isRefused(() => request(t.as(t.yRun)).patch(`/api/issues/${t.x}`).send(to["another agent"]()));
+        await t.end(t.yRun);
+        await t.db.update(issues).set({ status: "done", completedAt: new Date(), checkoutRunId: null, executionRunId: null }).where(eq(issues.id, t.y));
+        expect(await t.listens(hers, 25_000)).toBe(true);
+        expect(await t.hearers(hers)).toEqual([t.worker]);
+      } finally { await close(); closeProcessRunAdmission(); }
+    }, 60_000);
+    it("is refused for a lead, and the task's own run isn't stopped", async () => {
+      const server = await lead(), own = await t.run(t.x);
+      await t.enter(t.x, { checkoutRunId: own, executionRunId: own });
+      const hers = await t.personWrites();
+      await isRefused(() => request(server).patch(`/api/issues/${t.x}`).send({ assigneeAgentId: t.colleague }));
+      await t.end(own);
+      expect(await t.heard(hers)).toBe(true);
+    }, 60_000);
+    it.each([["assign", {}], ["assign", { force: true }], ["handoff", {}]] as const)("by the short way /%s %j is refused, and she is heard afterwards", async (way, more) => {
+      const server = theRun(t.yRun), hers = await t.personWrites();
+      await lead();
+      await isRefused(() => short(server, way, { ...(way === "assign" ? { assigneeAgentId: t.colleague } : { assignee: "Colleague" }), ...more }));
+      expect(await t.heard(hers)).toBe(true);
+      expect(await t.hearers(hers)).toEqual([t.worker]);
+    }, 60_000);
+    it("goes through when nobody waits, for a person, and for the task's own run", async () => {
+      expect((await request(t.as(t.yRun)).patch(`/api/issues/${t.x}`).send({ assigneeAgentId: t.colleague })).status).toBe(200);
+      await set({ assigneeAgentId: t.worker, status: "in_progress", executionRunId: null, checkoutRunId: null });
+      for (const way of ["assign", "handoff"] as const) {
+        const answer = await short(theRun(t.yRun), way, way === "assign" ? { assigneeAgentId: t.colleague } : { assignee: "Colleague" });
+        expect(answer.status, JSON.stringify(answer.body).slice(0, 300)).toBe(200);
+        expect((await t.task()).assigneeAgentId).toBe(t.colleague);
+        await set({ assigneeAgentId: t.worker, status: "in_progress", executionRunId: null, checkoutRunId: null });
+      }
+      await t.dropFollowUps();
+      await t.personWrites();
+      expect((await request(t.asPerson()).patch(`/api/issues/${t.x}`).send({ assigneeAgentId: t.colleague })).status).toBe(200);
+      await set({ assigneeAgentId: t.worker, status: "in_progress" });
+      await t.dropFollowUps();
+      const own = await t.run(t.x);
+      await t.enter(t.x, { checkoutRunId: own, executionRunId: own });
+      await t.personWrites();
+      expect((await request(t.as(own)).patch(`/api/issues/${t.x}`).send({ assigneeAgentId: null, assigneeUserId: t.person })).status).toBe(200);
+    }, 60_000);
+
+    // The agent's own tool stops the task's run first and saves then. It is asked before the one and at the other.
+    describe("by the agent's tool reassign_task", () => {
+      async function tool(afterStop?: () => Promise<unknown>) {
+        const own = await t.run(t.x, { resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+        await t.enter(t.x, { checkoutRunId: own, executionRunId: own });
+        await t.db.update(agents).set({ role: "ceo" }).where(eq(agents.id, t.worker));
+        const stop = createReassignmentStop(t.db, { getRun: t.heartbeat.getRun, cancelRunInternal: t.heartbeat.cancelRun });
+        const authority = new PaperclipRunnerToolAuthority(t.db, { companyId: t.companyId, agentId: t.worker, issueId: t.y, runId: t.yRun, enqueueWakeup: t.heartbeat.wakeup,
+          stopTaskForReassignment: async target => { await stop(target); await afterStop?.(); } });
+        const hands = async () => authority.execute({ tool: "reassign_task", callId: randomUUID(), arguments: { taskId: t.x, assigneeActorId: t.colleague, expectedAssigneeActorId: t.worker,
+          expectedStatusVersion: (await t.task()).statusVersion, reason: "It fits you better.", idempotencyKey: randomUUID() } })
+          .then(() => ({ status: 200, body: {} }), (error: { status?: number; details?: { code?: string }; message?: string }) => ({ status: error.status ?? 0, body: { details: error.details, error: error.message } }));
+        return { own, hands };
+      }
+      it("is refused, the task's own run isn't stopped, and she is heard afterwards", async () => {
+        const { own, hands } = await tool(), hers = await t.personWrites();
+        await isRefused(hands);
+        await t.end(own);
+        expect(await t.heard(hers)).toBe(true);
+        expect(await t.hearers(hers)).toEqual([t.worker]);
+      }, 60_000);
+      it("is refused also when her message comes between the stop and the save", async () => {
+        const { hands } = await tool(async () => { await t.personWrites(); });
+        expect(await hands()).toMatchObject({ status: 409, body: { details: { code: "person_message_waits" } } });
+        expect((await t.task()).assigneeAgentId).toBe(t.worker);
+      }, 60_000);
+      it("goes through when nobody waits", async () => {
+        const { hands } = await tool();
+        expect(await hands()).toEqual({ status: 200, body: {} });
+        expect((await t.task()).assigneeAgentId).toBe(t.colleague);
+      }, 60_000);
+    });
   });
 
   // Given back, the task has no agent any more. The start that is to bring her words has nobody to bring them to.

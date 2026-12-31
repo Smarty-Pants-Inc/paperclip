@@ -20,6 +20,7 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
+import { assertNoPersonMessageWaits } from "../person-message-waits.fork.js";
 import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "../native-runtime/native-plugin-workspace-finalization.js";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -67,7 +68,7 @@ import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { registerAdapterExecutionControl } from "../adapter-execution-control.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
@@ -354,6 +355,10 @@ export function createReassignmentStop(
   db: Db, { getRun, cancelRunInternal }: Pick<HeartbeatRuntimeExecutionInput["services"], "getRun" | "cancelRunInternal">,
 ): NonNullable<NativeSessionInput["stopTaskForReassignment"]> {
   return async target => {
+    // Fork: the agent's tool hands on only tasks that its run doesn't work on. It is asked here, before the task's own run is stopped, and once more
+    // where the change is saved.
+    const [task] = await db.select().from(issues).where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
+    if (task) await assertNoPersonMessageWaits(db, task, { assigneeAgentId: null }, null);
     await settleLiveRunnerGoalBeforeInterrupt(db, target);
     if (!target.runId) return;
     const prior = await getRun(target.runId);
