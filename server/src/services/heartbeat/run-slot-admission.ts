@@ -1,6 +1,7 @@
 import { agents, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
+import { tryAgentStartSql } from "../../lib/agent-start-gate.js";
 import {
   externalOverlapSubqueriesSql,
   extractSingleSqlRow,
@@ -41,11 +42,13 @@ const AGENT_ROW_WAIT = "50ms";
  * for the row holds up every later claim of its server. So the moment is short: the queue asks again every second. */
 export async function agentRowIsFree(db: Pick<Db, "transaction">, agentId: string): Promise<boolean> {
   try {
-    await db.transaction(async tx => {
-      await tx.execute(sql`select set_config('lock_timeout', ${AGENT_ROW_WAIT}, true)`);
+    return await db.transaction(async tx => {
+      const [probe] = await tx.execute<{ free: boolean }>(sql`select set_config('lock_timeout', ${AGENT_ROW_WAIT}, true),
+        ${tryAgentStartSql(agentId)} as free`);
+      if (!probe.free) return false;
       await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("share");
+      return true;
     });
-    return true;
   } catch (error) {
     const { code, cause } = error as { code?: string; cause?: { code?: string } };
     if ((cause?.code ?? code) !== "55P03") throw error;
@@ -266,10 +269,20 @@ export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: C
   return row;
 }
 
+// The probe ended its transaction. At the last slot check, try again and take the FK's
+// row lock without waiting. A Pause may have committed since the probe, leaving both
+// locks free but the agent stopped (same readiness test as readRunsWaitingForSlot).
+function claimAgentSql(agentId: string) {
+  return sql`and ${agents.lifecycleState} = 'ready' and ${agents.status} not in ('paused', 'terminated', 'pending_approval')
+    and ${tryAgentStartSql(agentId)} for key share skip locked`;
+}
+
 export async function assertNoExternalOverlapAndRunSlotFree(
   tx: ExternalAdmissionTransaction,
   run: ClaimingRun,
 ): Promise<void> {
+  // Without server or model admission the combined read is already the last check.
+  const localOnly = serverRunLimit() === null && runSlotShare() === null;
   const rows = await tx.execute<{
     checkModels: boolean;
     hasHold: boolean;
@@ -289,6 +302,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
       (
         SELECT ${maxConcurrentRunsSql()} FROM ${agents}
         WHERE ${agents.id} = ${run.agentId} AND ${agents.companyId} = ${run.companyId}
+        ${localOnly ? claimAgentSql(run.agentId) : sql.empty()}
       ) AS "agentLimit"
   `);
   const row = extractSingleSqlRow<{
@@ -306,12 +320,12 @@ export async function assertNoExternalOverlapAndRunSlotFree(
     dotBindingId: row.dotBindingId ?? null,
     hasClaimed: Boolean(row.hasClaimed),
   });
-  if (row.agentLimit == null) return;
+  if (row.agentLimit == null) throw new AgentRowHeld(run.agentId);
   const count = Number(row.runningCount ?? 0);
   const limit = Number(row.agentLimit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
   // The combined read cannot see claims committed while waiting for the server lock.
-  await assertServerRunSlotFree(tx, run, row.checkModels);
+  if (!localOnly) await assertServerRunSlotFree(tx, run, row.checkModels);
 }
 
 export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {
@@ -322,18 +336,17 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">,
 export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id" | "agentId">,
   checkModels = runSlotShare() !== null) {
   const limit = serverRunLimit();
-  if (limit === null && !checkModels) return;
-  // A reserved run passes whether or not there is room, so it does not wait for the admission lock.
-  if ((await readReservedRunIds(tx, [run.id])).has(run.id)) return;
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
-  // A separate READ COMMITTED statement sees claims committed while we waited.
-  // Every server's next claim waits for this lock until this transaction ends, and the writes of a claim refer to the
-  // agent, for which the database locks its row. Take that now or let go: nobody may wait for one agent under this lock.
-  const [slot] = await tx.execute<{ at_capacity: boolean; agent_id: string | null }>(sql`select not ${limit === null ? sql`true` : serverRunHasRoomSql(limit)} as at_capacity,
-    (select ${agents.id} from ${agents} where ${agents.id} = ${run.agentId} for key share skip locked) as agent_id`);
+  // Reserved and unlimited claims skip the server lock, not a waiting change to their agent.
+  const limited = (limit !== null || checkModels) && !(await readReservedRunIds(tx, [run.id])).has(run.id);
+  if (limited) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
+  // A separate READ COMMITTED statement sees claims committed while we waited. Never wait
+  // for one agent under the lock shared by every server's claims.
+  const room = limited && limit !== null ? serverRunHasRoomSql(limit) : sql`true`;
+  const [slot] = await tx.execute<{ at_capacity: boolean; agent_id: string | null }>(sql`select not ${room} as at_capacity,
+    (select ${agents.id} from ${agents} where ${agents.id} = ${run.agentId} ${claimAgentSql(run.agentId)}) as agent_id`);
   if (slot.at_capacity) throw new ServerRunSlotsFull("The server has no free run slots.");
   if (!slot.agent_id) throw new AgentRowHeld(run.agentId);
-  if (!checkModels) return;
+  if (!limited || !checkModels) return;
   const r = heartbeatRuns;
   const [held] = await tx.execute(sql`select 1 from (
       select ${runModelMakerSql()} as maker, ${engineerRoleSql} as engineer from ${r} ${modelJoins()} where ${r.id} = ${run.id}

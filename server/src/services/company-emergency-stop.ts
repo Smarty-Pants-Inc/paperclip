@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { and, count, desc, eq, gt, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -471,7 +472,8 @@ export async function emergencyStopCompany(
     // One agent a transaction: his row, and nothing of another agent's.
     await mapWithConcurrency([...new Set(captured.runsToCancel.map(({ agentId }) => agentId))], 4, agentId => step("mark a working agent as stopping",
       () => retryStopTransaction(() => db.transaction(async (tx) => {
-        // His row first: a Resume that came while somebody else held it has the last word, or its new turn would be ended.
+        // His gate and row first: a Resume while somebody else held them has the last word.
+        await lockAgentChange(tx, agentId);
         await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
         if (await stopStands(tx, companyId, captured.stoppedAt)) await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused", agentId);
       }))));

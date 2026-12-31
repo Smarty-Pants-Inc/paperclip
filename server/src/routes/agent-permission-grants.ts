@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { agents, companyMemberships, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { updateAgentPermissionGrantSchema, isUuidLike } from "@paperclipai/shared";
 import { and, eq, ne, sql } from "drizzle-orm";
@@ -34,6 +35,7 @@ export function agentPermissionGrantRoutes(db: Db) {
       // Take the instance lock before either agent row: granting to a manager and report concurrently
       // can otherwise leave the first transaction waiting on a row held by the second.
       if (slots) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:run-slots:delegate', 0))`);
+      await lockAgentChange(tx, id);
       const agent = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status, reportsTo: agents.reportsTo, permissions: agents.permissions })
         .from(agents).where(eq(agents.id, id)).for("update").then(rows => rows[0]);
       if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");

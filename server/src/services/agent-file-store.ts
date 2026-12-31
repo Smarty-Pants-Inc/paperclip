@@ -1,4 +1,5 @@
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
@@ -208,6 +209,7 @@ export function agentFileStore(db: Db) {
       async (tx, agent, root) => fn(tx, agent, root, await authorizeInstructionRead(tx, actor, agent), () => {}),
       () => locked(companyId, agentId, actor, write, fn, texts, prepared, true));
     return withAgentFilesRestoredBeforeLock(() => db.transaction(async tx => {
+      await lockAgentChange(tx, agentId);
       if (write) await assertAgentInteraction(tx, { companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
         operation: "configure", targetAgentId: agentId, lockAgentIds: texts.flatMap(extractAgentMentionIds), lock: "update" });
       const [agent] = await tx.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");

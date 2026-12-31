@@ -10,6 +10,8 @@ import { logger } from "../../middleware/logger.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "../../__tests__/helpers/heartbeat-queue.js";
 import { agentDispatchLockKey, registerAgentDispatchDb } from "../agent-start-lock.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../agent-lifecycle.js";
+import { AgentRowHeld, agentRowIsFree, assertServerRunSlotFree } from "./run-slot-admission.js";
 import { executionProjectionsForRuns } from "../execution-projection.js";
 import { aliasedRun, queuedRunStalledSql } from "../recovery/stalled-queued-run-sql.js";
 import { createHeartbeatQueue } from "./queue.js";
@@ -95,6 +97,86 @@ describe("a free place goes to the most important waiting task", () => {
     };
     return { at, deps, queue, started, settle, drain, ends, endsTurn };
   }
+
+  it.each(["ordinary", "reserved"])("lets a waiting Pause go next, starts the other agent and retries the rest after Resume (%s)", async kind => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "off");
+    const s = server(20), writer = createDb(database.connectionString, { maxConnections: 1 });
+    const agentId = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 12 } } });
+    if (kind === "reserved") await db.insert(userCompanyPreferences).values({ companyId: company, userId: user,
+      primaryAgentId: agentId, primaryAgentInitialized: true });
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i++) ids.push((await waits("medium", { agentId })).runId);
+    const other = await waits("medium");
+    // Count entry, even if a claim later rolls back. Hold the first real claim inside its write;
+    // every subsequent claim also spends a moment inside the same transaction.
+    await db.execute(sql`create sequence claim_entries`);
+    await db.execute(sql`create function hold_claim() returns trigger language plpgsql as $$ begin
+      perform nextval('claim_entries');
+      perform pg_advisory_xact_lock(hashtextextended('hold-claim:' || new.agent_id, 0));
+      perform pg_sleep(0.01);
+      return new; end $$`);
+    await db.execute(sql`create trigger hold_claim before update of status on heartbeat_runs for each row
+      when (old.status = 'queued' and new.status = 'running') execute function hold_claim()`);
+    const entries = async () => (await db.execute<{ n: number }>(sql`select last_value::int as n from claim_entries`))[0]!.n;
+    const [session] = await writer.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+    const lateClaim = () => db.transaction(async tx => {
+      await tx.execute(sql`set local lock_timeout = '500ms'`);
+      await assertServerRunSlotFree(tx, { id: ids[1]!, agentId });
+    });
+    let pause: Promise<unknown> | undefined, drain: Promise<void> | undefined;
+    let freeWhileWaiting = true;
+    try {
+      await db.transaction(async old => {
+        // Like a copy on an older server: keep the row shared even after the first claim commits.
+        await old.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("share");
+        await db.transaction(async hand => {
+          const [blocker] = await hand.execute<{ pid: number }>(sql`select pg_backend_pid() as pid,
+            pg_advisory_xact_lock(hashtextextended(${`hold-claim:${agentId}`}, 0))`);
+          drain = s.drain();
+          await expect.poll(async () => (await db.execute(sql`select pid from pg_stat_activity
+            where ${blocker!.pid} = any(pg_blocking_pids(pid))`)).length, { timeout: 5_000 }).toBe(1);
+          pause = createAgentLifecycle(writer).pauseAgent(agentId);
+          await expect.poll(async () => (await db.execute(sql`select 1 where cardinality(pg_blocking_pids(${session!.pid})) > 0`)).length,
+            { timeout: 5_000 }).toBe(1);
+          expect(await entries()).toBe(1);
+          freeWhileWaiting = await agentRowIsFree(db, agentId);
+        });
+        await expect.poll(() => s.started.includes(other.runId), { timeout: 5_000 }).toBe(true);
+        await drain;
+        expect(await entries()).toBe(2);
+        expect(s.started).toEqual([ids[0], other.runId]);
+        expect(freeWhileWaiting).toBe(false);
+        expect(await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "queued"))).toBe(11);
+        expect(await agentRowIsFree(db, agentId)).toBe(false);
+        // A claim that already passed its probe must also yield at the final admission check.
+        await expect(lateClaim()).rejects.toBeInstanceOf(AgentRowHeld);
+      });
+      await pause;
+      const state = async () => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
+      expect((await state()).lifecycleHolds).toContain("manual");
+      await expect(lateClaim()).rejects.toBeInstanceOf(AgentRowHeld);
+      // No host cancellation or onReady dispatch in this harness: only the queue's own one-second retry can start them.
+      const worker = configureAgentLifecycle(db, { requiredPluginIds: async () => [], runHost: async () => "complete", runPlugin: async () => "complete" });
+      try {
+        await worker.process(agentId);
+        expect((await state()).lifecycleState).toBe("paused");
+        await createAgentLifecycle(db).resumeAgent(agentId);
+        await worker.process(agentId);
+        expect((await state()).lifecycleState).toBe("ready");
+        await expect.poll(() => s.started.length, { timeout: 5_000 }).toBe(13);
+        await s.settle();
+        expect([...s.started].sort()).toEqual([...ids, other.runId].sort());
+        expect(await entries()).toBe(13);
+        expect(await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"))).toBe(13);
+      } finally { await worker.stop(); }
+    } finally {
+      s.at.closed = true;
+      await Promise.allSettled([drain, pause]);
+      await writer.$client.end();
+      await db.execute(sql`drop function hold_claim() cascade`);
+      await db.execute(sql`drop sequence claim_entries`);
+    }
+  }, 120_000);
 
   it("gives it to the critical one that came later, not to the medium one that came first", async () => {
     const busy = await works(2), medium = await waits("medium"), critical = await waits("critical"), s = server(2);
