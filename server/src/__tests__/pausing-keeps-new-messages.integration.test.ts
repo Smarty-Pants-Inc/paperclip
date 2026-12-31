@@ -328,6 +328,36 @@ describe.skipIf(!support.supported)("a message that reaches an agent while its P
     expect(await runsCarrying(f, message!.id), "the kept message is sent exactly once").toHaveLength(1);
   }, 120_000);
 
+  it("keeps another agent's message to a paused agent, and starts him with it once after the pause", async () => {
+    const f = await pausingAgent();
+    await settlePause(f);
+    const senderId = randomUUID();
+    await db.insert(agents).values({ id: senderId, companyId: f.companyId, name: "Asker", role: "engineer", status: "idle", lifecycleState: "ready",
+      adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    // A second task of his that no run has ever touched: the message must not need an earlier run.
+    const [fresh] = await db.insert(issues).values({ companyId: f.companyId, title: "Waiting for review", status: "blocked", assigneeAgentId: f.agentId,
+      responsibleUserId: f.userId }).returning();
+    const ask = async (issueId: string) => {
+      const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId, authorType: "agent", authorAgentId: senderId,
+        body: "Can you check this?" }).returning();
+      // Asked twice, as by a check that finds it still waiting: one saved start.
+      for (let time = 0; time < 2; time += 1) await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId, commentId: message!.id, mutation: "comment" }, requestedByActorType: "agent", requestedByActorId: senderId,
+        contextSnapshot: { issueId, taskId: issueId, commentId: message!.id, wakeCommentId: message!.id, source: "issue.comment",
+          wakeReason: "issue_commented" } }).catch(() => null);
+      return message!.id;
+    };
+    const asked = [await ask(f.task.id), await ask(fresh!.id)];
+    const waiting = async (commentId: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+      .filter(row => queuedCommentIdsFromWakePayload(row.payload).includes(commentId) || row.payload?.commentId === commentId);
+    for (const id of asked) expect((await waiting(id)).map(row => row.status), "the message waits for the pause").toEqual(["deferred_issue_execution"]);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await runsAfterPause(f), "no run starts while the agent is paused").toEqual([]);
+    await resume(f);
+    await resume(f);
+    for (const id of asked) expect(await runsCarrying(f, id), "the message starts him exactly once").toHaveLength(1);
+  }, 120_000);
+
   /** A person's comment wake, queued with no run, written while the agent shows Pausing. */
   async function personCommentWake(f: Held, issueId: string | null, reason: string, extra: Record<string, unknown> = {}) {
     const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: issueId ?? f.task.id, authorType: "user",
