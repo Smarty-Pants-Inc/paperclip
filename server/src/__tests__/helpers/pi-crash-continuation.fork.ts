@@ -29,15 +29,16 @@ type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
 /** `beforeFirstRun` is what the server of the test does at its start. */
-export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (db: ReturnType<typeof createDb>, databaseUrl: string) => Promise<void>) {
-  const fixture = nativeRestartFixture();
-  // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
+export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (db: ReturnType<typeof createDb>, databaseUrl: string) => Promise<void>,
+  joinServers = joinSplitServers) {
+  // Stop delivery and lease renewal before nativeRestartFixture closes the clients.
   let leave: (() => Promise<void>) | null = null;
   afterEach(async () => { await leave?.(); leave = null; });
+  const fixture = nativeRestartFixture();
   async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
-    if (crossProcessWorkEnabled()) leave ??= await joinSplitServers(db, temporary.connectionString);
+    if (crossProcessWorkEnabled()) leave ??= await joinServers(db, temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json");
     const calls = join(root, "calls"), mode = join(root, "mode"), turns = join(root, "turns"), asked = join(root, "asked-models"), refusal = join(root, "refusal.json"), inputs = join(root, "inputs");
