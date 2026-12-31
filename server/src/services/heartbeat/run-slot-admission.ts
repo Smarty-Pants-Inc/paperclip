@@ -10,7 +10,7 @@ import {
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { runModelMakerSql } from "./run-model.js";
-import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
+import { hasModelRoom, modelLimitsSql, modelSlotWatchSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { serverRunLimit } from "./server-run-limit.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
@@ -182,10 +182,17 @@ export function modelLimitedRunsSql() {
 export async function readModelWaits(db: Db, runIds: string[], since?: Date) {
   const waiting = new Map<string, ModelMaker>(), r = heartbeatRuns;
   const rows = await db.select({ id: r.id, maker: runModelMakerSql(), engineer: engineerRoleSql, room: modelRoomSql(),
+    ...(since ? { watch: modelSlotWatchSql() } : {}),
     recent: since ? modelRoomSql(since) : sql<null>`null` }).from(r)
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
     .leftJoin(issues, runTaskSql())
-    .where(and(inArray(r.id, runIds), sql`${r.status} = 'queued'`, ordinaryRunSql()));
+    // The watch already read a queued page. Keep ordinary runs that dispatch just started in the grace set too.
+    .where(and(inArray(r.id, runIds), since ? undefined : sql`${r.status} = 'queued'`, ordinaryRunSql()));
+  // Recheck in the same snapshot as room: the last limit may have cleared since the page read.
+  const changedAt = rows[0]?.watch?.changedAt;
+  if (since && changedAt && changedAt > since.getTime()) {
+    return { waiting, settling: false, change: { at: changedAt, ordinary: new Set(rows.map(row => row.id)) } };
+  }
   let settling = false;
   for (const { id, maker, engineer, room, recent } of rows) {
     if (!maker) continue;

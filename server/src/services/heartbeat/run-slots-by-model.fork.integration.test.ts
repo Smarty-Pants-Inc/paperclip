@@ -319,7 +319,8 @@ describe("free run slots by model maker", () => {
     expect(await s.queue.claimQueuedRun(run!)).toBeNull();
     const card = (await executionProjectionsForRuns(db, companyId, [held.id])).get(held.id);
     expect(card?.cause).toBe("model_at_capacity");
-    const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), kinds: [], record: false });
+    const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), kinds: [], record: false,
+      now: new Date(Date.now() + 90_000) });
     expect(report.violations.filter(v => v.kind === "queued_run").map(v => v.runId).sort()).toEqual([other.id, next.id].sort());
     await s.drain();
     expect(s.started).toEqual([other.id, next.id]);
@@ -390,6 +391,41 @@ describe("free run slots by model maker", () => {
     } finally { await drains; await pool.$client.end(); }
   });
 
+  it("gives dispatch one interval after clearing both limits, except for reserved and user-requested runs", async () => {
+    await limits({ claude: 0, gpt: 0 });
+    const a = await turn(claude), b = await turn(gpt);
+    const reserved = await turn(claude, { reserved: "chat" }), requested = await turn(gpt, { person: true });
+    const immediate = [reserved.id, requested.id].sort();
+    const reader = createDb(database.connectionString);
+    const watch = async (now: Date) => {
+      const report = await runOwnershipReconciliationPass(reader, { state: createOwnershipReportState(), kinds: [], record: false, now });
+      expect(report.retryNeeded).toBe(false);
+      return { lost: report.violations.filter(v => v.reason === "queued_run_not_dispatched").map(v => v.runId).sort(), due: report.nextDueAt };
+    };
+    try {
+      expect((await watch(new Date())).lost).toEqual(immediate);
+      const cleared = await limits({});
+      expect(cleared.general.runSlotsByModel).toEqual({});
+      const due = new Date(cleared.updatedAt.getTime() + 65_000);
+      expect(await watch(cleared.updatedAt)).toEqual({ lost: immediate, due });
+      await instanceSettingsService(db).updateGeneral({ censorUsernameInLogs: true });
+      await limits({});
+      expect(await watch(new Date(due.getTime() - 1))).toEqual({ lost: immediate, due });
+      expect(await watch(due)).toEqual({ lost: [...immediate, a.id, b.id].sort(), due: null });
+    } finally { await reader.$client.end(); }
+  });
+
+  it.each([[0, 1], [2, 1], [0, null]] as const)("settles a single limit change from %s to %s", async (before, after) => {
+    await limits({ claude: before, gpt: 0 });
+    const lost = await turn(claude);
+    await turn(gpt);
+    const changed = await instanceSettingsService(db).updateGeneral({ runSlotsByModel: { claude: after } });
+    const watch = async (ms: number) => (await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(),
+      kinds: [], record: false, now: new Date(changed.updatedAt.getTime() + ms) })).violations.filter(v => v.kind === "queued_run").map(v => v.runId);
+    expect(await watch(60_000)).toEqual([]);
+    expect(await watch(65_000)).toEqual([lost.id]);
+  });
+
   it("keeps a full or just freed maker out of the lost-dispatch report, not a free maker", async () => {
     const busy = await turn(claude, { running: true }), held = await turn(claude), free = await turn(gpt);
     const alarms = async (now: Date) => {
@@ -397,10 +433,11 @@ describe("free run slots by model maker", () => {
       expect(report.retryNeeded).toBe(false);
       return report.violations.filter(v => v.kind === "queued_run").map(v => v.runId).sort();
     };
-    expect(await alarms(new Date())).toEqual([free.id]);
-    await finish(busy.id);
-    expect(await alarms(new Date())).toEqual([free.id]);
-    expect(await alarms(new Date(Date.now() + 90_000))).toEqual([held.id, free.id].sort());
+    const settled = new Date(Date.now() + 90_000);
+    expect(await alarms(settled)).toEqual([free.id]);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: settled }).where(eq(heartbeatRuns.id, busy.id));
+    expect(await alarms(settled)).toEqual([free.id]);
+    expect(await alarms(new Date(settled.getTime() + 90_000))).toEqual([held.id, free.id].sort());
   });
 
   it("checks the model even on a direct claim with only a process limit", async () => {

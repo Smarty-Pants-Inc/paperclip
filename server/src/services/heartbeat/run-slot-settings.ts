@@ -37,7 +37,14 @@ export function hasModelRoom(room: ModelSlots | null | undefined, maker: ModelMa
 
 /** Read the singleton in the existing statement. No extra round trip (even with a cold settings cache),
  * no creating the settings row, and all controllers see a committed change on their next look. */
+const limits = sql`nullif(${instanceSettings.general}->'runSlotsByModel', '{}'::jsonb)`;
 export function modelLimitsSql() {
-  return sql<ModelSlots | null>`(select nullif(${instanceSettings.general}->'runSlotsByModel', '{}'::jsonb)
+  return sql<ModelSlots | null>`(select ${limits} from ${instanceSettings} where ${instanceSettings.singletonKey} = 'default')`;
+}
+
+export type ModelSlotWatch = { limited: boolean; changedAt: number | null };
+export function modelSlotWatchSql() {
+  return sql<ModelSlotWatch | null>`(select jsonb_build_object('limited', ${limits} is not null,
+    'changedAt', ${instanceSettings.general}->'runSlotsByModelChangedAt')
     from ${instanceSettings} where ${instanceSettings.singletonKey} = 'default')`;
 }
