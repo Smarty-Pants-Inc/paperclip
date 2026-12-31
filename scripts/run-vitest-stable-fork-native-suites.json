@@ -180,6 +180,7 @@
   "server/src/services/native-runtime/failed-turn-files-late.fork.integration.test.ts",
   "server/src/services/native-runtime/overtaken-review-keeps-files.fork.integration.test.ts",
   "server/src/services/native-runtime/newer-start-takes-sandbox.fork.integration.test.ts",
+  "server/src/services/native-runtime/taken-over-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/taken-up-while-add-on-is-down.fork.integration.test.ts",
   "server/src/services/workspace-recovery-claim-holder.fork.integration.test.ts",
   "server/src/services/native-runtime/message-while-files-are-saved.fork.integration.test.ts",
@@ -231,5 +232,6 @@
   "server/src/services/native-runtime/stopped-message-picture.fork.integration.test.ts",
   "server/src/services/native-runtime/run-ended-without-owner.fork.integration.test.ts",
   "server/src/services/native-runtime/only-an-answer-refuses.fork.integration.test.ts",
-  "server/src/services/native-runtime/planned-continuation-cancelled.fork.integration.test.ts"
+  "server/src/services/native-runtime/planned-continuation-cancelled.fork.integration.test.ts",
+  "server/src/services/native-runtime/another-task-writes.fork.integration.test.ts"
 ]
