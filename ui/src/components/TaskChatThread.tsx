@@ -7,7 +7,7 @@ import {
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
 import { modelWaitOf } from "@/lib/agent-queue-wait";
-import { isContinuationWait, pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
+import { isContinuationWait, nextTryLabel, pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { CONTINUATION_WAIT_LABEL } from "@/lib/runRetryState";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity, TaskChatNewestMessage, TaskChatOwnMessageActions, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
@@ -5610,14 +5610,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ? transcriptToTaskChatItems(transcriptByRun.get(statusLineRun.id) ?? [], { runId: statusLineRun.id, running: true })
     : statusLineItems, [statusLineRepeatsQueuedRow, statusLineRun, transcriptByRun, statusLineItems]);
   const statusLineAwaitsInput = statusLineFreshTurn && !statusLineRepeatsQueuedRow;
+  // Between a turn that broke off and its next try nothing starts and nothing works: name the wait, without a clock.
+  const statusLineNextTry = statusLineRun && statusLineRun.id === liveRun?.id && !stoppingReply && !liveExecution
+    ? nextTryLabel(statusLineRun.status, projectedExecution) : null;
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "")}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}
     clockScope={stoppingTurnClock ? "turn" : "run"}
-    startedAtMs={conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply && !statusLineRepeatsQueuedRow
+    startedAtMs={statusLineNextTry || (conversationMode && statusLineDeferred && !statusLineHeard && !stoppingReply && !statusLineRepeatsQueuedRow)
       ? null : statusLineClock?.startedAtMs ?? null}
     finishedAtMs={statusLineClock?.finishedAtMs}
-    state={taskChatLineState({
+    wrap={Boolean(statusLineNextTry)}
+    state={statusLineNextTry ? { label: statusLineNextTry, working: false } : taskChatLineState({
       status: statusLineAwaitsInput ? "queued" : statusLineRun.status,
       execution: liveExecution,
       // A steered message is already in this reply; the agent reads it after its current step.

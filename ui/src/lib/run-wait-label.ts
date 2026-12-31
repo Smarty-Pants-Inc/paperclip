@@ -21,6 +21,14 @@ export function pendingRunWaitLabel(status: string, execution?: ExecutionProject
   return projected ?? (status === "scheduled_retry" || status === "retry_scheduled" ? RETRY_SCHEDULED : null);
 }
 
+/** The wait of a run that is still "running" while its next try is planned, with the hour if that is more than a minute away. */
+export function nextTryLabel(status: string, execution?: ExecutionProjection | null): string | null {
+  if (status !== "running" || execution?.phase !== "retry_scheduled") return null;
+  const label = pendingRunWaitLabel(status, execution), at = new Date(execution.retryAt ?? Number.NaN);
+  return label === CONTINUATION_WAIT_LABEL && at.getTime() - Date.now() > 60_000
+    ? `${label} Next try at ${at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.` : label;
+}
+
 /** A retry link also joins successful turns. Never infer success from an unrelated recent run. */
 export function isContinuationWait(
   run: Pick<IssueChatLinkedRun, "status" | "execution" | "errorCode"> & {
