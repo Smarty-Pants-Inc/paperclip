@@ -44,7 +44,8 @@ env:
 # A run in progress finishes: fix-line takes merges every few minutes, and cancelling the running suite on each
 # push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
 concurrency:
-  group: fix-line-ci-${{ github.ref }}
+  # Count start handles replacement. A re-run must not occupy the current PR suite's slot.
+  group: fix-line-ci-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:

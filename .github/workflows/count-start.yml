@@ -20,8 +20,11 @@ on:
 permissions: {}
 
 concurrency:
-  # A new head or a new request stops the run that is going. Any other label is a group of its own.
-  group: count-start-${{ github.event.pull_request.number }}${{ github.event.action == 'labeled' && github.event.label.name != 'count-again' && format('-{0}', github.run_id) || '' }}
+  # Only fresh requests and head updates replace the current count. Use a distinct
+  # PR key so even a re-run of the old workflow (count-start-<number>) cannot stop it.
+  group: >-
+    count-start-${{ (github.run_attempt > 1 || (github.event.action == 'labeled' && github.event.label.name != 'count-again'))
+    && format('run-{0}', github.run_id) || format('pr-{0}', github.event.pull_request.number) }}
   cancel-in-progress: true
 
 jobs:
