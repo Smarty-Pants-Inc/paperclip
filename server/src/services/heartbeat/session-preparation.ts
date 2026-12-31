@@ -34,6 +34,7 @@ import { runContentDeleted } from "../tool-access/connections/run-session-reset.
 import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON, PERSON_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { noteRetryFreshReason, retryFreshReason } from "../native-runtime/retry-conversation.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
+import type { SkillVersionChange } from "./skill-version-continuity.js";
 import { savedSandboxChange } from "./sandbox-settings.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
@@ -125,15 +126,30 @@ async function previousRunSkillVersionChanges(db: Db, companyId: string, lastRun
   if (!lastRunId || !Array.isArray(runtimeSkillEntries)) return null;
   const [previousRun] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, lastRunId), eq(heartbeatRuns.companyId, companyId)));
-  const previous = parseObjectValue(previousRun?.contextSnapshot?.skillVersions);
-  const changes: Array<{ key: string; from: string; to: string }> = [];
+  const recorded = previousRun?.contextSnapshot?.skillVersions;
+  if (!recorded || typeof recorded !== "object" || Array.isArray(recorded)) return null;
+  const previous = parseObjectValue(recorded);
+  const remaining = new Set(Object.keys(previous));
+  const changes: SkillVersionChange[] = [];
   for (const entry of runtimeSkillEntries) {
     const skill = parseObjectValue(entry);
     const key = readNonEmptyString(skill.key), to = readNonEmptyString(skill.versionId);
-    const from = key && Object.prototype.hasOwnProperty.call(previous, key) ? readNonEmptyString(previous[key]) : null;
-    if (key && to && from && from !== to) changes.push({ key, from, to });
+    if (!key) continue;
+    if (!Object.hasOwn(previous, key)) {
+      // App overlays aren't selected versions. The broader keep rule already
+      // handles additions; don't override a refusal there (e.g. low trust).
+      if (!to) continue;
+      if (conversationKeepRuleIsOn() || previousRun?.contextSnapshot?.skillSelectionSnapshot !== true) return null;
+      changes.push({ key, from: null, to });
+      continue;
+    }
+    remaining.delete(key);
+    const from = readNonEmptyString(previous[key]);
+    if (from === to) continue;
+    if (!from || !to) return null;
+    changes.push({ key, from, to });
   }
-  return changes.length > 0 ? changes : null;
+  return remaining.size === 0 && changes.length > 0 ? changes : null;
 }
 
 /** Fork: the project's primary workspace id, the value migration 0553 folds the removed policy field into. */
@@ -461,10 +477,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       .flatMap(candidate => { const prior = priorConnectionInstructionComposition(candidate, omissions); return prior ? [prior] : []; }));
   }
   // smarty-dev#25608: every Pi launch, a resumed session included, gets a fresh lease of
-  // the selected skill versions (--skill), and Pi lists skills at startup. A new version
-  // of the same selected skills therefore reaches the saved session; replaying the saved
-  // versions keeps it. A warm process holding the old lease is never reattached: its
-  // native config digest differs, so the native layer retires it and resumes cold.
+  // the selected skill versions (--skill), and Pi lists skills at startup. An added skill
+  // or a new version reaches the saved session; replay the old selection only for comparison.
+  // A warm process holding the old lease has a different digest and must retire.
   const skillVersionChanges = piSession && taskSession && storedFingerprintDiffers && storedConfig?.version === sessionConfigMetadata.version
     ? await previousRunSkillVersionChanges(db, agent.companyId, taskSession.lastRunId, runtimeSkillEntries)
     : null;
