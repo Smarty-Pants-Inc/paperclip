@@ -3,6 +3,9 @@ export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
+/** A message returned with its files after the task changed hands waits for its writer's own turn. */
+export const HANDED_ON_FOR = "handedOnFor";
+export const KEPT_FOR_NEXT_HOLDER = "The task was handed on before this start began. What a person had written waits for the next agent.";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)

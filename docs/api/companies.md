@@ -58,6 +58,14 @@ A `status` change to or from `archived` requires the company `owner` or `admin`
 role, like [Archive Company](#archive-company). The request returns `403` without
 that role. It returns `409` if someone archives the company during the request.
 
+## Model run slots
+
+`GET /api/companies/:companyId/run-slots-by-model` returns only the instance's model limits. `PATCH` accepts and returns that same flat map. For example, `{"claude":4,"claudeHelpers":1,"gpt":null}` limits ordinary Claude turns to four, including at most one turn of an agent with the engineer role, and removes the GPT limit. A number is a nonnegative integer. Omitted keys stay unchanged, even in the nested `runSlotsByModel` map at `PATCH /api/instance/settings/general`. Changes are serialized, logged and wake dispatch. See [priority dispatch](../deploy/environment-variables.md).
+
+The company path checks membership and attributes the activity. The numbers affect **all companies**. An instance admin with access to the company can use this endpoint or delegate it to individual standard-trust agents of one company. Each needs a separate explicit grant. No company role, unscoped grant, manager, invitation or import confers that right.
+
+An instance admin with permission to manage the target sends `PATCH /api/agents/:id/permission-grants` with `{"permissionKey":"run_slots:manage","enabled":true,"scope":{"instanceWide":true}}`. To revoke, send `{"permissionKey":"run_slots:manage","enabled":false}` to the same URL. Revocation affects only that agent. A grant in another company returns 409 until the last grant in the current company is revoked. The grant does not give access to General settings.
+
 ## Upload Company Logo
 
 Upload an image for a company icon and store it as that company’s logo.

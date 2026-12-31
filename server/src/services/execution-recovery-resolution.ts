@@ -690,7 +690,7 @@ export async function deliverReconciledExecutions(
           return Array.isArray(ids) ? ids : [];
         }));
         const returned = parseObject(result.personStop).returned;
-        const settled = new Set([...answered, ...(Array.isArray(returned) ? returned : [])]);
+        const settled = new Set([...answered, ...Object.keys(parseObject(result.fileReadNotices)), ...(Array.isArray(returned) ? returned : [])]);
         const wakeId = retried?.contextSnapshot?.wakeCommentId;
         const inherited = parseObject(result.continuedSessionInput);
         const inheritedIds = inherited.runId === retried?.id && inherited.sessionId === retried?.nativeSessionId && Array.isArray(inherited.commentIds)
