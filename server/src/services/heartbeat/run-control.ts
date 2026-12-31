@@ -871,6 +871,17 @@ export function runCancellationFenceSql(input: {
 }
 
 /** Run control binds cancellation, resource release, and saved-input resumption. */
+// Every end of a turn asks this, and nearly every time there is nothing.
+const givenBackMessagesStatement = preparedStatement((db: Db) =>
+  db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, sql.placeholder("companyId")), sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${sql.placeholder("issueId")}`, sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' = ${sql.placeholder("runId")}::text`,
+    sql`${agentWakeupRequests.payload}->'executionWait' is null`,
+    sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${sql.placeholder("runId")}::uuid and ${heartbeatRuns.status} = 'failed'
+      and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancellation', 'startupCancellation', 'nativeCancellation',
+        'executionCancellation', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))`))
+    .prepare("given_back_messages"));
+
 const releaseSourceRunStatement = preparedStatement((db: Db) =>
   db
     .select({
@@ -1685,13 +1696,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
    * itself. Without it only her next message would bring it along. Never after a Stop: then the next step is hers.
    */
   async function markGivenBackMessagesWaiting(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, issueId: string) {
-    const waiting = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' = ${run.id}`,
-      sql`${agentWakeupRequests.payload}->'executionWait' is null`,
-      sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.id} and ${heartbeatRuns.status} = 'failed'
-        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancellation', 'startupCancellation', 'nativeCancellation',
-          'executionCancellation', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))`));
+    const waiting = await givenBackMessagesStatement(db).execute({ companyId: run.companyId, issueId, runId: run.id });
     const blocker = waiting.length ? await getExecutionBlocker(db, run.companyId, issueId) : null;
     // It doesn't name the recovery: a request that does was refused by it, and the ordinary release would then leave it until somebody settles that.
     if (blocker) for (const { id } of waiting) await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: id },

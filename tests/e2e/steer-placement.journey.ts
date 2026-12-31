@@ -74,7 +74,7 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
     const chat = await conversation();
     await expect.poll(async () => {
       const comments = await json(await page.request.get(`/api/issues/${chat.id}/comments`));
-      const message = comments.find((entry: { body: string }) => entry.body === body);
+      const message = comments.find((entry: { body: string }) => entry.body.startsWith(body)); // The page appends a file's link.
       const events = await json(await page.request.get(`/api/issues/${chat.id}/activity`));
       return events.some((event: { action: string; details: { commentId: string } }) =>
         event.action === "issue.queued_comment_steered" && message && event.details.commentId === message.id);
