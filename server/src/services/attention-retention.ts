@@ -106,9 +106,18 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
   const branches = selected.map(kind => {
     const source = sources[kind];
     const conditions: SQL[] = [source.where, sql`company.status = 'active'`];
-    if (scope.companyId != null) conditions.push(sql`${source.companyId} = ${scope.companyId}::uuid`);
-    if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
-    if (issueIds.length) conditions.push(sql`${source.issueId} in (${sql.join(issueIds.map(id => sql`${id}`), sql`, `)})`);
+    const company = scope.companyId != null ? sql`${source.companyId} = ${scope.companyId}::uuid` : undefined;
+    const tasks = issueIds.length ? sql`${source.issueId} in (${sql.join(issueIds.map(id => sql`${id}`), sql`, `)})` : undefined;
+    let from = source.from;
+    // Fork: a pair of tasks can make the planner start at every retry receipt and unpack unrelated
+    // run contexts. Look up the pair in the company/context index before joining those receipts.
+    if (kind === "failed_run" && company && tasks && issueIds.length === 2 && sourceId === undefined) {
+      from = sql`(select * from ${source.from} where ${company} and ${tasks} offset 0) r`;
+    } else {
+      if (company) conditions.push(company);
+      if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
+      if (tasks) conditions.push(tasks);
+    }
     // Blocker attention re-reads retention for its terminal source in eligible().
     if (kind !== "blocker_attention") conditions.push(sql`(retention.id is null or retention.keep = false) and retention.archived_at is null`);
     if (cursor?.sourceKind === kind) conditions.push(sql`${source.id}::text > ${cursor.sourceId}`);
@@ -116,7 +125,7 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
       and retention.source_kind = ${kind} and retention.source_id = ${source.id}::text`;
     return sql`(select ${kind}::text as source_kind, ${source.id}::text as source_id, ${source.companyId} as company_id,
         ${source.activityAt} as activity_at, ${source.issueId} as issue_id
-      from ${source.from} inner join companies company on company.id = ${source.companyId} ${retention}
+      from ${from} inner join companies company on company.id = ${source.companyId} ${retention}
       where ${sql.join(conditions, sql` and `)}
       order by ${source.id}::text limit ${CANDIDATE_PAGE_SIZE})`;
   });
