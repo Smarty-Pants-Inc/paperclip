@@ -446,7 +446,7 @@ import { emergencyStopped } from "../own-sandbox-stop.fork.js";
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
-import { idlePiHistory, IdlePiPrefixMismatch, savedPiHistory } from "./native-harness-session-export.js";
+import { holdsPiHistory, idlePiHistory, IdlePiPrefixMismatch, savedPiHistory } from "./native-harness-session-export.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
@@ -28497,8 +28497,11 @@ async function createRunnerdBackendWithinSessionClaim(
     runnerOverride?: CommandManagedRuntimeRunner,
     // Fork: whether this read accepts the stored copy of a conversation that this session replaced.
     afterReplacement = false,
+    // Fork: only ordinary Pi checkpoints ask for a prefix. Don't hash it again unless it grew.
+    knownPiBytes?: number,
   ): Promise<{
     complete: boolean;
+    piHistory?: SavedPiTurn["prefix"];
     runnerState: Record<string, unknown> | null;
     providerSessionIdentity: Record<string, unknown> | null;
     incompleteReason: "unavailable" | "not_suspended" | "provider_unopened" | null;
@@ -28517,6 +28520,15 @@ async function createRunnerdBackendWithinSessionClaim(
         incompleteReason: "unavailable",
       };
     }
+    // '#' can't occur in base64. '#=' reuses a measured length, '#-' means unavailable.
+    // No trailer at all means a cut reply, not a sandbox without the measuring tools.
+    const measure = knownPiBytes === undefined ? "" :
+      ` && { d='${remoteStateDirectory.replaceAll("'", "'\\''")}'; s="$d/pi-sessions/${idleHash(nativeSessionKey(input.execution))}"; `
+      + 'f="$s/session.jsonl"; m=-; if test ! -L "$d" && test ! -L "$d/pi-sessions" && test ! -L "$s" && test ! -L "$f" && test -f "$f" '
+      + '&& n=$(wc -c < "$f" | tr -d " ") && test "$n" -gt 0; then '
+      + `if test "$n" -eq ${knownPiBytes}; then m="="; elif command -v head >/dev/null `
+      + '&& h=$(head -c "$n" < "$f" | timeout 5 sha256sum); then m="$n ${h%% *}"; fi; fi; printf "#%s\\n" "$m"; }';
+    const trailer = /#(?:([1-9]\d{0,14}) ([0-9a-f]{64})|[=-])\s*$/;
     const runRemoteHarnessProbe = async (candidateRunnerStatePath: string) => {
       const escapedRunnerState = candidateRunnerStatePath.replaceAll("'", "'\\''");
       const useArchivedSnapshot = candidateRunnerStatePath !== posix.join(remoteStateDirectory, "runner-state.json");
@@ -28538,7 +28550,7 @@ async function createRunnerdBackendWithinSessionClaim(
           "-c",
           `${requirements.join(" && ")} && test -f '${escapedProviderState}' && ` + (accept !== "suspended"
             ? `(base64 < '${escapedRunnerState}' | tr -d '\\n'; printf '\\n'; base64 < '${escapedProviderState}' | tr -d '\\n'; printf '\\n')`
-            : `base64 < '${escapedRunnerState}'`),
+            : `base64 < '${escapedRunnerState}'`) + measure,
         ],
         bypassSession: true,
         timeoutMs: besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
@@ -28581,6 +28593,9 @@ async function createRunnerdBackendWithinSessionClaim(
     const runnerStatePath = archivedRunnerStatePath ??
       posix.join(remoteStateDirectory, "runner-state.json");
     let inspected = await runRemoteHarnessProbe(runnerStatePath);
+    const cut = () => knownPiBytes !== undefined && inspected.exitCode === 0 && !inspected.timedOut && !trailer.test(inspected.stdout);
+    if (cut()) inspected = await runRemoteHarnessProbe(runnerStatePath);
+    if (cut()) throw new Error("runner_harness_state_mismatch: checkpoint_answer_cut");
     let recoveredArchivedEpoch: { path: string; identity: Record<string, unknown> } | null = null;
     if (inspected.exitCode !== 0 || inspected.timedOut) {
       const archivedCandidate = archivedEpochCandidatePath();
@@ -28611,8 +28626,10 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(inspected.timedOut ? { readTimedOut: true } : {}), // Fork
       };
     }
-    const warmBytes = accept !== "suspended" ? inspected.stdout.trim().split("\n") : undefined;
-    const runnerBytes = Buffer.from((warmBytes?.[0] ?? inspected.stdout).replace(/\s+/g, ""), "base64").toString("utf8");
+    const measured = measure ? trailer.exec(inspected.stdout) : null;
+    const journals = measured ? inspected.stdout.slice(0, measured.index) : inspected.stdout;
+    const warmBytes = accept !== "suspended" ? journals.trim().split("\n") : undefined;
+    const runnerBytes = Buffer.from((warmBytes?.[0] ?? journals).replace(/\s+/g, ""), "base64").toString("utf8");
     let runnerState: Record<string, unknown>;
     try {
       runnerState = record(
@@ -28752,6 +28769,7 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerState,
       providerSessionIdentity,
       incompleteReason: null,
+      ...(measured?.[1] && measured[2] ? { piHistory: { bytes: Number(measured[1]), sha256: measured[2] } } : {}),
       ...(accept !== "suspended" ? { runnerBytes, providerBytes }
         : currentHandoverCapture(sessionScopeId)?.staging || warmNativeSessions.get(sessionScopeId)?.turnEndBackup ? { runnerBytes } : {}),
     };
@@ -29900,11 +29918,15 @@ async function createRunnerdBackendWithinSessionClaim(
     // signed GET into three more attempts at the entire archive.
     const allowTransportRetry = (error: unknown) => !privateIdle ||
       (!boatCommandUnconfirmedEvidence(error) && !isBoatSignedDownloadFailure(error));
+    // Fork: keep every measured prefix for this save, even if a later probe can't measure.
+    // Exited-idle saves already have their own, stricter journal and history checks.
+    const prefixes: SavedPiTurn["prefix"][] = [];
     const inspectCheckpointState = () => {
       // Fork: a save can find the stored copy of a conversation that this session replaced.
       const inspect = () => inspectRemoteHarnessState("live",
-        warm ? (warm.custody ? "idle_ready" : "idle_exited") : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner, true);
-      // Fork: this probe only tests paths and reads the two journals. An
+        warm ? (warm.custody ? "idle_ready" : "idle_exited") : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner, true,
+        input.execution.provider.kind === "pi_rpc" && !idleSave ? prefixes.at(-1)?.bytes ?? 0 : undefined);
+      // Fork: this probe only tests paths and reads settled files. An
       // unconfirmed archive command is NOT a probe and must not be repeated.
       return inspect().catch(error => {
         if (!privateIdle || !boatCommandUnconfirmedEvidence(error)) throw error;
@@ -30069,7 +30091,9 @@ async function createRunnerdBackendWithinSessionClaim(
               // The runner folder as it left the sandbox, before Boat's modes are applied to the copy.
               let folderSha256: string | null = null;
               let repeatUntil: number | undefined;
-              const captureSettledState = async (attempt = 1) => {
+              if (checkpointable.piHistory) prefixes.push(checkpointable.piHistory);
+              let repeatedShortCopy = false;
+              const captureSettledState = async (attempt = 1): Promise<Record<string, unknown>> => {
                 homeLeftOut = undefined;
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
@@ -30085,6 +30109,11 @@ async function createRunnerdBackendWithinSessionClaim(
                   throw new Error("runner_harness_state_mismatch: checkpoint_identity_incomplete");
                 }
                 if (warm && verified.runnerState.runId !== warm.runId) throw new Error("runner_warm_checkpoint_owner_changed");
+                if ((prefixes.length || verified.piHistory) &&
+                    verified.providerSessionIdentity.providerSessionId !== checkpointable.providerSessionIdentity?.providerSessionId) {
+                  throw new Error("runner_harness_state_mismatch: provider_identity_changed");
+                }
+                if (verified.piHistory) prefixes.push(verified.piHistory);
                 if (idleSave && (!sameRunner(verified.runnerBytes, checkpointable.runnerBytes) || verified.providerBytes !== checkpointable.providerBytes)) {
                   throw new Error("runner_warm_checkpoint_state_changed");
                 }
@@ -30163,6 +30192,16 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
+                }
+                // A successful transfer can still lack the last turn. Repeat once from fresh
+                // staging, before any handover, publication or stamp can use a short copy.
+                for (const prefix of prefixes) {
+                  if (await holdsPiHistory(pendingRoot, nativeSessionKey(input.execution), prefix)) continue;
+                  if (repeatedShortCopy) throw new Error("runner_harness_state_mismatch: checkpoint_history_short");
+                  repeatedShortCopy = true;
+                  logger.warn({ runId: runCtx.execution.binding.runId, bytes: prefix.bytes },
+                    "Saved conversation is missing sandbox history; repeating the transfer");
+                  return captureSettledState(attempt);
                 }
                 if (warm || suspendedIdle) {
                   const after = await inspectAgainst(verified);
