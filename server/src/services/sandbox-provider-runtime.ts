@@ -332,13 +332,21 @@ export function findReusableSandboxProviderLeaseId(input: {
   return null;
 }
 
+/**
+ * These settings govern the Runner and lease reuse, not sandbox identity.
+ * Ignore them in both the lease fingerprint and the plugin metadata comparison
+ * so a change in mode or idle time doesn't rule out an otherwise reusable box.
+ * The caller still checks that reuse is enabled, and the saved lease must allow it.
+ */
+export const RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS: readonly string[] = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"];
+
 function metadataMatchesPluginSandboxConfig(
   config: SandboxEnvironmentConfig,
   metadata: Record<string, unknown>,
 ): boolean {
   if (metadata.reuseLease !== true) return false;
   for (const [key, value] of Object.entries(config)) {
-    if (key === "provider" || key === "reuseLease") continue;
+    if (key === "provider" || RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS.includes(key)) continue;
     // The lease metadata never stores this key (updateLeaseMetadata strips it), so a config that
     // carries it must still match the lease it created.
     if (key === LEASE_READ_STATE_KEY) continue;
