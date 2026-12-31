@@ -104,6 +104,9 @@ function sameRunner(header: string | null | undefined, prior: DurableRecoveryIde
     identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
 }
 
+/** Every event of a turn, its items and its tool calls, also those that `PROVIDER_WORK_EVENT_TYPES` does not name. */
+const OF_A_TURN = /^(turn|item|tool|semantic_tool)\./;
+
 /** What a Runner says after it opened the saved conversation, when no turn is under way in it. */
 const openedWithoutTurn = (result: unknown) => (result as { status?: unknown } | undefined)?.status === "resumed"
   && (result as { activeProviderTurnId?: unknown }).activeProviderTurnId === null;
@@ -146,7 +149,7 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   // Cut off while it ended: what it could not deliver or finish may only belong to those orders, never to a turn.
   const open = [live.pendingTerminalDelivery, live.pendingProviderCleanup].filter(value => value != null) as Record<string, unknown>[];
   if (open.some(value => !commands.some((command, index) => index > 0 && command.commandId === value.commandId)) ||
-      live.outbox.some(entry => typeof entry?.eventType !== "string" || PROVIDER_WORK_EVENT_TYPES.includes(entry.eventType))) return null;
+      live.outbox.some(entry => typeof entry?.eventType !== "string" || PROVIDER_WORK_EVENT_TYPES.includes(entry.eventType) || OF_A_TURN.test(entry.eventType))) return null;
   return await gone(runId) ? identity : null;
 }
 
@@ -428,15 +431,19 @@ export async function conversationHoldsSave({ runner, runnerDirectory, savedHist
   if (sawLess) throw new SavedHistoryOutOfSightError();
 }
 
+/** How long each command of the move may take: as long as Pi may take to open the conversation. A slow disk is not a
+ * refusal, and a cut move loses the conversation. A second try instead could meet the first one still at work. */
+export const AUTHORITY_MOVE_LIMIT_MS = 48_000;
+
 export async function resolveRunnerAuthorityCollision(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; sourcePath: string; archivedStatePath: string;
-  archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run;
+  archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run; limitMs?: number;
 }): Promise<Record<string, unknown> | null> {
   const { runner, priorIdentity: prior, sourcePath, archivedStatePath } = input;
   if (authorityArchiveKey(prior) !== input.archiveKey) return null;
   const execute = async (script: string, ...args: string[]) => {
     const result = await runner.execute({ command: "node", args: ["-e", script, sourcePath, archivedStatePath, ...args],
-      bypassSession: true, timeoutMs: 10_000 });
+      bypassSession: true, timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS });
     if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_authority_archive_failed");
     return result.stdout;
   };
