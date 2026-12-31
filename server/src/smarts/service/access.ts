@@ -27,11 +27,12 @@
 //     answer, GIVE_UP_MS at most; then its connections are closed, and the page asks why.
 import type { Answer, SignIn } from "./door.ts";
 import type { Conn, Room } from "./room.ts";
+import { shareOf } from "./share.ts";
 import { CLOSE, type Close, type May } from "./words.ts";
 
 /** So often at most is a seat asked about while there is a lasting reason, unless an edit of its own waits: no answer yet, much to hand over, rights that change again and again. */
 const AGAIN_MS = 900;
-/** The least time between two questions about one seat, however fast somebody types. */
+/** The least time between two questions about one seat, however fast somebody types. For one person's edits in many documents share.ts adds to that. */
 const ASK_GAP_MS = 50;
 const CONFIRMED_MS = 1_800;
 /** Unclear this long: close the connection, unsaved edits stay in the browser. */
@@ -46,6 +47,7 @@ type Watched = { conn: Conn; room: Room };
 
 class Seat {
   readonly key: string;
+  readonly personId: string;
   readonly documentId: string;
   readonly signIn: SignIn;
   readonly watched = new Map<Conn, Watched>();
@@ -73,8 +75,9 @@ class Seat {
   waiting: ((yes: boolean) => void)[] = [];
   over = false;
 
-  constructor(key: string, documentId: string, signIn: SignIn, may: May) {
+  constructor(key: string, personId: string, documentId: string, signIn: SignIn, may: May) {
     this.key = key;
+    this.personId = personId;
     this.documentId = documentId;
     this.signIn = signIn;
     this.may = may;
@@ -117,7 +120,7 @@ export class Access {
   /** Watches a connection that was let in on a yes to a question put at `askedAt`. */
   watch(room: Room, conn: Conn, signIn: SignIn, yes: Yes, askedAt: number) {
     const key = JSON.stringify([room.id, conn.user.id, Object.entries(signIn).sort()]);
-    const seat = this.seats.get(key) ?? new Seat(key, room.id, signIn, yes.may);
+    const seat = this.seats.get(key) ?? new Seat(key, conn.user.id, room.id, signIn, yes.may);
     this.seats.set(key, seat);
     conn.outbox.open = () => !conn.cut && this.mayHandOver(seat);
     // Read by the room: while held, this person's waiting edits are not committed.
@@ -140,8 +143,13 @@ export class Access {
     if (seat.over) return Promise.resolve(false);
     return new Promise((go) => {
       seat.waiting.push(go);
-      if (!seat.asking) this.askWithin(seat, 0);
+      if (!seat.asking && seat.waiting.length === 1) this.askForEdits(seat);
     });
+  }
+
+  /** Edits that come until then share the question. */
+  private askForEdits(seat: Seat) {
+    this.askWithin(seat, shareOf(seat.personId).asks());
   }
 
   /** Whether the last yes is young enough to hand something over now. Before it's too old, a new one is asked for, so that a steady stream doesn't stop. */
@@ -195,7 +203,7 @@ export class Access {
     // While the line is down, the next question is put when it's up again.
     const listening = this.listeningSince !== null;
     if (listening && seat.unclearSince !== null) this.askWithin(seat, seat.lastAskedAt + AGAIN_MS - Date.now());
-    else if (listening && seat.waiting.length) this.askWithin(seat, 0);
+    else if (listening && seat.waiting.length) this.askForEdits(seat);
     this.schedule(seat);
   }
 
