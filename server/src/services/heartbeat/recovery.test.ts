@@ -2058,7 +2058,9 @@ describePostgres("heartbeat recovery module ownership", () => {
     };
     try {
       await createHeartbeatRecovery(db, deps).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
-      expect(retriedIds[0]).toBe(freshId);
+      // The sweep works on eight leases at once, so which of them is retried first is chance. By age alone the fresh lease
+      // would be the last of the 23 and miss the first page of 20.
+      expect(retriedIds.slice(0, 20)).toContain(freshId);
       const [freshRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, freshId));
       expect(freshRow?.status).toBe("expired");
       expect(freshRow?.cleanupStatus).toBe("success");
