@@ -37,6 +37,7 @@ import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } f
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
 import {
+  ABANDONED_WORKSPACE_FILES_PARKED_KEY,
   hasRecoveredCleanupStopReceipt,
   hasRemoteTerminationReceipt,
   hasStoppedEphemeralPluginTaskCleanupReceipt,
@@ -134,6 +135,7 @@ export async function pendingRunCleanupRunIds(
           'providerLeaseId', ${environmentLeases.providerLeaseId},
           'metadata', jsonb_strip_nulls(jsonb_build_object(
             'workspaceRecoveryCleanup', ${environmentLeases.metadata}->'workspaceRecoveryCleanup',
+            ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}::text, ${environmentLeases.metadata}->${ABANDONED_WORKSPACE_FILES_PARKED_KEY}::text,
             'runnerTaskLease', ${environmentLeases.metadata}->'runnerTaskLease',
             'runnerTaskExecutionStopped', ${environmentLeases.metadata}->'runnerTaskExecutionStopped',
             'remoteExecutionTermination', ${environmentLeases.metadata}->'remoteExecutionTermination'))))
