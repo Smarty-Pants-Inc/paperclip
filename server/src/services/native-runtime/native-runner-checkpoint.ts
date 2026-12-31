@@ -1,3 +1,5 @@
+import { MovedCheckpoint } from "./checkpoint-file.fork.js";
+import { restoreMovedRun, withRestoredCheckpoint } from "./checkpoint-restore.fork.js";
 import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { hasDatabaseRequestFence } from "@paperclipai/db/request-fence";
@@ -662,9 +664,14 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
       await notifyRecoveryOnce();
       if (checkpoint.reset) await tx.delete(nativeRunnerCheckpoints).where(and(
         eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId)));
-      else if (checkpoint.removedRecords.length) await tx.delete(nativeRunnerCheckpoints).where(and(
-        eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
-        inArray(nativeRunnerCheckpoints.part, [...checkpoint.removedRecords])));
+      else if (checkpoint.removedRecords.length) {
+        await tx.execute(sql`update native_runner_checkpoints set updated_at=now(),
+          material=jsonb_set(material, '{removed}', coalesce(material->'removed','[]'::jsonb) || ${JSON.stringify(checkpoint.removedRecords)}::jsonb)
+          where company_id=${owner.companyId}::uuid and run_id=${owner.runId}::uuid and part='moved'`);
+        await tx.delete(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
+          inArray(nativeRunnerCheckpoints.part, [...checkpoint.removedRecords])));
+      }
       if (changed.length) await tx.insert(nativeRunnerCheckpoints).values(changed)
         .onConflictDoUpdate({ target: [nativeRunnerCheckpoints.runId, nativeRunnerCheckpoints.part],
           set: { material: sql`excluded.material`, updatedAt: sql`now()` } });
@@ -730,7 +737,14 @@ export async function registerNativeRunnerCheckpoint(input: {
       loadRecord: async (runId, part) => {
         const writer = boundWriters.get(runId);
         if (!writer) throw new Error("native_runner_checkpoint_owner_lost");
-        return loadNativeRunnerCheckpointPart(input.db, { companyId: writer.owner.companyId, issueId: writer.owner.issueId, runId }, part);
+        const binding = { companyId: writer.owner.companyId, issueId: writer.owner.issueId, runId };
+        try { return await loadNativeRunnerCheckpointPart(input.db, binding, part); }
+        catch (error) {
+          if (!(error instanceof MovedCheckpoint)) throw error;
+          // Materializing an earlier compacted answer precedes the writer transaction.
+          await restoreMovedRun(input.db, binding);
+          return loadNativeRunnerCheckpointPart(input.db, binding, part);
+        }
       },
     });
     authorities.set(input.authority, writers);
@@ -752,11 +766,17 @@ export async function registerNativeRunnerCheckpoint(input: {
   await input.authority.flushCheckpoint();
 }
 
+// The wrapped file key is not checkpoint material. Only the locked piece reader needs it.
+const checkpointColumns = { part: nativeRunnerCheckpoints.part,
+  material: sql<Record<string, unknown>>`case when ${nativeRunnerCheckpoints.part} <> 'moved' then ${nativeRunnerCheckpoints.material} end` };
+
 /** One stored record of a run's checkpoint, decrypted; null when the run holds none under that part. */
 export async function loadNativeRunnerCheckpointPart(db: Pick<Db, "select">, binding: Binding, part: string): Promise<string | null> {
-  const [row] = await db.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
+  const rows = await db.select(checkpointColumns).from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
-    eq(nativeRunnerCheckpoints.runId, binding.runId), eq(nativeRunnerCheckpoints.part, part))).limit(1);
+    eq(nativeRunnerCheckpoints.runId, binding.runId), inArray(nativeRunnerCheckpoints.part, [part, "moved"])));
+  const row = rows.find(r => r.part === part && part !== "moved");
+  if (!row && rows.length) throw new MovedCheckpoint(binding);
   if (!row) return null;
   return decryptNativeRunnerCheckpointPart(createLocalEncryptedCipher("read"), binding, part, row.material);
 }
@@ -773,12 +793,13 @@ export async function loadNativeRunnerCheckpointHeader(db: Pick<Db, "select">, b
 }
 
 export async function loadNativeRunnerCheckpoint(db: Pick<Db, "select">, binding: Binding): Promise<DurablePrpCheckpoint | null> {
-  const rows = await db.select().from(nativeRunnerCheckpoints).where(and(
+  const rows = await db.select(checkpointColumns).from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
     eq(nativeRunnerCheckpoints.runId, binding.runId)));
   if (!rows.length) return null;
   const header = rows.find(row => row.part === "header");
   if (header && readNativeCheckpointRetirement(header.material, binding)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
+  if (rows.some(row => row.part === "moved")) throw new MovedCheckpoint(binding);
   const cipher = createLocalEncryptedCipher("read");
   const parts = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
   const checkpoint = decodeDurablePrpCheckpoint(parts);
@@ -920,7 +941,7 @@ async function readBootstrapControllerState(
 }
 
 export async function restoreNativeRunnerCheckpoint(db: Db, binding: Binding, root: string, normalizedSessionId?: string) {
-  const checkpoint = await loadNativeRunnerCheckpoint(db, binding);
+  const checkpoint = await withRestoredCheckpoint(db, () => loadNativeRunnerCheckpoint(db, binding));
   if (!checkpoint) return null;
   if (normalizedSessionId !== undefined && checkpoint.recoveryEvidence.normalizedSessionId !== normalizedSessionId) {
     throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");

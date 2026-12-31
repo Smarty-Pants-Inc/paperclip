@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void>; versioned?: boolean;
+export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void | number>; versioned?: boolean;
   /** Told of an object's request, and of a write once more when half of it is here and when it is stored but not answered. The store waits. */
   onRequest?: (request: { method: string; key: string; at: 'start' | 'half' | 'stored' }) => Promise<void> }) {
   const versioned = options?.versioned === true;
@@ -71,7 +71,10 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
       if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
       if (req.method === 'HEAD' && headFailure) { reply(headFailure); return; }
-      if (req.method === 'GET') await options?.beforeGet?.(key);
+      if (req.method === 'GET') {
+        const failure = await options?.beforeGet?.(key);
+        if (failure) { reply(failure); return; }
+      }
       const object = objects.get(key);
       if (!object) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
       if (req.headers.range && !options?.workspaceSnapshots) throw new Error('Range is outside this small-object fixture contract');

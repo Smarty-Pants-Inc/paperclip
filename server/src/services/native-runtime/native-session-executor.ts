@@ -410,6 +410,9 @@ import {
   nativeRunResults,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
+import { MovedCheckpoint, UnreadCheckpoint } from "./checkpoint-file.fork.js";
+import { restoreSession, waitForCheckpoint, withRestoredCheckpoint } from "./checkpoint-restore.fork.js";
+import { isNativeSessionId } from "./native-session-resume.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NATIVE_RETAINED_OWNER_WAIT, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, readWarmOwnerHandoverHint, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { emergencyStopped } from "../own-sandbox-stop.fork.js";
@@ -8680,9 +8683,9 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
     const scopeDigest = createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
     if (nativeSessionScopeDigestIsBusy(scopeDigest) || nativeSessionStartups.has(source.run.id)) return false;
     const root = scopedRunnerdStateRoot(execution);
-    const checkpoint = await loadNativeRunnerCheckpoint(input.db, {
-      companyId: input.companyId, issueId: input.issueId, runId: source.run.id,
-    });
+    const binding = { companyId: input.companyId, issueId: input.issueId, runId: source.run.id };
+    const checkpoint = await withRestoredCheckpoint(input.db, () => loadNativeRunnerCheckpoint(input.db, binding),
+      runPreparationSignal(input.currentRunId));
     if (!checkpoint || checkpoint.recoveryEvidence.runnerInstanceId !== source.run.runnerInstanceId
       || checkpoint.recoveryEvidence.normalizedSessionId !== source.run.nativeSessionId) return false;
     const controllerRoot = mkdtempSync(join(tmpdir(), "paperclip-warm-admission-"));
@@ -8699,7 +8702,10 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
         || Date.parse(stamp.completedAt) >= Date.parse(proof.backup.manifest.completedAt))) return false;
       return !nativeSessionScopeDigestIsBusy(scopeDigest) && !nativeSessionStartups.has(source.run.id);
     } finally { rmSync(controllerRoot, { recursive: true, force: true }); }
-  } catch { return false; }
+  } catch (error) {
+    if (error instanceof MovedCheckpoint || error instanceof UnreadCheckpoint) throw error;
+    return false;
+  }
 }
 
 /**
@@ -11147,7 +11153,9 @@ async function returnToSavedConversation(input: {
     const admitted = record(record(run?.runnerProfileJson).sessionCheckpoint);
     if (!run || run.resultJson?.firstTurnDispatchCommitted || typeof admitted.sessionId !== "string" || !admitted.sessionId
       || typeof admitted.providerSessionId !== "string" || !admitted.providerSessionId) return false;
-    const saved = await resolveNativeControllerRecovery(input.db, { ...binding, currentRunId: binding.runId, normalizedSessionId: nativeSessionId });
+    const saved = await withRestoredCheckpoint(input.db, () =>
+      resolveNativeControllerRecovery(input.db, { ...binding, currentRunId: binding.runId, normalizedSessionId: nativeSessionId }),
+      nativeSessionStartups.get(binding.runId)?.providerPackSourceAbort.signal);
     if (saved.kind !== "recoverable" || saved.snapshot.sessionId !== admitted.sessionId
       || saved.snapshot.providerSessionId !== admitted.providerSessionId
       || !await savedByRunBeforeOpening(input.db, { companyId: binding.companyId, runId: binding.runId, nativeSessionId,
@@ -11174,7 +11182,8 @@ async function returnToSavedConversation(input: {
     saved.checkpoint.restoreSessionDirectory(root);
     return true;
   } catch (error) {
-    if (nativeSessionStartups.get(binding.runId)?.providerPackSourceAbort.signal.aborted) throw error;
+    if (error instanceof MovedCheckpoint || error instanceof UnreadCheckpoint ||
+        nativeSessionStartups.get(binding.runId)?.providerPackSourceAbort.signal.aborted) throw error;
     logger.warn({ err: error, runId: binding.runId }, "the saved conversation could not be made ready for the next try; a new one begins");
     return false;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
@@ -11234,14 +11243,16 @@ async function restorePerTurnRunnerdController(input: {
       } finally { rmSync(scratch, { recursive: true, force: true }); }
       return;
     }
-    const recovered = await resolveNativeControllerRecovery(input.db, {
+    const recovered = await withRestoredCheckpoint(input.db, () => resolveNativeControllerRecovery(input.db, {
       ...input.execution.binding, currentRunId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
       folderRunId: reference.runId,
-    });
+    }), nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal);
     // Fork: a refused cold attach can rotate the physical Runner without
     // changing the provider writer. Never overwrite a different authority.
     if (recovered.kind === "suspended_model_follower" || recovered.kind === "recoverable") {
-      await refreshFinishedPerTurnRunnerdProjection(input, root, reference, recovered.checkpoint.runId, !identity, referenceBytes);
+      await withRestoredCheckpoint(input.db, () =>
+        refreshFinishedPerTurnRunnerdProjection(input, root, reference, recovered.checkpoint.runId, !identity, referenceBytes),
+        nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal);
     } else {
       if (recovered.kind === "waiting_for_owner") throw new NativeControllerRecoveryWaitingError(recovered.deadline);
       if (recovered.kind !== "unsupported" && recovered.kind !== "no_prior_execution") {
@@ -11699,9 +11710,10 @@ async function restoreNativeControllerProjections(
   root: string,
   options: { allowLocalUnsupportedFallback?: boolean; interruptedStart?: boolean } = {},
 ): Promise<ProjectedController | false> {
-  let recovered = await resolveNativeControllerRecovery(db, {
+  const read = () => withRestoredCheckpoint(db, () => resolveNativeControllerRecovery(db, {
     ...execution.binding, currentRunId: execution.binding.runId, normalizedSessionId: nativeSessionKey(execution),
-  });
+  }), nativeSessionStartups.get(execution.binding.runId)?.providerPackSourceAbort.signal);
+  let recovered = await read();
   // A follow-up stopped before its first turn never wrote its record; write it under proof, then resolve once more.
   if (recovered.kind === "unsupported" && recovered.reason === "metadata_format" && await importStoppedFollowerRecovery(db, {
     ...execution.binding, currentRunId: execution.binding.runId, normalizedSessionId: nativeSessionKey(execution),
@@ -11714,9 +11726,7 @@ async function restoreNativeControllerProjections(
             : { executionTargetKind: "remote", codeModeEnabled: false });
       } catch { return null; }
     },
-  })) recovered = await resolveNativeControllerRecovery(db, {
-    ...execution.binding, currentRunId: execution.binding.runId, normalizedSessionId: nativeSessionKey(execution),
-  });
+  })) recovered = await read();
   // Fork: a second controller can reconstruct the physical journal even
   // though this failed follow-up never published a supervisor snapshot.
   if (recovered.kind === "suspended_model_follower") {
@@ -15340,6 +15350,11 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   const physicalIngressKey = physicalIngress ? nativeWarmIngressAllocation(physicalIngress) : undefined;
   let ownsPhysicalIngress = false;
   try {
+    const session = nativeSessionKey(input.execution);
+    if (isNativeSessionId(session)) {
+      const stop = startup.providerPackSourceAbort.signal;
+      await waitForCheckpoint(() => restoreSession(input.db, input.execution.binding.companyId, session, stop), stop);
+    }
     // A handed-back warm bootstrap retry waits on its predecessor's live warm owner before anything else (the catch
     // below records the wait, asks the owner to hand over, and ends it at the bound with the session kept).
     await waitForWarmPredecessorOfSameRunRetry({ db: input.db, execution: input.execution, leaseOwner: input.leaseOwner,
@@ -27300,7 +27315,9 @@ async function createRunnerdBackendWithinSessionClaim(
       if (nativeHarnessBackupManifestSha256(readFileSync(resolve(receipt.backupRoot, "manifest.json"))) !== receipt.manifestSha256
         || (await savedPiHistory(historyInput)).sha256 !== receipt.history.sha256) return null;
       // The archive key hashes the predecessor's control identity exactly as the rotation read it.
-      const source = await loadNativeRunnerCheckpoint(input.db, { companyId, issueId, runId: receipt.predecessorRunId });
+      const source = await withRestoredCheckpoint(input.db, () =>
+        loadNativeRunnerCheckpoint(input.db, { companyId, issueId, runId: receipt.predecessorRunId }),
+        nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal);
       if (!source) return null;
       const sourceRoot = mkdtempSync(join(tmpdir(), "paperclip-retired-attach-source-"));
       let control: Record<string, unknown>;
@@ -27356,6 +27373,8 @@ async function createRunnerdBackendWithinSessionClaim(
         + "first attempt archived on this box; it matches the verified backup.\n").catch(() => undefined);
       return archive;
     } catch (error) {
+      if (error instanceof MovedCheckpoint || error instanceof UnreadCheckpoint ||
+          nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal.aborted) throw error;
       // A Boat command whose result the add-on could not confirm says nothing about the box: keep that cause, so the
       // run fails with its saved conversation kept, exactly as for the ordinary resumed-box read.
       if (boatCommandUnconfirmedEvidence(error)) {
