@@ -1,5 +1,5 @@
 import {
-  BOX_LOOK, confirmChat, confirmsDrawing, lastScreenKey, readLastScreen, removeLastScreen, sameChatFacts, signInMark, sweepLastScreens, TEXT_LOOK, windowTheme,
+  BOX_LOOK, confirmChat, confirmsDrawing, endsYes, lastScreenKey, readLastScreen, removeLastScreen, sameChatFacts, signInMark, sweepLastScreens, TEXT_LOOK, windowTheme,
   type Confirmation, type LastScreen, type Rect,
 } from "./last-screen-record.fork";
 import { coordinatorRelativeLabel } from "./relative-label.fork";
@@ -100,7 +100,24 @@ function whenBody(then: () => void) {
   observer.observe(document.documentElement, { childList: true });
 }
 
-sweepLastScreens();
+// Expiry belongs to the document, not the app or the picture. Keep looking even on the startup error page.
+function watchLastScreens() {
+  sweepLastScreens();
+  let sweptAt = Date.now();
+  const sweep = () => {
+    sweptAt = Date.now();
+    sweepLastScreens();
+  };
+  // By the time of day, looked at often: a computer that wakes with this tab in view tells the page nothing.
+  setInterval(() => { if (Math.abs(Date.now() - sweptAt) > 5 * 60_000) sweep(); }, 10_000);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") sweep(); });
+  document.addEventListener("resume", sweep);
+  for (const back of ["pageshow", "focus"]) window.addEventListener(back, sweep);
+  // What this tab wrote before it could hear of a refusal or a sign-out in another one goes now.
+  window.addEventListener("storage", event => { if (endsYes(event)) sweep(); });
+}
+
+watchLastScreens();
 const key = window === window.top ? lastScreenKey(location.pathname) : null;
 if (key) {
   // An address that names a place in the chat opens there, not at the newest message.
@@ -133,8 +150,12 @@ if (key) {
         // Now, not when the answer came: the record may have grown old, or have been deleted or replaced.
         sweepLastScreens();
         const same = readLastScreen(key)?.raw === raw;
-        if (yes && same && !(sameChatFacts(yes.facts, screen.facts) && screen.window[0] === innerWidth && screen.window[2] === windowTheme())) return removeLastScreen(key);
-        if (!yes || !same || !confirmsDrawing(yes) || signal.aborted || document.visibilityState !== "visible") return early.drop();
+        if (!yes || !same) return early.drop();
+        // The stylesheet can hold up the body long after the answer. The deadline runs to this draw.
+        if (!confirmsDrawing(yes) || !sameChatFacts(yes.facts, screen.facts) || screen.window[0] !== innerWidth || screen.window[2] !== windowTheme()) {
+          return removeLastScreen(key);
+        }
+        if (signal.aborted || document.visibilityState !== "visible") return early.drop();
         // The whole window has the thread's colour, behind everything, until the app has drawn its own.
         ground = document.body.appendChild(document.createElement("div"));
         Object.assign(ground.style, { position: "fixed", inset: "0", zIndex: "-1", backgroundColor: screen.ground });

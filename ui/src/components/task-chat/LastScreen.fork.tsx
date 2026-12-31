@@ -75,12 +75,19 @@ export function useLastScreen({ thread, conversationId, revealed, whole, changed
         keeper.confirm();
       }, STILL_MS);
     };
+    // Confirmation or Stop can change whether a bubble may be copied without changing the text or its length.
+    const delivery = new MutationObserver(() => {
+      same.current = false;
+      scrolled();
+    });
+    delivery.observe(element, { subtree: true, attributes: true, attributeFilter: ["data-last-screen-omit"] });
     const over = new AbortController();
     const { signal } = over;
     element.addEventListener("scroll", scrolled, { capture: true, passive: true, signal });
     for (const press of ["click", "keyup"]) element.addEventListener(press, pressed, { signal });
     return () => {
       clearTimeout(timer);
+      delivery.disconnect();
       over.abort();
     };
   }, [keeper, revealed, thread]);

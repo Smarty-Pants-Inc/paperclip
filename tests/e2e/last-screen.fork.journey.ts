@@ -284,15 +284,28 @@ async function hold(page: Page, match: RegExp) {
   return open;
 }
 
-/** An app that fails loads itself anew, and each load asks the server. Waits until the last answer is there and could have been drawn. */
-function noticeAnswers(page: Page) {
-  let open = 0;
-  const asks = (request: { url(): string }) => FACTS.test(new URL(request.url()).pathname);
-  page.on("request", request => { if (asks(request)) open++; });
-  page.on("requestfinished", request => { if (asks(request)) open--; });
-  page.on("requestfailed", request => { if (asks(request)) open--; });
+/** Wait for the answer consumed by this document, not network completion (which includes failed requests and earlier loads). */
+async function expectOpeningYes(page: Page) {
+  const yes = await page.evaluate(async () => {
+    const opening = (window as unknown as { __PAPERCLIP_LAST_SCREEN__?: { first: Promise<unknown> } }).__PAPERCLIP_LAST_SCREEN__;
+    return Boolean(await opening?.first);
+  });
+  expect(yes, "the server confirmed this opening").toBe(true);
+}
+
+/** Let the first picture stand. On automatic reloads hold the answer until the error itself is visible. */
+async function holdLaterAnswers(page: Page, word: string) {
+  const later = gate();
+  let first = true;
+  await page.route(url => FACTS.test(url.pathname), async route => {
+    if (!first) await later.opened;
+    first = false;
+    await route.continue().catch(() => {}); // A previous load can be gone.
+  });
   return async () => {
-    await expect.poll(() => open).toBe(0);
+    later.open();
+    await expectOpeningYes(page);
+    expect(await saved(page, word), "there is still a record that could be drawn").toBe(true);
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   };
 }
@@ -1649,6 +1662,99 @@ test("the click on Sign out counts, not the server's answer: no tab saves or kee
   await context.close();
 });
 
+test("the app never starts: a tab left on the startup error still deletes the text after 24 hours", async ({ world, browser }) => {
+  const person = await world.member(browser);
+  const mine = await chat(world, person);
+  const context = await browser.newContext({ storageState: await person.context.storageState(), serviceWorkers: "block" });
+  const page = await context.newPage();
+  await visit(page, world, mine);
+  await context.clock.install();
+  const fail = gate();
+  await page.route(url => APP.test(url.pathname), async route => { await fail.opened; await route.abort(); });
+  await page.goto(mine.url, { waitUntil: "commit" });
+  await stands(page, mine.word);
+  fail.open();
+  await expect(page.getByRole("heading", { name: "Paperclip couldn’t start" })).toBeVisible();
+  await expect(picture(page)).toHaveCount(0);
+  expect(await saved(page, mine.word)).toBe(true);
+  await context.clock.fastForward(24 * 3_600_000);
+  await context.clock.runFor(11_000); // One wake check even if the computer slept.
+  expect(await saved(page, mine.word)).toBe(false);
+  await context.close();
+});
+
+for (const replaced of [false, true]) {
+  test(`the stylesheet arrives after ten seconds: a timely yes draws nothing and ${replaced ? "leaves a newer record alone" : "deletes its record"}`, async ({ world, browser }) => {
+    const person = await world.member(browser);
+    const mine = await chat(world, person);
+    const context = await browser.newContext({ storageState: await person.context.storageState(), serviceWorkers: "block" });
+    const page = await context.newPage();
+    await visit(page, world, mine);
+    await context.clock.install();
+    await watch(context, mine.word);
+    await hold(page, APP);
+    const style = await hold(page, /\/assets\/.*\.css$/);
+    const answer = page.waitForResponse(response => FACTS.test(new URL(response.url()).pathname));
+    await page.goto(mine.url, { waitUntil: "commit" });
+    expect((await answer).status()).toBe(200);
+    await expectOpeningYes(page);
+    expect(await page.evaluate(() => document.body === null)).toBe(true);
+    expect(await saved(page, mine.word)).toBe(true);
+    await context.clock.fastForward(11_000);
+    const later = `later${randomUUID().slice(0, 8)}`;
+    if (replaced) {
+      await mine.say(later);
+      const other = await context.newPage();
+      await visit(other, world, { ...mine, word: later });
+      await other.close();
+    }
+    style();
+    await page.locator("body").waitFor({ state: "attached" });
+    expect((await seen(page)).pictures).toBe(0);
+    expect(await saved(page, replaced ? later : mine.word)).toBe(replaced);
+    await context.close();
+  });
+}
+
+test("a message still on its way to the server is not copied into another tab's last screen", async ({ world, browser }) => {
+  const person = await world.member(browser);
+  const mine = await chat(world, person);
+  const context = await browser.newContext({ storageState: await person.context.storageState(), serviceWorkers: "block" });
+  const page = await context.newPage();
+  await tell(context);
+  await inbox(page, world);
+  await page.goto(mine.url);
+  await expect.poll(() => saved(page, mine.word)).toBe(true);
+  const pending = `sending${randomUUID().slice(0, 8)}`;
+  const send = gate();
+  const started = gate();
+  await page.route(url => /\/api\/issues\/[^/]+(\/comments)?$/.test(url.pathname), async route => {
+    const request = route.request();
+    if (request.method() !== "POST" || !request.postData()?.includes(pending)) return route.continue();
+    started.open();
+    await send.opened;
+    await route.continue();
+  });
+  await page.getByTestId("task-chat-composer-input").first().click();
+  await page.keyboard.type(pending);
+  await page.keyboard.press("Enter");
+  await started.opened;
+  await expect(shown(page).getByText(pending)).toBeVisible();
+  // Observe a new save with the pending bubble on screen, not the old record from before the send.
+  const lastSave = () => page.evaluate(() => (window as unknown as { savedAt: number }).savedAt);
+  const before = await lastSave();
+  await expect.poll(lastSave).toBeGreaterThan(before);
+  const other = await context.newPage();
+  await hold(other, APP);
+  await other.goto(mine.url, { waitUntil: "commit" });
+  await stands(other, mine.word);
+  await expect(picture(other).getByText(pending)).toHaveCount(0);
+  expect(await saved(other, pending)).toBe(false);
+  send.open();
+  await expect.poll(() => saved(page, pending)).toBe(true);
+  await context.close();
+});
+
 test("the server's yes takes longer than ten seconds: nothing is drawn and the text is deleted", async ({ world, browser }) => {
   const person = await world.member(browser);
   const mine = await chat(world, person);
@@ -1823,24 +1929,28 @@ test("a part of the app is missing and the server is away: the page's own notice
   await visit(page, world, mine);
   let away = true;
   const { open: fail, opened } = gate();
-  await page.route(/\/assets\/issue-detail-.*\.js$/, async route => {
+  // The route and the app both import issue-detail. Failing it can let the route's own error boundary
+  // remove the picture first. Keep the chat waiting and fail only the app's lazy child outside the route.
+  const chatReady = await hold(page, /\/assets\/AgentChat-[^/]*\.js$/);
+  await page.route(/\/assets\/replay-work-content-[^/]*\.js$/, async route => {
     await opened;
     return away ? route.abort() : route.continue();
   });
   await page.route("**/api/health", route => away ? route.fulfill({ status: 503, body: "" }) : route.fallback());
-  const answeredAndDrawn = noticeAnswers(page);
+  const answeredAndDrawn = await holdLaterAnswers(page, mine.word);
   await page.goto(mine.url, { waitUntil: "commit" });
-  // The app runs, and only the chat's own code is still to come.
+  // The shell is running, with a real picture and no chat to take it over yet.
   await expect(page.getByRole("button", { name: "Open account menu" })).toBeVisible({ timeout: 45_000 });
   await stands(page, mine.word);
   fail();
   // An app with a notice for it waits and opens by itself. One without loads itself anew a few times, then shows its error.
-  const error = page.getByRole("heading", { name: /^(This page|Paperclip) hit an error$/ });
+  const error = page.getByRole("heading", { name: "Paperclip hit an error" });
   await expect(page.getByRole("heading", { name: "We’ll be right back" }).or(error)).toBeVisible({ timeout: 45_000 });
   await answeredAndDrawn();
   await expect(picture(page)).toHaveCount(0);
   await expect(page.getByText(mine.word)).toHaveCount(0);
   away = false;
+  chatReady();
   if (await error.isVisible()) await page.reload();
   await expect(shown(page).getByText(mine.word).first()).toBeVisible({ timeout: 45_000 });
   await context.close();
@@ -1854,7 +1964,7 @@ test("the code of the chat's page is missing: its error stands there without the
   await visit(page, world, mine);
   const { open: fail, opened } = gate();
   await page.route(/\/assets\/AgentChat-[^/]*\.js$/, async route => { await opened; await route.abort(); });
-  const answeredAndDrawn = noticeAnswers(page);
+  const answeredAndDrawn = await holdLaterAnswers(page, mine.word);
   await page.goto(mine.url, { waitUntil: "commit" });
   await expect(page.getByRole("button", { name: "Open account menu" })).toBeVisible({ timeout: 45_000 });
   await stands(page, mine.word);

@@ -375,6 +375,8 @@ function TaskChatBubbleContent({
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
+      // Without its delivery line a pending message, or one not read before Stop, would look sent.
+      data-last-screen-omit={isHuman && (item.optimistic || ownMessageActions?.always) ? "" : undefined}
       // Ours: where focus goes when a Seen card under this message is answered (a ring for the keyboard only).
       {...(isHuman ? {} : { tabIndex: -1, "data-seen-focus-target": "" })}
       ref={readRef}

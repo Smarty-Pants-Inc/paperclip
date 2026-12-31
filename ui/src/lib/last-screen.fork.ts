@@ -1,6 +1,6 @@
 import { browserBuildCommit } from "./build-commit";
 import {
-  BOX_LOOK, browserDataOwner, confirmChat, confirmsSaving, endLastScreens, endsYes, lastScreenKey, lastScreenOpening, recheckQuestions, removeLastScreen, sameChatFacts, signInMark, sweepLastScreens, TEXT_LOOK, windowTheme, writeLastScreen,
+  BOX_LOOK, browserDataOwner, confirmChat, confirmsSaving, endLastScreens, lastScreenKey, lastScreenOpening, recheckQuestions, removeLastScreen, sameChatFacts, signInMark, TEXT_LOOK, windowTheme, writeLastScreen,
   type Confirmation, type LastScreen, type Rect,
 } from "./last-screen-record.fork";
 
@@ -114,28 +114,44 @@ const COPIED = ["human-bubble", "agent-bubble", "phase-interstitial", "live-text
   .map(name => `[data-testid=task-chat-${name}]`).concat("[data-thread-item-kind=marker] > [role=separator]", "time").join();
 /** Never copied, wherever it stands: what a person typed or chose, an agent's reasoning, the details that open under a reply, other sites' content, and what isn't text. */
 const NEVER = `input,textarea,select,iframe,object,embed,svg,img,video,audio,canvas,[contenteditable],[role=textbox],[data-testid=task-chat-bubble-actions],
+  [data-last-screen-omit],
   [data-testid=task-chat-answer-details],[data-conversation-text=reasoning],[data-testid^=task-chat-reasoning],[data-testid^=task-chat-thinking]`;
 
 const CLEAR = /[,/] 0\)$/;
 /** The first of `TEXT_LOOK`. */
 const UNDERLINE = TEXT_LOOK.slice(0, 3);
 
-/** The parts of one text node, a part for each line it is broken into. */
-function* textLines(node: Text): Generator<[text: string, rect: DOMRect]> {
+/** The visible lines of a text node. A single paragraph can extend hundreds of lines above the screen. */
+function* textLines(node: Text, bounds: DOMRect, place: { top: number; bottom: number }): Generator<[text: string, rect: DOMRect]> {
   const range = document.createRange();
-  const rects = (start: number, end: number) => {
+  const measure = (start: number, end: number) => {
     range.setStart(node, start);
     range.setEnd(node, end);
-    return [...range.getClientRects()].filter(rect => rect.width > 0);
+    return range.getClientRects();
   };
+  // Find the two cuts with single-character probes. Never measure the whole remaining paragraph for each hidden line.
+  // Include a partially visible line, and leave the exact clipping to the caller.
+  const cut = (before: (rect: DOMRect) => boolean, fallback: number) => {
+    let low = 0, high = node.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const rect = measure(mid, mid + 1)[0];
+      if (!rect) return fallback; // A collapsed space may have no box.
+      if (before(rect)) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  };
+  let start = bounds.top < place.top ? cut(rect => rect.bottom <= place.top, 0) : 0;
+  const limit = bounds.bottom > place.bottom ? cut(rect => rect.top < place.bottom, node.length) : node.length;
+  const rects = (from: number, to: number) => [...measure(from, to)].filter(rect => rect.width > 0);
   const lineOf = (rect: DOMRect) => (rect.top + rect.bottom) / 2;
-  let start = 0;
-  while (start < node.length) {
-    const rest = rects(start, node.length);
+  while (start < limit) {
+    const rest = rects(start, limit);
     if (!rest.length) return;
     const line = lineOf(rest[0]);
     const sameLine = (rect: DOMRect) => Math.abs(lineOf(rect) - line) < rest[0].height / 2;
-    let end = node.length;
+    let end = limit;
     if (!rest.every(sameLine)) {
       // The last character that still stands on this line.
       let low = start + 1;
@@ -223,7 +239,7 @@ function copyThread(thread: HTMLElement, copyCard: boolean): { whole: Copied; ba
     for (const child of element.childNodes) {
       if (child instanceof Element) walk(child, { place, line, dots, time });
       if (!(child instanceof Text) || !child.data.trim()) continue;
-      for (const [raw, where] of textLines(child)) {
+      for (const [raw, where] of textLines(child, rect, place)) {
         if (outside(where, place)) continue;
         if (look < 0) look = lookOf(style, line);
         const area = dots !== null && where.right > dots ? new DOMRect(where.left, where.top, dots - where.left, where.height) : where;
@@ -373,19 +389,7 @@ export function lastScreenKeeper(pathname: string, conversationId: string, agent
 const ASK_AGAIN_MS = 60_000;
 const isSwitchedOff = () => document.querySelector('meta[name="paperclip-last-screen"][content="off"]') !== null;
 
-/** Deletes saved screens that may stand no longer, also while the page only stays open, and first of all when it is looked at again. */
+/** The inline script starts expiry first. By the time the app starts, the server's switch is in the page too. */
 export function startLastScreens() {
   if (isSwitchedOff()) endLastScreens();
-  let sweptAt = Date.now();
-  const sweep = () => {
-    sweptAt = Date.now();
-    sweepLastScreens();
-  };
-  // By the time of day, looked at often: a computer that wakes with this tab in view tells the page nothing.
-  setInterval(() => { if (Math.abs(Date.now() - sweptAt) > 5 * 60_000) sweep(); }, 10_000);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") sweep(); });
-  document.addEventListener("resume", sweep);
-  for (const back of ["pageshow", "focus"]) window.addEventListener(back, sweep);
-  // What this tab wrote before it could hear of a refusal or a sign-out in another one goes now.
-  window.addEventListener("storage", event => { if (endsYes(event)) sweep(); });
 }
