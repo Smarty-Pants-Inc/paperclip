@@ -50,6 +50,8 @@ export const instanceGeneralSettingsSchema = z.object({
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
   primaryAgentLinksStopped: z.boolean().optional(),
+  automaticUpdates: z.boolean().optional(),
+  updateChannel: z.enum(["nightly", "beta", "stable"]).optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z

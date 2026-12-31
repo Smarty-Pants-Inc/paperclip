@@ -77,6 +77,34 @@ company tailnet and select its machines in SSH environments.
 outside clouds, such as AWS, verify a company's connections without stored
 cloud keys.
 
+## Server updates
+
+**Settings → General → Updates** shows the running version from `GET /api/health`.
+The switch and channel require `features.updatesFollowSettings` to be `true`
+in the authenticated health response. This reports the server's configuration,
+not a test of the updater. Before enabling the controls,
+[verify that the updater](../deploy/environment-variables.md#verify-the-updater-before-enabling-controls)
+honors the opt-out and channel, installs only when nobody is chatting, and
+automatically restores the last working version and its data after a failed
+installation.
+
+Without the flag, even an instance admin gets `403` for a `PATCH` that includes
+either preference. The server rejects the entire request and preserves the
+saved values.
+
+Members can read the preferences with `GET /api/instance/settings/general`.
+Only an instance admin on a server with `PAPERCLIP_UPDATES_FOLLOW_SETTINGS=true`
+can change them with `PATCH`:
+
+- `automaticUpdates` (boolean, default `true`): set to `false` to stay on the current version.
+- `updateChannel` (one of `nightly`, `beta`, `stable`; default `nightly`): the release channel to follow.
+
+Omit either field to keep its current value. Choosing a channel does not turn
+updates back on. Each save records `instance.settings.general_updated` in company
+activity. The updater reads the `automatic_updates` and `update_channel` columns
+on the default `instance_settings` row, not the `general` JSON. Changing these
+preferences does not itself install a version.
+
 ## Health Endpoint
 
 `GET /api/health` returns instance liveness and database readiness (`200` when ready or starting, `503` with `error: "database_unreachable"` when the database probe fails).

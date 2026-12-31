@@ -12,6 +12,11 @@ export const HIDDEN_SETTINGS_ENV_KEY = "PAPERCLIP_HIDDEN_SETTINGS";
 
 export type HiddenSettingsEnv = Record<string, string | undefined>;
 
+/** Only expose controls when the installed updater honors the preferences. */
+export function updatesFollowSettings(env: HiddenSettingsEnv = process.env): boolean {
+  return env.PAPERCLIP_UPDATES_FOLLOW_SETTINGS === "true";
+}
+
 let cache: { raw: string | undefined; staging: boolean; hidden: ReadonlySet<string> } | null = null;
 
 export function getHiddenSettings(
