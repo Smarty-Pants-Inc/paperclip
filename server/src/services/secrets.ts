@@ -7127,7 +7127,7 @@ function createSecretService(db: Db | DbTransaction) {
           );
         }
         // A binding the policy made that is now removed or points elsewhere is no longer the policy's.
-        await prunePolicyMadeBindings(tx, target);
+        await prunePolicyMadeBindings(tx, companyId, target);
       });
       return normalizedRefs;
     },
@@ -7250,7 +7250,6 @@ function createSecretService(db: Db | DbTransaction) {
             })),
           );
         }
-        await prunePolicyMadeBindings(executor, target);
       };
 
       if (options?.db) {
@@ -7412,7 +7411,7 @@ function createSecretService(db: Db | DbTransaction) {
             })),
           );
         }
-        await prunePolicyMadeBindings(targetDb, target);
+        await prunePolicyMadeBindings(targetDb, companyId, target);
       };
 
       const writeUserDeclarations = async (targetDb: SecretBindingDb) => {

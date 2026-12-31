@@ -50,15 +50,20 @@ export async function forgetPolicyMadeBinding(executor: Executor, input: {
 }
 
 /**
- * Drops the records of an agent whose binding at the path was removed or now
+ * Drops the records of the company's agent whose binding at the path was removed or now
  * points at another secret. Call it after a write that rewrites the target's
  * bindings, in the same transaction. A record whose binding still holds the
  * same secret at the same path stays. A target that is not an agent has no
  * records.
  */
-export async function prunePolicyMadeBindings(executor: Pick<Db, "delete">, target: { targetType: string; targetId: string }) {
+export async function prunePolicyMadeBindings(
+  executor: Pick<Db, "delete">,
+  companyId: string,
+  target: { targetType: string; targetId: string },
+) {
   if (target.targetType !== "agent" || !/^[0-9a-f-]{36}$/i.test(target.targetId)) return;
   await executor.delete(companySecretPolicyBindings).where(and(
+    eq(companySecretPolicyBindings.companyId, companyId),
     eq(companySecretPolicyBindings.agentId, target.targetId),
     sql`not exists (
       select 1 from ${companySecretBindings} as binding
