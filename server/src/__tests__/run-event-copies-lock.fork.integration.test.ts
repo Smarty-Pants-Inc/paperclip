@@ -75,7 +75,7 @@ async function settled(id: string) {
 it("holds both kinds, also with only the file left, and reaches the next company after eleven holds", async () => {
   const a = await seed(true), b = await seed(true), free = await seed();
   for (const s of [a, b]) expect((await f.copy(s.companyId, s.run)).summary).toMatchObject({ copied: 1 });
-  const original = f.file(a.run);
+  const original = await f.file(a.run);
   await f.db.execute(sql`delete from heartbeat_run_event_copies where run_id=${b.run}`);
   await f.db.insert(toolConnectionContentDeletions).values({ companyId: a.companyId, connectionId: a.connectionId,
     requestedByActorType: "system", updatedAt: new Date() });
@@ -90,8 +90,8 @@ it("holds both kinds, also with only the file left, and reaches the next company
     held({ ...conn!, notBefore: conn!.notBefore! });
     await a.unchanged(server);
     await b.unchanged(server);
-    expect(f.file(a.run)).toEqual(original);
-    expect(f.objects.versions(`/run-event-copies/v2/${b.run}/`)).toHaveLength(1);
+    expect(await f.file(a.run)).toEqual(original);
+    expect(f.objects.versions(`/run-event-copies/sealed/${b.run}/`)).toHaveLength(1);
   } finally { await server.kill(); }
 }, 240_000);
 
@@ -155,13 +155,13 @@ it("an upload that is on its way is broken off at ten minutes from the start", a
     await cmd.reached(hold.reached);
     const out = await cmd.done;
     expect(out.summary).toMatchObject({ errors: 1, withCopy: 0, failures: { upload_expired: 1 } });
-    // The file arrives late all the same. The next call finds it and writes no second one.
+    // A late file has no committed key. Write beside it on the next attempt.
     hold.release();
     await expect.poll(() => f.objects.versions(run).length, { timeout: 10_000 }).toBe(1);
     await f.db.execute(sql`drop trigger old_start on heartbeat_run_event_copies`);
     await f.age(run);
     const next = await f.copy(owner.companyId, run);
-    expect(next.summary).toMatchObject({ reused: 1, withCopy: 1 });
-    expect(f.objects.writes(run)).toBe(1);
+    expect(next.summary).toMatchObject({ copied: 1, reused: 0, withCopy: 1 });
+    expect(f.objects.writes(run)).toBe(2);
   } finally { await f.close(); }
 }, 240_000);

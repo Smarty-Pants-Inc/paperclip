@@ -58,7 +58,7 @@ it("requires a bound and independent confirmation, previews without writing, and
   const { companyId, issueId, run, latest, args, proof, apply, before, mark } = await prepare();
   const cmd = async (...argv: string[]) => (await f.command("run-event-copy.ts", argv).done).summary;
   expect((await f.copy(companyId, latest)).summary).toMatchObject({ copied: 1 });
-  expect(await cmd("shorten", companyId, latest)).toMatchObject({ results: [] }); // still one of the last two
+  expect(await cmd("shorten", companyId, latest)).toMatchObject({ results: [{ runId: latest, reason: "conversation_recent" }] }); // still one of the last two
   expect(await cmd("shorten", companyId)).toMatchObject({ reason: "usage" });
   expect(await cmd(...args, "--apply")).toMatchObject({ reason: "archive_check_required" });
   expect(await cmd("shorten", companyId, "--limit", "1")).toMatchObject({
@@ -68,14 +68,14 @@ it("requires a bound and independent confirmation, previews without writing, and
   expect(await mark()).toHaveLength(0);
   const [hold] = await f.db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
     cause: "retry", fingerprint: randomUUID(), nextAction: "retry" }).returning();
-  expect((await apply().done).summary).toEqual({ apply: true, results: [] });
+  expect((await apply().done).summary).toMatchObject({ results: [{ runId: run, reason: "recovery_open" }] });
   await f.db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date() }).where(eq(issueRecoveryActions.id, hold!.id));
   expect(await cmd("shorten", companyId, "--limit", "1", "--archive-check", proof, "--apply")).toMatchObject({
     apply: true, results: [{ runId: run, outcome: "shortened", removed: 3, clipped: 4 }],
   });
   expect(await mark()).toHaveLength(1);
   const after = await f.rowTexts(run);
-  const columns = f.file(run).head.columns as { name: string }[];
+  const columns = (await f.file(run)).head.columns as { name: string }[];
   const seq = columns.findIndex(c => c.name === "seq"), payload = columns.findIndex(c => c.name === "payload");
   const expected = before.filter(row => ![4, 11, 17].includes(Number(row[seq]))).map(row => {
     if ([2, 5, 14, 15].includes(Number(row[seq]))) {
@@ -165,7 +165,7 @@ it("recovers a lost shortening commit reply without shortening twice", async () 
     expect(gate.withheld()).toBe(true);
   } finally { await gate.close(); }
   expect(await mark()).toHaveLength(1);
-  expect((await apply().done).summary).toEqual({ apply: true, results: [] });
+  expect((await apply().done).summary).toMatchObject({ results: [{ runId: run, reason: "already_shortened" }] });
   expect((await f.command("run-event-copy.ts", ["put-back", companyId, run]).done).code).toBe(0);
   expect(await f.rowTexts(run)).toEqual(before);
 }, 120_000);

@@ -4,20 +4,18 @@ import { heartbeatRunEvents, heartbeatRunEventShortenings, type Db } from "@pape
 import { inSnapshot, uncompress } from "./file.js";
 import { fileColumns, readRunEventLines, restoreRunEventLines, RunEventCopyError, runEventColumns, runEventRowSql,
   writeRunEventLines, type RunEventCopyColumn, type RunEventCopyRun, type Tx } from "./lines.js";
+import { validFileName } from "./sealed.js";
 import { openCopyStore, type CopyStore } from "./store.js";
 
 type Mark = typeof heartbeatRunEventShortenings.$inferSelect;
 type Event = typeof heartbeatRunEvents.$inferSelect;
-type Address = RunEventCopyRun & Pick<Mark, "objectKey" | "storeId" | "contentSha256">;
+type Address = RunEventCopyRun & Pick<Mark, "objectKey" | "storeId" | "wrappedKey">;
 
 export async function downloadOriginal(store: CopyStore, address: Address, timeoutMs: number) {
-  const { companyId, runId, objectKey, storeId } = address;
-  const prefix = `${companyId}/run-event-copies/v2/${runId}/`;
-  if (store.id !== storeId || !objectKey.startsWith(prefix) ||
-      !/^\d+-[a-f0-9-]+\.jsonl\.gz$/.test(objectKey.slice(prefix.length))) {
+  if (store.id !== address.storeId || !validFileName(address, address.objectKey)) {
     throw new RunEventCopyError("copy_address_changed");
   }
-  return store.download(objectKey, AbortSignal.timeout(timeoutMs));
+  return store.download(address, address.objectKey, address.wrappedKey, AbortSignal.timeout(timeoutMs));
 }
 
 export async function markFor(db: Pick<Db, "select">, runId: string) {
@@ -90,6 +88,7 @@ export async function withOriginal<T>(db: Db, store: CopyStore, mark: Mark,
       const [current] = await tx.execute(sql`select 1 from heartbeat_run_event_shortenings s
         join heartbeat_runs r on r.id=s.run_id and r.company_id=s.company_id
         where s.run_id=${mark.runId} and s.company_id=${mark.companyId} and s.store_id=${mark.storeId}
+          and s.wrapped_key=${JSON.stringify(mark.wrappedKey)}::jsonb
           and s.object_key=${mark.objectKey} and s.content_sha256=${mark.contentSha256} and s.kept_sha256=${mark.keptSha256}
           and r.next_event_seq>=s.next_event_seq and r.finished_at=s.run_finished_at for update of s`);
       if (!current) throw new RunEventCopyError("remaining_rows_changed");

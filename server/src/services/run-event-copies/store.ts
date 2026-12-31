@@ -5,6 +5,8 @@ import { loadConfig } from "../../config.js";
 import { createStorageServiceFromConfig } from "../../storage/index.js";
 import { normalizePrefix } from "../../storage/s3-provider.js";
 import { privateCopy } from "./file.js";
+import { openEvents } from "./sealed.js";
+import type { RunEventCopyRun } from "./lines.js";
 import { RunEventCopyError } from "./lines.js";
 
 export type Download = Awaited<ReturnType<CopyStore["download"]>>;
@@ -51,7 +53,7 @@ export function openCopyStore() {
         tokens.add(token);
       }
     },
-    async download(name: string, abortSignal: AbortSignal) {
+    async download(run: RunEventCopyRun, name: string, wrappedKey: Record<string, unknown>, abortSignal: AbortSignal) {
       const file = await privateCopy();
       try {
         const result = await client.send(new GetObjectCommand({ Bucket, Key: key(name) }), { abortSignal });
@@ -59,7 +61,10 @@ export function openCopyStore() {
         await pipeline(result.Body as Readable, file.sink, { signal: abortSignal });
         const bytes = await file.size();
         if (bytes !== result.ContentLength) throw new RunEventCopyError("download_incomplete");
-        return { name, bytes, body: () => file.body(bytes), close: file.close };
+        const opened = await openEvents(run, name, wrappedKey, {
+          header: file.header, body: offset => file.body(bytes, offset),
+        });
+        return { name, bytes, ...opened, close: file.close };
       } catch (error) {
         await file.close();
         throw error instanceof RunEventCopyError ? error : new RunEventCopyError("download_failed");
@@ -69,7 +74,7 @@ export function openCopyStore() {
       try {
         abortSignal.throwIfAborted();
         await client.send(new PutObjectCommand({ Bucket, Key: key(name), Body, ContentLength,
-          ContentType: "application/gzip" }), { abortSignal });
+          ContentType: "application/octet-stream" }), { abortSignal });
       } catch {
         throw new RunEventCopyError(abortSignal.aborted ? "upload_expired" : "upload_failed");
       } finally { Body.destroy(); }

@@ -1,4 +1,4 @@
-import { bigint, index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { bigint, index, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 
 /** One durable note per run. No FK: even a run that disappears must not take the file's address with it.
  * Only verified notes matching the current run and store count. The last address alone proves nothing. */
@@ -18,6 +18,7 @@ export const heartbeatRunEventCopies = pgTable(
     objectVersion: text("object_version"),
     byteSize: bigint("byte_size", { mode: "number" }),
     contentBytes: bigint("content_bytes", { mode: "number" }),
+    wrappedKey: jsonb("wrapped_key").$type<Record<string, unknown>>(),
     contentSha256: text("content_sha256"),
     eventCount: bigint("event_count", { mode: "number" }),
     verifiedAt: timestamp("verified_at", { withTimezone: true }),
@@ -35,6 +36,7 @@ export const heartbeatRunEventShortenings = pgTable(
     companyId: uuid("company_id").notNull(),
     storeId: text("store_id").notNull(),
     objectKey: text("object_key").notNull(),
+    wrappedKey: jsonb("wrapped_key").$type<Record<string, unknown>>().notNull(),
     contentSha256: text("content_sha256").notNull(),
     keptSha256: text("kept_sha256").notNull(),
     nextEventSeq: bigint("next_event_seq", { mode: "number" }).notNull(),

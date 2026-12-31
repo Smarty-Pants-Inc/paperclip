@@ -8,13 +8,13 @@
  * The file store is the one of the server's own configuration. One line of JSON per run says whether it is equal; no
  * line holds content. The exit code is 1 when a run is not equal or has no copy that counts.
  */
-import { pipeline } from "node:stream/promises";
 import { sql } from "drizzle-orm";
 import { createDb, heartbeatRunEventCopies, heartbeatRuns, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { runEventCopyCountsSql } from "../src/services/run-event-copies/copies.js";
-import { privateCopy, inSnapshot, uncompress } from "../src/services/run-event-copies/file.js";
+import { inSnapshot, uncompress } from "../src/services/run-event-copies/file.js";
 import { createCopyCheck, restoreRunEventLines, RunEventCopyError } from "../src/services/run-event-copies/lines.js";
-import { getStorageService } from "../src/storage/index.js";
+import { openCopyStore } from "../src/services/run-event-copies/store.js";
+import { downloadOriginal } from "../src/services/run-event-copies/shortened.js";
 
 const runIds = process.argv.slice(2);
 if (!process.env.DATABASE_URL) throw new Error("Set DATABASE_URL to the intended instance");
@@ -23,22 +23,22 @@ if (runIds.length === 0 || runIds.some(id => !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-
 }
 
 async function checkRun(db: Db, runId: string) {
-  const [note] = await db.execute<{ companyId: string; objectKey: string; objectVersion: string | null; storeId: string; counts: boolean }>(sql`
-    select note.store_id as "storeId", note.company_id::text as "companyId", note.object_key as "objectKey", note.object_version as "objectVersion",
-      ${runEventCopyCountsSql("note", "run")} as counts
+  const [note] = await db.execute<{ companyId: string; objectKey: string; wrappedKey: Record<string, unknown>;
+    storeId: string; counts: boolean; contentSha256: string }>(sql`
+    select note.store_id as "storeId", note.company_id::text as "companyId", note.object_key as "objectKey",
+      note.wrapped_key as "wrappedKey", note.content_sha256 as "contentSha256", ${runEventCopyCountsSql("note", "run")} as counts
     from ${heartbeatRunEventCopies} note join ${heartbeatRuns} run on run.id = note.run_id where note.run_id = ${runId}::uuid`);
   if (!note?.counts) return { equal: false, reason: "no_copy_that_counts" };
-  const storage = getStorageService();
-  if (!note.storeId || storage.objectStoreId !== note.storeId) throw new RunEventCopyError("run_event_copy_store_changed");
-  const file = await privateCopy();
+  const store = openCopyStore();
   try {
-    const object = await storage.getObject(note.companyId, note.objectKey, note.objectVersion ? { versionId: note.objectVersion } : {});
-    await pipeline(object.stream, file.sink);
-    const size = await file.size();
-    const { columns: _columns, ...comparison } = await inSnapshot(db, tx =>
-      restoreRunEventLines(tx, { companyId: note.companyId, runId }, uncompress(file.body(size))));
-    return comparison;
-  } finally { await file.close(); }
+    const run = { ...note, runId: runId.toLowerCase() };
+    const file = await downloadOriginal(store, run, 600_000);
+    try {
+      const { columns: _columns, ...comparison } = await inSnapshot(db, tx =>
+        restoreRunEventLines(tx, run, uncompress(file.body()), note.contentSha256));
+      return comparison;
+    } finally { await file.close(); }
+  } finally { store.close(); }
 }
 
 const db = createDb(process.env.DATABASE_URL);

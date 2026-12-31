@@ -13,7 +13,7 @@ it("reads complete, masked pages after a reset, never copies the short form and 
     rows[2] = { seq: 3, eventType: "lifecycle", payload: { apiKey: "private-fixture-value", value: "a\0b" } };
     const run = await f.finishedRun(owner, rows);
     const original = await f.rowTexts(run);
-    const server = await f.startServer();
+    let server = await f.startServer();
     const events = async (query = "") => {
       const result = await fetch(`${server.origin}/api/heartbeat-runs/${run}/events?${query}`);
       expect(result.status).toBe(200);
@@ -44,6 +44,15 @@ it("reads complete, masked pages after a reset, never copies the short form and 
     await f.age(run);
     expect((await f.copy()).summary).toMatchObject({ reused: 1, errors: 0, reported: 0 });
     expect(await f.note(run)).toMatchObject({ state: "verified", eventCount: rows.length });
+    const sealed = f.objects.versions(run)[0]!;
+    const firstWrap = (await f.note(run))!.wrappedKey;
+    await server.kill();
+    await f.rotate(run);
+    expect(JSON.stringify((await f.note(run))!.wrappedKey) === JSON.stringify(firstWrap)).toBe(false);
+    expect(f.objects.versions(run)).toEqual([sealed]);
+    expect((await f.file(run)).rows.map(r => r.row)).toEqual(original);
+    server = await f.startServer();
+    expect(await events(queries[0])).toBe(before[0]);
     await f.db.execute(sql`delete from heartbeat_run_event_copies where run_id=${run}`);
     await f.start([owner.companyId, run], { PAPERCLIP_STORAGE_S3_PREFIX: "other" }).done;
     expect(f.objects.writes(run)).toBe(1);
@@ -66,6 +75,8 @@ it("reads complete, masked pages after a reset, never copies the short form and 
     expect(await events(queries[0])).toBe(before[0]);
     expect((await restore()).summary).toEqual({ restored: rows.length });
     expect(await f.rowTexts(run)).toEqual(original);
+    expect(f.objects.versions(run)).toEqual([sealed]);
+    expect(f.objects.writes(run)).toBe(1);
     const count = f.objects.requests(run);
     expect(await events(queries[0])).toBe(before[0]);
     expect(f.objects.requests(run)).toBe(count);

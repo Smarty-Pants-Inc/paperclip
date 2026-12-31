@@ -27,9 +27,11 @@ does not make a note good.
   run look like `rows_lost`, and the copier does not automatically stop or
   preserve the previous notes in that case.** Keep the database backup
   and all the objects; neither is a substitute for the other.
-* Provide `DATABASE_URL` and the server's ordinary storage configuration.
-  Allow scratch space for all compressed files of one run, the proposed
-  copy and its read-back. These are private, unnamed local files. Check
+* Provide `DATABASE_URL`, the server's ordinary storage settings and
+  the same local encryption provider and master key as the server. Back
+  up that key separately. Allow scratch space for the prior object, proposed
+  copy and read-back. These private, unnamed files contain only sealed
+  bytes; decoded rows and gzip bytes are never spooled to local files. Check
   that the proposed body fits the store's single-PUT limit.
 
 From `server/`:
@@ -47,7 +49,8 @@ final census. It allows retry of a reported run but does not force another
 copy of a good run or override a hold.
 
 The command considers terminal runs with a finish time. A verified event
-copy counts only in the same company and store with a file name, the same
+copy counts only in the same company and store with a sealed file name,
+a wrapped key, the same
 finish instant and the same next event sequence. Among the rest it takes
 untried runs first, oldest finish first, then the least recent attempts,
 breaking ties by finish and run ID. Each call walks forward from its last
@@ -69,13 +72,15 @@ a commit from a missing reply. Check the census on the next call.
 
 It commits a database-clock start and store before listing the run folder.
 The stored key is
-`<prefix>/<company>/run-event-copies/v2/<run>/<start-in-epoch-microseconds>-<uuid>.jsonl.gz`.
+`<prefix>/<company>/run-event-copies/sealed/<run>/<start-in-epoch-microseconds>-<uuid>.jsonl.gz.sealed`.
 Trim whitespace and leading and trailing slashes from the configured S3
 prefix. If empty, omit it and the following slash. The database object key
 starts at the company UUID; do not prepend the prefix twice.
-The command lists *all* pages and stages every file, including unnoted ones,
-before the first row snapshot. A broken list or GET fails the attempt.
-There is no open database transaction during store requests.
+The command lists all pages before the first row snapshot. It reads only
+the sealed object for which the database holds the address and wrapped key.
+Unsealed files and unkeyed uploads cannot count. A broken listing, missing
+keyed object or failed GET fails the attempt. There is no open database
+transaction during store requests.
 
 The gzip body is still `paperclip.run-event-copy.v1`: header with run,
 bounds, count and ordered column names and types, one JSON line per row
@@ -94,8 +99,9 @@ every file in place. Investigate before a named retry. If all files are
 subsets, reuse a complete match or write a new file beside them (including
 when the table has an extra column). The database clock immediately before
 PUT sets the remaining part of ten minutes since start, including upload.
-A timeout or crash can leave a file without a verified note. Do not clean
-it up: the next eligible attempt can adopt it.
+A timeout or crash before publication can leave a file without a key.
+The next eligible attempt ignores that object without reporting a mismatch
+and writes under a fresh name if necessary. No file is overwritten.
 
 Publication in a second consistent transaction locks the unchanged run,
 checks the second sum and the whole staged read-back and conditionally
@@ -103,9 +109,34 @@ updates only this attempt's note. The note keeps its store and start even
 after a failed attempt. A note cannot detect an in-place edit that leaves
 finish and next sequence unchanged; this is why a restore needs the reset.
 
-## Reproducing the file and its checksums
+## Sealing and master key rotation
 
-The file is **one gzip member** containing UTF-8 without a byte-order mark.
+First gzip, then seal with a fresh random 32-byte key per object. The
+stored bytes are a 12-byte random nonce, 16-byte AES-256-GCM tag and
+ciphertext, in order. The associated data is the UTF-8 encoding of
+`companyId + "/" + runId + "/" + objectKey`, where `objectKey` is the full
+database name (including the company, not the store prefix). The wrapped
+plaintext is the raw 32-byte SHA-256 of that associated data followed by
+the 32-byte object key. The local encrypted provider wraps it in its usual
+`local_encrypted_v1` material. Authenticate before decompressing. A wrong
+binding, key or tag refuses restoration and makes the page use the labeled
+database fallback. No key or payload belongs in diagnostics.
+
+The copy transaction publishes the address and key together. Shortening
+copies both to the independent mark in the transaction that changes the
+events. The mark alone is sufficient to read and restore. **On master key
+rotation rewrap both JSONB columns**, including entries not currently
+verified and marks with no corresponding copy note:
+
+* `heartbeat_run_event_copies.wrapped_key` (where not null)
+* `heartbeat_run_event_shortenings.wrapped_key`
+
+Pause writers for rotation. Rewrap the same 64 bytes under the new master
+key. Do not change the binding, checksums, object names or stored bytes.
+
+## Reproducing the opened file and its checksums
+
+The authenticated plaintext is **one gzip member** containing UTF-8 without a byte-order mark.
 Use compact JSON, in the exact field order below. End **every** line, even
 the footer, with one LF byte (`0a`), never CRLF. Hash the uncompressed
 bytes. Write all SHA-256 digests as lowercase hexadecimal.
@@ -152,14 +183,15 @@ other entries are JSON **strings**, including integers, timestamps with
 their stored precision and the original PostgreSQL text of JSONB. Do not
 parse and reformat payloads or decode escaped zero characters first.
 
-For a byte-level check on a local copy, this prints the content digest
+For a byte-level check, feed authenticated gzip bytes through standard
+input, not an unsealed temporary file. This prints the content digest
 after checking the row digests and footer (Python 3):
 
 ```python
 import gzip, hashlib, json, sys
 
 digest = hashlib.sha256()
-with gzip.open(sys.argv[1], "rb") as stream:
+with gzip.GzipFile(fileobj=sys.stdin.buffer, mode="rb") as stream:
     header = stream.readline()
     digest.update(header)
     count = json.loads(header)["count"]
@@ -189,8 +221,8 @@ update heartbeat_run_event_copies set state='waiting', reason=null where kind='e
 
 This includes reports, preserves starts and stores, and does not bypass the
 ten-minute hold. Repeat passes as needed. Runs with no note are found from
-the run table and their files from the store. Files for a run missing from
-the database altogether stay untouched; the census cannot include that run.
+the run table. A mark can renew the note; otherwise a fresh copy is needed.
+Files for a run missing from the database stay untouched.
 
 For an independent comparison use a direct PostgreSQL session and the same
 configuration. The scratch command stages the named file and restores into
@@ -257,8 +289,10 @@ before the limit is applied.
 Each attempted run gets a `results` entry with its `runId` and `outcome`.
 A refusal includes a `reason`, does not undo earlier successes and does not
 stop subsequent attempts. Any refusal makes the final exit code 1; the
-top-level `reason` gives the first failure. Invalid options or an unreadable
-manifest stop the command before any attempt.
+top-level `reason` gives the first failure. Named runs that cannot be taken
+are also reported and make the exit code 1, even on preview. Unknown and
+out-of-company IDs both report `run_unavailable`. Invalid options or an
+unreadable manifest stop the command before any attempt.
 
 Without `--apply`
 the command reads and compares, returning proposed counts and whether
@@ -271,7 +305,7 @@ The comparator must confirm **every column of every row** against that
 archive before issuing the entry. The manifest is an operator-supplied
 attestation, not a signature or another backup. Do not export checks from
 the copy table. No archive credentials are needed by the server. A limit
-with `--apply` selects only runs in that manifest.
+with a manifest selects only runs listed in it, on preview and apply alike.
 
 Only settled runs that ended at least `--days` days ago (14 unless you say
 otherwise, never fewer than 3) with a verified copy and a closed
@@ -281,6 +315,12 @@ or retrying session also holds its runs on other tasks in the same company.
 The last two runs wait for the same quiet window, including use of the
 session on another task. With `--days 3`, both the minimum age and the
 quiet window are 72 hours. Do not change dates to bypass this hold.
+
+Unlike reading and putting back, shortening requires **all current columns**
+in the file. On `copy_missing_columns`, no events change. With `--apply`
+the note returns to waiting with its previous address and key intact.
+After the normal hold, run `copy` again, obtain a new independent comparison
+for the expanded schema and retry. Preview does not change the note.
 
 Each run has its own transaction. After a private download, the command
 locks the run and its events, checks eligibility and both sums again,

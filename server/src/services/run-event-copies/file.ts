@@ -8,7 +8,8 @@ import { createGunzip, createGzip } from "node:zlib";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
-import { compareRunEventLines, readRunEventLines, RunEventCopyError, writeRunEventLines,
+import { sealEvents } from "./sealed.js";
+import { readRunEventLines, RunEventCopyError, writeRunEventLines,
   runEventColumns, runEventRowSql, type RunEventCopyColumn, type RunEventCopyRun, type Tx } from "./lines.js";
 import type { Download } from "./store.js";
 
@@ -34,7 +35,13 @@ export async function privateCopy() {
         write(chunk: Buffer, _encoding, done) { file.appendFile(chunk).then(() => done(), done); },
       }),
       size: async () => (await file.stat()).size,
-      body: (size: number) => Readable.from(fileBytes(file, size), { objectMode: false }),
+      async header(size: number) {
+        const { bytesRead, buffer } = await file.read(Buffer.alloc(size), 0, size, 0);
+        if (bytesRead !== size) throw new RunEventCopyError("private_file_short");
+        return buffer;
+      },
+      body: (size: number, offset = 0, prefix?: Buffer) =>
+        Readable.from(fileBytes(file, size, offset, prefix), { objectMode: false }),
       close: () => file.close(),
     };
   } catch (error) {
@@ -44,8 +51,9 @@ export async function privateCopy() {
 }
 
 const READ_BYTES = 256 * 1024;
-async function* fileBytes(file: FileHandle, byteSize: number) {
-  for (let position = 0; position < byteSize;) {
+async function* fileBytes(file: FileHandle, byteSize: number, position: number, prefix?: Buffer) {
+  if (prefix) yield prefix;
+  while (position < byteSize) {
     const { buffer, bytesRead } = await file.read(Buffer.alloc(Math.min(READ_BYTES, byteSize - position)), 0, undefined, position);
     if (bytesRead === 0) throw new RunEventCopyError("private_file_short");
     yield buffer.subarray(0, bytesRead);
@@ -56,15 +64,16 @@ async function* fileBytes(file: FileHandle, byteSize: number) {
 /** Sum the actual gzip bytes as well as the logical line stream. Exact
  * comparison therefore covers framing, trailer, and even trailing garbage.
  * No healthy GET has to expand hundreds of MiB again in the JS process. */
-export async function encode(tx: Tx, run: RunEventCopyRun, sink: Writable, signal: AbortSignal) {
+export async function encode(tx: Tx, run: RunEventCopyRun, name: string, sink: Writable, signal: AbortSignal) {
+  const { cipher, wrappedKey, header } = sealEvents(run, name);
   const zip = createGzip();
   const hash = createHash("sha256");
   zip.on("data", bytes => hash.update(bytes));
-  const drain = pipeline(zip, sink, { signal });
+  const drain = pipeline(zip, cipher, sink, { signal });
   const write = writeRunEventLines(tx, run, zip, signal);
   try {
     const [content] = await Promise.all([write, drain]);
-    return { ...content, gzipSha256: hash.digest("hex") };
+    return { ...content, gzipSha256: hash.digest("hex"), wrappedKey, header: header() };
   } finally { await Promise.allSettled([write, drain]); }
 }
 
@@ -90,7 +99,7 @@ async function* digests(tx: Tx, run: RunEventCopyRun, columns: RunEventCopyColum
 
 export async function compareFile(tx: Tx, run: RunEventCopyRun, file: Download,
   expected: { gzipSha256: string; count: number }, bytes: number) {
-  if (file.bytes === bytes && await compareRunEventLines(file.body(), { bytes, wireSha256: expected.gzipSha256 })) return "same";
+  if (file.bytes === bytes && file.gzipSha256 === expected.gzipSha256) return "same";
   const table = await runEventColumns(tx);
   let rows: ReturnType<typeof digests> | undefined;
   let result = "more";
