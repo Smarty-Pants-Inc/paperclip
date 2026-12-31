@@ -181,6 +181,7 @@ test("the page says that her routines don't start by the clock on her computer, 
     await done(await task(anna));
     expect(await arrived(), "by the clock").toBe(1);
     await expect(page.getByText(/routines? .*(schedule|clock|by themselves)/i)).toBeVisible();
+    await expect(page.getByText(/routines?.*when you start them/i)).toBeVisible();
   } finally { await worker.stop(); }
 });
 

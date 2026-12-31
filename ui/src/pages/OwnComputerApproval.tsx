@@ -75,6 +75,7 @@ export function OwnComputerApproval({ computerName, targets, requestedCompanyId,
         <Section title="What it will do">
           <ul className="list-disc space-y-1 pl-5">
             <li>Only work you start goes to this computer. It can continue in the background after you close this page.</li>
+            <li>Routines run on this computer when you start them, not on a schedule.</li>
             <li>Work uses your {program.name} sign-in and counts toward your {program.account} plan.</li>
             <li>{program.name} can access files and tools its permissions allow, including files outside the work folder.</li>
             <li>Chats, results and a record of the work are saved in the organization.</li>
