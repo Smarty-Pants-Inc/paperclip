@@ -9,6 +9,7 @@ import {
   isMacPlatform,
   resolveCoordinatorDecisionKeyAction,
 } from "@/lib/keyboardShortcuts";
+import { isFloat } from "@/float/float";
 import { useCommandKeyHeld } from "@/hooks/useKeyboardShortcuts";
 import { needsYouArtifact } from "./CoordinatorReviewPanel";
 import { needsYouTaskRef } from "./NeedsYouCardParts";
@@ -123,6 +124,12 @@ export function useCoordinatorDecisionKeyboard({
     const idx = keyboardItems.findIndex((item) => item.id === selectedCardId);
     if (idx >= 0) {
       selectedIndexRef.current = idx;
+      return;
+    }
+    // Float: while somebody types, say in the search field, no other card is picked, so none takes the focus and the letters.
+    if (isFloat() && isKeyboardShortcutTextInputTarget(document.activeElement)) {
+      selectedIndexRef.current = -1;
+      setSelectedCardId(null);
       return;
     }
     // Fork: also with an ended card, so that the next key never acts on a card the person did not choose.

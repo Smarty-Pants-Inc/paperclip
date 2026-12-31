@@ -12,6 +12,7 @@
  * action is permitted, it only explains the answer the server already gave.
  */
 
+import { isFloat } from "@/float/float";
 import { describeError, errorCopy, isRawErrorCode, isTransientError } from "@/api/errors";
 import type { InteractionAudienceDescription } from "./interaction-audience";
 
@@ -174,5 +175,6 @@ export function interactionResolutionErrorMessage(
   error: unknown,
   audience?: InteractionResolutionAudience | null,
 ): string {
+  if (isFloat() && error instanceof DOMException && error.name === "AbortError") return ""; // taken back with Undo
   return describeInteractionResolutionFailure(error, audience).message;
 }

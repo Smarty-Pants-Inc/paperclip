@@ -1,3 +1,5 @@
+import { isFloat } from "@/float/float";
+import { useGiveBack } from "@/float/give-back";
 import { uiStyle } from "@/lib/ui-refresh";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { AlarmClock, Archive, ArrowRightLeft, Ban, Clock, MoreHorizontal, ExternalLink, RotateCcw } from "lucide-react";
@@ -94,6 +96,8 @@ export function AttentionCloseMenu({
 }: AttentionCloseMenuProps) {
   const [withdrawOpen, setWithdrawOpen] = useState(false);
   const [transferTo, setTransferTo] = useState<{ userId: string; label: string } | null>(null);
+  const giveBack = useGiveBack(); // Float: a window opened from this menu gives the keyboard back to the menu's button
+  const menuButton = useRef<HTMLButtonElement>(null);
   const otherUserId = attentionOtherAudienceUserId(item, currentUserId);
   const otherName = otherUserId ? attentionUserLabel(otherUserId, userLabelMap) : null;
   const hidden = onRestore ? attentionHiddenState(item) : null;
@@ -107,14 +111,14 @@ export function AttentionCloseMenu({
 
   const transfer = (target: { userId: string; label: string }) => {
     // Transfer changes who the card is for, so a card for a different person asks first.
-    if (otherName) setTransferTo(target);
+    if (otherName) { giveBack.keep(menuButton.current); setTransferTo(target); }
     else onTransfer?.(item, target.userId);
   };
 
   return (
     <>
-      <DropdownMenu modal={false}>
-        <DropdownMenuTrigger asChild>
+      <DropdownMenu modal={isFloat()}>
+        <DropdownMenuTrigger asChild ref={menuButton}>
           <Button
             type="button"
             variant="ghost"
@@ -132,7 +136,7 @@ export function AttentionCloseMenu({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           {canWithdraw && (
-            <DropdownMenuItem onSelect={() => setWithdrawOpen(true)} data-attention-close-mode="withdraw">
+            <DropdownMenuItem onSelect={() => { giveBack.keep(menuButton.current); setWithdrawOpen(true); }} data-attention-close-mode="withdraw">
               <Ban className="h-4 w-4" />
               Withdraw request
             </DropdownMenuItem>
@@ -197,6 +201,7 @@ export function AttentionCloseMenu({
           onOpenChange={setWithdrawOpen}
           title={item.subject.title}
           otherName={otherName}
+          onCloseAutoFocus={giveBack.back}
           onConfirm={(reason) => {
             setWithdrawOpen(false);
             onWithdraw?.(item, reason);
@@ -206,7 +211,7 @@ export function AttentionCloseMenu({
 
       {transferTo && otherName && (
         <Dialog open onOpenChange={(open) => { if (!open) setTransferTo(null); }}>
-          <DialogContent showCloseButton={false} onClick={(event) => event.stopPropagation()}>
+          <DialogContent showCloseButton={false} onClick={(event) => event.stopPropagation()} onCloseAutoFocus={giveBack.back}>
             <DialogHeader>
               <DialogTitle>{attentionForOtherText(otherName, "continue")}</DialogTitle>
               <DialogDescription>
@@ -243,17 +248,19 @@ function WithdrawRequestDialog({
   title,
   otherName,
   onConfirm,
+  onCloseAutoFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string | null;
   otherName: string | null;
   onConfirm: (reason: string) => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   const [reason, setReason] = useState("");
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) setReason(""); onOpenChange(next); }}>
-      <DialogContent showCloseButton={false} onClick={(event) => event.stopPropagation()} data-attention-withdraw-dialog>
+      <DialogContent showCloseButton={false} onClick={(event) => event.stopPropagation()} data-attention-withdraw-dialog onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>{otherName ? attentionForOtherText(otherName, "withdraw") : "Withdraw this request?"}</DialogTitle>
           <DialogDescription>
