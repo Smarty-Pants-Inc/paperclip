@@ -89,22 +89,34 @@ test("the Agents page starts the session read before the entry module finishes l
       await context.close();
     }
 
-    // A browser signed in as this computer's operator sends its token with each read, which the head script can't do.
-    const operator = await browser.newContext({
-      viewport: { width: 1280, height: 720 },
-      storageState: { cookies: [], origins: [{ origin: BASE_URL, localStorage: [
-        { name: "paperclip:browser-data-owner", value: "local-board" },
-        { name: "paperclip.localOperatorToken", value: "synthetic-operator-token" },
-      ] }] },
-    });
-    try {
-      const page = await operator.newPage();
-      const shellReads = countShellReads(page);
-      await page.goto(`${BASE_URL}/${company.issuePrefix}/agents`, { waitUntil: "domcontentloaded" });
-      await expect(page.locator('[data-canonical-toolbar="agents"]')).toBeVisible();
-      expect(shellReads).toEqual({ "/api/health": 1, "/api/auth/get-session": 1 });
-    } finally {
-      await operator.close();
+    // Only the app can make the operator's shell reads, both on the first visit and on return.
+    for (const visit of ["first", "return"] as const) {
+      await test.step(`operator: ${visit} visit`, async () => {
+        const firstVisit = visit === "first";
+        const operator = await browser.newContext({
+          viewport: { width: 1280, height: 720 },
+          storageState: {
+            cookies: [],
+            origins: firstVisit ? [] : [{
+              origin: BASE_URL,
+              localStorage: [
+                { name: "paperclip:browser-data-owner", value: "local-board" },
+                { name: "paperclip.localOperatorToken", value: "synthetic-operator-token" },
+              ],
+            }],
+          },
+        });
+        try {
+          const page = await operator.newPage();
+          const shellReads = countShellReads(page);
+          const fragment = firstVisit ? "#paperclip-local-operator=synthetic-operator-token" : "";
+          await page.goto(`${BASE_URL}/${company.issuePrefix}/agents${fragment}`, { waitUntil: "domcontentloaded" });
+          await expect(page.locator('[data-canonical-toolbar="agents"]')).toBeVisible();
+          expect(shellReads).toEqual({ "/api/health": 1, "/api/auth/get-session": 1 });
+        } finally {
+          await operator.close();
+        }
+      });
     }
   } finally {
     if (companyId) {
@@ -118,7 +130,21 @@ test("a public page starts no shell read before the entry module has loaded, in 
   test.setTimeout(120_000);
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
   try {
-    for (const pathname of ["/auth", "/AUTH", "/Invite/not-a-real-invite", "/Board-Claim/not-a-real-claim"]) {
+    for (const pathname of [
+      "/auth",
+      "/AUTH",
+      "/Sign-In",
+      "/sign-up",
+      "/login",
+      "/Invite/not-a-real-invite",
+      "/Board-Claim/not-a-real-claim",
+      "/cli-auth",
+      "/Mcp-Connect",
+      "/dot-connect",
+      "/mcp-device",
+      "/assistant-connections",
+      "/OAuth-Handoff",
+    ]) {
       const page = await context.newPage();
       const early: string[] = [];
       let entryServed = false;
@@ -129,22 +155,24 @@ test("a public page starts no shell read before the entry module has loaded, in 
         const path = new URL(request.url()).pathname;
         if (!entryServed && SHELL_READS.includes(path)) early.push(path);
       });
-      const entryRequested = new Promise<void>((resolve) => {
-        void page.route(/\/assets\/index-[^/]+\.js$/, async (route) => {
-          resolve();
-          await held;
-          await route.continue().catch(() => {});
-        });
+      const entryModule = /\/assets\/index-[^/]+\.js$/;
+      await page.route(entryModule, async (route) => {
+        await held;
+        await route.continue().catch(() => {});
       });
-      const opened = page.goto(`${BASE_URL}${pathname}`, { waitUntil: "commit" });
-      await opened;
-      await entryRequested;
-      // The head script runs before the entry module's tag is parsed; one round trip to the page settles its requests.
-      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-      expect(early, `shell reads from the head on ${pathname}`).toEqual([]);
-      entryServed = true;
-      release();
-      await page.close();
+      try {
+        await Promise.all([
+          page.waitForRequest(entryModule),
+          page.goto(`${BASE_URL}${pathname}`, { waitUntil: "commit" }),
+        ]);
+        // The preload scanner can request the module before the parser runs the inline script.
+        await page.waitForFunction(() => document.readyState !== "loading");
+        expect(early, `shell reads from the head on ${pathname}`).toEqual([]);
+      } finally {
+        entryServed = true;
+        release();
+        await page.close();
+      }
     }
   } finally {
     await context.close();

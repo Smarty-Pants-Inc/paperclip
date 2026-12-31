@@ -13,7 +13,8 @@ import {
   evaluateMineRouteDecision,
 } from "./task-views";
 
-// Same value as the shared LOCAL_OPERATOR_FRAGMENT_KEY: the build config loads this file without the workspace.
+// Keep a local copy so the build config needs no workspace packages. If this
+// differs from the shared key, the operator's first visit reads health and session twice.
 const LOCAL_OPERATOR_FRAGMENT_KEY = "paperclip-local-operator";
 const LAZY_EDITOR_CHUNK_FILE_RE =
   /(?:^|\/)(?:MarkdownEditor|CodeMirror|Lexical)(?:[-.]|$)|(?:codemirror|lexical|mdxeditor)/i;
@@ -124,8 +125,7 @@ export function preloadIssueDetail(): Plugin {
             }
             for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
-          // A browser signed in as this computer's operator sends its token with every read. These reads
-          // can't carry it, so the page throws them away and reads again: start none there.
+          // Only the app can attach the operator's token, so leave health and session to it.
           const operatorSignedIn = () => {
             try {
               return Boolean(localStorage.getItem(${JSON.stringify(DEVICE_STORAGE_KEYS.localOperatorToken)}))
@@ -188,12 +188,9 @@ export function preloadIssueDetail(): Plugin {
             }
           } else {
             const currentCollection = collectionRoute(location.pathname);
-            if (currentCollection) {
-              startEarlyShellBootstrap();
-            } else if (!publicRoute(location.pathname)) {
-              // Every authenticated board route starts the shell reads now, in
-              // parallel with the entry module; route-specific reads stay with
-              // the pages themselves.
+            // Keep collections (even /invite/inbox) and include every other
+            // address outside the public list, whether signed in or not.
+            if (currentCollection || !publicRoute(location.pathname)) {
               startEarlyShellBootstrap();
             }
             if (currentCollection === "inbox") {
