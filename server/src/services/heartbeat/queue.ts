@@ -5718,6 +5718,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // An execution wait without a named hold still needs ordinary
             // explicit-continuation admission and comment adoption below.
             const wait = parseObject(pending?.payload?.executionWait);
+            // Fork: a person's answer whose start was put off behind a run that has given the task back.
+            const isAnswerToStart = pending?.payload?.mutation === "interaction" && wait.reason === "wake_lost" &&
+              pending.payload.interactionId === enrichedContextSnapshot.interactionId &&
+              Boolean(await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload));
             if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
                 wait.reason === "execution_recovery" && wait.recoveryActionId != null && pending.payload?.queuedCommentInterrupt == null) {
               savedPerson = await heldPersonDecision(tx as unknown as Db, lockedIssue, pending);
@@ -5747,7 +5751,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 savedResultAnswerId = pending.id;
               else if (savedPerson?.kind !== "answer") return { kind: "deferred" as const };
             } else if (savedPerson?.kind === "answer") return { kind: "deferred" as const };
-            if (!pending || (!savedResultAnswerId && savedPerson?.kind !== "answer" && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
+            if (!pending || (!savedResultAnswerId && savedPerson?.kind !== "answer" && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !isAnswerToStart && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
                 !(opts.queuedCommentInterruptId && await readQueuedInteractionResponse(tx as unknown as Db,
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };

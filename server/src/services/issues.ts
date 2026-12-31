@@ -15535,6 +15535,8 @@ export function issueService(db: Db) {
               ownership: {
                 ...adopted,
                 adoptedFromRunId: null as string | null,
+                // Fork: this very call has taken the task for the run.
+                taken: adopted.checkoutRunId === actorRunId,
               },
               latest: null,
             };
