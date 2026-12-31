@@ -10,6 +10,7 @@ import { reconcileAbandonedExecutionControl } from "../execution-control-reconci
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { startsSince } from "./undelivered-attachment.fork.js";
 
 const GO = "Please go on.";
 
@@ -49,7 +50,11 @@ describeEmbeddedPostgres("a server killed while its start uploads into the sandb
     };
     void t.say(GO, { refreshTools: true }, other.wakeup).catch(() => undefined);
     await expect.poll(() => killed, { timeout: 60_000, message: "the start was cut off during an upload" }).toBe(true);
-    const [cutOff] = (await t.runs()).slice(-1);
+    const [good, cutOff] = (await t.runs()).slice(-2);
+    const since = (goodRunId: string, currentRunId: string) => startsSince(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId,
+      normalizedSessionId: good!.nativeSessionId!, goodRunId, currentRunId });
+    // After the last good run: nothing but this start, then only a start without a Runner. After the first one: a turn.
+    expect(await Promise.all([since(good!.id, cutOff!.id), since(good!.id, good!.id), since((await t.runs())[0]!.id, cutOff!.id)])).toEqual(["none", "undelivered", "other"]);
     // This server's periodic work, a minute later each time. The dead server's hold on the run ends by the clock.
     let minute = 0;
     await expect.poll(async () => {
@@ -72,7 +77,9 @@ describeEmbeddedPostgres("a server killed while its start uploads into the sandb
     const [opened, ...later] = await t.opens();
     expect(later.length).toBeGreaterThan(0);
     expect(later, "the same conversation goes on").toEqual(later.map(() => ({ event: "resume", thread: opened!.thread })));
-    expect((await t.runs()).find(run => run.id === cutOff!.id)!.status).toBe("failed");
+    // The cut-off start gets a second try as the same run, and that one answers. No other run is needed for the message.
+    expect((await t.runs()).find(run => run.id === cutOff!.id)!.status).toBe("succeeded");
+    expect(await t.runs()).toHaveLength(3);
     expect((await t.runs()).at(-1)!.status).toBe("succeeded");
     if (box === "asleep") expect(t.boxes.size, "the same sandbox").toBe(1);
   }, 400_000);

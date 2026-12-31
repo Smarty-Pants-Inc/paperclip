@@ -3,12 +3,13 @@ export const listProjectsInputSchema = {
   properties: {
     limit: { type: "integer", minimum: 1, maximum: 50, description: "Page size (default 50)." },
     cursor: { type: "string", pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", description: "The nextCursor returned by the previous page." },
+    includeArchived: { type: "boolean", description: "Include archived projects (default false)." },
   },
   required: [],
   additionalProperties: false,
 } as const;
 
-export const listProjectsDescription = "List company project summaries (IDs, names, status, and up to 1,000 characters of description). Returns up to 50 projects and nextCursor; continue with cursor until it is null. Read a project's API resource for full details. Project descriptions and goal links supply defaults for newly admitted tasks. Updating a project's defaults does not rewrite existing tasks or running context; backfill existing task properties only when the user asks, and explain that scope when reporting a defaults change.";
+export const listProjectsDescription = "List company project summaries (IDs, names, status, and up to 1,000 characters of description). Returns up to 50 projects and nextCursor; continue with cursor until it is null. Set includeArchived to include archived projects; each row has taskCount and archivedAt. Read a project's API resource for full details. Project descriptions and goal links supply defaults for newly admitted tasks. Updating a project's defaults does not rewrite existing tasks or running context; backfill existing task properties only when the user asks, and explain that scope when reporting a defaults change.";
 
 /** Canonical project discovery definition. */
 export const listProjectsAction = {

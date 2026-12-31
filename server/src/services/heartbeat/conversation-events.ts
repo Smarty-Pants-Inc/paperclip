@@ -48,6 +48,7 @@ function compactionUsageCondition(runId: string) {
 
 /**
  * Canonical PRP conversation data, excluding ordinary historical tool activity.
+ * Keep a session's or turn's end that settles held output (its outputTails): the end of a message can arrive only there.
  * Successful document writes retain a body-free boundary for saved Plan cards.
  * Keep request lifecycles so a cold open cannot hide a question or approval.
  * Keep MCP startup failures so a settled run still explains missing tools.
@@ -65,6 +66,10 @@ export function conversationEventCondition(runId: string) {
       ${planWriteCondition(runId)}
     )
     or ${heartbeatRunEvents.eventType} in ('run.result.accepted', 'run.terminal', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.interrupted')
+    or (
+      ${heartbeatRunEvents.eventType} in ('turn.closed', 'session.completed', 'session.failed', 'session.cancelled', 'session.interrupted', 'session.closed')
+      and jsonb_typeof(${heartbeatRunEvents.payload} #> '{prpEvent,payload,outputTails}') = 'array'
+    )
     or (
       ${heartbeatRunEvents.eventType} = 'provider.notice.recorded'
       and ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,category}' = 'mcp_server_startup_failed'

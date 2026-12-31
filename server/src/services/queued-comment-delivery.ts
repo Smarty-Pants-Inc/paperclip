@@ -19,8 +19,11 @@ export const RUN_END_CLOCK_DIFFERENCE = sql`interval '2 hours'`;
  * Call again under the task lock before adopting IDs into a new run.
  */
 export async function undeliveredLegacyUserCommentIds(
-  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], authorUserId?: string,
 ): Promise<string[]> {
+  if (authorUserId) {
+    return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, and(signedInAuthorSql(), eq(issueComments.authorUserId, authorUserId))!);
+  }
   // Fork: a comment by which another agent broke this one's turn off is owed as a person's message is.
   return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql(),
     others => agentDirectionCommentIds(db, { companyId, issueId, agentId, commentIds: others }));

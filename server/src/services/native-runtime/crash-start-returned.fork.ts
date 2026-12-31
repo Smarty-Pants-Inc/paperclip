@@ -2,6 +2,7 @@
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
@@ -69,10 +70,11 @@ export async function returnInputOfFallenCrashStart(db: Db, scope: { id: string;
 
     const now = new Date();
     const executionWait = { reason: CRASH_START_WAIT, message: RETURNED_TEXT, expediteAt: now.getTime() };
+    // Not an answer that an earlier Stop of its author holds: it waits for that person's next message.
     const waiting = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, person: agentWakeupRequests.requestedByActorId,
       type: agentWakeupRequests.requestedByActorType, key: agentWakeupRequests.idempotencyKey, at: saidAt }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId), notStopHeldAnswer,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
     const saved = new Set(waiting.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
     let going = false;

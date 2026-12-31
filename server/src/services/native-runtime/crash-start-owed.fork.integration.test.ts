@@ -17,6 +17,7 @@ import { returnedMessageMayStart } from "./crash-start-returned.fork.js";
 import { CRASH_START_OWED_TEXT, withCrashStartWait } from "./crash-start-waiting.fork.js";
 import { completeTerminatedLocalNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
+import { savedAnswerWait } from "../question-response-delivery.js";
 import { requestTaskRetry } from "../task-retry.js";
 
 // The provider crashed while it opened a saved conversation. The server goes on in it by itself, but only when the files of the fallen
@@ -98,6 +99,8 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
           await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000) }).where(and(eq(agentWakeupRequests.agentId, t.agentId),
             eq(agentWakeupRequests.status, "deferred_issue_execution")));
           await t.heartbeat.resumeDeferredExecutionReceipts({});
+          // The server's own worker brings these; the plays run without it.
+          await t.heartbeat.dispatchPendingNativeStatusWakeups({ companyId: t.companyId });
           await t.drain();
         }
         return t.runs();
@@ -974,6 +977,20 @@ describeEmbeddedPostgres("a person comes before the server's own start after a c
     await writeFile(t.mode, "ok");
     await t.passes(true, 5);
     expect((await t.heard()).orange.filter(Boolean)).toHaveLength(times);
+  }, 240_000);
+
+  realProcessIt("the server's start falls too: a waiting message is answered, and an answer that an earlier Stop holds stays where it is", async () => {
+    const t = await task(), second = await t.person(), about = await t.answeredCard(ORANGE, t.owner);
+    const [held] = await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: t.owner,
+      payload: { issueId: t.issueId, ...about, mutation: "interaction", executionWait: savedAnswerWait } }).returning();
+    await t.write(VIOLET, second);
+    await t.recover("exit");
+    await writeFile(t.mode, "ok");
+    await t.passes(true, 5);
+    const heard = await t.heard();
+    expect({ message: sum(heard.violet), answer: sum(heard.orange) }).toEqual({ message: 1, answer: 0 });
+    expect((await t.wakes()).find(wake => wake.id === held!.id)).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: { executionWait: savedAnswerWait } });
   }, 240_000);
 
   realProcessIt("a Retry pressed while the server's own start opens goes on when that start falls too", async () => {

@@ -259,7 +259,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     }, 120_000);
 
   describe("two names that one model answers count as one model", () => {
-    const [NEWER, HAIKU] = ["claude-opus-5-6", "gateway/claude-haiku-5-5"];
+    const [NEWER, HAIKU] = ["claude-opus-5-6", "gateway/claude-haiku-5-5"], NEWER_NAME = "Claude Opus 5.6"; // as a person reads it
     const ONE = [{ from: FABLE, to: OPUS }, { from: OPUS, to: ASTRA }];
     /** The first turn works. Then every name that `by` answers is refused, and so is each name in `also`. */
     const answered = async (entries: readonly Record<string, unknown>[], options: { first?: string; by?: Record<string, string>; also?: string[] } = {}) => {
@@ -285,7 +285,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       expect(models(t)).toEqual([FABLE, FABLE, ASTRA]);
       await expectOneConversation(t);
-      expect(await lines(t)).toEqual([`${NEWER} refused this turn. The work goes on with gpt-6.3-astra. The whole conversation goes along.`]);
+      expect(await lines(t)).toEqual([`${NEWER_NAME} refused this turn. The work goes on with gpt-6.3-astra. The whole conversation goes along.`]);
     }, 120_000);
 
     /** A name that no run of the company asked for before: the cases share one company. */
@@ -316,7 +316,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     it("a list that names only the refusing model again: one hold that names one model", async () => {
       const next = unknown(), t = await answered([{ from: FABLE, to: next }, { from: next, to: FABLE }], { by: { [FABLE]: NEWER, [next]: NEWER } });
       await t.run();
-      await expectHeld(t, [FABLE, FABLE, next], /^claude-opus-5-6 refused the task's text .*names no model after it that has not refused this task\./);
+      await expectHeld(t, [FABLE, FABLE, next], /^Claude Opus 5\.6 refused the task's text .*names no model after it that has not refused this task\./);
       expect((await task(t)).unblockDescriptor!.action).not.toMatch(/refused it too/);
     }, 120_000);
 
@@ -338,7 +338,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     it("two names that two models answer: both have refused, one hold", async () => {
       const next = unknown(), t = await answered([{ from: FABLE, to: next }, { from: next, to: ASTRA }], { by: { [FABLE]: NEWER, [next]: "claude-opus-5-5" }, also: [next] });
       await t.run();
-      await expectHeld(t, [FABLE, FABLE, next], /^claude-opus-5-6 refused the task's text .*Claude Opus 5\.5 refused it too/);
+      await expectHeld(t, [FABLE, FABLE, next], /^Claude Opus 5\.6 refused the task's text .*Claude Opus 5\.5 refused it too/);
     }, 120_000);
   });
 

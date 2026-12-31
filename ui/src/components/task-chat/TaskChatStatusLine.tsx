@@ -1,4 +1,4 @@
-import { createContext, useContext } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { ExecutionAgentQueue, ExecutionProjection } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -8,7 +8,7 @@ import { retryTransientOnly } from "@/lib/query-client";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { formatAnswerDuration } from "./TaskChatAnswerFooter";
-import { taskChatAnswerElapsed } from "./answer-clock";
+import { taskChatAnswerElapsed, taskChatLiveElapsed } from "./answer-clock";
 import { cn } from "@/lib/utils";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import type { TaskChatItem } from "./task-chat-model";
@@ -39,7 +39,6 @@ const activityLabels: Readonly<Record<string, string>> = {
   "Confirming execution": "Working",
   "Checking recovery": "Working",
   "Queued": "Starting",
-  "Waiting to start": "Starting",
   "Preparing run": "Preparing the workspace",
   "Workspace ready": "Connecting to the model",
   "Conversation ready": "Connecting to the model",
@@ -118,10 +117,11 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
 }
 
 /** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, clockScope = "run", clockAfterMs = 0, startedAtMs, finishedAtMs, agent, agentName }: {
+export function TaskChatStatusLine({ state, clockKey, clockScope = "run", clockAfterMs = 0, startedAtMs, finishedAtMs, agent, agentName, waitAction }: {
   state: TaskChatLineState;
+  waitAction?: ReactNode;
   clockKey: string;
-  clockScope?: "run" | "turn" | "wait";
+  clockScope?: "run" | "turn" | "wait" | "provider wait";
   /** Fork: a short wait shows no clock. It appears once the wait has lasted this long, and counts from its start. */
   clockAfterMs?: number;
   startedAtMs: number | null;
@@ -132,16 +132,20 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", clockA
 }) {
   const runId = useTaskChatStatusLine();
   useSecondTick(startedAtMs != null && finishedAtMs == null);
-  const elapsedMs = taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null });
+  // A running clock trails the browser so it never shows more than the saved "Worked for" that replaces it.
+  // No saved number replaces the clock of a wait, so that one doesn't trail.
+  const elapsedMs = finishedAtMs == null && clockScope !== "wait" ? taskChatLiveElapsed(startedAtMs)
+    : taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null });
   const duration = elapsedMs != null && elapsedMs < clockAfterMs ? null : formatAnswerDuration(elapsedMs);
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className="@container min-w-0 flex-1 truncate" title={state.label}>
+    <span role="status" aria-live="polite" aria-atomic="true" className={waitAction ? "shrink-0 whitespace-nowrap" : "@container min-w-0 flex-1 truncate"} title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}{state.working
         ? <span aria-hidden="true" className="task-chat-status-band"><span data-label={state.label} /></span> : null}</span>
     </span>
+    {waitAction}
     {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 tabular-nums"
       aria-label={`Elapsed ${clockScope} time`}>
       {duration}
