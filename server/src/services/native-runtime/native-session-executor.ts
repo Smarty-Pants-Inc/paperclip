@@ -19,6 +19,7 @@ import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
+import { appendNativeProviderFailureLine } from "./native-provider-failure-line.js";
 import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { agentProgramEndedMessage, createAgentProgramEndObservation } from "./agent-program-ended.fork.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
@@ -298,6 +299,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -9208,6 +9210,43 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
   } catch { return false; }
 }
 
+/** Copy the custody tree without rewriting its unchanged bytes: hardlink every regular file except the two written
+ * fresh below, and fall back to a copy for one file when the link fails (a different filesystem). */
+async function linkWarmCustodyTree(captureRoot: string, backupRoot: string): Promise<void> {
+  const fresh = new Set(["manifest.json", "manifest.json.tmp", "runner/runner-state.json"]);
+  const visit = async (relative: string, directoryMode: number): Promise<void> => {
+    const source = relative ? resolve(captureRoot, relative) : captureRoot;
+    const target = relative ? resolve(backupRoot, relative) : backupRoot;
+    // Keep the directory writable while its children are linked, then restore its source mode.
+    mkdirSync(target, { recursive: true, mode: directoryMode | 0o700 });
+    chmodSync(target, directoryMode | 0o700);
+    const entries = (await readdir(source, { withFileTypes: true })).sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const entryRelative = relative ? `${relative}/${entry.name}` : entry.name;
+      if (fresh.has(entryRelative)) continue;
+      const entrySource = resolve(captureRoot, entryRelative);
+      const entryTarget = resolve(backupRoot, entryRelative);
+      const stats = await lstat(entrySource);
+      if (entry.isDirectory()) {
+        await visit(entryRelative, stats.mode & 0o777);
+      } else if (entry.isSymbolicLink()) {
+        await symlink(await readlink(entrySource), entryTarget);
+      } else if (entry.isFile()) {
+        try {
+          linkSync(entrySource, entryTarget);
+        } catch {
+          await cp(entrySource, entryTarget, { preserveTimestamps: true, force: false, errorOnExist: true });
+          chmodSync(entryTarget, stats.mode & 0o777);
+        }
+      } else {
+        throw new Error(`runner_harness_backup_unsupported_entry:${entryRelative}`);
+      }
+    }
+    chmodSync(target, directoryMode);
+  };
+  await visit("", (await lstat(captureRoot)).mode & 0o777);
+}
+
 /**
  * #24941: the custody copy of one settled warm capture. The idle Runner stays live and `ready`; only this copy is
  * marked `suspended`, as the warm promotion below marks its copy, so the ordinary restore, custody, retention and
@@ -9225,8 +9264,7 @@ export async function stageWarmCustodyBackup(input: NativeHarnessBackupManifestI
     REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8")));
   if (!idleReadyHarnessStateIsSettled(runner, provider)) throw new Error("runner_warm_custody_state_unsettled");
   rmSync(input.backupRoot, { recursive: true, force: true });
-  await cp(captureRoot, input.backupRoot, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
-  rmSync(resolve(input.backupRoot, "manifest.json"), { force: true });
+  await linkWarmCustodyTree(captureRoot, input.backupRoot);
   const lineage = resolve(input.backupRoot, "runner", "process-lineage");
   if (asClosed && existsSync(lineage)) for (const name of (await readdir(lineage)).filter(isLineageRecord)) await rm(resolve(lineage, name));
   writeFileSync(resolve(input.backupRoot, "runner", "runner-state.json"), JSON.stringify({ ...runner, lifecycle: "suspended" }), { mode: 0o600 });
@@ -23030,12 +23068,18 @@ async function executePaperclipNativeSessionAttempt(
   // Fork: the turn failed and names no cause, but the agent's program had ended in it. Any cause that is known keeps the word.
   const programEnded = !runnerLost && !sandboxDiskFull && terminal.runTerminalState === "failed" && !terminalFailureOutcome.errorCode
     && !providerExplanation && !explainNativeTurnFailure(unclassifiedTurnFailure) ? programEnd.evidence() : null;
+  // Leave specific causes and retry codes intact. Use only this turn's last
+  // matching diagnostic, from the most recent attempt first.
+  const providerFailureLine = !programEnded && !runnerLost && !sandboxDiskFull && !providerFailure && !providerExplanation
+    && terminal.runTerminalState === "failed" && !terminalFailureOutcome.errorCode && !explainNativeTurnFailure(unclassifiedTurnFailure)
+    ? [...attemptDiagnosticLeases].reverse().map(lease => lease.providerFailureLineObserved()).find(Boolean) : null;
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
     timedOut: false,
     errorMessage: sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE
-      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost) : programEnded ? agentProgramEndedMessage(programEnded) : terminalFailureOutcome.errorMessage,
+      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost) : programEnded ? agentProgramEndedMessage(programEnded)
+        : appendNativeProviderFailureLine(terminalFailureOutcome.errorMessage, providerFailureLine),
     ...(terminalFailureOutcome.errorCode ? { errorCode: terminalFailureOutcome.errorCode } : {}),
     // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
     // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
@@ -23045,6 +23089,7 @@ async function executePaperclipNativeSessionAttempt(
       ...((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") ? { providerAccounting: { usage: null, cost: null, externallyBilled: true }, externalStopConfirmed: false } : {}),
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
+      ...(providerFailureLine ? { nativeProviderFailureLine: providerFailureLine } : {}),
       ...(runnerLost ? { nativeRunnerLost: runnerLost } : {}),
       ...(programEnded ? { agentProgramEnded: programEnded } : {}),
       ...(unclassifiedTurnFailure ? { nativeTurnFailure: unclassifiedTurnFailure } : {}),
