@@ -1,3 +1,4 @@
+import { refused } from "./native-runtime/tool-refusal.js";
 import { canActorReadIssuePrivacy } from "./authorization.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
@@ -592,9 +593,9 @@ function createConnectionIntentService(db: Db) {
   }) {
     if (!service.startsWith("connection:")) {
       const app = getAppStoreDefinition(purpose === "ai" ? aiConnectionCatalogSlug(service) : service);
-      if (!app) throw notFound("Connection service was not found");
+      if (!app) throw refused("connection_request", notFound("Connection service was not found"));
       if (app.experimentalFeatureKey && !isConnectorFeatureEnabled(app, discovery?.settings ?? await instanceSettingsService(db).getExperimental())) {
-        throw notFound("Connection service was not found");
+        throw refused("connection_request", notFound("Connection service was not found"));
       }
       if (purpose === "channel" && !getAvailableConnectionMethods(app).some(method => method.purpose === "channel")) {
         throw unprocessable("This channel connection is not available");

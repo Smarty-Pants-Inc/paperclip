@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { checkToolInput, refused } from "./tool-refusal.js";
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { PRIVATE_THREAD_RESPONSE_HEADER, runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { runnerApiOperation, type RunnerApiOperation } from "./runner-api-catalog.js";
@@ -86,7 +87,7 @@ export function validateRunnerApiCall(value: unknown, context: RunnerApiContext)
     input = rest;
   }
   if (!operation.allowedModes.includes(context.workMode)) throw forbidden("call_api permits only reads in Ask and Plan modes; use the permitted dedicated tools");
-  if (input.pathParams?.companyId && input.pathParams.companyId !== context.companyId) throw forbidden("API call belongs to another company");
+  if (input.pathParams?.companyId && input.pathParams.companyId !== context.companyId) throw refused("call_api", forbidden("API call belongs to another company"));
   const contentType = (input.contentType ?? "application/json").split(";", 1)[0].trim().toLowerCase();
   if (input.body !== undefined && !input.files?.length && contentType.includes("json")) {
     const requestSchema = operation.requestBody?.content?.[contentType]?.schema as JsonSchema | undefined;
@@ -316,7 +317,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   input = validated;
   const sensitiveResponse = runnerApiSensitiveResponse(operation.method, operation.path);
   let privateThread = false;
-  const url = runnerApiUrl(operation, input, context, io.apiUrl);
+  const url = checkToolInput("call_api", () => runnerApiUrl(operation, input, context, io.apiUrl));
   if (!io.token) throw new Error("Paperclip run authentication is unavailable");
   const headers = new Headers({ Authorization: `Bearer ${io.token}`, "X-Paperclip-Run-Id": context.runId });
   if (io.callKey && mutation) headers.set(RUNNER_API_CALL_HEADER, io.callKey);
@@ -331,12 +332,12 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   if (assetTextRange) headers.set("Range", `bytes=${assetTextRange.start}-${assetTextRange.end}`);
   let body: BodyInit | undefined;
   const contentType = input.contentType ?? (input.files?.length ? "multipart/form-data" : "application/json");
-  if (/\r|\n/.test(contentType)) throw badRequest("Invalid content type");
+  if (/\r|\n/.test(contentType)) throw refused("call_api", badRequest("Invalid content type"));
   let totalBytes = 0;
   if (input.files?.length) {
-    if (["GET", "HEAD"].includes(operation.method)) throw badRequest("Read requests cannot upload files");
+    if (["GET", "HEAD"].includes(operation.method)) throw refused("call_api", badRequest("Read requests cannot upload files"));
     const form = new FormData();
-    if (input.body !== undefined && (!input.body || typeof input.body !== "object" || Array.isArray(input.body))) throw badRequest("Multipart body must be an object of form fields");
+    if (input.body !== undefined && (!input.body || typeof input.body !== "object" || Array.isArray(input.body))) throw refused("call_api", badRequest("Multipart body must be an object of form fields"));
     for (const [key, value] of Object.entries((input.body ?? {}) as Record<string, unknown>)) {
       const text = typeof value === "string" ? value : JSON.stringify(value);
       totalBytes += Buffer.byteLength(text);
@@ -345,20 +346,20 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
     for (const file of input.files) {
       const resolved = await io.readFile(file);
       totalBytes += resolved.bytes.length;
-      if (totalBytes > RUNNER_API_MAX_BYTES) throw badRequest("API upload exceeds the transfer limit");
+      if (totalBytes > RUNNER_API_MAX_BYTES) throw refused("call_api", badRequest("API upload exceeds the transfer limit"));
       if (contentType === "multipart/form-data") form.append(file.field ?? "file", new Blob([new Uint8Array(resolved.bytes)], { type: resolved.contentType }), resolved.filename);
       else {
-        if (input.files.length !== 1 || input.body !== undefined) throw badRequest("Raw uploads require exactly one file and no body");
+        if (input.files.length !== 1 || input.body !== undefined) throw refused("call_api", badRequest("Raw uploads require exactly one file and no body"));
         body = new Uint8Array(resolved.bytes);
       }
     }
     if (contentType === "multipart/form-data") body = form;
     else headers.set("Content-Type", contentType);
   } else if (input.body !== undefined) {
-    if (["GET", "HEAD"].includes(operation.method)) throw badRequest("Read requests cannot have a body");
+    if (["GET", "HEAD"].includes(operation.method)) throw refused("call_api", badRequest("Read requests cannot have a body"));
     body = contentType.includes("json") ? JSON.stringify(input.body) : typeof input.body === "string" ? input.body : undefined;
-    if (body === undefined) throw badRequest("Non-JSON request bodies must be strings");
-    if (Buffer.byteLength(body) > RUNNER_API_MAX_BYTES) throw badRequest("API request exceeds the transfer limit");
+    if (body === undefined) throw refused("call_api", badRequest("Non-JSON request bodies must be strings"));
+    if (Buffer.byteLength(body) > RUNNER_API_MAX_BYTES) throw refused("call_api", badRequest("API request exceeds the transfer limit"));
     headers.set("Content-Type", contentType);
   }
   let response: Response | undefined;

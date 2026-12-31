@@ -5,12 +5,13 @@ import path from "node:path";
 import { expect } from "@playwright/test";
 import { BASE, test } from "./external-agent-server";
 import { MuseWorker } from "./muse-worker";
+import { pairDot } from "./external-agent-dot";
 
 const ORIGIN = "https://paperclip.test";
 const PROXY = { "x-forwarded-host": "paperclip.test", "x-forwarded-proto": "https" };
 type Json = Record<string, any>;
 
-async function setup() {
+async function board(provider: "muse" | "dot") {
   let cookie = "";
   const send = async (method: string, path: string, body?: unknown) => {
     const response = await fetch(`${BASE}/api${path}`, { method, headers: { ...PROXY, origin: ORIGIN, cookie, ...(body === undefined ? {} : { "content-type": "application/json" }) },
@@ -23,8 +24,14 @@ async function setup() {
   };
   await send("POST", "/auth/sign-up/email", { name: "Owner", email: `owner-${randomUUID().slice(0, 8)}@example.test`, password: randomUUID() });
   await send("POST", "/bootstrap/claim", {});
-  await send("PATCH", "/instance/settings/experimental", { enableNativeRunner: true, enableMuse: true });
+  await send("PATCH", "/instance/settings/experimental", { enableNativeRunner: true,
+    ...(provider === "dot" ? { enableOpenAiDot: true, enablePublicMcp: true } : { enableMuse: true }) });
   const company = await send("POST", "/companies", { name: "Refused tool" });
+  return { send, company };
+}
+
+async function setup() {
+  const { send, company } = await board("muse");
   const agentId = (await send("POST", `/companies/${company.id}/muse-invitations`, { name: "Helper", role: "general" })).agent.id as string;
   const binding = `/companies/${company.id}/agents/${agentId}/muse-binding`;
   await expect.poll(async () => (await send("GET", binding)).canConfigureConnection, { timeout: 60_000 }).toBe(true);
@@ -98,9 +105,13 @@ function connect(home: string) {
   return postgres({ host: "127.0.0.1", port, user: "paperclip", password: "paperclip", database: "paperclip", max: 1 });
 }
 
-async function failFirstWake(sql: ReturnType<typeof connect>, home: string) {
+async function assertTestDatabase(sql: ReturnType<typeof connect>, home: string) {
   const db = path.join(home, "instances/default/db");
   expect(fs.realpathSync((await sql`show data_directory`)[0].data_directory)).toBe(fs.realpathSync(db));
+}
+
+async function failFirstWake(sql: ReturnType<typeof connect>, home: string) {
+  await assertTestDatabase(sql, home);
   // Wake dispatch follows the commit. Fail the first dispatch only, not
   // the idempotent repair that runs when the controller reopens the call.
   await sql`create sequence wake_attempt`;
@@ -228,6 +239,172 @@ test("input errors and reassignment checks before stop return public refusals", 
     expect(worker.errors).toEqual([]);
   } finally {
     await worker.stop();
+  }
+});
+
+test("Dot gets API input refusals and can finish its turn", async ({ instance }) => {
+  const { send, company } = await board("dot");
+  const { agentId, pairing, mcp, assignment } = await pairDot(send, company.id, ORIGIN, PROXY);
+  const sql = connect(instance.home);
+  try {
+    await assertTestDatabase(sql, instance.home);
+    const [binding] = await sql`select id, status, grant_id from dot_agent_bindings where id=${pairing.bindingId}`;
+    if (binding.status === "pairing") await mcp("paperclip_dot_pair", { pairingCode: pairing.pairingCode });
+    // This local client polls the inbox. Seed only the public HTTPS event
+    // subscription prerequisite; no webhook is delivered or tested.
+    await sql`insert into mcp_event_subscriptions
+      (id, company_id, grant_id, name, binding_id, arguments, delivery_material, verified_at, starts_at, expires_at)
+      select ${randomUUID()}, company_id, grant_id, 'paperclip.dot.mailbox_updated', id, '{}'::jsonb, '{}'::jsonb,
+        now(), now() + interval '20 hours', now() + interval '23 hours'
+      from dot_agent_bindings where id=${binding.id} and company_id=${company.id}`;
+    await sql`update dot_agent_bindings set status='ready', ready_at=now() where id=${binding.id} and company_id=${company.id}`;
+    const issue = await send("POST", `/companies/${company.id}/issues`, {
+      title: "Check the arguments", description: "Verify these requests.", assigneeAgentId: agentId, status: "todo",
+    });
+    const { tool, finish } = await assignment();
+    const pathParams = { id: issue.id };
+    const cases: [string, Json, string][] = [
+      ["call_api", { operationId: "GET /api/no-such-thing" }, "Unknown API operation"],
+      ["call_api", { operationId: "PATCH /api/issues/{id}", pathParams }, "requires body"],
+      ["call_api", { operationId: "POST /api/issues/{id}/comments", pathParams, body: "hello" }, "JSON object"],
+      ["call_api", { operationId: "GET /api/companies/{companyId}/issues", pathParams: { companyId: randomUUID() } }, "another company"],
+      ["call_api", { operationId: "GET /api/issues/{id}", pathParams, body: {} }, "cannot have a body"],
+      ["call_api", { operationId: "GET /api/issues/{id}", pathParams: {} }, "missing path parameter"],
+      ["connection_request", { service: "no-such-service" }, "Connection service was not found"],
+      ["update_routine", { routineId: randomUUID(), title: "Change" }, "Routine not found"],
+    ];
+    for (const [name, args, reason] of cases) {
+      const answer = await tool(name, args);
+      expect(answer, reason).toMatchObject({ status: "completed", isError: true });
+      expect(answer.result.error).toContain(reason);
+    }
+    await finish();
+    await expect.poll(async () => (await send("GET", `/issues/${issue.id}`)).status, { timeout: 60_000 }).toBe("done");
+  } finally {
+    await sql.end();
+  }
+});
+
+test("Muse gets refusals for task preflight, duplicate keys and project validation", async ({ instance }) => {
+  const { task, start, send, company, agentId } = await setup();
+  const target = await send("POST", `/companies/${company.id}/agents`, {
+    name: "Second", role: "general", adapterType: "process", adapterConfig: { command: "/bin/true" },
+  });
+  const other = (title: string, status: string) => send("POST", `/companies/${company.id}/issues`, {
+    title, description: "Check", assigneeAgentId: agentId, status,
+  });
+  const mine = await other("Mine to give", "backlog"), closed = await other("Closed", "done");
+  const give = { taskId: mine.id, assigneeActorId: target.id, expectedAssigneeActorId: agentId,
+    expectedStatusVersion: mine.statusVersion ?? 0, reason: "Change assignee" };
+  const create = { title: "Child", description: "Check" };
+  const missing = randomUUID();
+  const answers: string[] = [];
+  let failure: unknown;
+  const worker = await start(async ({ tool }) => {
+    const calls: [string, Json, string | null][] = [
+      ["read_current_wake_comments", {}, "current_wake_comments_unavailable"],
+      ["submit_suggestion", { idempotencyKey: "suggest", body: "one" }, null],
+      ["submit_suggestion", { idempotencyKey: "suggest", body: "two" }, "Feedback retry key"],
+      ["reassign_task", { ...give, idempotencyKey: "closed", taskId: closed.id, expectedStatusVersion: closed.statusVersion ?? 0 }, "state_denied"],
+      ["reassign_task", { ...give, idempotencyKey: "number", taskId: mine.identifier }, "tool_input_invalid"],
+      ["reassign_task", { ...give, idempotencyKey: "both", assigneeUserId: "someone" }, "Choose one"],
+      ["reassign_task", { ...give, idempotencyKey: "missing", assigneeActorId: missing }, "not active"],
+      ["reassign_task", { ...give, idempotencyKey: "person", assigneeActorId: null, assigneeUserId: "someone" }, "not active"],
+      ["reassign_task", { ...give, idempotencyKey: "assign" }, null],
+      ["reassign_task", { ...give, idempotencyKey: "assign", reason: "Different reason" }, "idempotency_conflict"],
+      ["report_progress", { idempotencyKey: "report", body: "x", kvLabels: [{ key: "a", value: "1" }, { key: "a", value: "2" }] }, "Duplicate"],
+      ["create_task", { ...create, idempotencyKey: "label", kvLabels: [{ key: "paperclip.x", value: "1" }] }, "reserved"],
+      ["create_task", { ...create, idempotencyKey: "  " }, "tool_input_invalid"],
+      ["create_project", { idempotencyKey: "project", name: "First" }, null],
+      ["create_project", { idempotencyKey: "project", name: "Second" }, "idempotency"],
+      ["create_project", { idempotencyKey: "goal", name: "Goal", goalId: missing }, "Unknown goal"],
+      ["create_project", { idempotencyKey: "repository", name: "Repository", repositoryIds: [missing] }, "repositoryIds"],
+      ["get_agent", { actorId: "Second" }, "actorId"],
+      ["create_task", { ...create, idempotencyKey: "name", assigneeActorId: "Second" }, "assigneeActorId"],
+      ["create_task", { ...create, idempotencyKey: "number", parentTaskId: mine.identifier }, "parentTaskId"],
+      ["set_dependencies", { idempotencyKey: "blocker", blockedByTaskIds: [mine.identifier] }, "blockedByTaskIds"],
+      ["get_approval", { approvalId: "the plan" }, "approvalId"],
+    ];
+    try {
+      for (const [name, args, reason] of calls) {
+        const answer = await tool(name, args);
+        expect(answer.status, name).toBe("completed");
+        expect(answer.isError, reason ?? name).toBe(reason !== null);
+        if (reason) expect(answer.result.error).toContain(reason);
+        answers.push(name);
+      }
+    } catch (error) { failure = error; }
+  });
+  try {
+    const id = await task("Check validation.");
+    await expect.poll(() => {
+      if (failure) throw failure;
+      return answers;
+    }, { timeout: 90_000 }).toHaveLength(22);
+    await expect.poll(async () => (await send("GET", `/issues/${id}`)).status, { timeout: 60_000 }).toBe("done");
+    expect(worker.errors).toEqual([]);
+  } finally {
+    await worker.stop();
+  }
+});
+
+test("a mode change cannot turn a committed project into a refusal", async ({ instance }) => {
+  test.setTimeout(420_000);
+  const { task, start, send } = await setup();
+  const sql = connect(instance.home);
+  const lock = connect(instance.home);
+  const args = { idempotencyKey: randomUUID(), name: "Delivery" };
+  let current: Promise<string>;
+  let states: string[] | undefined;
+  let failure: unknown;
+  const worker = await start(async ({ tool, receipt }) => {
+    try {
+      const failures = async () => (await sql`select 1 from heartbeat_run_events
+        where payload->>'span'='tool.execute' and payload->>'operation'='create_project'
+        and payload->>'outcome'='failed'`).length;
+      await tool("create_project", args, async first => {
+        // The transaction holds run locks that also gate event persistence.
+        // Wait for the commit before reading the timed-out client's trace.
+        await expect.poll(async () => (await sql`select 1 from projects where name=${args.name}`).length,
+          { timeout: 120_000 }).toBe(1);
+        await expect.poll(failures, { timeout: 30_000 }).toBe(1);
+        expect((await send("PATCH", `/issues/${await current}`, { workMode: "planning" })).workMode).toBe("planning");
+        await tool("create_project", args, async retry => {
+          await expect.poll(failures, { timeout: 30_000 }).toBe(2);
+          expect((await tool("list_documents", {})).isError).toBe(false);
+          states = [(await receipt(first)).status, (await receipt(retry)).status];
+        });
+      });
+    } catch (error) { failure = error; }
+  });
+  try {
+    await assertTestDatabase(sql, instance.home);
+    await lock`select pg_advisory_lock(718013)`;
+    await sql`create function hold_project() returns trigger language plpgsql as $$
+      begin
+        -- Keep the write pending past the loopback client's 60s deadline.
+        -- The lock times out, but only the lock attempt rolls back.
+        perform set_config('lock_timeout', '70s', true);
+        begin
+          perform pg_advisory_xact_lock(718013);
+        exception when lock_not_available then null;
+        end;
+        return new;
+      end $$`;
+    await sql`create trigger hold_project before insert on activity_log
+      for each row when (new.action='project.created') execute function hold_project()`;
+    current = task("Make the project.");
+    await current;
+    await expect.poll(() => {
+      if (failure) throw failure;
+      return states;
+    }, { timeout: 180_000 }).toBeDefined();
+    expect((await sql`select 1 from projects where name=${args.name}`).length).toBe(1);
+    expect(states).toEqual(["pending", "pending"]);
+  } finally {
+    await lock.end();
+    await worker.stop();
+    await sql.end();
   }
 });
 

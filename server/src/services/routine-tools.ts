@@ -22,6 +22,7 @@ import {
   type RoutineTrigger,
 } from "@paperclipai/shared";
 import { z } from "zod";
+import { checkToolInput, refused } from "./native-runtime/tool-refusal.js";
 import { badRequest, HttpError } from "../errors.js";
 import { fetchPaperclipApi } from "./paperclip-api-loopback.js";
 import { RECORD_TOOL_UUID_RE, recordHref } from "./record-tools-schemas.js";
@@ -141,11 +142,15 @@ function errorMessage(error: unknown) {
 }
 
 async function updateRoutine(call: ApiCall, companyId: string, args: unknown, prefix: string | null | undefined) {
-  const input = updateRoutineToolInput.parse(args);
+  const input = checkToolInput("update_routine", () => updateRoutineToolInput.parse(args));
   const schedule = input.schedule === undefined || input.schedule === null ? input.schedule : parseSchedule(input.schedule);
   const id = encodeURIComponent(input.routineId);
   const hasEventTriggerMutations = Boolean(input.eventTriggers?.length || input.deleteEventTriggerIds?.length);
-  const before = await call("GET", `/routines/${id}`) as RoutineDetail;
+  // The identical GET at the end can fail after a successful PATCH.
+  const before = await call("GET", `/routines/${id}`).catch((error: unknown) => {
+    if (error instanceof HttpError && error.status === 404) throw refused("update_routine", error, "Routine not found");
+    throw error;
+  }) as RoutineDetail;
   const patch: Record<string, unknown> = {};
   if (input.title !== undefined) patch.title = input.title;
   if (input.instructions !== undefined) patch.description = input.instructions;
@@ -158,7 +163,7 @@ async function updateRoutine(call: ApiCall, companyId: string, args: unknown, pr
       : { cronExpression: routineSuggestionCronExpression(schedule), ...(schedule.timezone ? { timezone: schedule.timezone } : {}) };
   }
   if (Object.keys(patch).length === 0 && !input.fileUnder && !hasEventTriggerMutations) {
-    throw new HttpError(422, "Send at least one field to change");
+    throw refused("update_routine", new HttpError(422, "Send at least one field to change"));
   }
   // The fields and the schedule are one change and one revision; a change made since `before` makes it fail instead of mixing.
   if (Object.keys(patch).length > 0) {
