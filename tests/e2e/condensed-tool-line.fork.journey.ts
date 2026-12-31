@@ -28,6 +28,10 @@ const CALLS: { name: string; input: Record<string, unknown>; line: string; raw: 
   // What a person can read stays: a search text, also one that looks like an argument, and the command as it was written.
   { name: "web_search", input: { query: "error: connection refused" }, line: "error: connection refused", raw: "error: connection refused" },
   { name: "bash", input: { command: "pnpm test" }, line: "$ pnpm test", raw: "$ pnpm test" },
+  // Their verbs are those of file work, but they touch no file: the finished line must not say so.
+  { name: "create_task", input: { title: "Sort the songs" }, line: "Sort the songs", raw: "Sort the songs" },
+  { name: "read_document", input: { key: "plan" }, line: "Reading a document", raw: "plan" },
+  { name: "search_tasks", input: { query: "songs" }, line: "songs", raw: "songs" },
 ];
 
 test("the condensed tool line of a running reply is in words, and the opened list keeps what was sent", async ({ page, request }) => {

@@ -489,6 +489,18 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
   };
 }
 
+const FILE_WORDS = /(^|_)(files?|folders?|dir|directory|directories|paths?|patch|code|notebook|replace|diff)(_|$)/;
+
+/**
+ * Ours. What a finished group may call a tool. The families "read", "edit" and "search" are summed up as file work, but
+ * they also come from the verb alone: "create_task" is no edited file. A tool that names no file counts as a tool.
+ */
+export function summaryFamily(tool: Pick<ToolActivityPresentation, "family" | "icon" | "confidence" | "technicalName">): { family: ToolFamily; icon: ToolIcon } {
+  const { family, icon, confidence, technicalName = "" } = tool, key = normalizedKey(technicalName);
+  const verbAlone = confidence !== "kind" && /^[\w.:-]+$/.test(technicalName) && key.includes("_") && !FILE_WORDS.test(key);
+  return verbAlone && (family === "read" || family === "edit" || family === "search") ? { family: "other", icon: FAMILY_ICONS.other } : { family, icon };
+}
+
 /** Compact compatibility mapping used by legacy tool rows and live pills. */
 export function toolTaxonomy(name: string | undefined | null): ToolTaxonomyEntry {
   const presentation = toolActivityPresentation({ name });
