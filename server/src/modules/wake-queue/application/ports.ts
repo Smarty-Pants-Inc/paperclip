@@ -186,6 +186,9 @@ export interface WakeQueueTransaction {
   }>;
   hasConsumedInteractionResponse(input: { companyId: string; issueId: string; runId: string; agentId: string; payload: Record<string, unknown>;
     parkedSource?: { wakeId: string; commentId: string } }): Promise<boolean>;
+  /** Fork: the finished turn that had read this answer before its request was saved, on a task that another one still blocks. */
+  turnThatHeardAnswer?(input: { companyId: string; issueId: string; agentId: string; payload: Record<string, unknown>;
+    commentIds: string[] }): Promise<string | null>;
   /** Apply the resolved-answer checkout status without creating another run or clearing execution policy state. */
   resumeConsumedInteractionIssue(input: { companyId: string; issueId: string; agentId: string }): Promise<IssueSnapshot | null>;
   /**

@@ -1,11 +1,12 @@
-import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueRelations, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
-import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
+import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { isVerifiedDependencyInteractionResponse, queuedInteractionId } from "./queued-interaction-response.js";
 
 export async function listUnresolvedBlockerSummaries(
@@ -126,6 +127,27 @@ export async function heardBlockedQuestion(tx: Db, input: Scope & { runId: strin
   return opening.schema === "paperclip.native-model-envelope.v3" && parseObject(witness.bootstrap)[id] === revision &&
     typeof prepared === "string" && prepared.includes(id) && (actual === prepared || (typeof guidance === "string" && guidance.length > 0 &&
       actual === `${guidance}\n\n${prepared}`));
+}
+
+/** The turn, among all that ended since the answer, that read it. A request can be made after that turn: the server fell before
+ * it could ask, or the agent was paused. If the request also carries a comment that no turn has received, it stays owed. */
+export async function turnThatHeardAnswer(tx: Db, input: Scope & { payload: Record<string, unknown>; commentIds?: string[] }) {
+  const { companyId, issueId, agentId, payload } = input;
+  const id = queuedInteractionId(payload);
+  if (!id || payload.interactionKind !== "ask_user_questions" || payload.resumeIntent === true || payload.carriedQuestionCommentIds) return null;
+  const turns = await tx.select({ run: heartbeatRuns }).from(heartbeatRuns)
+    .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, id),
+      gte(heartbeatRuns.finishedAt, issueThreadInteractions.resolvedAt)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "succeeded")))
+    .orderBy(asc(heartbeatRuns.finishedAt)).limit(20);
+  if (turns.length === 0) return null;
+  const named = [payload.sourceCommentId, payload.commentId, payload.wakeCommentId, ...(Array.isArray(payload.wakeCommentIds) ? payload.wakeCommentIds : [])];
+  const commentIds = [...new Set([...named.filter((value): value is string => typeof value === "string"), ...queuedCommentIdsFromWakePayload(payload),
+    ...input.commentIds ?? []])];
+  if (commentIds.length && (await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId, commentIds })).size < commentIds.length) return null;
+  for (const { run } of turns) if (await heardBlockedQuestion(tx, { ...input, runId: run.id })) return run;
+  return null;
 }
 
 /** The task was blocked after the answer's run was queued, so the run has no scope and is refused. The answer goes back in
