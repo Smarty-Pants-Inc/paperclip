@@ -388,10 +388,10 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     expect(settled.bodies).toEqual(["I started on the move.", FINAL]);
   }, 60_000);
 
-  it.each(["", "0", "false"])("leaves the response with the card with setting %j", async (setting) => {
+  // The turn goes on after its card, and the agent is told to write its answer then. So that text is posted whatever the setting says.
+  it.each(["", "0", "false"])("posts what the agent writes after its own card with setting %j, too", async (setting) => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, setting });
-    expect(settled.bodies).toEqual([]);
-    expect(settled.reasons).toContain("interaction_owns_conversation_response");
+    expect(settled.bodies).toEqual([FINAL]);
   }, 60_000);
 
   it("a turn parked at its own card posts the commentary prose written before the card, once, beside the card", async () => {

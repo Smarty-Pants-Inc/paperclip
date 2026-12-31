@@ -8328,8 +8328,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   router.post("/heartbeat-runs/:runId/cancel", async (req, res) => {
     assertBoard(req);
-    const pressedAt = await readPressTime(db);
     const runId = readHeartbeatRunId(req);
+    const pressedAt = await readPressTime(db);
     const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!existing) return;
     if (!(await assertRunReadAllowed(req, res, existing))) return;
