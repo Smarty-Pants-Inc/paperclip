@@ -85,7 +85,7 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
-import { ToolGatewayHttpError } from "../tool-gateway.js";
+import { ToolGatewayHttpError, ToolGatewayPreDispatchRefusal, ToolGatewayReportedError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
@@ -1337,7 +1337,18 @@ export class PaperclipRunnerToolAuthority {
           await this.#queueConnectionRefresh(error.details.digest);
           throw new Error("Connection instructions changed. A continuation with updated instructions is queued. Finish independent work, then yield.");
         }
+        // App errors are results, not refusals. Never forward provider
+        // content or imply that a write didn't happen.
+        if (error instanceof ToolGatewayReportedError
+          && (this.binding.dotRuntime || this.binding.museRuntime || this.binding.firstPartyOnly)) {
+          return { outcome: "failed", error: "The connected tool reported an error. Check in the app before you send it again." };
+        }
         const formatted = formatAssignedToolGatewayError(error);
+        if (error instanceof ToolGatewayPreDispatchRefusal && formatted instanceof Error) {
+          const instructions = error.reasonCode === "approval_required" && typeof error.details.instructions === "string"
+            ? ` ${error.details.instructions}` : "";
+          throw refused(call.tool, formatted, formatted.message + instructions);
+        }
         // Only the gateway's own reference check (before tool resolution),
         // never an app's rejection, a remote error or a failed capture.
         if (error instanceof ToolGatewayHttpError && error.reasonCode === "run_tool_reference_invalid"

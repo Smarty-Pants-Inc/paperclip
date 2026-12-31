@@ -670,6 +670,13 @@ class RunToolUnavailable extends ToolGatewayHttpError {
   }
 }
 
+/** An explicit gateway decision before the action could reach its provider.
+ * Failed replay checks and result screening must never use this class. */
+export class ToolGatewayPreDispatchRefusal extends ToolGatewayHttpError {}
+
+/** The app returned an error result, not evidence that the action rolled back. */
+export class ToolGatewayReportedError extends ToolGatewayHttpError {}
+
 /** Repeated discovery rows are one tool; conflicting bindings stay ambiguous. */
 export function deduplicateToolDescriptors(tools: readonly ToolGatewayDescriptor[]): ToolGatewayDescriptor[] {
   const unique = new Map<string, ToolGatewayDescriptor>();
@@ -3760,7 +3767,7 @@ export function createToolGatewayService(
     toolName: string;
     argumentsHash: string;
   }): Promise<never> {
-    throw new ToolGatewayHttpError(
+    throw new ToolGatewayPreDispatchRefusal(
       409,
       "Tool action requires approval",
       "approval_required",
@@ -17125,7 +17132,11 @@ export function createToolGatewayService(
               rateLimitState: accessDecision.rateLimitState ?? null,
             },
           });
-          throw new ToolGatewayHttpError(
+          // This is the terminal policy decision for a fresh invocation.
+          // A denial when rechecking a prior invocation proves no such thing.
+          const Denial = !recorded.replayed && accessDecision.reasonCode === "deny_default"
+            ? ToolGatewayPreDispatchRefusal : ToolGatewayHttpError;
+          throw new Denial(
             policyErrorStatus(accessDecision),
             accessDecision.explanation,
             accessDecision.reasonCode,
@@ -17268,7 +17279,11 @@ export function createToolGatewayService(
           : null;
         if (validatedMcpResult?.error) {
           const githubCode = isGitHubAccessErrorCode(validatedMcpResult.errorCode) ? validatedMcpResult.errorCode : null;
-          throw new ToolGatewayHttpError(
+          // Only a screened, explicit MCP error is an answer. A transport
+          // failure or blocked result never crosses this boundary.
+          const Failure = asRecord(validatedMcpResult.data)?.isError === true || validatedMcpResult.isError === true
+            ? ToolGatewayReportedError : ToolGatewayHttpError;
+          throw new Failure(
             githubCode ? 403 : 502,
             toolResultErrorMessage(validatedMcpResult, connectedMcpExecution?.failureInstructions),
             githubCode ?? "tool_error",

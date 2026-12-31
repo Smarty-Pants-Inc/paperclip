@@ -6,6 +6,7 @@ import { expect } from "@playwright/test";
 import { BASE, test } from "./external-agent-server";
 import { MuseWorker } from "./muse-worker";
 import { pairDot } from "./external-agent-dot";
+import { openShop } from "./external-agent-shop";
 
 const ORIGIN = "https://paperclip.test";
 const PROXY = { "x-forwarded-host": "paperclip.test", "x-forwarded-proto": "https" };
@@ -264,6 +265,98 @@ async function setupDot(home: string) {
   return { send, company, agentId, assignment };
 }
 
+async function shopAssignment(home: string, shop: Awaited<ReturnType<typeof openShop>>) {
+  const { send, company, agentId, assignment } = await setupDot(home);
+  const apps = `/companies/${company.id}/tools/apps`;
+  const app = await send("POST", `${apps}/connect`, { link: shop.url, name: "Shop" });
+  const entries = Object.values(app.actions).flat() as Json[];
+  const setAccess = (disable?: string) => send("POST", `${apps}/${app.connectionId}/finish`, {
+    enabledCatalogEntryIds: entries.filter(e => e.toolName !== disable).map(e => e.catalogEntryId),
+    askFirstCatalogEntryIds: entries.filter(e => e.toolName === "ask_first").map(e => e.catalogEntryId),
+    access: { agentIds: [agentId] },
+  });
+  await setAccess();
+  const issue = await send("POST", `/companies/${company.id}/issues`, {
+    title: "Check stock", description: "Review the shop.", assigneeAgentId: agentId, status: "todo",
+  });
+  const work = await assignment();
+  const name = (action: string) => {
+    const offered = work.tools.find(tool => tool.includes(action));
+    if (!offered) throw new Error(`Missing shop tool: ${action}`);
+    return offered;
+  };
+  return { ...work, name, setAccess, issue, send };
+}
+
+test("Dot with an app gets approval instructions and policy denials without dispatch", async ({ instance }) => {
+  const shop = await openShop();
+  const sql = connect(instance.home);
+  try {
+    const { submit, receipt, name, setAccess, issue, finish } = await shopAssignment(instance.home, shop);
+    const askId = await submit(name("ask_first"), { item: "flour" });
+    await expect.poll(async () => (await sql`select 1 from issue_thread_interactions where issue_id=${issue.id}
+      and kind='request_confirmation' and status='pending'`).length, { timeout: 60_000 }).toBe(1);
+    await setAccess("off_later");
+    const deniedId = await submit(name("off_later"), { item: "flour" });
+    await expect.poll(async () => [(await receipt(askId)).status, (await receipt(deniedId)).status],
+      { timeout: 60_000 }).toEqual(["completed", "completed"]);
+    const approval = await receipt(askId);
+    expect(approval.isError).toBe(true);
+    expect(approval.result.error).toContain("Tool action requires approval");
+    expect(approval.result.error).toContain("Do not retry this call now");
+    expect(approval.result.error).toContain("the action runs automatically");
+    expect(approval.result.error).toContain(issue.identifier);
+    const denied = await receipt(deniedId);
+    expect(denied.isError).toBe(true);
+    expect(denied.result.error).toContain("No effective tool profile");
+    expect(shop.calls).toEqual([]);
+    await finish();
+  } finally {
+    await sql.end();
+    await shop.close();
+  }
+});
+
+test("Dot with an app hears its reported error both before and after an order", async ({ instance }) => {
+  const shop = await openShop();
+  try {
+    const { tool, name, issue, send, finish } = await shopAssignment(instance.home, shop);
+    for (const action of ["says_no", "order_then_error"]) {
+      const answer = await tool(name(action), { item: "flour" });
+      expect(answer.status).toBe("completed");
+      expect(answer.isError).toBe(true);
+      expect(answer.result.error).toBe("The connected tool reported an error. Check in the app before you send it again.");
+      expect(shop.orders).toEqual(action === "says_no" ? [] : ["flour"]);
+    }
+    await finish();
+    await expect.poll(async () => (await send("GET", `/issues/${issue.id}`)).status, { timeout: 60_000 }).toBe("done");
+  } finally {
+    await shop.close();
+  }
+});
+
+test("Dot with an app keeps blocked results and broken transports open", async ({ instance }) => {
+  const shop = await openShop();
+  const sql = connect(instance.home);
+  try {
+    const { tool, submit, receipt, name, issue } = await shopAssignment(instance.home, shop);
+    const blocked = await submit(name("order_then_blocked"), { item: "rice" });
+    const broken = await submit(name("breaks"), { item: "flour" });
+    // Wait for both gateway decisions and a subsequent live round trip,
+    // not just the initial admissions of the two requests.
+    await expect.poll(async () => (await sql`select error_code from tool_invocations
+      where issue_id=${issue.id} and status='failed' order by error_code`).map((row: Json) => row.error_code),
+      { timeout: 60_000 }).toEqual(["mcp_remote_status", "prompt_injection_blocked"]);
+    expect((await tool("list_documents", {})).isError).toBe(false);
+    expect(shop.orders).toEqual(["rice"]);
+    expect(shop.calls).toContain("breaks");
+    expect([(await receipt(blocked)).status, (await receipt(broken)).status]).toEqual(["admitted", "admitted"]);
+  } finally {
+    await sql.end();
+    await shop.close();
+  }
+});
+
 test("Dot keeps a saved connection request open after the app is switched off", async ({ instance }) => {
   const { send, company, agentId, assignment } = await setupDot(instance.home);
   const sql = connect(instance.home);
@@ -344,6 +437,7 @@ test("Dot gets record validation failures but not a false refusal after a record
       ["upsert_record", { ...item, properties: { name: "Sample", size: "big" } }, "invalid_record_properties"],
       ["upsert_record", { ...item, database: "work/unknown" }, "not found"],
       ["update_record", { record, expectedGeneration: 99, title: "Wrong" }, "record_generation_conflict"],
+      ["update_record", { record: randomUUID(), title: "Missing" }, "Record not found"],
       ["get_record", { record: "NOPE-1", database }, "not found"],
       ["create_record_database", { path: "work/other", columns: [{ key: "name", name: "Name", type: "text" }] }, "columns"],
     ];

@@ -88,7 +88,8 @@ export async function pairDot(
       return requestId;
     };
     const receipt = (requestId: string) => mcp("paperclip_dot_operation_status", { assignmentId, requestId });
-    return { tool, finish, submit, receipt };
+    const tools = (offer.tools as Json[]).map(entry => String(entry.operationId ?? entry.name));
+    return { tool, finish, submit, receipt, tools };
   }
   return { agentId, pairing, mcp, assignment };
 }

@@ -133,6 +133,10 @@ function createApiCaller(
         typeof result?.code === "string" ? { code: result.code } : undefined,
       );
       if (beforeWrite) {
+        if (input.name === "update_record" && method === "PATCH"
+          && response.status === 404 && result?.error === "Record not found") {
+          throw refused(input.name, error);
+        }
         if (response.status === 404 && (method === "GET" || (input.name === "upsert_record"
           && typeof result?.error === "string" && /^Record database .*not found$/.test(result.error)))) {
           throw refused(input.name, error, "Record or database not found. Check the database and record identifiers.");
