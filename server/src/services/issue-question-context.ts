@@ -58,7 +58,7 @@ function deferredInteractionExpr(alias: string): string {
   return `(${a}.dismissed_at is not null and ${deferrableInteractionExpr(a)})`;
 }
 
-function historicalQuestionExpr(alias: string): string {
+function historicalQuestionExpr(alias: string, byAddresseeOnly = false): string {
   const a = assertSqlAlias(alias);
   return `(${ordinaryQuestionExpr(a)} and (${deferredInteractionExpr(a)} or exists (
     select 1 from issue_comments historical_comment
@@ -75,6 +75,7 @@ function historicalQuestionExpr(alias: string): string {
       and historical_comment.source_trust is null
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
+      ${byAddresseeOnly ? `and historical_comment.author_user_id = ${a}.addressee_user_id` : ""}
   )))`;
 }
 
@@ -157,6 +158,34 @@ export function activeIssueInteractionCondition(input: {
       )
     )` : undefined,
   )!;
+}
+
+/**
+ * Fork: an explicit false keeps even unaddressed questions in the Inbox after
+ * a comment. Without the field, a named question stays until the addressee
+ * comments on the task. With true, any person's comment on a task has already
+ * expired the question. In a chat, a named question stays after any message.
+ * Waiting and completion still use activeIssueInteractionCondition.
+ */
+export function listedForPersonCondition() {
+  const historicalForAddressee = sql.raw(historicalQuestionExpr("issue_thread_interactions", true));
+  return sql<boolean>`(coalesce(${activeIssueInteractionCondition()}, false) or (
+    ${ordinaryQuestionCondition()}
+    and ${issueThreadInteractions.dismissedAt} is null
+    and exists (
+      select 1 from issues task
+      where task.id = issue_thread_interactions.issue_id
+        and task.company_id = issue_thread_interactions.company_id
+        and task.status not in ('done', 'cancelled')
+        and (
+          ${issueThreadInteractions.payload} @> '{"supersedeOnUserComment": false}'::jsonb
+          or (
+            nullif(trim(${issueThreadInteractions.addresseeUserId}), '') is not null
+            and (task.conversation_agent_id is not null or (${historicalForAddressee}) is not true)
+          )
+        )
+    )
+  ))`;
 }
 
 export async function readTaskQuestionContext(db: Db, input: {

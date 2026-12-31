@@ -29,7 +29,7 @@ import { attentionService } from "../attention.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { admitPersonStop } from "./native-person-stop-delivery.js";
-import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { issueService } from "../issues.js";
@@ -55,15 +55,15 @@ describe("Native finalization after Stop or a dependency change", () => {
   });
 
   async function seedAcceptedRun(options: { brokenResult?: boolean; stopped?: boolean; yielded?: boolean;
-    board?: { answer: string; blocked: boolean } } = {}) {
+    board?: { answer: string; blocked: boolean }; task?: { summary: string; final?: string } } = {}) {
     seq += 1;
     const issueId = randomUUID(), contractId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: `Finalize saved result ${seq}`, status: "in_progress",
       assigneeAgentId: agentId, workMode: "standard" });
     await db.insert(completionContracts).values({
       id: contractId, companyId, issueId, revision: 1,
-      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "phase6-v1", risk: "standard",
-      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "phase6-v1", risk: options.task ? "low" : "standard",
+      completionAuthority: options.task ? "agent_claim_policy" : "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
       contractJson: { revision: "phase6-v1", objective: "Finalize the saved result",
         criteria: [{ id: "objective", requirement: "The saved result is applied" }] },
       canonicalSha256: `exhausted-contract-${seq}`, createdByActorType: "system", createdByActorId: "test",
@@ -97,14 +97,28 @@ describe("Native finalization after Stop or a dependency change", () => {
         expect((await issueService(db).getDependencyReadiness(issueId)).unresolvedBlockerIssueIds).toEqual([blocker!.id]);
       }
     }
+    const taskResult = options.task && { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: options.task.summary,
+      completionClaim: { contractRevision: "phase6-v1", objectiveSatisfied: true, remainingWork: [],
+        criteria: [{ criterionId: "objective", status: "satisfied" as const, evidenceRefs: [] }] }, evidence: [], verification: [] };
+    if (taskResult) {
+      const event = { schema: "paperclip.prp.event.v1", schemaVersion: 1, runId, normalizedSessionId: runId,
+        turnId: runId, priority: 0, emittedAt: new Date().toISOString(), sourceSeq: 1 } as const;
+      await port.appendEvent({ ...event, sourceKind: "runner", sourceInstanceId: contractId, sourceEventId: `${runId}:message`,
+        eventType: "item.completed", payload: { kind: "agentMessage", channel: options.task?.final ? "final" : "progress",
+          text: options.task?.final ?? "Checking the ledger." } });
+      // The real control-plane receipt is part of validating the accepted answer's digest.
+      await port.appendEvent({ ...event, sourceKind: "control_plane", sourceInstanceId: `exhausted-control-${seq}`,
+        sourceEventId: `${runId}:accepted`, eventType: "run.result.accepted", payload: { result: taskResult } });
+    }
     await port.completeRun({
+      ...(taskResult ? { turnId: runId } : {}),
       result: options.board ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
         summary: options.board.answer, continuation: { kind: "response_wake", summary: "Wait for reply", idempotencyKey: `answer-${seq}` },
       } : options.yielded ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "yielded",
         completionClaim: { contractRevision: "phase6-v1", objectiveSatisfied: false, criteria: [],
           remainingWork: [{ description: "Finish the task", blocksCompletion: true }] },
         continuation: { kind: "same_agent", summary: "Continue the task", idempotencyKey: `continue-${seq}` },
-      } : CONTROL_PLANE_CONFORMANCE_RESULT,
+      } : taskResult ?? CONTROL_PLANE_CONFORMANCE_RESULT,
       terminal: options.yielded || options.board ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }
         : CONTROL_PLANE_CONFORMANCE_TERMINAL,
       callerResultId: `exhausted-result-${seq}`,
@@ -152,6 +166,112 @@ describe("Native finalization after Stop or a dependency change", () => {
     }
     await expect(db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId)))
       .resolves.toMatchObject([{ reasonCode: "board_response_waiting", decisionJson: { boardResponseWait: { runId } } }]);
+  });
+
+  it.each(["company", "person", "cancelled task", "handed on"])("a successful save after Stop: %s", async who => {
+    const { issueId, runId } = await seedAcceptedRun();
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "company_emergency_stop", finishedAt: new Date(),
+      ...(who === "person" ? { resultJson: sql`${heartbeatRuns.resultJson} || '{"personStop":{"requestedAt":"earlier"}}'::jsonb` } : {}),
+    }).where(eq(heartbeatRuns.id, runId));
+    if (who === "cancelled task") await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
+    if (who === "handed on") await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: userId }).where(eq(issues.id, issueId));
+    for (const projectRunStatus of [false, true]) {
+      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run?.status).toBe(who === "company" ? "succeeded" : "cancelled");
+    }
+    if (who === "cancelled task") expect((await issueRow(issueId)).status).toBe("cancelled");
+    if (who === "handed on") expect((await issueRow(issueId)).assigneeUserId).toBe(userId);
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId))).toHaveLength(1);
+  });
+
+  const summary = "The March ledger balances.";
+  const final = "The books balance. I saved the totals in March.";
+  async function stoppedTask(finalMessage?: string, deferReply = true) {
+    const { issueId, runId } = await seedAcceptedRun({ task: { summary, final: finalMessage } });
+    await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "company_emergency_stop", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true,
+      skipNativeResponsePresentation: deferReply });
+    const end = await coordinator(runId);
+    expect(end.phase).toBe("committed");
+    expect(await issueRow(issueId)).toMatchObject({ status: "done", lastStatusDecisionId: end.decisionId });
+    const run = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0]!);
+    expect(await run()).toMatchObject({ status: "succeeded", resultJson: { recoveredExecutionFailure: { errorCode: "company_emergency_stop" } } });
+    const replies = () => db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
+      eq(issueComments.authorAgentId, agentId), eq(issueComments.createdByRunId, runId)));
+    const recover = () => recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+    return { issueId, runId, run, replies, recover };
+  }
+
+  it.each([undefined, final])("shows the saved task answer once after Emergency STOP (separate final: %s)", async message => {
+    const f = await stoppedTask(message, false);
+    const posted = await f.replies();
+    expect(posted).toMatchObject([{ body: message ?? summary, authorType: "agent", deletedAt: null }]);
+    expect((await f.run()).resultJson?.presentationDecision).toMatchObject({ commentId: posted[0]!.id,
+      chosenSource: message ? "final_agent_message" : "semantic_result_summary", commentAction: "create" });
+    expect(await f.recover()).toBe(false);
+    expect(await f.replies()).toEqual(posted);
+  });
+
+  it("publishes one saved task summary when two repairs meet after the status commit", async () => {
+    const f = await stoppedTask();
+    expect(await f.replies()).toEqual([]);
+    // Neither another turn's reply nor an adapter field on the interrupted run is this accepted answer.
+    await db.update(heartbeatRuns).set({
+      resultJson: sql`${heartbeatRuns.resultJson} || '{"finalResponse":{"final":true,"text":"Not the accepted answer."}}'::jsonb`,
+    }).where(eq(heartbeatRuns.id, f.runId));
+    const prior = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: prior, companyId, agentId, nativeIssueId: f.issueId, runtimeMode: "native",
+      status: "succeeded", createdAt: new Date(0), finishedAt: new Date(1) });
+    await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "agent", authorAgentId: agentId,
+      body: "February balanced too.", createdByRunId: prior });
+    expect((await Promise.all([f.recover(), f.recover()])).sort()).toEqual([false, true]);
+    expect(await f.replies()).toMatchObject([{ body: summary, deletedAt: null }]);
+    expect(await db.select().from(issueComments).where(eq(issueComments.createdByRunId, prior)))
+      .toMatchObject([{ body: "February balanced too.", deletedAt: null }]);
+  });
+
+  it.each([false, true])("does not repeat a saved task answer without a presentation receipt (deleted: %s)", async deleted => {
+    const f = await stoppedTask();
+    const svc = issueService(db);
+    const original = await svc.addComment(f.issueId, summary, { agentId, runId: f.runId });
+    if (deleted) await svc.tombstoneComment(original.id, { actorType: "user", userId });
+    expect(await f.recover()).toBe(false);
+    expect(await f.replies()).toMatchObject([{ id: original.id, body: deleted ? "" : summary,
+      deletedAt: deleted ? expect.any(Date) : null }]);
+  });
+
+  it.each([undefined, final])("keeps a saved answer behind a newer cancelled attempt (separate final: %s)", async message => {
+    const f = await stoppedTask(message);
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "cancelled",
+      contextSnapshot: { issueId: f.issueId }, finishedAt: new Date() });
+    expect(await f.recover()).toBe(false);
+    expect(await f.replies()).toEqual([]);
+  });
+
+  it.each([
+    ["deleted content", { contentDeletedAt: new Date() }],
+    ["deleted copies", { answerCopiesDeletedAt: new Date() }],
+    ["refused presentation", { presentationDecision: { commentAction: "none" } }],
+    ["failed publication", { responsePublication: { state: "failed", lastReason: "publication_refused" } }],
+    ["person Stop", { personStop: { requestedAt: new Date() } }],
+  ] as const)("does not post the saved task answer after %s", async (_reason, marks) => {
+    const f = await stoppedTask();
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(marks)}::jsonb` })
+      .where(eq(heartbeatRuns.id, f.runId));
+    expect(await f.recover()).toBe(false);
+    expect(await f.replies()).toEqual([]);
+  });
+
+  it.each(["rejected", "changed"])("does not post a %s result even though the task is done", async fault => {
+    const f = await stoppedTask();
+    await db.update(nativeRunResults).set(fault === "rejected" ? { schemaStatus: "rejected" } : {
+      resultJson: sql`jsonb_set(${nativeRunResults.resultJson}, '{result,summary}', '"Changed after acceptance"'::jsonb)`,
+    }).where(eq(nativeRunResults.runId, f.runId));
+    expect(await f.recover()).toBe(false);
+    expect(await f.replies()).toEqual([]);
   });
 
   it("logs the status change when an unstopped task moves to review", async () => {

@@ -21,6 +21,19 @@ export function currentSameRunResumeClaim(coordinator: {
 }
 
 /**
+ * Fork: only the server's own retry ever claimed this run, and no executor did. A retry takes its claim before it is prepared and
+ * counts no attempt; an executor counts one in the claim it commits before it can ask for a Runner, and restart recovery charges
+ * attempt 0 as well. So attempt 0 is a recorded fact, and the controller named on the row is the one that prepared the retry.
+ */
+export function claimedOnlyForRetry(coordinator: {
+  attempt: number | null; recoveryHistory: unknown; controllerBootId: string | null; controllerGeneration: number | null;
+}): boolean {
+  const { recoveryHistory, controllerBootId, controllerGeneration } = coordinator;
+  return coordinator.attempt === 0 && controllerGeneration !== null
+    && currentSameRunResumeClaim({ recoveryHistory, controllerBootId, controllerGeneration }) !== null;
+}
+
+/**
  * What the current same-run claim carried from the wait it consumed: the run's recovery mode, whether a provider
  * session was established, and the warm owner it waited on with the time it started waiting. An exit of that attempt
  * before provider work (a failed preparation handed back, a busy agent directory) writes these back, so the next

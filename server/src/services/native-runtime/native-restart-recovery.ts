@@ -8,6 +8,7 @@ import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from 
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
+import { goesOnBehindCutOffTurn } from "./last-saved-turn-pin.fork.js";
 import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
@@ -190,6 +191,8 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
  */
 export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string;
   controllerGeneration?: number;
+  /** When keeping an earlier copy, check that it still covers the conversation in the marking statement. */
+  requiredPublication?: SQLWrapper;
   closedBy?: { runId: string; at: Date; controllerGeneration?: number } }) {
   const { closedBy } = input;
   const holder = closedBy && closedBy.runId !== input.runId ? closedBy : null;
@@ -202,6 +205,7 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
       eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
       generation === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, generation),
+      input.requiredPublication ? exists(input.requiredPublication) : undefined,
       holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
         eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
         eq(held.controllerGeneration, holder.controllerGeneration))))));
@@ -250,17 +254,27 @@ export async function liveWarmSessionOwnerRetryAt(input: {
  * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
  * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
  * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking. The run
- * that held the closed session is looked at again as well, once it was claimed anew after that close.
+ * that held the closed session is looked at again as well, once it was claimed anew after that close. Nor does a run wait that goes on behind a
+ * turn which the line to its sandbox cut off (cut-off-turn.fork.ts): nobody can hand that turn over any more.
  */
-export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
+export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: Parameters<typeof warmConversationHolder>[1]): ReturnType<typeof warmConversationHolder> {
+  const held = await warmConversationHolder(db, input);
+  return held && await goesOnBehindCutOffTurn(db, { companyId: input.owner.companyId, runId: input.waitingRunId }, held.runId) ? null : held;
+}
+
+async function warmConversationHolder(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
   finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
+  /** The named run's own saved suspension. Like a close record, it cannot release a later owner. */
+  hasSavedSuspension?: () => Promise<boolean>;
 }): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
   const { owner, now } = input;
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
-  if (retryAt) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
-  if (!warmSessionOwnerClosed(owner)) return null;
-  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
+  if (retryAt) {
+    if (!await input.hasSavedSuspension?.()) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  } else if (!warmSessionOwnerClosed(owner)) return null;
+  const { heldByRunId, heldByGeneration } = retryAt ? {} :
+    (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
   // No session outlives its run by more than its idle time and the margin for its close.
   const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
   const holder = alias(heartbeatRuns, "closed_session_run");
@@ -1155,7 +1169,7 @@ export function classifyNativeRunnerRecoveryEvidence(input: {
  * hasNativeExecutionStartEvidence, the controller's own process-start and
  * identity records do not count: a relaunched runner that exited before run.prepare
  * has those, but nothing the runner itself sent. */
-async function hasNativeRunnerOriginatedEvidence(
+export async function hasNativeRunnerOriginatedEvidence( // Fork: also asked by runner-orders.fork.ts
   tx: Pick<Db, "select">, run: { companyId: string; id: string },
 ): Promise<boolean> {
   const [event] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)

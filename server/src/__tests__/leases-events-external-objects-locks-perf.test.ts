@@ -166,7 +166,7 @@ describe.skipIf(!support.supported)("Loop 3 perf: environment_leases, heartbeat_
     );
 
     // 30 native runs across 15 issues: workPreview runs as ONE batched query, not 30 correlated subqueries.
-    const workPreviewQueries = nativeStmts.filter((s) => /from heartbeat_run_events e/i.test(s.query));
+    const workPreviewQueries = nativeStmts.filter((s) => /from heartbeat_run_events e/i.test(s.query) && !/from "native_run_finalizations"/i.test(s.query));
     expect(workPreviewQueries).toHaveLength(1);
     expect(nativeStmts.some((s) => /from "heartbeat_runs"[\s\S]*from heartbeat_run_events/i.test(s.query))).toBe(false);
 
@@ -190,7 +190,7 @@ describe.skipIf(!support.supported)("Loop 3 perf: environment_leases, heartbeat_
     const { result: legacyMap, statements: legacyStmts } = await captureStatements(db, () =>
       svc.runsForIssues(companyId, [legacyIssueId], null, 2, { skipLivenessBackfill: true }),
     );
-    expect(legacyStmts.filter((s) => /from heartbeat_run_events e/i.test(s.query))).toHaveLength(0);
+    expect(legacyStmts.filter((s) => /from heartbeat_run_events e/i.test(s.query) && !/from "native_run_finalizations"/i.test(s.query))).toHaveLength(0);
     expect(legacyMap.get(legacyIssueId)?.[0]?.workPreview).toEqual([]);
   }, 60_000);
 
