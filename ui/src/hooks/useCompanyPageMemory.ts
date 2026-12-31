@@ -10,17 +10,20 @@ import {
   sanitizeRememberedPathForCompany,
 } from "../lib/company-page-memory";
 import { useCompanyHomePath } from "./useCompanyHomePath";
+import { useShortMenus } from "./useShortMenus";
 
 /**
  * Remembers the last visited page per company and navigates to it on company switch.
  * Falls back to the company home (see `lib/company-home`) if no page was
- * previously visited for a company.
+ * previously visited for a company. With the short menus a switch always opens
+ * the company home.
  */
 export function useCompanyPageMemory() {
   const { companies, selectedCompanyId, selectedCompany, selectionSource } = useCompany();
   const location = useLocation();
   const navigate = useNavigate();
   const { path: homePath } = useCompanyHomePath();
+  const { short } = useShortMenus();
   const prevCompanyId = useRef<string | null>(selectedCompanyId);
   const rememberedPathOwnerCompanyId = useMemo(
     () =>
@@ -42,7 +45,14 @@ export function useCompanyPageMemory() {
       prevCompanyId.current !== null &&
       selectedCompanyId !== prevCompanyId.current
     ) {
-      if (selectionSource !== "route_sync" && selectedCompany) {
+      if (selectionSource !== "route_sync" && selectedCompany && short) {
+        // The company's address alone waits until the person's home there is known, then opens it. Whoever
+        // switched and went to a page of that company already is left where they are.
+        const here = location.pathname.split("/")[1]?.toUpperCase();
+        if (here !== selectedCompany.issuePrefix.toUpperCase()) {
+          navigate(`/${selectedCompany.issuePrefix}`, { replace: true });
+        }
+      } else if (selectionSource !== "route_sync" && selectedCompany) {
         const paths = readRememberedCompanyPaths();
         const targetPath = sanitizeRememberedPathForCompany({
           path: paths[selectedCompanyId],
@@ -53,7 +63,7 @@ export function useCompanyPageMemory() {
       }
     }
     prevCompanyId.current = selectedCompanyId;
-  }, [selectedCompany, selectedCompanyId, selectionSource, navigate, homePath]);
+  }, [selectedCompany, selectedCompanyId, selectionSource, navigate, homePath, short, location.pathname]);
 
   const fullPath = location.pathname + location.search;
   // Save current path for current company on every location change.
