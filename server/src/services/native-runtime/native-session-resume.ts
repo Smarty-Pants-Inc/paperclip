@@ -1080,6 +1080,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   vetoPiPromptComposition?: boolean;
   piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
+  onRemoteRootMoved?: () => void;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -1104,6 +1105,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        onRemoteRootMoved: input.onRemoteRootMoved,
         piLegacyMcpDigest: input.piLegacyMcpDigest,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
@@ -1125,6 +1127,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        onRemoteRootMoved: input.onRemoteRootMoved,
         piLegacyMcpDigest: input.piLegacyMcpDigest,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
@@ -1449,6 +1452,8 @@ export function rebindNativeSessionCheckpoint(input: {
   piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
+  /** Only an otherwise compatible checkpoint rejected at the remote directory check. */
+  onRemoteRootMoved?: () => void;
 }): PersistedNativeSession | null {
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
   const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
@@ -1654,6 +1659,7 @@ export function rebindNativeSessionCheckpoint(input: {
     typeof savedRoot === "string" && savedRoot.startsWith("/") &&
     typeof assignedRoot === "string" && assignedRoot.startsWith("/") &&
     savedRoot !== assignedRoot) {
+    input.onRemoteRootMoved?.();
     // TEST build only (smarty-dev#4605): names the check, never a path.
     try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
     return null;

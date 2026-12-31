@@ -42,7 +42,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery, spentProviderSave, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadline.js";
-import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, preTurnSessionDecision, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
+import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, preTurnSessionDecision, repeatedSignInMiss, replacePinnedSession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -599,6 +599,20 @@ export async function bindSavedInputContinuation(tx: Db, input: { companyId: str
   if (!queuedCommentIdsFromWakePayload(wake.payload).length) return;
   await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake.payload, ids), updatedAt: new Date() })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.wakeId)));
+}
+
+/** A saved message can lose its folder after the server decided to keep its conversation.
+ * Keep both the original writer and proof of the unused start as conditions until dispatch. */
+export async function replacementForMovedInput(db: Db, input: { companyId: string; issueId: string; agentId: string;
+  runId: string; sessionId: string | null; context: Record<string, unknown> }) {
+  const pin = object(input.context.preTurnRetrySession);
+  if (pin.receivingRunId !== input.runId || pin.sessionId !== input.sessionId || pin.personRetry || pin.keptOnce) return null;
+  const decision = await savedInputContinuationDecision(db, input);
+  if (decision?.returnOwnerAgentId !== input.agentId ||
+      object(decision.evidence.freshContinuation).stopProof !== "unproven_epoch_abandoned") return null;
+  const opening: Record<string, unknown> = { ...input.context, preTurnRetrySession: { ...pin, failedStartId: decision.sourceRunId } };
+  await replacePinnedSession(db, input, null, opening, false, null);
+  return opening.preTurnRetrySession ? null : opening.replacesSavedSession;
 }
 
 export async function savedInputContinuationSource(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> })

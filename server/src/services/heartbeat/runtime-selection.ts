@@ -1037,6 +1037,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       run.nativeSessionId ?? resumableTaskSessionId;
     // The wake requests an exact resume; the committed watchdog delivery authorizes it.
     const keepPreTurnSession = context.preTurnRetrySession != null;
+    let remoteRootMoved = false;
     const crash = context.requireSameSession === true
       ? await readKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }) : undefined;
     if (portable) pluginTaskDescription = portable.description;
@@ -1424,6 +1425,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       }
       // One input for both selections below: a field that only one of them had would make the second refuse the checkpoint.
       const checkpointSelection = {
+        onRemoteRootMoved: () => { remoteRootMoved = true; },
         piLegacyMcpDigest, vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
@@ -1587,6 +1589,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
+      // Persist the changed condition with the new execution, never on a replay of an existing one.
+      const replacement = remoteRootMoved && !nativeResumeCheckpoint && keepPreTurnSession && crash === undefined &&
+          !lockedRun.nativeSessionId && !lockedProfile.nativeExecutionInput && !lockedProfile.sessionCheckpoint
+        ? await (await import("../fresh-continuation-fallback.js")).replacementForMovedInput(tx as unknown as Db, {
+          companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id,
+          sessionId: requestedNativeSessionId, context: lockedRun.contextSnapshot ?? {},
+        }) : null;
       const openingWitness = lockedProfile.nativeExecutionInput ? null
         : await originalOpeningWitness(tx as unknown as Db, openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null);
       const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
@@ -1633,8 +1642,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             runtimeMode: "native",
             // Full renders save their bounded projection; delta renders keep
             // the full baseline of messages already held by the same session.
-            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
+            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)
+              ${replacement ? sql`- 'preTurnRetrySession'` : sql``} || ${JSON.stringify({
               executionContinuation: storedContinuation,
+              ...(replacement ? { replacesSavedSession: replacement, forceFreshSession: true } : {}),
               // Fork: retire the compatibility reset only together with an
               // actual rebound checkpoint. A lost Retry can then be retried.
               ...(nativeResumeCheckpoint && previousNativeRun && taskResumeSessionId === persistedNativeSessionId &&
