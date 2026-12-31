@@ -544,10 +544,11 @@ function readFinalizationFailureCount(resultJson: unknown) {
 /**
  * Fork: whether this result booked a check, its files were recovered, and its task still stands on Blocked. Lifting that block
  * needs a proof, for example that no prerequisite has reopened. Tries that ran out have none, so the task stays Blocked; Retry
- * settles the same result again and brings the check back.
+ * settles the same result again and brings the check back. A chat gets no check back, so it moves to In review as before.
  */
-async function keepsRecoveredCheckBlocked(tx: Db, coordinator: typeof nativeRunFinalizations.$inferSelect, issue: { status: string } | null | undefined) {
-  if (issue?.status !== "blocked" || !coordinator.resultId
+async function keepsRecoveredCheckBlocked(tx: Db, coordinator: typeof nativeRunFinalizations.$inferSelect,
+  issue: Pick<typeof issues.$inferSelect, "status" | "conversationAgentId" | "conversationUserId"> | null | undefined) {
+  if (issue?.status !== "blocked" || isConversation(issue) || !coordinator.resultId
     || !coordinator.recoveryHistory.some(entry => entry.kind === "preserved_result_finalization" && entry.resultId === coordinator.resultId)) return false;
   const [result] = await tx.select({ waitsFor: sql<string | null>`${nativeRunResults.resultJson}#>>'{result,continuation,kind}'` }).from(nativeRunResults)
     .where(and(eq(nativeRunResults.companyId, coordinator.companyId), eq(nativeRunResults.id, coordinator.resultId)));
@@ -623,6 +624,7 @@ async function recordRetryableFailure(input: {
         lastStatusDecisionId: issues.lastStatusDecisionId,
         status: issues.status, statusVersion: issues.statusVersion,
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
       })
       .from(issues)
       .where(
