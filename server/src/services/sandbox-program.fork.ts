@@ -172,13 +172,23 @@ sys.exit(2)
 // Its exit is written AFTER reap(). Also wait for the wrapper itself to go.
 const interrupt = guest + String.raw`
 import uuid
+def wrapper():
+    # The wrapper's own command line names this receipt. A script can empty
+    # or remove its scratch folder, but cannot change that.
+    mark = ('PR_SET_'+'CHILD_SUBREAPER').encode()
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit() or int(pid) == os.getpid(): continue
+        try: args = Path('/proc',pid,'cmdline').read_bytes().split(b'\0')
+        except OSError: continue
+        if token.encode() in args and any(mark in arg for arg in args): return True
+    return False
 try:
-    # Winning the launcher's exclusive mkdir rules out even a late fork.
-    # Keep the evidence across a lost Stop reply. Mere absence of pid in
-    # somebody else's directory is not proof: launch may be in progress.
+    # Winning the launcher's exclusive mkdir rules out even a late fork,
+    # unless the wrapper lives and its folder was removed under it.
     scratch.mkdir(mode=0o700,parents=True)
-    marker('never-started',token)
-    print('ended'); sys.exit(0)
+    if not wrapper():
+        marker('never-started',token)
+        print('ended'); sys.exit(0)
 except FileExistsError: pass
 root = os.open(scratch,os.O_DIRECTORY|os.O_NOFOLLOW)
 try: os.close(os.open('yield',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600,dir_fd=root))
@@ -188,26 +198,20 @@ def read(key):
     with os.fdopen(fd,'rb') as f:
         if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError()
         return json.loads(f.read(256))
-boot = uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+def there(key):
+    try: read(key); return True
+    except (OSError,ValueError): return False
 for _ in range(60):
-    try: saved = read('pid')
-    except FileNotFoundError:
-        try:
-            if read('never-started') == token: print('ended'); sys.exit(0)
-        except FileNotFoundError: pass
-        time.sleep(.025); continue
-    if not isinstance(saved,list) or len(saved)!=3 or type(saved[0])!=int or saved[0]<2 or not saved[1].isdigit(): raise ValueError()
-    # A thaw can keep processes; a different kernel boot cannot.
-    if uuid.UUID(saved[2]) != boot: print('ended'); sys.exit(0)
-    try: alive = identity(saved[0]) == saved
-    except (ProcessLookupError,FileNotFoundError): alive = False
-    if not alive:
-        # Read after checking the wrapper to cover a concurrent normal exit.
-        try: read('exit'); print('ended')
-        except FileNotFoundError: print('orphaned')
-        sys.exit(0)
+    if not wrapper(): break
     time.sleep(.025)
-sys.exit(2)
+else: sys.exit(2)
+# The wrapper is gone. Its exit is written after it has ended its tree.
+if there('exit') or there('never-started'): print('ended'); sys.exit(0)
+try:
+    # A thaw can keep processes; a different kernel boot cannot.
+    if uuid.UUID(read('pid')[2]) != uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()): print('ended'); sys.exit(0)
+except (OSError,ValueError,LookupError,TypeError,AttributeError): pass
+print('orphaned')
 `;
 
 export type StopExec = (input: { command: string; args: string[]; cwd: string; bypassSession: true; timeoutMs: number }) =>

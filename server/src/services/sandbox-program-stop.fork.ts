@@ -146,7 +146,10 @@ export async function stopRunPrograms(db: Db, run: typeof heartbeatRuns.$inferSe
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
     const count = await cancelPrograms(tx as unknown as Db, companyId, { issueId, agentId,
       ...(["running", "queued"].includes(run.status) ? {} : { runId: run.id }) });
-    if (count && task?.owner === agentId) await markProgramStop(tx, companyId, issueId, agentId, userId);
+    // A later turn's program still owes the next step. Its own Stop ends it.
+    const [open] = count ? await tx.select({ id: programs.id }).from(programs).where(and(eq(programs.companyId, companyId),
+      eq(programs.issueId, issueId), eq(programs.agentId, agentId), isNotNull(programs.checkAt), sql`${cancelledProgram} is not true`)).limit(1) : [];
+    if (count && !open && task?.owner === agentId) await markProgramStop(tx, companyId, issueId, agentId, userId);
     return count;
   });
 }

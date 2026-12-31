@@ -14454,7 +14454,8 @@ export function issueService(db: Db) {
         if (updated.hiddenAt || ["done", "cancelled"].includes(updated.status) ||
             updated.assigneeAgentId !== receiptExisting.assigneeAgentId || updated.assigneeUserId) {
           await cancelPrograms(tx as unknown as Db, updated.companyId, { issueId: updated.id });
-        } else if (actorUserId && !actorAgentId && receiptExisting.monitorNextCheckAt && !updated.monitorNextCheckAt) {
+        } else if (actorUserId && !actorAgentId && updated.status === receiptExisting.status &&
+            receiptExisting.monitorNextCheckAt && !updated.monitorNextCheckAt) {
           await clearProgramMonitor(tx as unknown as Db, receiptExisting, actorUserId);
         }
         // The old path may become private after detachment. The new task alone cannot prove who may still read it.
