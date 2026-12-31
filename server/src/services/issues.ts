@@ -9770,7 +9770,7 @@ export function issueService(db: Db) {
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
       const issue = await tx
-        .select({ id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId })
+        .select({ id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId, monitorNextCheckAt: issues.monitorNextCheckAt })
         .from(issues)
         .where(eq(issues.id, issueId))
         .for("no key update")
@@ -9787,6 +9787,7 @@ export function issueService(db: Db) {
       if (isExplicitContinuationRetryClaim(issue, run) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
 
+      if (issue.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await Promise.all([
         notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId }),
         notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
@@ -9829,6 +9830,7 @@ export function issueService(db: Db) {
           companyId: issues.companyId,
           checkoutRunId: issues.checkoutRunId,
           executionRunId: issues.executionRunId,
+          monitorNextCheckAt: issues.monitorNextCheckAt,
         })
         .from(issues)
         .where(eq(issues.id, issueId))
@@ -9866,6 +9868,7 @@ export function issueService(db: Db) {
           { companyId: issue.companyId, runId: issue.executionRunId, issueId })) return false;
       }
 
+      if (!keepExecution && issue.executionRunId && issue.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await Promise.all([
         notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId }),
         notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId }),
@@ -14711,7 +14714,8 @@ export function issueService(db: Db) {
           await notifyRoutineExecutionStatus(tx, id);
         }
         if (patch.monitorNextCheckAt !== undefined || (receiptExisting.monitorNextCheckAt &&
-          (patch.status !== undefined || patch.assigneeAgentId !== undefined || patch.assigneeUserId !== undefined))) {
+          (patch.status !== undefined || patch.assigneeAgentId !== undefined || patch.assigneeUserId !== undefined ||
+            effectiveNextProjectId !== receiptExisting.projectId))) {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         }
         if (patch.status === "done" || patch.status === "cancelled") {
