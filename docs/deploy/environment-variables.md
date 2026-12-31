@@ -402,23 +402,53 @@ unavailable qualification. The JSON result records the manifests, daemon hash
 and provider scope. Qualify the candidate before publishing or deploying it;
 a refusal should leave the current deployment serving.
 
-### OpenID Connect sign-in
+### Sign in with Google Workspace
 
-Set the first four variables to show a provider button on the sign-in page. Set `PAPERCLIP_AUTH_OIDC_CLIENT_SECRET` as well. The provider uses PKCE and never creates accounts. A user can sign in only when an account with the same email exists and the provider reports that email as verified. Better Auth also requires the existing account's own email to be marked verified, so an account that was never verified cannot sign in this way. Startup fails if only some of the variables are set or a value is invalid. The same fields are available as `auth.oidc` in the config file, except for the secret.
+Use this option only on an authenticated, invitation-only installation. Set
+`PAPERCLIP_AUTH_DISABLE_SIGN_UP=true` (or `auth.disableSignUp: true` in the
+configuration file) and leave password authentication enabled. The server checks
+the effective setting, including environment overrides, before it registers the
+provider or advertises it in health. With open sign-up, neither happens. Google
+cannot create users. This option does not implement invitation handling; the
+installation must already let invitees create accounts while public sign-up is off.
+
+Set these three variables and restart the server. An incomplete set leaves
+Google off. A complete set with an invalid domain stops startup.
 
 | Variable | Description |
 | --- | --- |
-| `PAPERCLIP_AUTH_OIDC_PROVIDER_ID` | Lowercase provider id, for example `kanidm` |
-| `PAPERCLIP_AUTH_OIDC_DISPLAY_NAME` | Label of the sign-in button |
-| `PAPERCLIP_AUTH_OIDC_DISCOVERY_URL` | The provider's `.well-known/openid-configuration` URL |
-| `PAPERCLIP_AUTH_OIDC_CLIENT_ID` | OAuth client id |
-| `PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL`, `PAPERCLIP_AUTH_OIDC_TOKEN_URL`, `PAPERCLIP_AUTH_OIDC_USERINFO_URL` | Optional explicit endpoints. The discovery document is fetched once at server start, so set these to keep sign-in working when the provider is unreachable then |
-| `PAPERCLIP_AUTH_OIDC_CLIENT_SECRET` | OAuth client secret. Startup fails when OIDC is configured without it |
-| `PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN` | Optional. One plain ASCII email domain, for example `example.com`; a value with an `@`, a wildcard or a list stops the server at start. The explicit endpoint settings do not replace discovery when this is set: the provider must still publish an issuer and keys. When set, the provider's ID token must carry a verified email in that domain, the ID token is always verified, and no user is created on any path. With `PAPERCLIP_AUTH_DISABLE_SIGN_UP=true` as well, an account whose own email was never verified (every password account) can be linked on its first sign-in; with sign-up open that rule stays off, because anyone could register an email first |
+| `PAPERCLIP_AUTH_GOOGLE_CLIENT_ID` | Web application client ID |
+| `PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET` | Client secret from your secret store |
+| `PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN` | One ASCII Workspace domain, such as `example.com`. No wildcard, list or `@`. |
 
-#### Google
+Register `<public base URL>/api/auth/callback/google` as the redirect URI.
+Choose **Sign in with Google**. The server checks the ID token, including the
+signature, issuer, audience and nonce. The verified email domain and the signed
+Workspace claim (`hd`) must both match. It never accepts an ID token posted by
+the browser or stores provider tokens.
 
-For Google Workspace, set all three of `PAPERCLIP_AUTH_GOOGLE_CLIENT_ID`, `PAPERCLIP_AUTH_GOOGLE_CLIENT_SECRET` (from your secret store) and `PAPERCLIP_AUTH_GOOGLE_ALLOWED_DOMAIN` instead of the OIDC variables above. They configure the same provider with Google's discovery URL and the button "Sign in with Google". Google stays off unless all three are set, and an allowed domain that is not one plain domain (an `@`, a wildcard, a list) stops the server at start. The provider's own sign-in is the only way in: a request that carries an ID token in its body is refused, the token's authorized party must be this client, no token of the provider is stored, and a refused person is sent back with one generic error code. The signed `hd` claim must equal the allowed domain and so must the email's domain. The OAuth client needs the redirect URI `<public base URL>/api/auth/callback/google`. The `PAPERCLIP_AUTH_OIDC_*` variables win when both sets are present.
+- No account? Open your invitation link first and create your account there. After that you can sign in with Google.
+- First connection? Within five minutes, enter the same email and your Paperclip password and choose **Sign in and connect Google**. The ordinary password sign-in limits apply. Neither an email match nor a session alone connects the accounts.
+- Afterwards, the same Google identity signs in to the same user, without a password. An account without a password cannot make a first connection this way.
+
+The button means *configured*, not *online*. If discovery fails, Better Auth
+tries discovery again on a provider request. If the server cannot start or
+finish sign-in, use email and password. If the browser cannot reach Google,
+go back to the sign-in page. No endpoint override disables token verification.
+
+#### Other OpenID Connect providers
+
+Instead of the Google settings, set `PAPERCLIP_AUTH_OIDC_PROVIDER_ID`,
+`PAPERCLIP_AUTH_OIDC_DISPLAY_NAME`, `PAPERCLIP_AUTH_OIDC_DISCOVERY_URL`,
+`PAPERCLIP_AUTH_OIDC_CLIENT_ID`, `PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN` and
+`PAPERCLIP_AUTH_OIDC_CLIENT_SECRET`. The non-secret fields can also come from
+`auth.oidc` in the config file. Environment OIDC settings take precedence over
+the file, then the Google shortcut. Supply all required fields; invalid OIDC
+settings stop startup. These providers need a signed ID token with a verified
+email and use the same domain, invitation and password rules. Register
+`<public base URL>/api/auth/callback/<provider id>`. Optional
+`PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL` and `PAPERCLIP_AUTH_OIDC_TOKEN_URL`
+do not replace the discovery document, issuer or keys.
 
 ## Secrets
 

@@ -124,13 +124,13 @@ function logAuthHttpError(method: string, path: string, status: number, statusTe
   });
 }
 
-async function authPost(path: string, body: Record<string, unknown>): Promise<unknown> {
+async function authPost(path: string, body: Record<string, unknown>, headers?: Record<string, string>): Promise<unknown> {
   let res: Response;
   try {
     res = await fetch(`/api/auth${path}`, {
       method: "POST",
       credentials: "include",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
   } catch (networkError) {
@@ -191,8 +191,8 @@ export const authApi = {
     return nested;
   },
 
-  signInEmail: async (input: { email: string; password: string }) => {
-    await authPost("/sign-in/email", input);
+  signInEmail: async (input: { email: string; password: string }, linkOidc = false) => {
+    await authPost("/sign-in/email", input, linkOidc ? { "X-Paperclip-Link-OIDC": "true" } : undefined);
   },
 
   /** The auth library's own route: the signed-in person changes their password. */

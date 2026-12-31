@@ -173,6 +173,7 @@ export function healthRoutes(
   },
 ) {
   const router = Router();
+  const oidc = opts.authOidc && { providerId: opts.authOidc.providerId, displayName: opts.authOidc.displayName };
 
   router.post("/dev-server/restart", async (req, res) => {
     const actorType = "actor" in req ? req.actor?.type : null;
@@ -524,7 +525,7 @@ export function healthRoutes(
         deploymentExposure: opts.deploymentExposure,
         localAiLoginSupported: supportsLocalAiLogin(opts),
         hostedGoogleAiLoginSupported: supportsHostedGoogleAiLogin(opts),
-        ...(opts.authOidc ? { oidc: opts.authOidc } : {}),
+        ...(oidc ? { oidc } : {}),
         commit,
         bootstrapStatus,
         bootstrapInviteActive,
@@ -553,7 +554,7 @@ export function healthRoutes(
       localAiLoginSupported: supportsLocalAiLogin(opts),
       hostedGoogleAiLoginSupported: supportsHostedGoogleAiLogin(opts),
       authReady: opts.authReady,
-      ...(opts.authOidc ? { oidc: opts.authOidc } : {}),
+      ...(oidc ? { oidc } : {}),
       bootstrapStatus,
       bootstrapInviteActive,
       features: {

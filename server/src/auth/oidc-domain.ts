@@ -1,10 +1,19 @@
 /**
  * The organization rules on top of the OpenID Connect sign-in: one allowed domain, no user ever created by it, and a
- * Google shortcut for the settings. The sign-in itself (discovery, PKCE, ID-token verification, linking) is the plugin's.
+ * Google shortcut for the settings. The plugin handles discovery, PKCE and ID-token verification.
+ * Only the password-confirmation flow in oidc-sign-in.ts creates a link.
  */
 
-import type { AuthOidcConfig } from "@paperclipai/shared";
-import { authOidcConfigSchema } from "@paperclipai/shared";
+import { authOidcConfigSchema, type AuthOidcConfig } from "@paperclipai/shared";
+import type { Config } from "../config.js";
+import { isPasswordAuthDisabled } from "./password-auth-policy.js";
+
+// Both the public capability and the actual handler use the effective
+// password sign-up policy, not a separate operator assertion about invitations.
+export function activeOidc(config: Config) {
+  if (config.deploymentMode !== "authenticated" || config.authDisableSignUp !== true || isPasswordAuthDisabled()) return;
+  return config.authOidc;
+}
 
 export const GOOGLE_DISCOVERY_URL = "https://accounts.google.com/.well-known/openid-configuration";
 
@@ -92,8 +101,7 @@ export function domainRefusal(
   // be named and be this client; when it is named it must be this client either way.
   const multipleAudiences = Array.isArray(claims.aud) && claims.aud.length > 1;
   if (claims.azp !== undefined ? claims.azp !== rules.clientId : multipleAudiences) return "authorized_party_mismatch";
-  const verified = claims.email_verified === true || claims.email_verified === "true";
-  if (!verified) return "email_not_verified";
+  if (claims.email_verified !== true) return "email_not_verified";
   if (!emailIsInDomain(claims.email, rules.allowedDomain)) return "email_outside_domain";
   // Google's `hd` is the signed claim about the Workspace; the `hd` request parameter is only a hint.
   if (rules.requireHostedDomainClaim && claims.hd !== rules.allowedDomain) return "hosted_domain_mismatch";
@@ -121,10 +129,6 @@ export function readLocation(headers: unknown): string | null {
 }
 
 /**
- * The address a refused person returns to, with one generic error code in place of the library's own (sign-up closed, account
- * not linked, no user info...), which would tell them what exists here. Null when the address carries no error.
- */
-/**
  * Whether a return address the browser asked for is the application's own: a path on this origin, or an absolute address whose
  * origin is the configured public one. The library's own check accepts every origin of the trusted list, which can hold
  * several (aliases, a second hostname); the sign-in returns only to the application.
@@ -139,31 +143,6 @@ export function isOwnReturnTarget(target: unknown, ownOrigin: string | null): bo
   } catch {
     return false;
   }
-}
-
-export function genericRefusalLocation(location: string): string | null {
-  const absolute = /^[a-z][a-z0-9+.-]*:/i.test(location);
-  let url: URL;
-  try {
-    url = new URL(location, "http://refusal.invalid");
-  } catch {
-    return null;
-  }
-  if (!url.searchParams.has("error")) return null;
-  url.searchParams.set("error", "refused");
-  url.searchParams.delete("error_description");
-  return absolute ? url.toString() : `${url.pathname}${url.search}${url.hash}`;
-}
-
-const PROVIDER_TOKEN_FIELDS = ["accessToken", "refreshToken", "idToken", "accessTokenExpiresAt", "refreshTokenExpiresAt"] as const;
-
-/** The fields of an account write that hold what the provider sent, set to null where they hold anything. */
-export function providerTokensCleared(account: object): Record<string, null> {
-  const cleared: Record<string, null> = {};
-  for (const field of PROVIDER_TOKEN_FIELDS) {
-    if ((account as Record<string, unknown>)[field] != null) cleared[field] = null;
-  }
-  return cleared;
 }
 
 /** Every field of an account row that holds what the provider sent, nulled. */

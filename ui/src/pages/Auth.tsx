@@ -28,9 +28,6 @@ export function AuthPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const errorId = "auth-error";
-  // The provider refused the person. One plain sentence for every refusal: it must not tell which of "no such account",
-  // "other domain" or "email not verified" it was.
-  const ssoRefused = searchParams.get("sso") === "refused";
 
   const nextPath = useMemo(
     () => tenantSignInReturnPath(searchParams.get("next") || getRememberedInvitePath() || "/"),
@@ -57,10 +54,14 @@ export function AuthPage() {
     if (session) clearCloudSignInAttempt();
   }, [session]);
 
+  const oidc = healthQuery.data?.oidc;
+  const sso = oidc ? searchParams.get("sso") : null;
+  const connecting = sso === "connect";
+
   const mutation = useMutation({
     mutationFn: async () => {
       if (mode === "sign_in") {
-        await authApi.signInEmail({ email: email.trim(), password });
+        await authApi.signInEmail({ email: email.trim(), password }, connecting);
         return;
       }
       await authApi.signUpEmail({
@@ -83,8 +84,8 @@ export function AuthPage() {
 
   const oidcMutation = useMutation({
     mutationFn: (providerId: string) => authApi.signInOidc({ providerId, callbackURL: nextPath }),
-    onError: (err) => {
-      setError(err instanceof Error ? err.message : "Authentication failed");
+    onError: () => {
+      setError(`${oidc?.displayName} sign-in is unavailable. Try again or use your email and password.`);
     },
   });
 
@@ -122,8 +123,6 @@ export function AuthPage() {
     return <CloudSignIn cloud={healthQuery.data.cloud} returnTo={nextPath} />;
   }
 
-  const oidc = healthQuery.data?.oidc;
-
   return (
     <div className="fixed inset-0 flex bg-background">
       <div className="absolute top-4 right-4 z-10">
@@ -140,9 +139,13 @@ export function AuthPage() {
             {mode === "sign_in" ? "Sign in to Paperclip" : "Create your Paperclip account"}
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {mode === "sign_in"
-              ? "Use your email and password to access this instance."
-              : "Create an account for this instance. Email confirmation is not required in v1."}
+            {connecting
+              ? `To connect ${oidc?.displayName}, enter the same email and your Paperclip password once. Next time you can sign in with ${oidc?.displayName} alone.`
+              : oidc
+                ? `Use your email and password or sign in with ${oidc.displayName}.`
+                : mode === "sign_in"
+                  ? "Use your email and password to access this instance."
+                  : "Create an account for this instance. Email confirmation is not required in v1."}
           </p>
 
           <form
@@ -210,10 +213,14 @@ export function AuthPage() {
                 aria-describedby={error ? errorId : undefined}
               />
             </div>
-            {ssoRefused && !error && (
+            {sso === "invite" && !error && (
               <p role="alert" className="text-xs text-destructive">
-                Single sign-on could not sign you in. Use the account of your organization whose email is the one on your
-                account here, or sign in with your email and password.
+                Open your invitation link first and create your account there. After that you can sign in with {oidc?.displayName}.
+              </p>
+            )}
+            {sso === "refused" && !error && (
+              <p role="alert" className="text-xs text-destructive">
+                {oidc?.displayName} could not sign you in. Try your organization’s account or use your email and password.
               </p>
             )}
             {error && (
@@ -229,37 +236,45 @@ export function AuthPage() {
             >
               {mutation.isPending
                 ? "Working…"
-                : mode === "sign_in"
-                  ? "Sign In"
-                  : "Create Account"}
+                : connecting
+                  ? `Sign in and connect ${oidc?.displayName}`
+                  : mode === "sign_in"
+                    ? "Sign In"
+                    : "Create Account"}
             </Button>
           </form>
 
-          {oidc && mode === "sign_in" && (
+          {connecting ? (
+            <Button asChild variant="outline" className="mt-3 w-full">
+              <a href={`/auth?next=${encodeURIComponent(nextPath)}`}>Back to sign in</a>
+            </Button>
+          ) : oidc && mode === "sign_in" && (
             <Button
               type="button"
               variant="outline"
               className="mt-3 w-full"
-              disabled={oidcMutation.isPending}
+              disabled={mutation.isPending || oidcMutation.isPending}
               onClick={() => oidcMutation.mutate(oidc.providerId)}
             >
               Sign in with {oidc.displayName}
             </Button>
           )}
 
-          <div className="mt-5 text-sm text-muted-foreground">
-            {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}
-            <button
-              type="button"
-              className="font-medium text-foreground underline underline-offset-2"
-              onClick={() => {
-                setError(null);
-                setMode(mode === "sign_in" ? "sign_up" : "sign_in");
-              }}
-            >
-              {mode === "sign_in" ? "Create one" : "Sign in"}
-            </button>
-          </div>
+          {!oidc && (
+            <div className="mt-5 text-sm text-muted-foreground">
+              {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}
+              <button
+                type="button"
+                className="font-medium text-foreground underline underline-offset-2"
+                onClick={() => {
+                  setError(null);
+                  setMode(mode === "sign_in" ? "sign_up" : "sign_in");
+                }}
+              >
+                {mode === "sign_in" ? "Create one" : "Sign in"}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

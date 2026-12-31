@@ -1,20 +1,17 @@
+import { generateKeyPairSync, sign } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { authAccounts, authUsers, createDb } from "@paperclipai/db";
 import {
-  getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { createBetterAuthHandler, createBetterAuthInstance } from "../auth/better-auth.js";
-import type { Config } from "../config.js";
+import { loadConfig } from "../config.js";
 
 const ORIGIN = "http://127.0.0.1:41998";
 const IDP = "https://idp.example.test";
 const KNOWN_EMAIL = "founder@example.com";
-
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 function sessionCookies(response: request.Response): string[] {
   const raw = response.headers["set-cookie"];
@@ -22,11 +19,12 @@ function sessionCookies(response: request.Response): string[] {
   return cookies.filter((cookie) => cookie.includes("session_token") && !/Max-Age=0/i.test(cookie));
 }
 
-describeEmbeddedPostgres("Better Auth OpenID Connect callback against the real schema", () => {
+describe("Better Auth OpenID Connect callback against the real schema", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db!: ReturnType<typeof createDb>;
   let app!: express.Express;
   let profile: Record<string, unknown> = {};
+  const keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const originalEnv = {
     secret: process.env.BETTER_AUTH_SECRET,
     client: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_SECRET,
@@ -39,22 +37,15 @@ describeEmbeddedPostgres("Better Auth OpenID Connect callback against the real s
     process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false";
     database = await startEmbeddedPostgresTestDatabase("paperclip-better-auth-oidc-");
     db = createDb(database.connectionString);
-    const config = {
-      deploymentMode: "authenticated",
-      deploymentExposure: "private",
-      authBaseUrlMode: "explicit",
-      authPublicBaseUrl: ORIGIN,
-      authDisableSignUp: false,
-      allowedHostnames: ["127.0.0.1"],
-      port: 41998,
-      authOidc: {
-        providerId: "idp",
-        displayName: "Company sign-in",
-        discoveryUrl: `${IDP}/.well-known/openid-configuration`,
-        userInfoUrl: `${IDP}/userinfo`,
-        clientId: "paperclip",
-      },
-    } as unknown as Config;
+    vi.stubEnv("PAPERCLIP_DEPLOYMENT_MODE", "authenticated");
+    vi.stubEnv("PAPERCLIP_AUTH_DISABLE_SIGN_UP", "true");
+    vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", ORIGIN);
+    vi.stubEnv("PAPERCLIP_AUTH_OIDC_PROVIDER_ID", "idp");
+    vi.stubEnv("PAPERCLIP_AUTH_OIDC_DISPLAY_NAME", "Company sign-in");
+    vi.stubEnv("PAPERCLIP_AUTH_OIDC_DISCOVERY_URL", IDP + "/.well-known/openid-configuration");
+    vi.stubEnv("PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN", "example.com");
+    vi.stubEnv("PAPERCLIP_AUTH_OIDC_CLIENT_ID", "paperclip");
+    const config = loadConfig(null);
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/.well-known/openid-configuration")) {
@@ -62,12 +53,25 @@ describeEmbeddedPostgres("Better Auth OpenID Connect callback against the real s
           issuer: IDP,
           authorization_endpoint: `${IDP}/authorize`,
           token_endpoint: `${IDP}/token`,
-          userinfo_endpoint: `${IDP}/userinfo`,
+          jwks_uri: `${IDP}/keys`,
           id_token_signing_alg_values_supported: ["ES256"],
         });
       }
-      if (url === `${IDP}/token`) return Response.json({ access_token: "token", token_type: "Bearer" });
-      if (url === `${IDP}/userinfo`) return Response.json(profile);
+      if (url === `${IDP}/keys`) {
+        return Response.json({ keys: [{ ...keys.publicKey.export({ format: "jwk" }), kid: "idp", alg: "ES256" }] });
+      }
+      if (url === `${IDP}/token`) {
+        const now = Math.floor(Date.now() / 1000);
+        const encode = (data: object) => Buffer.from(JSON.stringify(data)).toString("base64url");
+        const header = encode({ alg: "ES256", kid: "idp" });
+        const claims = encode({ iss: IDP, aud: "paperclip", exp: now + 600, iat: now, ...profile });
+        const signature = sign("sha256", Buffer.from(header + "." + claims), { key: keys.privateKey, dsaEncoding: "ieee-p1363" });
+        return Response.json({
+          access_token: "fixture",
+          token_type: "Bearer",
+          id_token: [header, claims, signature.toString("base64url")].join("."),
+        });
+      }
       throw new Error(`unexpected fetch ${url}`);
     }));
     app = express();
@@ -82,6 +86,7 @@ describeEmbeddedPostgres("Better Auth OpenID Connect callback against the real s
 
   afterAll(async () => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     await database?.cleanup();
     for (const [key, value] of [
       ["BETTER_AUTH_SECRET", originalEnv.secret],
@@ -100,7 +105,10 @@ describeEmbeddedPostgres("Better Auth OpenID Connect callback against the real s
       .set("origin", ORIGIN)
       .send({ provider: "idp", callbackURL: "/" });
     expect(start.status).toBe(200);
-    const state = new URL(start.body.url).searchParams.get("state")!;
+    const params = new URL(start.body.url).searchParams;
+    const state = params.get("state")!;
+    profile.nonce = params.get("nonce");
+    expect(params.get("code_challenge_method")).toBe("S256");
     const cookies = (start.headers["set-cookie"] as unknown as string[]).map((cookie) => cookie.split(";")[0]);
     return request(app)
       .get("/api/auth/callback/idp")
@@ -108,11 +116,20 @@ describeEmbeddedPostgres("Better Auth OpenID Connect callback against the real s
       .set("cookie", cookies.join("; "));
   }
 
-  it("signs in the existing user whose email the provider verified", async () => {
+  it("does not connect a verified local email solely because the provider verified it too", async () => {
     const callback = await signInWithProvider({ email: KNOWN_EMAIL, email_verified: true });
-    expect(sessionCookies(callback).length).toBeGreaterThan(0);
+    expect(sessionCookies(callback)).toHaveLength(0);
     const accounts = await db.select().from(authAccounts);
-    expect(accounts.some((account) => account.providerId === "idp")).toBe(true);
+    expect(accounts.some((account) => account.providerId === "idp")).toBe(false);
+  });
+
+  it("signs in the same user after an explicit link", async () => {
+    await db.insert(authAccounts).values({
+      id: "linked", userId: "founder", accountId: "subject-1", providerId: "idp",
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    const callback = await signInWithProvider({ email: KNOWN_EMAIL, email_verified: true });
+    expect(sessionCookies(callback)).toHaveLength(1);
   });
 
   it("does not sign in an email the provider has not verified", async () => {

@@ -80,7 +80,7 @@ export interface Config extends StorageConfig {
   authPublicBaseUrl: string | undefined;
   chatWebhookPublicBaseUrl: string | undefined;
   authDisableSignUp: boolean;
-  authOidc: AuthOidcConfig | undefined;
+  authOidc?: AuthOidcConfig;
   databaseMode: DatabaseMode;
   databaseUrl: string | undefined;
   databaseMigrationUrl: string | undefined;
@@ -262,7 +262,6 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     discoveryUrl: process.env.PAPERCLIP_AUTH_OIDC_DISCOVERY_URL,
     authorizationUrl: process.env.PAPERCLIP_AUTH_OIDC_AUTHORIZATION_URL,
     tokenUrl: process.env.PAPERCLIP_AUTH_OIDC_TOKEN_URL,
-    userInfoUrl: process.env.PAPERCLIP_AUTH_OIDC_USERINFO_URL,
     clientId: process.env.PAPERCLIP_AUTH_OIDC_CLIENT_ID,
     allowedDomain: process.env.PAPERCLIP_AUTH_OIDC_ALLOWED_DOMAIN?.trim() || undefined,
   };
