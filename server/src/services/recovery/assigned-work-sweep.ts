@@ -53,6 +53,7 @@ import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
+import { companyDefersStranding } from "./pause-hold-guard.js";
 import { readRunCancellation, runStopPresentationJson } from "../run-cancellation.js";
 import { hasRequestedStopMark } from "../explicit-native-continuation.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
@@ -493,7 +494,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           isNull(issues.hiddenAt))).groupBy(issues.parentId),
       issueRecoveryActionService(database).listActiveForIssues(companyId, ids),
       agentIds.length ? database.select(sweepAgentColumns).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
-      database.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
+      database.select({ status: companies.status, pauseReason: companies.pauseReason, lastResumedAt: companies.lastResumedAt })
+        .from(companies).where(eq(companies.id, companyId)),
       // Fork: a repeat of the status is not the block, and a person or the task's agent can block the held task at any later time.
       blockedRows.length ? database.execute<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(sql`
         select requested.id as "issueId", latest.actor_type as "actorType", latest.actor_id as "actorId",
@@ -760,6 +762,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt, configDigest: agentConfigDigest(agent),
           ...(agent.invokableUnpaused === undefined ? {} : { invokableUnpaused: agent.invokableUnpaused }) } : null,
         companyPaused: company?.status === "paused",
+        companyEmergencyStopped: company?.status === "paused" && company.pauseReason === "emergency_stop",
+        companyResumedAt: company?.status === "active" ? company.lastResumedAt : null,
         pauseHold,
         budgetStop: companyBudget || agent?.pauseReason === "budget" || agent?.pauseReason === "budget_exceeded",
         blockedBy: issue.status !== "blocked" ? null : attributeBlock(blockedEntry, issue.assigneeAgentId),
@@ -1107,7 +1111,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               : undefined,
           ),
         )).limit(1);
-        if (newerOrLiveRun) return false;
+        if (newerOrLiveRun || await companyDefersStranding(tx, current)) return false;
         if (!claimed.restoredTo) {
           await tx.update(issues).set({
             status: "blocked",

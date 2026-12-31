@@ -107,6 +107,12 @@ const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_
 /** How long a just-finished run may still be settling (retry scheduling,
  * claim release) before its task is judged. A re-check follows at the end. */
 export const SETTLING_GRACE_MS = 90_000;
+
+/** Resume wakes the delivery queues and the watch together. Give delivery first turn on existing work. */
+export function companyResumeGraceUntil(resumedAt?: Date | null, createdAt?: Date | null): number {
+  return resumedAt && (!createdAt || createdAt <= resumedAt) ? resumedAt.getTime() + SETTLING_GRACE_MS : 0;
+}
+
 /** Upper bound on how long another server's lease can keep a finished run settling. */
 export const SETTLING_MAX_MS = 5 * 60_000;
 export const SYSTEM_RECOVERY_WORKING_BOUND_MS = 17 * 60_000;
@@ -193,6 +199,8 @@ export type AssignedWorkFacts = {
      * agent means yes. */
     invokableUnpaused?: boolean } | null;
   companyPaused: boolean;
+  companyEmergencyStopped?: boolean;
+  companyResumedAt?: Date | null;
   pauseHold: boolean;
   budgetStop: boolean;
   /** Who moved the task to `blocked`, from its activity. */
@@ -241,6 +249,9 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   if (!IN_SCOPE_STATUSES.has(issue.status) || !issue.assigneeAgentId || issue.assigneeUserId || issue.hidden) {
     return { kind: "not_applicable" };
   }
+
+  // A company STOP is authoritative even before its run and agent rows have caught up.
+  if (facts.companyEmergencyStopped) return { kind: "ok", clause: "waiting", reason: "company_paused" };
 
   // 1. A live run with an owner that is not proven gone. An unprovable owner
   // fails closed: during a deploy overlap another server may still own it.
@@ -330,7 +341,7 @@ export function verdictWithPauseLifted(facts: AssignedWorkFacts, verdict: Assign
   const agent = facts.agent && agentHeldByPause(facts.agent)
     ? { ...facts.agent, invokable: facts.agent.invokableUnpaused ?? true } : facts.agent;
   const interruption = unpausedInterruption === undefined ? facts.interruption : unpausedInterruption;
-  const lifted = { ...facts, companyPaused: false, pauseHold: false, agent, interruption };
+  const lifted = { ...facts, companyPaused: false, companyEmergencyStopped: false, pauseHold: false, agent, interruption };
   return { pause, verdict: evaluateAssignedWork(lifted, now), facts: lifted };
 }
 
@@ -382,6 +393,8 @@ export function heldForBoard(facts: AssignedWorkFacts, verdict: AssignedWorkVerd
 export function liftablePause(facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): PauseWait | null {
   if (verdict.kind !== "ok" || verdict.clause !== "waiting") return null;
   if (verdict.reason !== "company_paused" && verdict.reason !== "agent_paused") return null;
+  // Lifting STOP in a report cannot put back the starts it cancelled.
+  if (facts.companyEmergencyStopped && facts.issue.status !== "blocked" && facts.latestRun?.status === "cancelled") return null;
   if (facts.companyPaused) return "company_paused";
   return facts.pauseHold || (facts.agent !== null && agentHeldByPause(facts.agent)) ? "agent_paused" : null;
 }
@@ -417,6 +430,7 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
 function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
   const run = facts.latestRun;
   const candidates: number[] = [];
+  if (facts.issue.status !== "blocked") candidates.push(companyResumeGraceUntil(facts.companyResumedAt, facts.issue.createdAt));
   if (run?.finishedAt) {
     const ended = run.finishedAt.getTime();
     candidates.push(ended + SETTLING_GRACE_MS);

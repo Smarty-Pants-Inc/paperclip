@@ -58,7 +58,7 @@ import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
+import { companyResumeGraceUntil, continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -142,7 +142,7 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
-import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { isCompanyEmergencyStop, isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
@@ -241,7 +241,7 @@ import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
-import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { companyDefersStranding, isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
   deliverPendingRecoveryWakesForKinds,
   REHOME_RECOVERY_WAKE,
@@ -1281,6 +1281,12 @@ function isStrandedIssueRecoveryIssue(
   issue: Pick<RecoveryIssue, "originKind">,
 ) {
   return isStrandedIssueRecoveryOriginKind(issue.originKind);
+}
+
+function startCancelledByCompanyStop(run: LatestIssueRun): boolean {
+  if (!run || run.startedAt || run.status !== "cancelled") return false;
+  const result = parseObject(run.resultJson);
+  return isCompanyEmergencyStop({ ...run, resultJson: parseObject(result.pauseStopEvidence ?? result) });
 }
 
 function isManualPauseStop(latestRun: NonNullable<LatestIssueRun>): boolean {
@@ -3516,6 +3522,7 @@ export function recoveryService(
     postCommitActions: IssuePostCommitAction[];
   }) {
     const database = transaction?.tx ?? db;
+    if (!transaction && await companyDefersStranding(database, input.issue)) return null;
     const mutationIssuesSvc = transaction ? issueService(database as Db) : issuesSvc;
     const updated = await mutationIssuesSvc.update(input.issue.id, {
       status: "blocked",
@@ -4717,6 +4724,7 @@ export function recoveryService(
     const currentState = await collectDispositionRepairSourceState(db, { issue: current });
     if (currentState.hasActiveExecutionPath || currentState.hasDurableWaitingPath) return "skipped";
     if (!episode && currentState.fingerprint !== state.fingerprint) return "skipped";
+    if (await companyDefersStranding(db, current)) return "skipped";
     const runAttempt =
       previousAttempt?.fingerprint === state.fingerprint
         ? previousAttempt.attempt
@@ -4850,6 +4858,12 @@ export function recoveryService(
         )).limit(1);
         if (restored) return null;
       }
+
+      if (await companyDefersStranding(tx, current)) return null;
+      if (startCancelledByCompanyStop(input.latestRun) && (
+        (current.monitorNextCheckAt && current.monitorNextCheckAt.getTime() > Date.now()) ||
+        await hasActiveExecutionPath(current.companyId, current.id, null, undefined, tx as unknown as Db)
+      )) return null;
 
       // Allocating a run event changes the waiter's xmin. Do it after the
       // version check, but commit its receipt atomically with the handoff.
@@ -5380,6 +5394,7 @@ export function recoveryService(
     for (const run of stopped) {
       const { issue } = run;
       if (!issue.assigneeAgentId || handled.has(issue.id)) continue;
+      if (await companyDefersStranding(db, issue, onDeferredDeadline)) continue;
       const latestRun = await getLatestIssueRun(issue.companyId, issue.id);
       if (latestRun?.id !== run.id || latestRun.agentId !== issue.assigneeAgentId) continue;
       const agent = await getAgent(issue.assigneeAgentId);
@@ -5674,6 +5689,16 @@ export function recoveryService(
         }
       }
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
+      const resumeUntil = companyResumeGraceUntil(company?.lastResumedAt, issue.createdAt);
+      if (Date.now() < resumeUntil) {
+        opts?.onDeferredDeadline?.(resumeUntil);
+        // Saved messages have their own delivery path. An unstarted task, such as a due
+        // check, needs this pass's ordinary bounded retry. Neither may escalate yet.
+        if (issue.status === "in_review" || !startCancelledByCompanyStop(latestRun)) {
+          result.skipped += 1;
+          continue;
+        }
+      }
       // The run's own executor still settles it: it schedules the bounded retry
       // and releases the claim itself. Escalating in that window clears the
       // claim the retry needs. Re-check once its controller lease lapses.
@@ -5973,6 +5998,9 @@ export function recoveryService(
             ),
           );
         if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
+          // A direct cancellation can lack the executor's before-start proof. Never
+          // infer that proof, or open an incident while Resume is still settling.
+          if (await companyDefersStranding(db, issue, opts?.onDeferredDeadline)) { result.skipped += 1; continue; }
           await terminalizeLegacyExecution({
             db,
             run: source,

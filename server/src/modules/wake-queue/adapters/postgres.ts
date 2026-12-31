@@ -54,7 +54,7 @@ import {
   undeliveredPreProviderInput, withoutWithdrawnSavedQuestion,
 } from "../../../services/pre-provider-input-carry.js";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
-import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
+import { isCompanyEmergencyStop, isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import { randomUUID } from "node:crypto";
@@ -213,7 +213,8 @@ export function isOperatorStoppedRunRow(row: Pick<HeartbeatRunRow, "status" | "e
   if (cancellation?.source === "operator" && cancellation.expected) return true;
   // A pause's stop (budget, agent or lifecycle pause) is intentional too: the
   // release must not treat the paused agent's task as stranded work.
-  if (isGovernancePauseStop(row)) return true;
+  // Direct cancellation by the STOP can leave only its error code, without a cancellation receipt.
+  if (isGovernancePauseStop(row) || isCompanyEmergencyStop(row)) return true;
   if (row.errorCode && OPERATOR_STOP_ERROR_CODES.has(row.errorCode)) return true;
   const actorType = parseObject(row.resultJson).cancelledByActorType;
   return actorType === "user" || actorType === "board";

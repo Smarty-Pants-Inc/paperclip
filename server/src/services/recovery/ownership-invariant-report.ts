@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNotNull, isNull, lt, notExists, or, sql, type SQL } from "drizzle-orm";
 import {
   agentWakeupRequests,
+  companies,
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
@@ -655,8 +656,11 @@ async function checkVisibleNextAction(db: Db, now: Date, limit: number): Promise
   const rows: Array<{ id: string; companyId: string; executionRunId: string | null; updatedAt: Date }> = [];
   for (let offset = 0; offset < MAX_RECORDS_PER_KIND; offset += limit) {
     const page = await db.select({ id: issues.id, companyId: issues.companyId, executionRunId: issues.executionRunId,
-    updatedAt: issues.updatedAt })
-    .from(issues).where(and(eq(issues.status, "in_progress"), isNotNull(issues.assigneeAgentId),
+      // Time spent stopped does not spend the next-action grace.
+      updatedAt: sql`greatest(${issues.updatedAt}, ${companies.lastResumedAt})`.mapWith(issues.updatedAt) })
+    .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
+    .where(and(eq(issues.status, "in_progress"), isNotNull(issues.assigneeAgentId),
+      sql`not (${companies.status} = 'paused' and ${companies.pauseReason} is not distinct from 'emergency_stop')`,
       // A saved monitor deadline is a first-class wait path.
       or(isNull(issues.monitorNextCheckAt), lt(issues.monitorNextCheckAt, now)),
       notExists(db.select({ one: sql`1` }).from(heartbeatRuns).where(and(
@@ -682,8 +686,9 @@ async function checkVisibleNextAction(db: Db, now: Date, limit: number): Promise
       violations.push({ rule: "I7_visible_next_action", kind: "issue", recordId: row.id, companyId: row.companyId,
         runId: row.executionRunId, issueId: row.id, reason: row.executionRunId ? "lock_without_live_run" : "no_owner_no_wake" });
     } else {
-      // Rows are ordered by updated_at, so the first one in grace is earliest.
-      nextDueAt ??= new Date(row.updatedAt.getTime() + NEXT_ACTION_GRACE_MS);
+      // A company's Resume can put an older task's deadline after a newer one's.
+      const due = new Date(row.updatedAt.getTime() + NEXT_ACTION_GRACE_MS);
+      if (!nextDueAt || due < nextDueAt) nextDueAt = due;
     }
   }
   return { violations, nextDueAt };

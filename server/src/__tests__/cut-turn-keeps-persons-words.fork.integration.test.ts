@@ -14,6 +14,9 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { notifyNativeCancellation } from "../services/native-runtime/native-cancellation-delivery.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+import { SETTLING_GRACE_MS } from "../services/recovery/assigned-work-invariant.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
+import { recoveryService } from "../services/recovery/service.js";
 
 // Production services and PostgreSQL. This server carries out the Pause; the turn belongs to another one, of which only the
 // database rows are made up, and it never takes the Pause handed to it: its claim, its receipt of the Stop, and the settled end of its box. No agent program runs.
@@ -166,25 +169,122 @@ describe("what a person put into a turn that was cut", () => {
     } finally { await f.work.stop(); }
   }, 180_000);
 
+  // The agent's places are taken: the turn has a run, but no server has begun it.
+  async function leaveInLine(f: Awaited<ReturnType<typeof turnAtWork>>) {
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId));
+    await db.update(heartbeatRuns).set({ status: "queued", startedAt: null, runtimeMode: "legacy", runtimeModeResolvedAt: null, nativeIssueId: null,
+      runnerProfileJson: null, resultJson: null }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(agentWakeupRequests).set({ status: "queued" }).where(eq(agentWakeupRequests.id, f.opening.wakeId));
+  }
+
   it.each([["chat", "behind the turn"], ["task", "behind the turn"], ["task", "in line, never begun"]] as const)("the company's STOP: %s, a message %s is heard once after Resume", async (kind, where) => {
     const inLine = where !== "behind the turn", f = await turnAtWork(kind === "chat", 0, inLine ? 0 : 1), actor = { actorType: "user" as const, actorId: f.person };
     try {
-      // The agent's places are taken: his turn has a run, but no server has begun it.
-      if (inLine) {
-        await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
-        await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId));
-        await db.update(heartbeatRuns).set({ status: "queued", startedAt: null, runtimeMode: "legacy", runtimeModeResolvedAt: null, nativeIssueId: null,
-          runnerProfileJson: null, resultJson: null }).where(eq(heartbeatRuns.id, f.runId));
-        await db.update(agentWakeupRequests).set({ status: "queued" }).where(eq(agentWakeupRequests.id, f.opening.wakeId));
-      }
+      if (inLine) await leaveInLine(f);
+      const scope = { companyId: f.companyId, issueId: f.opening.context.issueId };
+      const watch = async () => {
+        if (!inLine) return;
+        await f.heartbeat.reconcileStrandedAssignedIssues({ ...scope, skipRelatedRecovery: true });
+        await f.heartbeat.checkAssignedWorkInvariant(scope);
+        expect((await db.select().from(issues).where(eq(issues.id, scope.issueId)))[0]?.status).toBe("in_progress");
+        expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, scope.issueId))).toEqual([]);
+        expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, scope.issueId),
+          eq(activityLog.action, "issue.recovery_action_created")))).toEqual([]);
+      };
       await Promise.all([inLine ? undefined : f.ownerTakesTheStop(), emergencyStopCompany(db, f.companyId, { actor }, { cancelRun: f.heartbeat.cancelRun })]);
+      if (inLine) expect(await f.run()).toMatchObject({ status: "cancelled", errorCode: "company_emergency_stop", startedAt: null });
+      await watch();
       await f.reaches("paused");
+      if (inLine) await emergencyStopCompany(db, f.companyId, { actor }, { cancelRun: f.heartbeat.cancelRun });
       await f.passes();
+      await watch();
       expect(await f.next(), "nothing begins before Resume").toEqual([]);
       await f.companyResumes();
+      await watch();
       await f.reaches("ready");
+      await watch();
       await f.passes();
-      expect(await f.heard()).toMatchObject({ turns: 1, by: f.person, all: [inLine ? f.opening.id : f.messages[0]!.id] });
+      await watch();
+      expect(await f.heard()).toMatchObject({ turns: 1, by: f.person, all: [inLine ? f.opening.id : f.messages[0]!.id],
+        ...(inLine ? { first: [f.opening.id] } : {}) });
+    } finally { await f.work.stop(); }
+  }, 180_000);
+
+  it.each(["during STOP", "just after Resume"])("rejects a late stranded handoff for a directly cancelled start %s", async when => {
+    const f = await turnAtWork(false, 0), actor = { actorType: "user" as const, actorId: f.person };
+    try {
+      await leaveInLine(f);
+      // No cancellation hook: the fallback writes the code, not a full cancellation receipt.
+      await emergencyStopCompany(db, f.companyId, { actor });
+      const latestRun = await f.run();
+      expect(latestRun).toMatchObject({ status: "cancelled", errorCode: "company_emergency_stop", startedAt: null });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.opening.context.issueId));
+      if (when === "just after Resume") await emergencyResumeCompany(db, f.companyId, { actor });
+      // The queue's post-release handoff can arrive after the company changed but the issue did not.
+      const recovery = recoveryService(db, { enqueueWakeup: f.heartbeat.wakeup });
+      expect.soft(await recovery.escalateStrandedAssignedIssue({ issue: issue!, previousStatus: "in_progress", latestRun })).toBeNull();
+      expect.soft((await db.select().from(issues).where(eq(issues.id, issue!.id)))[0]?.status).toBe("in_progress");
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue!.id))).toEqual([]);
+    } finally { await f.work.stop(); }
+  });
+
+  it("gives a stopped monitor start first turn and finds work still missing after Resume", async () => {
+    const f = await turnAtWork(false, 0), { companyId, agentId } = f, { issueId } = f.opening.context;
+    const actor = { actorType: "user" as const, actorId: f.person };
+    const old = new Date(Date.now() - 30 * 60_000), missing = randomUUID(), blocked = randomUUID();
+    const orphan = { companyId, issueId: missing }, monitor = { companyId, issueId, skipRelatedRecovery: true };
+    const report = async () => (await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), kinds: [], record: false }))
+      .violations.filter(v => v.companyId === companyId && v.rule === "I7_visible_next_action" && v.kind === "issue").map(v => v.issueId);
+    try {
+      await leaveInLine(f);
+      const context = { issueId, source: "issue.monitor", wakeReason: "issue_monitor_due" };
+      await db.update(heartbeatRuns).set({ contextSnapshot: context, invocationSource: "automation" }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(agentWakeupRequests).set({ requestedByActorType: "system", requestedByActorId: null, reason: context.wakeReason,
+        source: "automation", triggerDetail: "system", payload: { issueId }, idempotencyKey: null }).where(eq(agentWakeupRequests.id, f.opening.wakeId));
+      await db.delete(issueComments).where(eq(issueComments.id, f.opening.id));
+      const task = { companyId, assigneeAgentId: agentId, responsibleUserId: f.person, createdAt: old, updatedAt: old };
+      await db.insert(issues).values([{ ...task, id: missing, title: "No start", status: "in_progress" },
+        { ...task, id: blocked, title: "Already blocked", status: "blocked" }]);
+      const [card] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: blocked, kind: "stranded_assigned_issue",
+        cause: "stranded_assigned_issue", ownerType: "board", fingerprint: randomUUID(), nextAction: "Review" }).returning();
+      expect(await report()).toEqual([missing]);
+
+      // The company was active when this pass looked. Only its agent changes under it, not the task row.
+      const racing = recoveryService(db, { enqueueWakeup: f.heartbeat.wakeup, afterStrandedLatestRunRead: async () => {
+        await emergencyStopCompany(db, companyId, { actor, reason: "maintenance" }, { cancelRun: f.heartbeat.cancelRun });
+        await f.reaches("paused");
+      } });
+      expect.soft((await racing.reconcileStrandedAssignedIssues({ ...orphan, skipRelatedRecovery: true })).escalated).toBe(0);
+      expect(await f.run()).toMatchObject({ status: "cancelled", errorCode: "company_emergency_stop", startedAt: null });
+      await f.heartbeat.reconcileStrandedAssignedIssues(monitor);
+      // A long stand has spent both the run's settling time and the task's reporting grace.
+      await db.update(heartbeatRuns).set({ createdAt: old, finishedAt: old }).where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ createdAt: old, updatedAt: old }).where(eq(issues.id, issueId));
+      expect.soft(await report()).toEqual([]);
+      await f.heartbeat.reconcileStrandedAssignedIssues(monitor);
+      expect.soft((await f.heartbeat.checkAssignedWorkInvariant(monitor))?.verdict)
+        .toMatchObject({ kind: "ok", clause: "waiting", reason: "company_paused" });
+      expect(await f.next()).toEqual([]);
+      await f.companyResumes();
+      await f.reaches("ready");
+      const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
+      const due = company!.lastResumedAt!.getTime() + SETTLING_GRACE_MS;
+      expect.soft(await report()).toEqual([]);
+      for (const scope of [monitor, orphan]) {
+        const deadlines: number[] = [];
+        expect.soft(await f.heartbeat.checkAssignedWorkInvariant({ ...scope, onDeferredDeadline: at => deadlines.push(at) }))
+          .toMatchObject({ outcome: "settling" });
+        expect.soft(deadlines).toContain(due);
+      }
+      await f.heartbeat.reconcileStrandedAssignedIssues(monitor);
+      await f.heartbeat.reconcileStrandedAssignedIssues(monitor);
+      expect(await f.next()).toMatchObject([{ retryOfRunId: f.runId, status: expect.stringMatching(/^(queued|scheduled_retry)$/), contextSnapshot: { issueId } }]);
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, companyId))).toEqual([card]);
+      expect((await db.select().from(issues).where(eq(issues.id, blocked)))[0]?.status).toBe("blocked");
+      await db.update(companies).set({ lastResumedAt: old }).where(eq(companies.id, companyId));
+      expect(await report()).toEqual([missing]);
+      expect((await f.heartbeat.checkAssignedWorkInvariant(orphan))?.verdict).toMatchObject({ kind: "violation", reason: "no_pending_path" });
     } finally { await f.work.stop(); }
   }, 180_000);
 
