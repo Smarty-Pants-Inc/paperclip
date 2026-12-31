@@ -280,6 +280,59 @@ suite("the cleanup sweep stops many sandboxes at once", () => {
     } finally { unsubscribe(); cleanup.stop(); await coordinator.stop(); }
   }, 15_000);
 
+  it("asks for a stop five seconds after it was released, also when the worker had only just looked", async () => {
+    const [id] = await warmSandboxesPastWindow(1);
+    await setRetryAfter(id!, Date.now() + 10 * MINUTE);
+    const asked: number[] = [], errors: unknown[] = [];
+    const service = gatedProvider(async () => { asked.push(Date.now()); }).worker();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    const cleanup = registerEnvironmentCleanupWork(db, coordinator, { canRun: () => true,
+      sweepPending: backoffMs => service.sweepPendingCleanupLeases({ backoffMs }) });
+    try {
+      // The release is stamped before the worker's look and committed after it: the look that is put off finds the check already due.
+      const released = new Date();
+      await cleanup.ready;
+      await until("the worker did not settle", () => coordinator.nextWakeAt() !== null);
+      await leaveStopUnconfirmed(id!, released);
+      await within("the stop was not asked for", (async () => { while (!asked.length) await realDelay(20); })(), 12_000);
+      expect(asked[0]! - released.getTime()).toBeGreaterThanOrEqual(5_000);
+      expect(asked[0]! - released.getTime()).toBeLessThan(7_500);
+    } finally { cleanup.stop(); await coordinator.stop(); }
+    expect(errors).toEqual([]);
+  }, 30_000);
+
+  it("reads the next deadline once for a burst of hints while a stop is unanswered", async () => {
+    const [id] = await warmSandboxesPastWindow(1);
+    const slow = gate(), errors: unknown[] = [];
+    let selects = 0;
+    const counted = new Proxy(db, { get(target, key) {
+      if (key === "select") selects++;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const provider = gatedProvider(() => slow.wait);
+    const service = provider.worker();
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    const cleanup = registerEnvironmentCleanupWork(counted, coordinator, { canRun: () => true,
+      sweepPending: backoffMs => service.sweepPendingCleanupLeases({ backoffMs }) });
+    try {
+      await until("the provider was not reached", () => provider.starts.includes(id!));
+      await realDelay(300);
+      const before = selects;
+      expect(before).toBeGreaterThan(0);
+      for (let hint = 0; hint < 8; hint++) { await db.transaction(tx => notifyEnvironmentCleanup(tx)); await realDelay(60); }
+      expect(selects - before, "hints within the gap wait for its end").toBe(0);
+      await within("the hints were dropped", (async () => { while (selects === before) await realDelay(50); })(), 7_000);
+      await realDelay(300);
+      expect(selects - before, "one read for all of them").toBe(before);
+    } finally {
+      cleanup.stop();
+      slow.open();
+      await within("the stop did not settle on shutdown", coordinator.stop());
+    }
+    expect(errors).toEqual([]);
+  }, 30_000);
+
   it("asks at 5, 10, 20 and 40 seconds for a waiting turn during another sandbox's 350-second stop", async () => {
     const [a, b] = await warmSandboxesPastWindow(2);
     const slow = gate(), checks: number[] = [], errors: unknown[] = [];
