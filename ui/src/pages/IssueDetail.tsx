@@ -157,6 +157,7 @@ import { instanceSettingsApi } from "../api/instanceSettings";
 import { accessApi } from "../api/access";
 import {
   canBoardManageRuntime,
+  canBoardWriteTask,
   canBoardConfirmOwnerStop,
   canBoardResolveRecoveryAction,
   isRetainedWorkspaceExportCause,
@@ -9085,7 +9086,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           <TaskLoadingTitle
             key={issue.id}
             issue={issue}
-            canEdit={boardAccess === undefined || canBoardManageRuntime(issue.companyId, boardAccess)}
+            canEdit={boardAccess === undefined || canBoardWriteTask(issue.companyId, boardAccess)}
             save={(data, keepalive) => updateIssueMutation.mutateAsync({ id: issue.id, data, keepalive })}
             onEditingChange={handleLoadingTitleEditingChange}
           />
@@ -9824,7 +9825,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       <TaskTitleCard
         issue={issue}
         // Read only once we know so: the server refuses a viewer's write either way.
-        canEdit={boardAccess === undefined || canBoardManageRuntime(issue.companyId, boardAccess)}
+        canEdit={boardAccess === undefined || canBoardWriteTask(issue.companyId, boardAccess)}
         save={(data, keepalive) => updateIssueMutation.mutateAsync({ id: issue.id, data, keepalive })}
         status={issueStatusControl}
         actions={renderTitleActions(true)}
