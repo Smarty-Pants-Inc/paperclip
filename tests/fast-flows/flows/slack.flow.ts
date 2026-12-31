@@ -54,7 +54,7 @@ const works: Steps = async (x) => {
   await page(x, 'activity');
   await x.step('nothing yet', () => x.see(NAME.noActivity));
   // the agent's whole run lies in between: on a crowded machine that took 44 seconds
-  for (const [n, words] of [[1, 'Are you there?'], [2, 'And still there?']] as const) await x.step(`answer ${n} reaches her in Slack`, async () => { await her.writes(words); await expect.poll(async () => (await her.reads()).filter((s) => s.includes(`I read: ${words}`)).length, { timeout: 90_000 }).toBe(1); await expect.poll(() => messages('delivery', 'processed')).toBe(n); });
+  for (const [n, words] of [[1, 'Are you there?'], [2, 'And still there?']] as const) await x.step(`answer ${n} reaches her in Slack`, async () => { await her.writes(words); await expect.poll(async () => (await her.reads()).filter((s) => s === `I read: ${words}`).length, { timeout: 90_000 }).toBe(1); await expect.poll(() => messages('delivery', 'processed')).toBe(n); });
   await x.step('its last messages', async () => { await x.browser.reload(); await x.main.getByRole('heading', { name: NAME.activity }).waitFor(); await expect(x.main.getByText(NAME.processed, visible)).toHaveCount(2); });
   expect(await messages('publication', 'failed')).toBe(0);
 };

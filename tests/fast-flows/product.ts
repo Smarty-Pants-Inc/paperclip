@@ -149,9 +149,9 @@ export class Paula {
     return this.sends('application/json', JSON.stringify({ type: 'event_callback', token: 'x', team_id: this.team, api_app_id: 'A0PRESS001', event_id: `Ev${randomBytes(5).toString('hex')}`, event_time: Math.floor(now / 1000), authorizations: [{ team_id: this.team, user_id: 'U0PRESS001', is_bot: true }], event: { type: 'message', channel, channel_type: 'im', user: SLACK.user, text, ts: `${Math.floor(now / 1000)}.${String(now % 1000).padStart(3, '0')}100`, team: this.team } }));
   };
   clearsTheJam = () => fetch(`${PRESS}/slack/clear?team=${this.team}`);
-  private told = async (): Promise<{ method: string; channel?: string; user?: string }[]> => (await fetch(`${PRESS}/slack/said?team=${this.team}`)).json();
-  // what the server has said in the channel where she writes
-  reads = async (): Promise<string[]> => (await this.told()).filter((s) => s.channel === 'D0PRESS001').map((s) => JSON.stringify(s));
+  private told = async (): Promise<{ method: string; channel?: string; user?: string; text?: string; markdown_text?: string }[]> => (await fetch(`${PRESS}/slack/said?team=${this.team}`)).json();
+  // the words she sees in the channel where she writes, and nothing else of what the server sends along
+  reads = async (): Promise<string[]> => (await this.told()).filter((s) => s.channel === 'D0PRESS001').map((s) => s.markdown_text ?? s.text ?? '');
   // the private link that the server sends her after `connects`. Whoever opens it can take her account, so nobody else may see it.
   link = async () => {
     const found = (s: object) => /chat-identity\/confirm\?token=[\w%-]+/.exec(JSON.stringify(s))?.[0], hers = (s: { method: string; user?: string }) => s.method === 'chat.postEphemeral' && s.user === SLACK.user;
