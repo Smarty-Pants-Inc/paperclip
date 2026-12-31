@@ -512,7 +512,10 @@ is missing, through the migration connection when one is set, and adds the
 part of the migration sequence, and its definition lives outside `schema/` so
 `db:generate` does not emit it. The `instance_scan_leases` table, one row per
 shared scan, is created the same way; each row names the controller boot that
-runs that scan and when its hold lapses. A database that an earlier build ran
+runs that scan and when its hold lapses. A second row per scan, named
+`generation:<scan>`, counts in the `holder_boot_id` column how often the scan
+has changed hands. It is a row and not a column, so the table keeps its shape
+and a build that does not know it neither reads nor writes it. A database that an earlier build ran
 with the switch on also has that build's one-row `instance_scan_lease` table. This build neither
 reads nor writes it, and keeps it so that a rollback works: a build before
 `instance_scan_leases` reads the one-row table again. Old and new controllers
