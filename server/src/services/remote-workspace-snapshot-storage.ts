@@ -97,12 +97,20 @@ function validateReference(ref: WorkspaceSnapshotRef) {
 async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
   if (!head.exists || head.contentLength !== ref.byteSize) failure("object_size_mismatch");
+  return head.etag;
 }
-/** Whether a save's object is in the store at its recorded size, and its key opens. Throws when the store doesn't answer. */
-export async function isStoredWhole(storage: StorageService, ref: WorkspaceSnapshotRef): Promise<boolean> {
+/**
+ * Whether a save's object is in the store at its recorded size, and its key opens. `mark` is what the store called these bytes when they were written: under
+ * another name they have been written again since, by a repair, a move or a fault, and only reading them says whether they are the same. Then the answer is the
+ * name they have now. Throws when the store doesn't answer.
+ */
+export async function isStoredWhole(storage: StorageService, ref: WorkspaceSnapshotRef, mark?: string): Promise<boolean | { mark: string }> {
   try { await snapshotKey(ref, BASE_INVALID); } catch (error) { if (isUnresolvableDelta(error)) return false; throw error; }
   const head = await waitOutStorageOutages(() => storage.headObject(ref.companyId, ref.objectKey));
-  return head.exists && head.contentLength === ref.byteSize;
+  if (!head.exists || head.contentLength !== ref.byteSize) return false;
+  if (!mark || !head.etag || head.etag === mark) return true;
+  try { await verifyObject(storage, ref); } catch (error) { if (error instanceof Error && /_object_(?:size|hash)_mismatch$/u.test(error.message)) return false; throw error; }
+  return { mark: head.etag };
 }
 async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
@@ -114,6 +122,7 @@ async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, 
       digest.update(chunk);
     }
     if (size !== ref.byteSize || digest.digest("hex") !== ref.sha256) failure("object_hash_mismatch");
+    return object.etag;
   } finally { object.stream.destroy(); }
 }
 
@@ -321,6 +330,8 @@ type WorkspaceSnapshotUpload = {
   timing?: WorkspaceSnapshotStorageTiming;
   verification?: "readback" | "upload";
   expectedArchive?: { sha256: string; byteSize: number };
+  /** Fork: receives what the store calls the object of the save that is returned (its ETag), if it says so. */
+  stored?: (mark: string | undefined) => void;
 };
 
 /** Upload attempts are journaled before remote I/O. The caller owns publication. */
@@ -409,12 +420,12 @@ async function sealArchive(input: Pick<WorkspaceSnapshotUpload, "archivePath" | 
     ...(format === DELTA_WORKSPACE_ARCHIVE_FORMAT || format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT ? { format } : {}) };
 }
 
-async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, verify: (ref: WorkspaceSnapshotRef) => Promise<void>,
+async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, verify: (ref: WorkspaceSnapshotRef) => Promise<string | undefined | void>,
   options: { acceptServerVerifiedUpload: boolean }): Promise<WorkspaceSnapshotRef> {
   // Reusing an earlier upload still reads it back: time that too.
   const verifyTimed = async (ref: WorkspaceSnapshotRef) => {
     if (input.timing) input.timing.bytes = ref.byteSize;
-    await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () => verify(ref));
+    input.stored?.(await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () => verify(ref)) || undefined);
   };
   const [row] = await input.db.select().from(executionWorkspaceSnapshots).where(scope(input));
   if (!row) failure("missing");
@@ -519,9 +530,9 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     // The backend checked every part of this upload against digests of these
     // exact bytes, so only its size needs confirming. Any other provider, and
     // a caller that needs the bytes back, still reads the object back.
-    await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () =>
+    input.stored?.(await timedStep<string | undefined | void>(input.timing, "verifyMs", "storage.snapshot.verify", () =>
       options.acceptServerVerifiedUpload && stored.integrity === "server_verified_md5"
-        ? verifyStoredSize(input.storage, uploaded, input.signal) : verify(uploaded));
+        ? verifyStoredSize(input.storage, uploaded, input.signal) : verify(uploaded)) || undefined);
     if (recapture) {
       const recovered = await availableAttempt(attempts);
       if (recovered) return publish(recovered);

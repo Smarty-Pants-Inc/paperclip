@@ -45,17 +45,23 @@ const read = async (db: Pick<Db, "select">, folder: Folder, id: string): Promise
 const baseOf = (rule: DeltaRule, current: Row) => rule.mode === "on" ? current.baseSnapshotId ?? current.id
   : current.baseSnapshotId ? null : (current.metadata?.beside as BesideDelta | undefined)?.base.snapshotId ?? current.id;
 
+/** On a save's row: what the store called its object when it was written (the ETag). It changes with every writing, and to ask for it costs no further request. */
+export const STORE_MARK = "storeMark";
 /**
- * Asks the store for a base. One that is gone, or not as long as its row says, is asked for a second time a little later. Then it goes on record
- * and into the log. The caller saves whole.
+ * Asks the store for a base. One that is gone, not as long as its row says or damaged is asked for a second time a little later. Then it goes on record
+ * and into the log. The caller saves whole. A good base that the store calls by another name than when it was written is read once, and its row gets the new name.
  */
 export async function hasBase(input: Folder & { db: Db; storage: StorageService; runId: string; epoch: number }, base: WorkspaceSnapshotRef, beside = false): Promise<boolean> {
-  if (await isStoredWhole(input.storage, base)) return true;
-  await new Promise(resolve => setTimeout(resolve, 3_000));
-  if (await isStoredWhole(input.storage, base)) return true;
+  const mark = (await read(input.db, input, base.id))?.metadata?.[STORE_MARK] as string | undefined;
+  for (const wait of [0, 3_000]) {
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+    const found = await isStoredWhole(input.storage, base, mark);
+    if (typeof found === "object") await input.db.update(snapshots).set({ metadata: sql`${snapshots.metadata} || ${JSON.stringify({ [STORE_MARK]: found.mark })}::jsonb` }).where(and(own(input), eq(snapshots.id, base.id)));
+    if (found) return true;
+  }
   const { db, storage: _, ...found } = input;
   if (!beside) await recordLostBase(db, { ...found, base });
-  logger.error({ ...found, snapshotId: base.id, objectKey: base.objectKey, beside }, "The store no longer has the whole save that a workspace's deltas need. This save is whole");
+  logger.error({ ...found, snapshotId: base.id, objectKey: base.objectKey, beside }, "The store no longer has the whole save that a workspace's deltas need, or has it damaged. This save is whole");
   return false;
 }
 
