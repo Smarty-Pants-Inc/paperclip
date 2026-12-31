@@ -88,6 +88,10 @@ describe("GitHub events on native one-shot monitors", () => {
       const nodes = limits.reduce((total, l) => total + 2 + l.suites * (1 + l.runs), 0);
       nodeCounts.push(nodes);
       if (nodes > 500_000) return Response.json({ errors: [{ type: "MAX_NODE_LIMIT_EXCEEDED" }] });
+      // Well below that limit the real GitHub gives up on the runs of every
+      // commit in the question; the pull requests beside them still answer.
+      const tooMuch = limits.reduce((total, l) => total + l.suites, 0) > 500;
+      const errors: { type: string; path: unknown[] }[] = [];
       const data: Record<string, unknown> = {};
       for (const [index, field] of fields.entries()) {
         const [, alias, repoOwner, number, oid] = /^(w\d+):repository\(owner:"([^"]+)",name:"widget"\)\{(?:pullRequest\(number:(\d+)\)|object\(oid:"([^"]+)"\))/.exec(field)!;
@@ -100,6 +104,7 @@ describe("GitHub events on native one-shot monitors", () => {
         // matching runs belong to two different suites, beyond the first three.
         const l = limits[index]!;
         const total = l.filtered ? 0 : 20;
+        if (tooMuch) errors.push({ type: "RESOURCE_LIMITS_EXCEEDED", path: [alias, "object", "checkSuites", "nodes", 0, "checkRuns"] });
         const suites = Array.from({ length: Math.min(l.suites, total) }, (_, i) => {
           const match = i === 7 ? run : i === 19 ? otherRun ?? run : null;
           const matches = match && l.name === "agent-tests abc" ? [{ name: l.name, ...match }] : [];
@@ -107,7 +112,7 @@ describe("GitHub events on native one-shot monitors", () => {
         });
         data[alias!] = { object: { oid, checkSuites: { pageInfo: { hasNextPage: total > l.suites }, nodes: suites } } };
       }
-      return Response.json({ data });
+      return Response.json({ data, ...(errors.length ? { errors } : {}) });
     });
   });
   afterEach(async () => {
@@ -202,7 +207,7 @@ describe("GitHub events on native one-shot monitors", () => {
     expect((await w.read()).monitorNextCheckAt).toBeNull();
   });
 
-  it("keeps 99 check selections and a merge in one bounded question", async () => {
+  it("asks for 99 checks and a merge in bounded questions, at most 500 suites each", async () => {
     const waiters = [];
     for (let i = 0; i < 10; i++) {
       const w = await waiter();
@@ -216,9 +221,11 @@ describe("GitHub events on native one-shot monitors", () => {
     requests = []; nodeCounts = []; pulls.set(99, "MERGED");
     run = { status: "COMPLETED", conclusion: "SUCCESS" };
     await tick();
-    expect(nodeCounts).toEqual([109_100]);
-    expect(requests[0]?.match(/checkSuites\(first:100\)/g)).toHaveLength(99);
-    expect(requests[0]?.match(/checkRuns\(first:10,filterBy:/g)).toHaveLength(99);
+    expect(nodeCounts).toHaveLength(20);
+    expect(nodeCounts.reduce((total, nodes) => total + nodes, 0)).toBe(109_100);
+    for (const request of requests) expect(request.match(/checkSuites\(first:100\)/g)!.length).toBeLessThanOrEqual(5);
+    expect(requests.join("").match(/checkSuites\(first:100\)/g)).toHaveLength(99);
+    expect(requests.join("").match(/checkRuns\(first:10,filterBy:/g)).toHaveLength(99);
     expect(event(await waiters[0]!.read())).toContain("is done: success");
     expect(event(await waiters[9]!.read())).toBe("widget#99 was merged");
   }, 30_000);
@@ -517,7 +524,7 @@ describe("GitHub events on native one-shot monitors", () => {
     expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: success");
   });
 
-  it("batches 40 checks across distinct commits once per pass for the full hour", async () => {
+  it("asks for 40 checks on distinct commits in questions GitHub answers, once per pass for the full hour", async () => {
     run = { status: "IN_PROGRESS" };
     for (let i = 0; i < 4; i++) {
       const w = await waiter();
@@ -528,9 +535,25 @@ describe("GitHub events on native one-shot monitors", () => {
     const bookingCalls = calls;
     nodeCounts = [];
     for (let i = 1; i <= 30; i++) await tick(i * 2);
-    expect(calls - bookingCalls).toBe(30);
-    expect(nodeCounts).toEqual(Array(30).fill(44_080));
+    // Five commits a question: eight questions a pass, and the same 40 points as one question would cost.
+    expect(calls - bookingCalls).toBe(30 * 8);
+    expect(nodeCounts).toEqual(Array(30 * 8).fill(5 * 1_102));
     console.info("GitHub monitor: 40 checks, one hour", { total: calls, bookingCalls, queries: requests.length });
+  }, 60_000);
+
+  it("wakes all 40 when their checks are done, although GitHub refuses them in one question", async () => {
+    run = { status: "IN_PROGRESS" };
+    const all = [];
+    for (let i = 0; i < 4; i++) {
+      const w = await waiter();
+      await w.book(Array.from({ length: 10 }, (_, j) =>
+        "widget@" + (i * 10 + j + 1).toString(16).padStart(40, "0") + ":agent-tests abc"));
+      await w.release();
+      all.push(w);
+    }
+    run = { status: "COMPLETED", conclusion: "SUCCESS" };
+    await tick(4);
+    for (const w of all) expect(event(await w.read())).toContain("is done: success");
   }, 60_000);
 
   it("keeps 200 distinct names below 300 requests over 30 two-minute passes including booking", async () => {
