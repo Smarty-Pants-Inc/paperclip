@@ -1071,6 +1071,49 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
   });
 }
 
+// An approval can be given while the dashboard still reads its "Recent Tasks" for the first time. The answer on its way
+// was written before the approval, so it says red; the list has to be read once more when it arrives.
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`an approval given while a list is read for the first time still takes the red away (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(300_000);
+    await page.setViewportSize(viewport);
+    const post = async (url: string, data: object) => json(await request.post(url, { data }));
+    const company = await post("/api/companies", { name: `Held ${Date.now()}` });
+    const task: Task = await post(`/api/companies/${company.id}/issues`, { title: "Pay for the flowers", status: "todo" });
+    const approval = await post(`/api/companies/${company.id}/approvals`,
+      { type: "request_board_approval", payload: { title: "Pay the florist" }, issueIds: [task.id] });
+    await json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data: { status: "blocked" } }));
+
+    let release = () => {};
+    let released = false;
+    const gate = new Promise<void>((resolve) => { release = () => { released = true; resolve(); }; });
+    let caught = (_answer: string) => {};
+    const held = new Promise<string>((resolve) => { caught = resolve; });
+    // The answer is held in the browser: the server wrote it before the approval, and the page gets it after.
+    await page.route((url) => url.pathname === `/api/companies/${company.id}/issues/summaries` && !url.searchParams.has("navigation"),
+      async (route) => {
+        if (released) return route.continue();
+        const response = await route.fetch();
+        caught(await response.text());
+        await gate;
+        await route.fulfill({ response }).catch(() => undefined);
+      });
+    const socket = await openLive(page, `/${company.issuePrefix}/dashboard`);
+    expect(await held, "the held answer still says red").toContain("Decide approval");
+    const told = socket.waitForEvent("framereceived",
+      { predicate: (frame) => String(frame.payload).includes("approval.approved") && String(frame.payload).includes(approval.id), timeout: 60_000 });
+    await post(`/api/approvals/${approval.id}/approve`, {});
+    await told;
+    // The page handles a message in the step that receives it, so this round trip into the page comes after it.
+    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 0))));
+    release();
+    const recent = page.locator("div").filter({ has: page.locator('h3:text-is("Recent Tasks")') }).last();
+    await expect.soft.poll(() => sign(rowSign(recent, task)).catch(() => "no sign"), { message: device, timeout: 30_000 }).toBe(BLUE);
+    await picture(page, info, `${device}-held-dashboard`);
+    await page.unrouteAll({ behavior: "wait" });
+  });
+}
+
 // Related work is listed in the classic task interface only.
 for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
   test(`related work draws the same sign, and loses the red with the answer (${device})`, async ({ page, request }, info) => {
@@ -1098,6 +1141,12 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
       .toEqual({ "Pick the day": RED_ANSWER, "Send the offer": `red · Person: ${SEND}` });
     await page.evaluate(() => { (window as any).__notReloaded = true; });
     await picture(page, info, `${device}-related-work-asked`);
+    // An edit that carries a comment answers with the task's links, and the page takes them as its own: each says who must act.
+    for (const edit of [{ comment: "Both are still waiting." }, { title: "Run the autumn fair", comment: "Renamed." }]) {
+      const saved = await patch(hub, edit);
+      expect.soft(saved.relatedWork.outbound.map((item: any) => item.issue.actionRequired?.action ?? "left out").sort(),
+        `links in the answer to an edit of ${Object.keys(edit).join(" and ")}`).toEqual(["Answer question", SEND]);
+    }
     await json(await request.post(`/api/issues/${tasks["Pick the day"].id}/interactions/${question.id}/respond`,
       { data: { answers: [{ questionId: "day", optionIds: ["mon"] }] } }));
     await patch(tasks["Send the offer"], { status: "todo", unblockDescriptor: null });
@@ -1957,6 +2006,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
       .locator(`a[href$="/issues/${task.id}"], a[href$="/issues/${task.identifier}"]`)
       .filter({ hasText: "moved to blocked" }).first().locator("span.rounded-full.border-2");
 
+    // The failed read is made in the browser, which blocks this one request: a lost connection does not reach it.
     await page.route(byId, (route) => route.abort());
     const failed = page.waitForEvent("requestfailed", { predicate: (sent) => byId(new URL(sent.url())), timeout: 60_000 });
     await openFeed();
