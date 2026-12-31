@@ -3,6 +3,7 @@ import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
+import type { AgentComputers } from "./native-runtime/conversation-computers.fork.js";
 import { getRunLogStore } from "./run-log-store.js";
 import { createConnectionContentDeletion } from "./tool-access/connections/content-deletion.js";
 import { createContentDeletionCaseDelivery } from "./tool-access/connections/content-deletion-case.js";
@@ -18,9 +19,10 @@ export function registerToolConnectionContentDeletionWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   canRun: () => boolean,
+  computers?: AgentComputers,
 ) {
   const cases = createContentDeletionCaseDelivery(db);
-  const deletions = connectionContentDeletionDisabled() ? null : createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
+  const deletions = connectionContentDeletionDisabled() ? null : createConnectionContentDeletion(db, { runLogStore: getRunLogStore, computers });
   const storedAssets = deletions ? null
     : createStoredObjectDeletion(db, { runLogStore: getRunLogStore, storage: () => getStorageService(), keepTraces: true });
   let deadline: number | null | undefined;

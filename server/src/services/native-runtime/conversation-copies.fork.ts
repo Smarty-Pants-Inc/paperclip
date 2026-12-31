@@ -2,7 +2,7 @@
 // Its name holds only the company and the run, so that it can be found whatever else has changed, also when no receipt was ever written:
 // the copy is stored first, and the receipt only once the work folder is saved.
 // It is a copy of a trace. So it is queued as one, and goes when run logs go: while deletion is switched off it waits with them.
-import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { heartbeatRuns, storedObjectDeletions, workspaceOperations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -24,9 +24,9 @@ export const conversationCopyRemainsSql = (run: { id: unknown; companyId: unknow
 
 // As in last-saved-turn: a queued run can start after one created later. Keep full database precision.
 // Only a proved /new boundary separates two runs: a fresh session can still read its predecessor.
-const other = alias(heartbeatRuns, "other_run");
+export const other = alias(heartbeatRuns, "other_run");
 type Turn = typeof heartbeatRuns | typeof other;
-function canFollow(first: Turn, next: Turn) {
+export function canFollow(first: Turn, next: Turn) {
   const order = (t: Turn) => sql`(coalesce(${t.startedAt}, ${t.createdAt}), ${t.createdAt}, ${t.id})`;
   const generation = (t: Turn) => sql`${t.contextSnapshot}->>'conversationSessionGeneration'`;
   return sql`${order(next)} >= ${order(first)} and (${generation(first)} is null or ${generation(next)} is null
@@ -56,8 +56,9 @@ type Source = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agen
 // contentDeletedAt is assigned BEFORE commit. A new session may read an old file while the
 // deletion is still invisible. Carry the oldest possible source across each file handoff.
 // A retry can copy a context into another run. Only the entry under the row's OWN id counts.
-const since = (run: Source) => sql`(select min(least(coalesce(own.started_at, own.created_at),
-    (own.context_snapshot->'paperclipConversationSource'->>(own.id::text))::timestamptz))
+export const oldestSourceSql = sql`min(least(coalesce(own.started_at, own.created_at),
+    (own.context_snapshot->'paperclipConversationSource'->>(own.id::text))::timestamptz))`;
+const since = (run: Source) => sql`(select ${oldestSourceSql}
   from ${heartbeatRuns} own where own.company_id = ${run.companyId} and own.native_issue_id = ${run.nativeIssueId}
     and own.native_session_id = ${run.nativeSessionId})`;
 
@@ -76,14 +77,15 @@ export async function noteConversationSource(db: Db, run: Source, recipient: str
 }
 
 /** Content that this conversation can hold was deleted while it lasted: that of one of its own turns, or of one whose copy it was given to read. */
-export async function conversationHoldsDeletedContent(db: Pick<Db, "select">, run: Source): Promise<boolean> {
-  if (!run.nativeIssueId || !run.nativeSessionId) return false;
+export const conversationHoldsDeletedContent = async (db: Pick<Db, "select">, run: Source): Promise<boolean> => await firstDeletedTurnIn(db, run) !== null;
+export async function firstDeletedTurnIn(db: Pick<Db, "select">, run: Source): Promise<string | null> {
+  if (!run.nativeIssueId || !run.nativeSessionId) return null;
   const [deleted] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .innerJoin(other, and(eq(other.companyId, run.companyId), eq(other.id, run.id)))
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, run.nativeIssueId),
       sql`${heartbeatRuns.resultJson} ? 'contentDeletedAt'`, canFollow(heartbeatRuns, other),
-      sql`(${heartbeatRuns.resultJson}->>'contentDeletedAt')::timestamptz >= ${since(run)}`)).limit(1);
-  return deleted !== undefined;
+      sql`(${heartbeatRuns.resultJson}->>'contentDeletedAt')::timestamptz >= ${since(run)}`)).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
+  return deleted?.id ?? null;
 }
 
 /** The deletion came while the copy was being stored: it goes again, by the same queue. */

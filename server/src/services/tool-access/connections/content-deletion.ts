@@ -24,6 +24,7 @@ import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../../ru
 import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
+import type { AgentComputers } from "../../native-runtime/conversation-computers.fork.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
 import { recordTaskContentWithdrawn } from "../../managed-ai-session-personal-use.js";
 import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RECEIPT_PROJECTION_KEY, RECEIPT_PROJECTION_VERSION, RESULT_TEXT_KEYS, RUN_RESULT_KEPT_KEYS, withOnlyKeptRunKeys, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
@@ -226,10 +227,11 @@ function clearedSummary(column: SQL, deletedAt: string): SQL {
 export function createConnectionContentDeletion(db: Db, deps: {
   runLogStore: () => RunLogStore;
   storage?: () => StorageService;
+  computers?: AgentComputers;
   objectRetryMs?: number;
 }) {
   const storage = deps.storage ?? (() => getStorageService());
-  const storedObjects = createStoredObjectDeletion(db, { runLogStore: deps.runLogStore, storage, retryMs: deps.objectRetryMs });
+  const storedObjects = createStoredObjectDeletion(db, { runLogStore: deps.runLogStore, storage, computers: deps.computers, retryMs: deps.objectRetryMs });
 
   // Ours (a shared AI connection): whatever a step here removes may already be in a conversation on the task it belongs to, so each scrub
   // records the withdrawal on that task in its own transaction, and before a storage delete that cannot be undone. Such a conversation then
@@ -966,7 +968,14 @@ export function createConnectionContentDeletion(db: Db, deps: {
     try {
       while (!signal.aborted) {
         const current = readProgress(job);
-        if (current.phase === "done" && !current.waiting) return await complete(store, job);
+        if (current.phase === "done" && !current.waiting) {
+          // Fork: "completed" is only said once the whole conversations are gone as well (whole-conversations.fork.ts).
+          const left = await storedObjects.clearConversations(job.companyId, signal);
+          if (left === null) return await complete(store, job);
+          const waiting = await store.save(db, job, current, openWorkWaitMs(job, 1, true));
+          if (waiting) await store.fail(waiting, left.slice(0, 500));
+          return waiting ?? null;
+        }
         const next: { row: Row; waiting: boolean } = await step(store, job, signal);
         job = next.row;
         if (next.waiting || Date.now() - startedAt >= budgetMs) return job;

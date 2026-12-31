@@ -15,9 +15,14 @@
 // interaction results linked to them. It clears Google connections' health text and strips their catalog entries
 // after 30 days, or at once for a removed connection, and it drops a revoked Google grant's OAuth details at once.
 //
-// Until the saves of whole conversations (native_harness_backups, and each server's own folder of them) and the history
-// store lose deleted content as well, this stays off on every server of another org: what it called deleted would still
-// be there.
+// What goes with a run's content is its log, record and events, the copy of an interrupted conversation, and whatever
+// keeps the whole conversation: its saves, this server's own folder, the Runner's journal and the history store
+// (native-runtime/whole-conversations.fork.ts). It says "completed" only when all of that is gone, and never while a
+// history store has the conversation that this server may not delete from.
+// The ended conversation's folder in the agent's own computer goes as well (native-runtime/conversation-computers.fork.ts).
+// NOT reached: what the agent itself wrote into its work files, older saves that the provider made of that computer's
+// disk, the folder of another server with a disk of its own, and backups of the database. This stays off on every server
+// of another org until it's settled there what happens to them and what the person is told.
 //
 // Nobody turns this on, on any server of ours, without the product owner's word in the register. Turning it on is an
 // exception to the product owner's rule that a trace is never deleted or altered.

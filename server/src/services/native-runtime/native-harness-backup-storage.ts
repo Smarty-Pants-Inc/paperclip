@@ -1,4 +1,5 @@
 import { placeRestoredNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { dropSaveOfDeletedContent } from "./whole-conversations.fork.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -318,6 +319,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       }
     });
     for (const publication of publications) publishActivity(publication);
+    await dropSaveOfDeletedContent(input.db, ref.companyId, input.root);
     return { id: ref.id, companyId: ref.companyId, scopeDigest: ref.scopeDigest, manifestSha256, objectKey: ref.objectKey,
       byteSize: ref.byteSize, versionId, etag };
   } catch (error) {

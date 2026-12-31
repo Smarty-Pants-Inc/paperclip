@@ -1629,7 +1629,7 @@ async function startServerWithDatabaseTeardown(
   trackHeartbeatSchedulerWork(providerTraceRetentionWork.ready);
   server.on("close", providerTraceRetentionWork.stop);
   const toolConnectionContentDeletionWork = registerToolConnectionContentDeletionWork(db, deliveryWork,
-    () => !heartbeatSchedulerStopped && !isWarmStandby());
+    () => !heartbeatSchedulerStopped && !isWarmStandby(), environmentRuntimeService(db, { pluginWorkerManager }));
   if (toolConnectionContentDeletionWork) {
     trackHeartbeatSchedulerWork(toolConnectionContentDeletionWork.ready);
     server.on("close", toolConnectionContentDeletionWork.stop);

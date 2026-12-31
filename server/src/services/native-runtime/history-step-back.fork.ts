@@ -13,7 +13,7 @@ import type { RestoredHistory } from "./history-from-store.fork.js";
 export const HISTORY_CONTINUE_AFTER_KEY = "historyContinueAfter";
 
 /** The provider's add-on gets the store from the environment, and from nowhere else. */
-async function historyStoreIsOn(db: Db, leases: SQL | undefined): Promise<boolean> {
+export async function historyStoreIsOn(db: Db, leases: SQL | undefined): Promise<boolean> {
   const [on] = await db.select({ id: environments.id }).from(environmentLeases).innerJoin(environments, eq(environments.id, environmentLeases.environmentId))
     .where(and(leases, sql`${environments.config}->>'piHistoryConfig' is not null`)).limit(1);
   return on !== undefined;

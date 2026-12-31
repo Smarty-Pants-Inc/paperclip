@@ -1,7 +1,9 @@
 import { existsSync, renameSync } from "node:fs";
 import { resolve } from "node:path";
 import { noteNativeHarnessBackupChange } from "../native-harness-backup-expiration-notifications.js";
+import type { Db } from "@paperclipai/db";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
+import { dropSaveOfDeletedContent } from "./whole-conversations.fork.js";
 
 export async function publishNativeHarnessBackup(input: {
   db: object; companyId: string; scopeDigest: string; backupRoot: string; pendingRoot: string;
@@ -24,6 +26,7 @@ export async function publishNativeHarnessBackup(input: {
     throw error;
   }
   await removeNativeHarnessBackup(previousRoot);
+  await dropSaveOfDeletedContent(input.db as Db, input.companyId, currentRoot);
   noteNativeHarnessBackupChange(input.db, { companyId: input.companyId, scopeDigest: input.scopeDigest });
 }
 

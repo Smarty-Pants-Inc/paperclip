@@ -4462,6 +4462,9 @@ function nativeSessionScopeKey(execution: NativeExecutionInput): string {
   });
 }
 
+/** Names the conversation's folder on this server and its place in object storage. */
+export const nativeSessionScopeDigest = (execution: NativeExecutionInput) => createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
+
 function nativeGitHubLauncherKey(execution: NativeExecutionInput): string {
   return canonicalJson({
     schema: "paperclip.native-github-launcher.v1",

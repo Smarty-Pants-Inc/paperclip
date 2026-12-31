@@ -307,8 +307,8 @@ export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new J
 
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
-export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
-  const storage = createMaintenanceS3Boundary();
+export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>, options?: Parameters<typeof createMaintenanceS3Boundary>[0]) {
+  const storage = createMaintenanceS3Boundary(options);
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -613,7 +613,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "steer"; thread: string; text?: string; before?: number }) : [];
-  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
+  return { db, heartbeat, tls, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
       const successor = await sealPack(join(root, "successor"), shared, pack);

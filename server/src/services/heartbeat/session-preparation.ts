@@ -29,6 +29,7 @@ import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } fr
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
+import { mayNotGoOn } from "../native-runtime/whole-conversations.fork.js";
 import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, TRUST_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
@@ -192,7 +193,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     shouldResetTaskSessionForWake(resetContext);
   const runContentDeletedPromise =
     !earlyResetTaskSession && taskSession?.lastRunId
-      ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
+      ? runContentDeleted(db, agent.companyId, taskSession.lastRunId).then(async deleted => {
+        // Fork: also an earlier turn's, or one that this conversation could read, while deletion is switched on (whole-conversations.fork.ts).
+        const nativeSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId) ?? null;
+        return deleted || isNativeSessionId(nativeSessionId) && mayNotGoOn(db, { id: run.id, companyId: agent.companyId, agentId: agent.id, nativeIssueId: issueRef?.id ?? null, nativeSessionId });
+      })
       : Promise.resolve(false);
   runContentDeletedPromise.catch(() => {});
 

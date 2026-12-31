@@ -12,6 +12,7 @@ import { recordTaskContentWithdrawn } from "../../managed-ai-session-personal-us
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { settledRunSql } from "./content-deletion.js";
 import { conversationCopyRemainsSql, forgetConversationCopies } from "../../native-runtime/conversation-copies.fork.js";
+import { forgetWholeConversation } from "../../native-runtime/whole-conversations.fork.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import { withoutFreeText } from "./content-cleaning.js";
 
@@ -79,7 +80,9 @@ export async function forgetRunCopies(tx: Db, companyId: string, run: { id: stri
       ));
   }
   // Fork: the copy of an interrupted conversation, which the next one is given to read.
-  if (await forgetConversationCopies(tx, companyId, run.id)) {
+  const copies = await forgetConversationCopies(tx, companyId, run.id);
+  // Fork: and whatever holds the whole conversation. The deletion's worker clears that once it's no longer in use.
+  if (await forgetWholeConversation(tx, companyId, run.id) || copies) {
     run.changed = true;
     scrubbed = true;
   }

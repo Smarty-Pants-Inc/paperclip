@@ -4,6 +4,8 @@ import { isRunLogStoreType, type RunLogStore } from "../../run-log-store.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import type { StorageService } from "../../../storage/types.js";
 import { companyConversationCopiesSql } from "../../native-runtime/conversation-copies.fork.js";
+import type { AgentComputers } from "../../native-runtime/conversation-computers.fork.js";
+import { clearWholeConversation } from "../../native-runtime/whole-conversations.fork.js";
 
 const OBJECT_BATCH_SIZE = 50;
 const OBJECT_RETRY_MS = 30_000;
@@ -57,12 +59,36 @@ const notTraceSql = sql`${storedObjectDeletions.kind} = 'file' and not ${runnerA
 export function createStoredObjectDeletion(db: Db, deps: {
   runLogStore: () => RunLogStore;
   storage: () => StorageService;
+  computers?: AgentComputers;
   retryMs?: number;
   // While connection content deletion is off: delete "file" rows only; run logs, saved responses and older "asset" rows stay queued.
   keepTraces?: boolean;
 }) {
   const retryMs = deps.retryMs ?? OBJECT_RETRY_MS;
   const eligible = deps.keepTraces ? notTraceSql : undefined;
+
+  async function remove(row: typeof storedObjectDeletions.$inferSelect, signal: AbortSignal) {
+    if (row.kind === "run_log") {
+      if (!isRunLogStoreType(row.logStore)) throw new Error("run_log_store_unrecognised");
+      const store = deps.runLogStore();
+      if (!store.remove) throw new Error("run_log_removal_unavailable");
+      await store.remove({ store: row.logStore, logRef: row.objectKey }, signal);
+    } else if (row.kind === "conversation") {
+      await clearWholeConversation(db, deps, row.companyId, row.objectKey, signal);
+    } else {
+      await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true });
+    }
+    await db.delete(storedObjectDeletions).where(eq(storedObjectDeletions.id, row.id));
+  }
+
+  /** Fork: clears this company's queued conversations now, whatever hour they wait for. Says why one of them is still there, or null. */
+  async function clearConversations(companyId: string, signal: AbortSignal): Promise<string | null> {
+    let left: string | null = null;
+    for (const row of await db.select().from(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, companyId), eq(storedObjectDeletions.kind, "conversation")))) {
+      await remove(row, signal).catch((error: unknown) => { left = error instanceof Error ? error.message : "conversation deletion failed"; });
+    }
+    return left;
+  }
 
   async function drain(signal: AbortSignal) {
     const rows = await db
@@ -75,15 +101,7 @@ export function createStoredObjectDeletion(db: Db, deps: {
     for (const row of rows) {
       if (signal.aborted) break;
       try {
-        if (row.kind === "run_log") {
-          if (!isRunLogStoreType(row.logStore)) throw new Error("run_log_store_unrecognised");
-          const store = deps.runLogStore();
-          if (!store.remove) throw new Error("run_log_removal_unavailable");
-          await store.remove({ store: row.logStore, logRef: row.objectKey }, signal);
-        } else {
-          await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true });
-        }
-        await db.delete(storedObjectDeletions).where(eq(storedObjectDeletions.id, row.id));
+        await remove(row, signal);
       } catch (error) {
         failure ??= error;
         await db
@@ -107,5 +125,5 @@ export function createStoredObjectDeletion(db: Db, deps: {
     return row?.at ? row.at.getTime() : null;
   }
 
-  return { drain, nextDeadline };
+  return { drain, clearConversations, nextDeadline };
 }

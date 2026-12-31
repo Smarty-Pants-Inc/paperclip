@@ -566,7 +566,9 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Docs", uid: randomUUID(), transport: "mcp_remote", status: "active" }).returning();
     await db.insert(toolInvocations).values({ companyId, connectionId: connection!.id, runId, toolName: "read_doc", status: "succeeded", createdAt: new Date(Date.now() - 1000) });
     await db.update(heartbeatRuns).set({ stdoutExcerpt: "what it read" }).where(eq(heartbeatRuns.id, runId));
-    const deletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore }), signal = new AbortController().signal;
+    // These sources' computers were never real: their provider doesn't know them any more.
+    const computers = environmentRuntimeService(db, { drivers: [{ driver: "sandbox", inspectRunLease: async () => ({ state: "absent" }) } as never] });
+    const deletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore, computers }), signal = new AbortController().signal;
     await deletion.request(connection!, { actorType: "user", actorId: "board" });
     for (let n = 0; n < 40 && await deletion.nextDeadline() !== null; n++) await deletion.processPending(signal);
     expect(await deletion.nextDeadline(), "the deletion is over").toBeNull();
