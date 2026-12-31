@@ -10,6 +10,7 @@ import { sql, type AnyColumn, type SQL } from "drizzle-orm";
 export type PreparedPin =
   | "chat.native-progress-page"
   | "chat.run-origin-walk"
+  | "heartbeat.settled-hold-wakes"
   | "execution-blocker.verify-candidate"
   | "github.response-run-state"
   | "native.response-presentation"

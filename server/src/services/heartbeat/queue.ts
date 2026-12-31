@@ -298,6 +298,7 @@ import { handOverWaitingStarts, hasRetainedExternalChatRetry, isForTheHolder, KE
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { pinnedColumn } from "../prepared-pins.js";
 import { columnPlaceholder, preparedStatement, preparedStatements, supportsPreparedStatements } from "../prepared-statements.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -395,7 +396,10 @@ function noActiveRunOnDeferredTask(companyId: HoldReadScope["companyId"]) {
 }
 
 function settledHoldWakesQuery(db: Db, scope: HoldReadScope, cutoff: HoldReadCutoff) {
-  return db.select({ wake: agentWakeupRequests, issue: issues,
+  const wake = scope.companyId && scope.requestId && !cutoff
+    ? { ...getTableColumns(agentWakeupRequests), id: pinnedColumn("heartbeat.settled-hold-wakes", agentWakeupRequests.id) }
+    : agentWakeupRequests;
+  return db.select({ wake, issue: issues,
     holdId: issueRecoveryActions.id,
     holdRunId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
     .from(agentWakeupRequests)
