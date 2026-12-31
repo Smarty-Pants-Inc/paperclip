@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryState } from "@tanstack/react-query";
 import { agentChatsApi } from "@/api/agentChats";
 import { agentsApi } from "@/api/agents";
 import { accountSessionQueryOptions } from "@/api/companies-query";
+import { classifyError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
@@ -31,6 +32,10 @@ import { Button } from "@/components/ui/button";
 
 const AGENT_CHAT_STALE_TIME_MS = 30_000;
 const AGENT_CHAT_BY_REF_GC_TIME_MS = 60_000;
+
+function isChatRefusal(state: Pick<QueryState, "status" | "error"> | undefined) {
+  return state?.status === "error" && ["auth", "forbidden", "not_found"].includes(classifyError(state.error));
+}
 
 /** A chat page that shows a message instead of a conversation: it names itself, not the page left before it. */
 function ChatMessagePage({ children }: { children: ReactNode }) {
@@ -273,6 +278,9 @@ export function AgentChat() {
     },
     initialData: () => {
       if (!enabled || !agent || !session.isSuccess) return undefined;
+      // While the detail reports a refusal, the list can still name the old chat.
+      // A live refetch can change that state back to pending.
+      if (isChatRefusal(client.getQueryState(chatKey))) return undefined;
       return client.getQueryData<Issue[]>(queryKeys.agentChats.list(resolvedCompanyId, userId))
         ?.find(issue => issue.companyId === resolvedCompanyId && issue.conversationAgentId === agent?.id);
     },
@@ -282,6 +290,12 @@ export function AgentChat() {
     },
     enabled: enabled && !!agent && session.isFetched,
   });
+  // The issue can say only "not found" when the member has lost company access.
+  const refused = isChatRefusal(chat);
+  const refetchAgents = agents.refetch;
+  useEffect(() => {
+    if (refused && resolvedCompanyId) void refetchAgents();
+  }, [refused, resolvedCompanyId, refetchAgents]);
   const effectiveChat = chat.data !== undefined ? chat.data : (validEarlyPayload ? validEarlyPayload.chat : undefined);
   // As soon as the conversation issue id is known, start the single
   // chat-bootstrap request once per conversation so TaskDetailSurface's
