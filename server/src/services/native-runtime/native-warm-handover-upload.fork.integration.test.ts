@@ -45,6 +45,15 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
+// Holds a finished upload just before its stamp is written: the last moment at which a new turn can make the save out of date.
+const held = vi.hoisted(() => ({ beforeStamp: undefined as undefined | (() => Promise<void>) }));
+vi.mock("./native-harness-backup-publication.js", async load => {
+  const real = await load<typeof import("./native-harness-backup-publication.js")>();
+  return { ...real, publishNativeHarnessBackup: (input: Parameters<typeof real.publishNativeHarnessBackup>[0]) =>
+    real.publishNativeHarnessBackup(!input.pendingRoot.includes(".pending-custody-") ? input
+      : { ...input, stamp: input.stamp && (async root => { await held.beforeStamp?.(); await input.stamp!(root); }) }) };
+});
+
 // The Runner speaks the app-server protocol to the Pi facade. Only that external process is a fixture.
 async function installProvider(pack: string, workspace: string, history: string, mapped: boolean, turnOption: string) {
   const nodePath = "node_modules/node/bin/node", lock = "pnpm-lock.yaml";
@@ -169,9 +178,11 @@ describeEmbeddedPostgres("a warm conversation is asked for while its save is bei
   });
   let storeSettings: Record<string, string> = {};
   afterAll(async () => { vi.unstubAllEnvs(); await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); }); });
-  realProcessIt.each(["asked during the upload", "asked after the upload", "a new turn begins during the upload"])(
+  realProcessIt.each(["asked during the upload", "asked after the upload", "a new turn begins during the upload",
+    "a new turn is over before the stamp", "a new turn is over and asked for before the stamp"])(
     "%s", async variant => {
-    const mapped = false, scenario: string = variant === "asked after the upload" ? "after" : variant === "asked during the upload" ? "upload" : "new turn"; uploads = []; hold = undefined;
+    const mapped = false, scenario: string = variant === "asked after the upload" ? "after" : variant === "asked during the upload" ? "upload" : "new turn"; uploads = []; hold = held.beforeStamp = undefined;
+    const beforeStamp = variant.endsWith("before the stamp");
     // These sessions close at the end of their own turn, before the run is settled, and are never idle.
     const stopped = scenario.startsWith("stopped");
     const slowFiles = scenario === "stopped, and its files take a while", claimedAgain = scenario === "turn failed, and the run was claimed again";
@@ -464,7 +475,20 @@ describeEmbeddedPostgres("a warm conversation is asked for while its save is bei
         closingRun = nextId;
       } else {
         let letThrough = () => {};
-        if (scenario === "new turn") {
+        if (beforeStamp) {
+          // The upload is complete and only its stamp is missing. A request for the new turn's session is no request for this save.
+          const reached = new Promise<void>(resolve => { held.beforeStamp = () => { held.beforeStamp = undefined; resolve(); return stamping; }; });
+          const stamping = new Promise<void>(resolve => { letThrough = resolve; });
+          release(); await reached;
+          closingRun = await continueSession();
+          if (variant.includes("asked for")) {
+            await requestHandover(closingRun);
+            await waitForCondition("hand-over claimed the new turn's owner", () => !idleWarmNativeSessionOwners().some(owner => owner.runId === closingRun));
+          }
+          letThrough();
+          await waitForCondition("the outdated save to be refused", () => failures.length > 0, 20_000);
+          if (!variant.includes("asked for")) await waitForCondition("the save of the new turn", () => uploads.length > 1, 20_000);
+        } else if (scenario === "new turn") {
           // Not a hand-over: the conversation goes on here while its save is still being uploaded. That save is out of date.
           const open = new Promise<void>(resolve => { uploading = resolve; }); hold = new Promise<void>(resolve => { letThrough = resolve; });
           release(); await open; uploading = undefined;
@@ -522,7 +546,8 @@ describeEmbeddedPostgres("a warm conversation is asked for while its save is bei
       const kept = await verifyNativeHarnessBackupStreamed({ db, root, execution, runnerInstanceId: native.runnerInstanceId });
       for (const file of ["runner-state.json", history]) expect(await readFile(join(kept!.root, "runner", file), "utf8")).toBe(await readFile(join(remoteState, file), "utf8"));
       if (scenario === "new turn") {
-        expect(failures, "an outdated save is still refused").toEqual([expect.stringContaining("native_harness_storage_owner_superseded")]);
+        expect(failures, "an outdated save is still refused").toEqual([expect.stringContaining(beforeStamp
+          ? "runner_warm_checkpoint_owner_changed" : "native_harness_storage_owner_superseded")]);
         return;
       }
       expect(failures, "the save under way is not thrown away").toEqual([]);
