@@ -65,6 +65,22 @@ already pending claim remain covered by its existing deadline. Deletion removes
 work; an already scheduled reconciliation observes that removal. Independent SQL
 writers and another server process are not covered by these process-local signals.
 
+## Stopping a borrowed warm sandbox
+
+A run can borrow a sandbox and be cancelled before it starts its own Runner.
+Look back to the last native run that actually did work on that allocation.
+
+The active borrower's `warmCloseOwed` mark holds the original stop for up to
+five minutes. A live peer is asked to close through the existing hand-over
+queue. A close or an answer of the peer makes the held release due at once.
+Without either it looks again at its own retry times, and at the deadline at the
+latest; it does not extend the deadline. A current dispatch lease or fence grace still
+counts. The coordinator keeps the proven close across status settlement. An
+owner that has already let go can instead answer on this lease for its exact
+run and boot. That answer ends the wait, but is **not** a close or a save.
+Older holds without a run ID still use the close, liveness and deadline checks.
+Neither a wake nor a stop request is a provider receipt.
+
 ## Creation ownership
 
 A creation operation retains company, original environment, run, request identity,

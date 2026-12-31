@@ -59,6 +59,7 @@ import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisiti
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { runLeftNoTurnInSandbox } from "./environment-lease-release-deferral.js";
+import { borrowedOwnerDone, peerHoldingUnsavedSession, requestPeerClose, sessionRunOnBox } from "./unsaved-session-box.fork.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { pendingCleanupDeadlineSql, isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
@@ -5742,20 +5743,26 @@ export function environmentRuntimeService(
               // Fork: of a run that only waited, the database says whether the server it waited for has closed its session.
               const waited = await sandboxOfWaitingRun(db, leaseRow);
               if (owed?.borrowedCloseBootId && owed.borrowedCloseBootId !== currentControllerBootId() && (!waited || waited.stillUsedBy)
-                && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) continue;
+                && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()
+                && !await borrowedOwnerDone(db, leaseRow, owed.borrowedCloseBootId)) continue;
               // A preparation that failed on a borrowed box waits for the owner's save too, and its release is retried
               // the same way: no native settlement ever looks at a run that failed before runtime selection.
               const borrowedClose = (borrowed || failedPreparationBorrow) && executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId, exceptRunId: heartbeatRunId,
               });
               const closesElsewhere = !owed && waited?.stillUsedBy;
-              if (!owed && (closesElsewhere || runnerCleanupPending() || executor.warmNativeSessionHeldOnSandbox({
+              // Fork: a run that ended before it was recorded as waiting names no owner. If a live peer still holds the last run's unsaved
+              // session here, the sandbox is held for that peer's close as well, and the peer is asked for it now.
+              const peer = (borrowed || failedPreparationBorrow) && !owed && !waited && !borrowedClose ? await peerHoldingUnsavedSession(db, leaseRow) : null;
+              if (!owed && (closesElsewhere || peer || runnerCleanupPending() || executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId }))) {
                 // Before the close starts, record on this exact lease, as read, that its close
                 // is owed: the next run of this task waits for this sandbox (and resumes it)
                 // while the close runs, is busy or is retried. Its row is the stop's snapshot.
+                const borrowedCloseBootId = closesElsewhere || peer?.controllerBootId || (borrowedClose ? currentControllerBootId() : null);
+                const borrowedCloseRunId = peer?.runId ?? (borrowedCloseBootId ? await sessionRunOnBox(db, leaseRow) : null);
                 owed = { leaseId: leaseRow.id, since: closesElsewhere ? waited!.since : new Date().toISOString(), failedCloses: 0,
-                  ...(closesElsewhere ? { borrowedCloseBootId: closesElsewhere } : borrowedClose ? { borrowedCloseBootId: currentControllerBootId() } : {}) };
+                  ...(borrowedCloseBootId ? { borrowedCloseBootId } : {}), ...(borrowedCloseRunId ? { borrowedCloseRunId } : {}) };
                 const mark = (tx: Db) => tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
                   || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: owed })}::jsonb`, updatedAt: new Date() })
                   .where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId),
@@ -5764,15 +5771,25 @@ export function environmentRuntimeService(
                     sql`${environmentLeases.providerLeaseId} is not distinct from ${leaseRow.providerLeaseId}`,
                     sql`${environmentLeases.metadata} is not distinct from ${leaseRow.metadata === null ? null : JSON.stringify(leaseRow.metadata)}::jsonb`))
                   .returning();
-                const [marked] = await (borrowedClose || closesElsewhere ? writeEnvironmentCleanup(db, mark,
+                const [marked] = await (borrowedClose || closesElsewhere || peer ? writeEnvironmentCleanup(db, async tx => {
+                  const rows = await mark(tx);
+                  // Only a held sandbox asks: without the mark, nothing here waits for the peer's close.
+                  if (peer && rows.length > 0) await requestPeerClose(tx, leaseRow.companyId, peer);
+                  return rows;
+                },
                   { companyId: leaseRow.companyId, runId: heartbeatRunId, leaseId: leaseRow.id }) : mark(db));
                 if (!marked) {
                   logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId },
                     "lease changed before its warm close was marked owed; a later release pass retries it");
                   continue;
                 }
-                // Fork: a waiting run owned nothing in this sandbox. Its end stops nothing before that server is done there.
+                // Fork: such a run owned nothing in this sandbox. Its end stops nothing before that server is done there.
                 if (closesElsewhere) continue;
+                if (peer) {
+                  logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId, ownerRunId: peer.runId, providerLeaseId },
+                    "kept sandbox running until the peer controller that holds its warm session closes it");
+                  continue;
+                }
                 leaseRow = marked;
                 leaseSnapshot = toEnvironmentLeaseSnapshot(marked);
               }
