@@ -12232,7 +12232,9 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const completed = startupSignal?.aborted && startupSignal.reason instanceof Error
     && startupSignal.reason.message === "native_execution_startup_completed";
   const stop = completed ? undefined : startupSignal;
+  const back = conversationsGoBack() ? await readLastSavedTurnPin(db, execution.binding) : null;
   await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
+    reopen: back?.retry?.manifestSha256 ? { savedRunId: back.savedRunId, failedRunId: back.retry.failedRunId, manifestSha256: back.retry.manifestSha256 } : undefined,
     scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
     backupRoot: harnessBackupRoot(root), signal: stop,
     downloadIdleTimeoutMs: limits.idleMs, restoreMaxMs: limits.totalMs, replaceLocal: limits.replaceLocal,
@@ -25912,6 +25914,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let newPackInKeptSandbox = false;
   let remoteHarnessStatePrepared = false;
   let harnessStateRestored = false;
+  let restoringLastSavedTurn = false;
   // Set when this invocation's authority rotation moved the live Runner state
   // into its epoch archive. Later host preparation validates that snapshot
   // instead of requiring, or re-staging, the retired live state.
@@ -26909,6 +26912,15 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerInstanceId: input.runnerInstanceId,
     });
     if (!backup) throw new Error("runner_harness_backup_unavailable");
+    // Verification can fall back to another local slot. Do not pair a retry's journal with a different save.
+    const back = conversationsGoBack() ? await readLastSavedTurnPin(input.db, input.execution.binding) : null;
+    restoringLastSavedTurn = back?.sandbox === "restarted";
+    if (back?.retry) {
+      const state = readBoundedNativeFile(resolve(backup.root, "runner", "runner-state.json"), NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large");
+      if (record(JSON.parse(state.toString("utf8"))).runId !== back.savedRunId || back.retry.manifestSha256 &&
+        nativeHarnessBackupManifestSha256(readFileSync(resolve(backup.root, "manifest.json"))) !== back.retry.manifestSha256)
+        throw new Error("runner_harness_state_mismatch: step_back_save_changed");
+    }
     const cursorConflict = nativeHarnessBackupCursorConflict(committedRotationRoot
       ? { backupRoot: backup.root, stateRoot: committedRotationRoot }
       : { backupRoot: backup.root, stateRoot: root, controllerState: runnerControlPlane?.store.state });
@@ -27469,8 +27481,10 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       // Fork: this start never opened the conversation. Its Runner's state doesn't fit the journal that the next start goes on from,
       // and holds nothing newer. The save of the run before it stays the one to open.
-      if (keepsSavedIdleTurn && openingSaved && await savedByRunBeforeOpening(input.db, { companyId: input.execution.binding.companyId,
-        runId: input.execution.binding.runId, nativeSessionId: nativeSessionKey(input.execution), scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex") })) {
+      // Behind a cut turn the preceding journal is the cut one, not the save we just restored.
+      if (keepsSavedIdleTurn && openingSaved && (restoringLastSavedTurn || await savedByRunBeforeOpening(input.db, {
+        companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, nativeSessionId: nativeSessionKey(input.execution),
+        scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex") }))) {
         await runCtx.onLog?.("stdout", "[paperclip-runner] Kept the saved conversation: this start did not open it.\n");
         return;
       }
@@ -29177,7 +29191,7 @@ async function createRunnerdBackendWithinSessionClaim(
       transientResumeProviderStateReadFailure = undefined;
       try {
         openingSaved = input.execution.provider.kind === "pi_rpc" && (!input.restartRecovery || input.returnsToSavedConversation === true) && !input.remoteWarmRecovery && !input.unsentAttachAfterRetiredRunnerExit
-          && durableNativeHarnessStorage() !== null;
+          && (durableNativeHarnessStorage() !== null || conversationsGoBack() && !!await readLastSavedTurnPin(input.db, input.execution.binding));
         const result = backend.recoverSession ? await backend.recoverSession(snapshot, options) : { recovered: false, reason: "driver does not support recovery" };
         if (result.recovered) openingSaved = false;
         // Ours (T11c): the resume was refused because the saved checkpoint is stale or missing. Fail

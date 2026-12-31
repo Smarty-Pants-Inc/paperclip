@@ -3843,7 +3843,7 @@ export function heartbeatService(
       }
       // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
       // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
-      if (conversationsGoBack() && acquired && !run.nativeSessionId && issueId && selectedEnvironmentForConfig && !context.requireSameSession) {
+      if (conversationsGoBack() && acquired && !run.nativeSessionId && issueId && selectedEnvironmentForConfig) {
         const cutSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
         const { crashedTurn, goOnFromCrashedTurn, turnBeforeWantsALook } = await import("./native-runtime/last-saved-turn.fork.js");
         const session = { companyId: agent.companyId, agentId: agent.id, issueId, sessionId: cutSessionId ?? "", runId: run.id };
@@ -3855,7 +3855,11 @@ export function heartbeatService(
             logger.warn({ err, runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
             return null;
           }) : null;
-        if (back) {
+        if (context.requireSameSession) {
+          // Keep the watchdog's exact resume and ownership checks. Only its checkpoint source can change.
+          if (back && typeof back !== "string" && back.retry && preparedSession.taskResumeSessionId === cutSessionId && !context.preTurnRetrySession)
+            await goOnFromCrashedTurn(db, session, back);
+        } else if (back) {
           delete context.preTurnRetrySession;
           delete context.forceFreshSession;
           const { unsavedOwnerHandoffRunId } = context;

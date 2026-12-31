@@ -344,6 +344,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     cutOff?: () => boolean;
     /** A stopped box comes back with a new boot, as a real one does. */
     bootsAnew?: boolean;
+    /** Named reboot with the whole disk back, as reported on inspection. */
+    rebootedAt?: string;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
@@ -462,7 +464,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       else boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
     }
-    if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
+    if (method === "environmentInspectLease") {
+      if (boxes.has(id) && provider.rebootedAt) return { state: "active", providerLeaseId: id, files: "whole",
+        lastReboot: { at: provider.rebootedAt, observedAt: new Date().toISOString() } };
+      return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
+    }
     if (method === "environmentDestroyLease") {
       await boxes.get(id)?.stop();
       boxes.delete(id);

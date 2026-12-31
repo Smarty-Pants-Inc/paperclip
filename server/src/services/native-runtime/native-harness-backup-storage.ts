@@ -609,7 +609,10 @@ export interface NativeHarnessRestoreTimings {
   byteSize: number; downloadMs: number; checkMs: number; unpackMs: number; providerArtifactsMs: number; publishMs: number;
 }
 
+type ReopenSave = { failedRunId: string; savedRunId: string; manifestSha256: string };
+
 export async function restoreDurableNativeHarnessBackup(input: {
+  reopen?: ReopenSave;
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
@@ -618,10 +621,20 @@ export async function restoreDurableNativeHarnessBackup(input: {
 }
 
 async function restoreCurrentNativeHarnessBackup(input: {
+  reopen?: ReopenSave;
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
-  const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
+  let [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
+  // A failed opening may have displaced the selected writer. Read only that exact archive, without changing the store's tip.
+  const { reopen } = input;
+  if (reopen) {
+    if (row?.runId === reopen.failedRunId) {
+      [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "superseded"),
+        eq(nativeHarnessBackups.runId, reopen.savedRunId), eq(nativeHarnessBackups.manifestSha256, reopen.manifestSha256))).limit(1);
+    }
+    if (row?.runId !== reopen.savedRunId || row.manifestSha256 !== reopen.manifestSha256) throw new Error("runner_harness_state_mismatch: step_back_save_changed");
+  }
   if (!row) return false;
   const ref = reference(row);
   const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
