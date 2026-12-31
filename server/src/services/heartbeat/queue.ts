@@ -6894,7 +6894,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
               [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
               await policyRefusalBlocksAgentComment(tx, issue)) {
-            return { kind: "skipped" as const };
+            return { kind: "skipped" as const, reason: REFUSED_TEXT_STANDS_REASON };
           }
           // Fork: the hand-over's own start goes before the words that came with the task.
           if (source === "assignment" && issue.assigneeAgentId === agentId) {
