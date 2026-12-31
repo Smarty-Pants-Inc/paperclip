@@ -12,9 +12,11 @@ import { isFatalProviderError, isStatusNotice, isStatusNoticePayload, statusNoti
 import type { TranscriptEntry } from "@/adapters";
 import { formatContextTokens } from "@/lib/context-tokens";
 import { turnChangesFromEditRows } from "./turn-file-changes";
+import { fileCallFacts, linkLookups, mergeFileCalls } from "./lookups";
 import type {
   TaskChatDiff,
   TaskChatActivityPhaseItem,
+  TaskChatFileCall,
   TaskChatItem,
   TaskChatToolItem,
   TaskChatTurnChildItem,
@@ -802,6 +804,9 @@ function providerActivityItem(
     updatedAtMs: Date.parse(entry.ts),
     ...(entry.family === "tool_execution"
       ? {
+          fileCall: mergeFileCalls(
+            fileCallFacts({ name: entry.payload.name, namespace: entry.payload.namespace, result: rawOutput }),
+            entry.payload.fileCall as TaskChatFileCall | undefined),
           appToolName: stringValue(entry.payload.appToolName),
           subjectIsArguments: entry.payload.subjectIsArguments === true ? true as const : undefined,
           activityId: stringValue(entry.payload.executionId),
@@ -932,6 +937,7 @@ function mergeProviderActivityItem(
       : previous.summary,
     details: [...details.values()],
     appToolName: incoming.appToolName ?? previous.appToolName,
+    fileCall: mergeFileCalls(previous.fileCall, incoming.fileCall),
     subjectIsArguments: providerItemDetail(incoming, "Subject") ? incoming.subjectIsArguments : previous.subjectIsArguments,
     parentToolUseId: incoming.parentToolUseId ?? previous.parentToolUseId,
   };
@@ -1214,6 +1220,7 @@ export function transcriptToTaskChatItems(
           }
           if (entry.detail) applyToolDetail(existing, entry.detail);
           existing.appToolName ??= wrappedAppToolName(existing.rawName, entry.input);
+          existing.fileCall = mergeFileCalls(existing.fileCall, fileCallFacts({ name: existing.rawName, input: entry.input }));
           lastToolIndex = existingIndex!;
         } else {
           const tool: TaskChatToolItem = {
@@ -1233,6 +1240,7 @@ export function transcriptToTaskChatItems(
             ...(entry.parentToolUseId ? { parentToolUseId: entry.parentToolUseId } : {}),
           };
           if (entry.detail) applyToolDetail(tool, entry.detail);
+          tool.fileCall = fileCallFacts({ name: entry.name, input: entry.input });
           items.push(tool);
           toolIndexById.set(toolCallId, items.length - 1);
           lastToolIndex = items.length - 1;
@@ -1258,6 +1266,9 @@ export function transcriptToTaskChatItems(
             ) {
               existing.name = toolDisplayName(entry.toolName);
               existing.rawName = entry.toolName;
+            }
+            if (existing.fileCall && !entry.delta) {
+              existing.fileCall = mergeFileCalls(existing.fileCall, fileCallFacts({ name: existing.rawName, result: entry.content }));
             }
             const detail = formatToolResultDetail(entry.content);
             if (detail) {
@@ -1601,7 +1612,7 @@ export function transcriptToTaskChatItems(
   // Every turn that edited files ends with its changed files, just before its
   // final answer. A harness that reports only per-edit patches gets the card
   // assembled from its edit rows.
-  const folded = foldApprovedAutoReviews(items, runId);
+  const folded = linkLookups(foldApprovedAutoReviews(items, runId));
   const changeIndex = folded.findIndex((item) => item.kind === "protocol" && item.surface === "workspace_change");
   const changes = changeIndex >= 0
     ? folded.splice(changeIndex, 1)[0]

@@ -8,6 +8,7 @@ import {
   BookOpen,
   CirclePause,
   Gauge,
+  Search,
   ShieldX,
 } from "lucide-react";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
@@ -15,7 +16,7 @@ import { TaskChatMessageBody } from "./TaskChatBubble";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { cn } from "@/lib/utils";
 import { ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
-import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
+import type { TaskChatActivityPhaseItem, TaskChatAutoReview, TaskChatLookup } from "./task-chat-model";
 import { AutoApprovedBadge, AutoReviewDetail } from "./TaskChatAutoReview";
 import {
   protocolActivityIsRunning,
@@ -46,6 +47,7 @@ type Activity = TaskChatActivityPhaseItem["items"][number];
 type ToolActivity = Extract<Activity, { kind: "tool" }>;
 
 const READ_RUN_MIN = 3;
+const LOOKUP_RUN_MIN = 2;
 const DISCLOSURE_CARET_CLASS =
   "tc-hover-disclosure-caret size-3.5 shrink-0 transition-[opacity,transform] duration-(--motion-duration-fast) ease-(--motion-ease-standard) motion-reduce:transition-none";
 
@@ -112,7 +114,70 @@ function providerTrailing(item: Extract<Activity, { kind: "protocol" }>): Pick<A
   return {};
 }
 
+/** Ours: the look-up a row shows, if it is one (lookups.ts). */
+function lookupOf(item: Activity): TaskChatLookup | undefined {
+  return item.kind === "tool" || (item.kind === "protocol" && item.surface === "provider_activity") ? item.lookup : undefined;
+}
+
+/**
+ * Ours: the rows to draw for these calls. A look-up is one row, so its other calls have none of their own. With "Show
+ * tools: Full" every call keeps its row and its own words.
+ */
+export function shownActivities(activities: Activity[], full: boolean | undefined): Activity[] {
+  if (full) return activities.map((item) => lookupOf(item) ? { ...item, lookup: undefined } : item);
+  return activities.filter((item) => !(("partOfLookup" in item) && item.partOfLookup));
+}
+
+/**
+ * Ours: the rows of one fold of a finished reply. A fold's line is named from all its calls, so it must not open to
+ * nothing: when a look-up's row stands further down, because words or a thought came between its calls, this fold says
+ * once that a look-up was started. How it ended is told only by the row itself.
+ */
+export function foldShownActivities(activities: Activity[], full: boolean | undefined): Activity[] {
+  if (full) return shownActivities(activities, full);
+  const rows = new Set(activities.map((item) => item.id));
+  return shownActivities(activities.map((item) => {
+    const row = "partOfLookup" in item ? item.partOfLookup : undefined;
+    if (!row || rows.has(row)) return item;
+    rows.add(row);
+    const lookup = lookupOf(item)!;
+    return { ...item, partOfLookup: undefined, lookup: { state: "started" as const, operation: lookup.operation } };
+  }), full);
+}
+
+/**
+ * Ours: what the live line shows. Calls can run side by side, so the row begun last can be finished while an earlier
+ * look-up is still being fetched: that one is what the agent does now.
+ */
+function liveActivity(activities: Activity[]): Activity | undefined {
+  const last = activities.at(-1);
+  if (!last || presentation(last, true)?.running) return last;
+  return activities.findLast((item) => lookupOf(item)?.state === "running") ?? last;
+}
+
+function lookupLabel(lookup: TaskChatLookup, retried: boolean): string {
+  if (lookup.state === "failed") {
+    const failed = "Looked something up · failed";
+    return retried ? retriedLabel(failed) : failed;
+  }
+  if (lookup.state === "stopped") return "Stopped looking something up";
+  if (lookup.state === "started") return "Started a look-up";
+  // Only a run that goes on holds a running look-up, whether or not its row is the last one.
+  return lookup.state === "running" ? "Looking something up" : "Looked something up";
+}
+
 function presentation(item: Activity, active: boolean, taskLabel?: string): ActivityRowPresentation | null {
+  const lookup = lookupOf(item);
+  if (lookup) {
+    // One quiet line: no arguments and no file name. Inside an opened run, the operation tells the rows apart.
+    return {
+      icon: Search,
+      label: lookupLabel(lookup, item.kind === "tool" && Boolean(item.retried)),
+      target: lookup.named ? lookup.operation : undefined,
+      mono: true,
+      running: active && lookup.state === "running",
+    };
+  }
   if (item.kind === "tool") {
     const tool = toolPresentation(item);
     const running =
@@ -221,6 +286,7 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
 
 /** Ours: the same activity as the one line of a folded group says it, in words. The opened list and "Full" keep what was sent. */
 function inWords(item: Activity): Activity {
+  if (lookupOf(item)) return item;
   if (item.kind === "tool") {
     return { ...item, rawName: item.appToolName ?? item.rawName ?? item.name,
       target: item.targetIsArguments ? undefined : readableSubject(item.target) };
@@ -284,7 +350,8 @@ function ActivityRowContent({
   // The pinned line owns the live verb and motion; retain the icon and subject.
   const row = dockRunId && presented.running ? { ...presented, running: false,
     // Ours: on the folded line a file, command or search text ("Reading" and its subject) speaks for itself; other words stay.
-    label: folded && presented.label.includes(" ") ? presented.label : presented.target ? ""
+    // A look-up keeps its words in the opened list too: a tool's name would tell a person nothing.
+    label: lookupOf(item) || (folded && presented.label.includes(" ")) ? presented.label : presented.target ? ""
       : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
@@ -440,7 +507,23 @@ function ActivityDetails({ item }: { item: Activity }) {
   );
 }
 
+/** Ours: an opened look-up says which operation was called and whether it worked. */
+function LookupDetails({ lookup }: { lookup: TaskChatLookup }) {
+  const outcome = lookup.state === "failed"
+    ? `Failed${lookup.httpStatus ? ` (${lookup.httpStatus})` : ""}`
+    : lookup.state === "running" ? "In progress" : lookup.state === "stopped" ? "Stopped"
+      : lookup.state === "started" ? undefined : "Worked";
+  return (
+    <>
+      {lookup.operation ? <p className="break-all font-mono">{lookup.operation}</p> : null}
+      {outcome ? <p className={lookup.state === "failed" ? "text-destructive" : undefined}>{outcome}</p> : null}
+    </>
+  );
+}
+
 function ActivityDetailsBody({ item }: { item: Activity }) {
+  const lookup = lookupOf(item);
+  if (lookup) return <LookupDetails lookup={lookup} />;
   if (item.kind === "thinking")
     return <TaskChatReasoningSummary text={item.lines.join("\n")} streaming={Boolean(item.streaming)} />;
   if (item.kind === "usage") return <TaskChatUsageReadout item={item} />;
@@ -479,6 +562,7 @@ function ActivityDetailsBody({ item }: { item: Activity }) {
 }
 
 function hasActivityDetails(item: Activity): boolean {
+  if (lookupOf(item)) return true;
   if (itemAutoReview(item)) return true;
   if (item.kind === "protocol") return hasTaskChatProtocolActivityDetails(item);
   if (item.kind === "thinking") return item.lines.some((line) => line.trim());
@@ -564,17 +648,32 @@ export function ExpandedActivity({
   );
 }
 
-type HistoryRow = { kind: "single"; item: Activity; index: number } | { kind: "reads"; items: ToolActivity[]; index: number };
+type HistoryRow = { kind: "single"; item: Activity; index: number }
+  | { kind: "reads"; items: ToolActivity[]; index: number }
+  | { kind: "lookups"; items: Activity[]; index: number };
 
-/** Fold runs of completed file reads into one row; everything else stays one row per activity. */
+/** A failed, running or stopped look-up keeps a row of its own. */
+const isFinishedLookup = (item: Activity) => lookupOf(item)?.state === "done";
+
+/** Ours: how many activities from `start` on belong to one run. */
+function runEnd(activities: Activity[], start: number, belongs: (item: Activity) => boolean): number {
+  let end = start;
+  while (end < activities.length && belongs(activities[end]!)) end += 1;
+  return end;
+}
+
+/** Fold runs of completed file reads and of look-ups into one row each; everything else stays one row per activity. */
 export function foldReadRuns(activities: Activity[]): HistoryRow[] {
   const rows: HistoryRow[] = [];
   for (let index = 0; index < activities.length; ) {
-    let end = index;
-    while (end < activities.length && isReadTool(activities[end]!)) end += 1;
-    if (end - index >= READ_RUN_MIN) {
-      rows.push({ kind: "reads", items: activities.slice(index, end) as ToolActivity[], index: end - 1 });
-      index = end;
+    const reads = runEnd(activities, index, isReadTool);
+    const lookups = runEnd(activities, index, isFinishedLookup);
+    if (reads - index >= READ_RUN_MIN) {
+      rows.push({ kind: "reads", items: activities.slice(index, reads) as ToolActivity[], index: reads - 1 });
+      index = reads;
+    } else if (lookups - index >= LOOKUP_RUN_MIN) {
+      rows.push({ kind: "lookups", items: activities.slice(index, lookups), index: lookups - 1 });
+      index = lookups;
     } else {
       rows.push({ kind: "single", item: activities[index]!, index });
       index += 1;
@@ -588,12 +687,21 @@ function readRunPreview(items: ToolActivity[]): string {
   return names.length > 3 ? `${names.slice(0, 3).join(", ")} +${names.length - 3}` : names.join(", ");
 }
 
-function ReadRunActivity({ items }: { items: ToolActivity[] }) {
-  const id = `runner-reads:${items[0]!.id}`;
+/** One row for a run of like calls, which opens to the calls. */
+function RunActivity({ id, icon: Icon, title, preview, listLabel, runAttributes, caretTestId, items }: {
+  id: string;
+  icon: ToolIcon;
+  title: string;
+  preview?: string;
+  listLabel: string;
+  runAttributes: Record<string, number>;
+  caretTestId: string;
+  items: Activity[];
+}) {
   const [open, setOpen] = useTaskChatExpansion(id, false);
   const listId = useId();
   return (
-    <li className="min-w-0" data-activity-read-run={items.length}>
+    <li className="min-w-0" {...runAttributes}>
       <button
         type="button"
         className="group/read-run flex h-8 w-full min-w-0 items-center gap-2 rounded-sm text-left text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -603,11 +711,11 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
       >
         <span className="flex min-w-0 flex-1 items-center gap-2">
           <span className="flex size-5 shrink-0 items-center justify-center">
-            <BookOpen className="size-3.5" aria-hidden="true" />
+            <Icon className="size-3.5" aria-hidden="true" />
           </span>
           <span className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden whitespace-nowrap">
-            <span className="shrink-0 text-xs">Read {items.length} files</span>
-            <span className="truncate font-mono text-xs text-muted-foreground">{readRunPreview(items)}</span>
+            <span className="shrink-0 text-xs">{title}</span>
+            {preview ? <span className="truncate font-mono text-xs text-muted-foreground">{preview}</span> : null}
           </span>
         </span>
         <ChevronRight
@@ -617,17 +725,34 @@ function ReadRunActivity({ items }: { items: ToolActivity[] }) {
             open ? "rotate-90 opacity-80" : "opacity-0",
           )}
           aria-hidden="true"
-          data-testid="task-chat-read-run-caret"
+          data-testid={caretTestId}
         />
       </button>
       {open ? (
-        <ol id={listId} className="ml-2.5 flex min-w-0 flex-col border-l border-border pl-2" aria-label="Files read">
+        <ol id={listId} className="ml-2.5 flex min-w-0 flex-col border-l border-border pl-2" aria-label={listLabel}>
           {items.map((item) => (
             <ExpandedActivity key={item.id} item={item} active={false} />
           ))}
         </ol>
       ) : null}
     </li>
+  );
+}
+
+/** The rows of an opened history. */
+export function HistoryRows({ rows, live }: { rows: HistoryRow[]; live: (row: HistoryRow) => boolean }) {
+  return rows.map((row) =>
+    row.kind === "reads" ? (
+      <RunActivity key={row.items[0]!.id} id={`runner-reads:${row.items[0]!.id}`} icon={BookOpen} title={`Read ${row.items.length} files`}
+        preview={readRunPreview(row.items)} listLabel="Files read" runAttributes={{ "data-activity-read-run": row.items.length }}
+        caretTestId="task-chat-read-run-caret" items={row.items} />
+    ) : row.kind === "lookups" ? (
+      <RunActivity key={row.items[0]!.id} id={`runner-lookups:${row.items[0]!.id}`} icon={Search} title={`Looked up ${row.items.length} things`}
+        listLabel="Things looked up" runAttributes={{ "data-activity-lookup-run": row.items.length }} caretTestId="task-chat-lookup-run-caret"
+        items={row.items.map((item) => ({ ...item, lookup: { ...lookupOf(item)!, named: true as const } }) as Activity)} />
+    ) : (
+      <ExpandedActivity key={row.item.id} item={row.item} active={live(row)} />
+    ),
   );
 }
 
@@ -751,11 +876,11 @@ function FoldedActivityGroup({
   };
   const historyId = useId();
   const dockRunId = useTaskChatSessionRun();
-  const activities = item.items.filter(
+  const activities = shownActivities(item.items, full).filter(
     (activity) => presentation(activity, false) !== null &&
       !(dockRunId && activity.kind === "thinking" && !activity.lines.some(line => line.trim())),
   );
-  const latest = activities.at(-1);
+  const latest = liveActivity(activities);
   // Whole prose can leave finished work in the trailing live phase. Its
   // expanded title still names that work; the collapsed live row is unchanged.
   const showSummary = !item.active || (expanded && !activities.some((activity) => presentation(activity, true)?.running));
@@ -823,17 +948,10 @@ function FoldedActivityGroup({
               aria-label="Activity history"
               data-testid="task-chat-runner-activity-list"
             >
-              {(full ? activities.map((item, index) => ({ kind: "single" as const, item, index })) : foldReadRuns(activities)).map((row) =>
-                row.kind === "reads" ? (
-                  <ReadRunActivity key={row.items[0]!.id} items={row.items} />
-                ) : (
-                  <ExpandedActivity
-                    key={row.item.id}
-                    item={row.item}
-                    active={item.active && row.index === activities.length - 1}
-                  />
-                ),
-              )}
+              <HistoryRows
+                rows={full ? activities.map((item, index) => ({ kind: "single" as const, item, index })) : foldReadRuns(activities)}
+                live={(row) => item.active && row.index === activities.length - 1}
+              />
             </ol>
           ) : null}
         </div>
