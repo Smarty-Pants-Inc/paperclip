@@ -131,11 +131,11 @@ safe integer of at least 1 GiB. Invalid values fall back to 20 GiB. No zero or
 unlimited setting is accepted. This quota covers API snapshots, not all company
 attachments. Storage capacity and backend limits still apply.
 
-By default, Paperclip can evict older eligible snapshots to make room. Set
-`PAPERCLIP_RUNNER_API_CAPTURE_EVICTION=off` to refuse new captures with
-`api_response_company_storage_limit` instead if the reservation would exceed
-that quota. Deletions already marked for cleanup still run. Unset the variable
-or use any value other than `off` to keep the default behavior.
+By default, Paperclip deletes no snapshot to make room: a capture that would
+exceed the quota is refused with `api_response_company_storage_limit`. Set
+`PAPERCLIP_RUNNER_API_CAPTURE_EVICTION=on` to let it evict older eligible
+snapshots instead. Any other value keeps the default behavior. Deletions
+already marked for cleanup still run.
 
 While there is clearly room, a save does not add up all stored snapshots under
 the company lock. Each server process adds them up in the background, after 10
