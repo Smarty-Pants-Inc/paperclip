@@ -6,7 +6,8 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, agentWakeupRequests, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds,
+  nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -43,11 +44,29 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   }
 
   /** One turn on the other server, which keeps the session warm. Then a comment starts a run here, and it waits. */
-  async function commentWaits(status: Status, dependency: boolean, colleague = false) {
+  async function commentWaits(status: Status, dependency: boolean, refused?: "saved" | "missing", colleague = false) {
     const other = await t.otherServer();
     await t.say("Check March.", {}, other.wakeup);
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    let savedId: string | undefined;
+    if (refused) {
+      const stamp = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first!.id)))
+        .find(lease => lease.metadata?.nativeHarnessBackup)?.metadata?.nativeHarnessBackup as { completedAt: string } | undefined;
+      await expect.poll(stamp, { timeout: 15_000 }).toBeDefined();
+      const finishedAt = new Date();
+      expect(Date.parse((await stamp())!.completedAt)).toBeLessThan(finishedAt.getTime());
+      await t.db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, first!.id));
+      // A stale expiry without a holder: the exception for a released turn still refuses this save once the task moves.
+      const [owner] = await t.db.update(nativeRunFinalizations).set({ phase: "retryable_failure", failureCode: "completion_evidence_incomplete",
+        leaseExpiresAt: new Date(0), failureDetail: { outstanding: "evidence" } }).where(eq(nativeRunFinalizations.runId, first!.id)).returning();
+      expect(owner).toMatchObject({ leaseOwner: null, resultId: expect.any(String), controllerBootId: expect.any(String) });
+      expect(await t.db.select().from(nativeRunResults).where(eq(nativeRunResults.id, owner!.resultId!))).toMatchObject([{ schemaStatus: "accepted" }]);
+      const backups = await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id));
+      expect(backups).toMatchObject([{ status: "current" }]);
+      savedId = backups[0]!.id;
+      if (refused === "missing") await t.db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.runId, first!.id));
+    }
     const blocker = dependency ? await openBlocker() : randomUUID();
     await t.db.update(issues).set({ status, completedAt: null }).where(eq(issues.id, t.issueId));
     const writer = colleague ? randomUUID() : t.owner;
@@ -63,22 +82,54 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const claim = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.id)))[0]!;
     expect((await claim()).failureDetail, "it waits for the other server").toMatchObject({ waitingForOwner: { runId: first!.id } });
     // The other server hears the request, closes its session and says so on its run.
-    await expect.poll(async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id)))[0]!.failureDetail,
-      { timeout: 30_000, interval: 250 }).toMatchObject({ warmSessionClosed: {} });
-    return { comment: comment!, second, claim, blocker };
+    const owner = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id)))[0]!;
+    if (refused === "missing") {
+      await expect.poll(async () => (await t.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+        .where(sql`${heartbeatRunEvents.runId} = ${first!.id} and ${heartbeatRunEvents.eventType} = 'native.warm_session_close_failed'`))[0]?.payload,
+        { timeout: 15_000 })
+        .toMatchObject({ failureCode: "native_harness_storage_owner_superseded" });
+      expect((await owner()).failureDetail).not.toHaveProperty("warmSessionClosed");
+    } else {
+      await expect.poll(async () => (await owner()).failureDetail, { timeout: refused ? 15_000 : 30_000, interval: 250 })
+        .toMatchObject({ warmSessionClosed: { controllerBootId: (await owner()).controllerBootId } });
+      if (refused) expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id)),
+        "the close did not make another save").toMatchObject([{ id: savedId, status: "current" }]);
+    }
+    return { comment: comment!, first: first!, second, claim, owner, blocker };
   }
+
+  async function recheck(second: typeof heartbeatRuns.$inferSelect) {
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.drainActiveRunExecutions();
+  }
+
+  boxIt.each(["saved", "missing"] as const)("the other server loses storage ownership at close; the turn's current save is %s", async saved => {
+    const { first, second, owner, claim } = await commentWaits("in_progress", false, saved);
+    expect((await owner()).failureDetail).toMatchObject({ outstanding: "evidence" });
+    await recheck(second);
+    if (saved === "missing") {
+      expect((await owner()).failureDetail).not.toHaveProperty("warmSessionClosed");
+      expect((await claim()).failureDetail).toMatchObject({ waitingForOwner: { runId: first.id } });
+      expect(await t.heard(WORDS)).toBe(0);
+      return;
+    }
+    expect((await t.runs())[1]).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    const [opened, resumed] = await t.opens();
+    expect(resumed).toEqual({ event: "resume", thread: opened!.thread });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 200_000);
 
   boxIt.each([["in progress", "in_progress", false, false], ["blocked by another task", "blocked", true, false],
     ["in progress and waits for another task", "in_progress", true, false], ["in progress and waits, an agent wrote", "in_progress", true, true],
     ["todo and waits for another task", "todo", true, false], ["in review and waits for another task", "in_review", true, false]] as const)(
     "is answered in the same conversation once the other server has closed it: the task is %s", async (_how, status, dependency, colleague) => {
-    const { second } = await commentWaits(status, dependency, colleague);
+    const { second } = await commentWaits(status, dependency, undefined, colleague);
     // The server's own re-check, as often as the wait is due. The bound of the wait is ten minutes away.
     for (const end = Date.now() + 45_000; Date.now() < end && (await t.runs())[1]!.status === "running";) {
-      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
-        .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
-      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-      await t.heartbeat.drainActiveRunExecutions();
+      await recheck(second);
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     const opens = await t.opens();
