@@ -1,4 +1,4 @@
-import { chooseDeltaBase, deltaRule, findDeltaBase, hasBase, hasShrunk, keepBeforeShrink, layDeltaBeside, TRIAL_LIMIT_MS, TRIAL_OPEN, trialResult, type Trial } from "./remote-workspace-delta-save.fork.js";
+import { chooseDeltaBase, deltaRule, findDeltaBase, hasBase, hasShrunk, keepBeforeShrink, layDeltaBeside, STORE_MARK, TRIAL_LIMIT_MS, TRIAL_OPEN, trialResult, type Trial } from "./remote-workspace-delta-save.fork.js";
 import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
@@ -1594,6 +1594,7 @@ export async function saveRemoteWorkspace(input: {
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ ...capture,
       ...(mayLeaveOut ? { delta: { saveId: snapshot.id, base: base && { snapshotId: base.id, manifestDigest: base.manifestDigest }, beside: trial !== null, limitMs: trial ? Math.max(0, Math.floor(trial.leftMs)) : DELTA_LIMIT_MS } } : {}),
       ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+    let mark: string | undefined; // Fork: what the store calls this save's object.
     const uploadAndRead = async () => {
       await input.assertOwned();
       const uploadStarted = performance.now();
@@ -1601,7 +1602,7 @@ export async function saveRemoteWorkspace(input: {
       if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
       const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
         companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
-        manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
+        manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming, stored: etag => { mark = etag; },
         ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
       timing.uploadMs = Math.max(0, Math.round(performance.now() - uploadStarted));
       await input.assertOwned();
@@ -1685,7 +1686,7 @@ export async function saveRemoteWorkspace(input: {
           sql`coalesce(${executionWorkspaceSnapshots.metadata}->'uploads', '[]'::jsonb) = '[]'::jsonb`
         )).returning({ id: executionWorkspaceSnapshots.id })
         : await tx.update(executionWorkspaceSnapshots).set({ status: "committed", updatedAt: at,
-          ...(rule ? { metadata: sql`${gitCheck ? withWorkspaceGitCheck(saved.id, gitCheck) : sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb)`} || ${JSON.stringify({ folder: size, ...(tried ? { besideResult: trialResult(trial, offered!.named!, tried) } : {}) })}::jsonb` }
+          ...(rule ? { metadata: sql`${gitCheck ? withWorkspaceGitCheck(saved.id, gitCheck) : sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb)`} || ${JSON.stringify({ folder: size, ...(mark ? { [STORE_MARK]: mark } : {}), ...(tried ? { besideResult: trialResult(trial, offered!.named!, tried) } : {}) })}::jsonb` }
             : gitCheck ? { metadata: withWorkspaceGitCheck(saved.id, gitCheck) } : {}) }).where(and(
           eq(executionWorkspaceSnapshots.id, saved.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
           eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id), eq(executionWorkspaceSnapshots.status, "uploaded"),
