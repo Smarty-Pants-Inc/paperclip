@@ -365,7 +365,7 @@ test("another person's main agent keeps its owner-only refusal for the retry swi
     enabled: true,
   });
   expect(direct.status).toBe(403);
-  expect(direct.body.error).toMatch(/Only its owner or an instance admin/i);
+  expect(direct.body.error).toMatch(/main agent\. You cannot /i);
   expect((await readAgent(annPage, company, annMain.id)).access?.grants ?? [])
     .not.toContainEqual(expect.objectContaining({ permissionKey: "tasks:retry" }));
 
@@ -373,14 +373,14 @@ test("another person's main agent keeps its owner-only refusal for the retry swi
   const existingRefused = beaPage.waitForResponse(isPatchTo(annMain.id, "/permissions"));
   await createSwitch.click();
   expect((await existingRefused).status()).toBe(403);
-  await expect(beaPage.getByText(/Only its owner or an instance admin/i).first()).toBeVisible();
+  await expect(beaPage.getByText(/main agent\. You cannot /i).first()).toBeVisible();
 
   const retrySwitch = beaPage.getByRole("switch", { name: "Can retry tasks" });
   if (await retrySwitch.count()) {
     const refused = beaPage.waitForResponse(isPatchTo(annMain.id, "/permission-grants"));
     await retrySwitch.click();
     expect((await refused).status()).toBe(403);
-    await expect(beaPage.getByText(/Only its owner or an instance admin/i).first()).toBeVisible();
+    await expect(beaPage.getByText(/main agent\. You cannot /i).first()).toBeVisible();
     await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
   }
 
