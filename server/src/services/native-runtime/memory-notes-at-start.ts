@@ -1,5 +1,7 @@
 /// <reference lib="es2024.string" />
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile } from "node:fs/promises";
+import { buffer } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { runnerCommandBytes } from "@paperclipai/adapter-utils/server-utils";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, toolCatalogEntries, type Db } from "@paperclipai/db";
@@ -16,11 +18,51 @@ const intro = "From the shared memory, found for this task by the server. Not fr
 const more = "More: `recall`. What somebody decides or you learn: `retain`.";
 const eventType = "memory_at_start";
 const deadlineMs = 3000;
+const fileTimeoutMs = 250;
+const maxRulesBytes = 4096;
+const defaultMinSemantic = 0.70;
+const defaultMinReranker = 0.30;
+const defaultRules = { minSemantic: defaultMinSemantic, minReranker: defaultMinReranker };
+const threshold = z.number().min(0).max(1);
+const rulesSchema = z.object({ minSemantic: threshold, minReranker: threshold });
+const score = z.number().nullish().catch(null);
 const hit = z.object({
   id: z.uuid(), text: z.string(), document_id: z.string().nullish(),
-  scores: z.object({ semantic: z.number().min(0.70) }),
+  scores: z.object({ semantic: score, reranker: score }),
   occurred_start: z.string().nullish(), mentioned_at: z.string().nullish(), date: z.string().nullish(),
 });
+
+async function readRules(signal: AbortSignal) {
+  const setting = process.env.PAPERCLIP_MEMORY_AT_START_RULES?.trim();
+  if (!setting?.startsWith("@/")) return defaultRules;
+  const load = async () => {
+    const file = await open(setting.slice(1), constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      if (!(await file.stat()).isFile()) return defaultRules;
+      // end is inclusive: read one extra byte to reject, not truncate, oversized files.
+      const bytes = await buffer(file.createReadStream({ end: maxRulesBytes, signal, autoClose: false }));
+      if (bytes.length > maxRulesBytes) return defaultRules;
+      return rulesSchema.parse(JSON.parse(bytes.toString("utf8")));
+    } finally { await file.close(); }
+  };
+  return Promise.race([load(), delay(fileTimeoutMs, defaultRules, { ref: false, signal })]).catch(() => defaultRules);
+}
+
+function selectFacts(results: unknown[], rules: typeof defaultRules) {
+  const hits = results.flatMap(value => {
+    const parsed = hit.safeParse(value);
+    return parsed.success ? [parsed.data] : [];
+  });
+  const by = hits.some(({ scores }) => scores.reranker != null) ? "reranker" : "semantic";
+  const floor = by === "reranker" ? rules.minReranker : rules.minSemantic;
+  const facts = hits.filter(({ scores }) => {
+    const value = scores[by];
+    return value != null && value >= floor;
+  });
+  // Hindsight returns final rank order, not raw reranker score order.
+  if (by === "semantic") facts.sort((a, b) => b.scores.semantic! - a.scores.semantic!);
+  return { facts, rule: { by, floor } as const };
+}
 
 // Fork: a separate run catalog so closing (or timing out) this read cannot close the agent's own tools.
 export async function memoryNotesAtStart({ db, execution, onEvent }: {
@@ -39,6 +81,7 @@ export async function memoryNotesAtStart({ db, execution, onEvent }: {
   let catalog: ReturnType<typeof runAppCatalog> | undefined;
   const ids: string[] = [];
   let reason = "no_connection";
+  let scoring: { by: "semantic" | "reranker" | "mixed"; floor: number | "mixed" } | undefined;
   async function read() {
     let list = setting;
     if (setting.startsWith("@/")) {
@@ -46,7 +89,7 @@ export async function memoryNotesAtStart({ db, execution, onEvent }: {
         // An open blocked on a pipe cannot observe abort. Bound the caller's wait separately.
         const contents = await Promise.race([
           readFile(setting.slice(1), { encoding: "utf8", signal }),
-          delay(250, null, { ref: false, signal }),
+          delay(fileTimeoutMs, null, { ref: false, signal }),
         ]);
         if (contents === null) throw new Error("agent_list_timeout");
         list = contents.trim();
@@ -63,6 +106,7 @@ export async function memoryNotesAtStart({ db, execution, onEvent }: {
       reason = "long_opening";
       return null;
     }
+    const rules = readRules(signal); // Overlap the file read with tool discovery and both recalls.
     const binding = { companyId, agentId, issueId, runId };
     const entries = await db.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries).where(and(
       eq(toolCatalogEntries.companyId, companyId), eq(toolCatalogEntries.status, "active"),
@@ -113,18 +157,16 @@ export async function memoryNotesAtStart({ db, execution, onEvent }: {
       signal.throwIfAborted();
       const payload = result.data?.structuredContent ?? JSON.parse(result.content);
       if (result.data?.isError || payload?.error || !Array.isArray(payload?.results)) throw new Error("invalid_recall");
-      return (payload.results as unknown[]).flatMap(value => {
-        const parsed = hit.safeParse(value);
-        return parsed.success ? [parsed.data] : [];
-      }).sort((a, b) => b.scores.semantic - a.scores.semantic);
+      return selectFacts(payload.results, await rules);
     };
     const [own, shared, history] = await Promise.all([recall(true), recall(false), previous]);
     signal.throwIfAborted();
+    scoring = own.rule.by === shared.rule.by ? own.rule : { by: "mixed", floor: "mixed" };
     const seen = new Set(history.flatMap(({ payload }) => Array.isArray(payload?.ids) ? payload.ids : []));
     const notes = new Set<string>();
     const lines: string[] = [];
     let space = 2500 - intro.length - more.length - 1;
-    for (const [facts, limit] of [[own, 3], [shared, 5]] as const) {
+    for (const [facts, limit] of [[own.facts, 3], [shared.facts, 5]] as const) {
       for (const fact of facts) {
         if (lines.length === limit) break;
         const note = fact.document_id || fact.id;
@@ -161,7 +203,7 @@ export async function memoryNotesAtStart({ db, execution, onEvent }: {
     try { catalog?.close(); } catch { /* the session also expires */ }
   }
   if (!enabled) return null;
-  const payload = { count: text ? ids.length : 0, ids: text ? ids : [], characters: text?.length ?? 0,
+  const payload = { ...scoring, count: text ? ids.length : 0, ids: text ? ids : [], characters: text?.length ?? 0,
     ms: Math.round(performance.now() - started), ...(!text && { reason }) };
   // Only a reserved opening counts as delivered. Don't put the log write on the turn's critical path.
   void newTurn.then(admitted => admitted && onEvent ? onEvent({ eventType, payload }) : undefined).catch(() => {});
