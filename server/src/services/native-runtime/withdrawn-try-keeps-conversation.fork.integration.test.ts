@@ -138,8 +138,26 @@ describeEmbeddedPostgres("a start that never began", () => {
     await write(t.owner, JUNE);
     const last = await answered(JUNE);
     expect(last.nativeSessionId, await seen()).toBe(good.nativeSessionId);
+    expect(last.contextSnapshot?.forceFreshSession, "the stored reset survives selection").toBe(true);
     expect(await conversations(), await seen()).toBe(1);
     expect([await t.heard(MAY), await t.heard(JUNE)], "each message once").toEqual([1, 1]);
+  }, 300_000);
+
+  boxIt("does not infer who withdrew a try recorded before attribution was saved", async () => {
+    const good = await twoTurns();
+    await twoStartsFall(MAY);
+    const retry = (await t.runs()).at(-1)!;
+    outage(false);
+    await whileBusy(async () => {
+      await write(t.owner, JUNE);
+      const cancelled = (await t.runs()).find(run => run.id === retry.id)!;
+      expect(cancelled.resultJson?.supersededByUserId).toBe(t.owner);
+      const { supersededByUserId: _missing, ...legacy } = cancelled.resultJson!;
+      await t.db.update(heartbeatRuns).set({ resultJson: legacy })
+        .where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, retry.id)));
+    });
+    expect((await answered(JUNE)).nativeSessionId, await seen()).not.toBe(good.nativeSessionId);
+    expect(await reached(JUNE)).toBe(0);
   }, 300_000);
 
   boxIt("goes on in the same conversation when two outages in a row ended that way", async () => {
@@ -228,6 +246,11 @@ describeEmbeddedPostgres("a start that never began", () => {
     outage(false);
     const next = heldStart();
     await write(t.owner, JUNE);
+    // The withdrawal still leaves a hold. Let the normal recovery workers
+    // settle and deliver it before waiting for the provider call.
+    await settleUnrecoverableExecutions(t.db, new Date());
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
     await next.begun();
     const { id } = (await t.runs()).at(-1)!;
     await write(ben, JULY);
@@ -310,12 +333,9 @@ describeEmbeddedPostgres("a start that never began", () => {
     return last;
   }
 
-  boxIt.each([["goes on in the same conversation", "ended well"], ["begins a new conversation", "was cut off"], ["keeps the path it had before", "has a different record"]])("%s after starts that a blocker turned away, when the turn before them %s", async (_what, before) => {
-    const good = await twoTurns();
-    if (before === "was cut off") await t.db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", error: "The server lost the run" }).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, good.id)));
+  async function turnThreeAway(good: Awaited<ReturnType<typeof twoTurns>>, owner: string) {
     await t.db.update(issues).set({ status: "todo", completedAt: null }).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
-    const ben = before === "has a different record" ? await colleague() : t.owner;
-    await t.db.update(issues).set({ responsibleUserId: ben }).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
+    await t.db.update(issues).set({ responsibleUserId: owner }).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
     let done = async (): Promise<unknown> => undefined;
     await whileBusy(async () => {
       await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
@@ -334,12 +354,102 @@ describeEmbeddedPostgres("a start that never began", () => {
       await t.drain();
     }
     expect(await turnedAway(), await seen()).toBe(3);
-    expect((await t.runs()).at(-1)!.responsibleUserId, await seen()).toBe(ben);
+    expect((await t.runs()).at(-1)!.responsibleUserId, await seen()).toBe(owner);
     await done();
+  }
+
+  boxIt.each([
+    ["goes on in the same conversation", "ended well"],
+    ["begins a new conversation", "was cut off"],
+    ["begins a new conversation", "was created first but cut off last"],
+    ["keeps the path it had before", "has a different record"],
+  ])("%s after starts that a blocker turned away, when the turn before them %s", async (_what, before) => {
+    const good = await twoTurns();
+    if (before?.includes("cut off")) {
+      // A turn can start last even though it entered the queue first.
+      const first = (await t.runs())[0]!;
+      await t.db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", error: "The server lost the run",
+        ...(before.includes("created first") ? { createdAt: new Date(first.createdAt.getTime() - 1_000) } : {}),
+      }).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, good.id)));
+    }
+    await turnThreeAway(good, before === "has a different record" ? await colleague() : t.owner);
     const last = await takenUpAgain();
     if (before === "ended well") expect(last.nativeSessionId, await seen()).toBe(good.nativeSessionId);
     else expect(last.nativeSessionId, await seen()).not.toBe(good.nativeSessionId);
   }, 300_000);
+
+  const plain = (person: string, body: string) =>
+    page(person, "post", `${t.issueId}/comments`, { body, clientRequestId: randomUUID() });
+
+  // The replacement need not carry a retry link. Observe the actual threads,
+  // not just which person the server recorded on the eventual run.
+  boxIt.each([
+    ["a message waiting during the failure", true],
+    ["a message waiting during the failure", false],
+    ["a scheduled check", true],
+    ["a scheduled check", false],
+    ["an open blocker", false],
+  ] as const)("after a withdrawal with %s, the next message joins before claim (same person: %s)", async (path, same) => {
+    const good = await twoTurns(), person = same ? t.owner : await colleague();
+    const waiting = path === "a message waiting during the failure";
+    if (waiting) {
+      outage(true);
+      await plain(t.owner, MAY);
+      await planned();
+      const second = heldStart();
+      await nextTry();
+      await second.begun();
+      try { await plain(t.owner, JUNE); } finally { second.go(); }
+      await planned();
+    } else await twoStartsFall(MAY);
+    if (path === "a scheduled check") await t.db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 3 * 86_400_000) })
+      .where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
+    const unblock = path === "an open blocker" ? await blocked() : undefined;
+    const retry = (await t.runs()).at(-1)!;
+    outage(false);
+    const message = waiting ? "And August?" : JULY;
+    await whileBusy(async () => {
+      await plain(t.owner, waiting ? JULY : JUNE);
+      await plain(person, message);
+      expect((await t.runs()).find(run => run.id === retry.id)).toMatchObject({
+        status: "cancelled", errorCode: "scheduled_retry_superseded", startedAt: null,
+      });
+    });
+    const last = await answered(message);
+    expect(last.nativeSessionId === good.nativeSessionId, await seen()).toBe(same);
+    expect(await t.heard(message), await seen()).toBeGreaterThan(0);
+    expect((await reached(message)) > 0, await seen()).toBe(same);
+    await unblock?.();
+  }, 300_000);
+
+  boxIt.each(["a withdrawal", "three blocked starts", "no withdrawal"])(
+    "checks a message that joins a later queued retry after %s", async path => {
+      const good = await twoTurns(), ben = await colleague();
+      if (path === "three blocked starts") await turnThreeAway(good, t.owner);
+      else await twoStartsFall(MAY);
+      if (path !== "no withdrawal") {
+        outage(true);
+        if (path === "a withdrawal") await plain(t.owner, JUNE);
+        for (let round = 0; round < 80 && (await t.runs()).at(-1)!.status !== "scheduled_retry"; round++) {
+          await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+          await settleUnrecoverableExecutions(t.db, new Date());
+          await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+          await t.heartbeat.reconcileStrandedAssignedIssues();
+          await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+          await t.heartbeat.promoteDueScheduledRetries(new Date());
+          await t.drain();
+          await advanceStoredTimeBesideWork(t.db, 30_000);
+        }
+        expect((await t.runs()).at(-1)?.status, await seen()).toBe("scheduled_retry");
+      }
+      outage(false);
+      await nextTry();
+      expect((await t.runs()).at(-1)?.status, await seen()).toBe("queued");
+      await plain(ben, JULY);
+      await answered(JULY);
+      expect(await t.heard(JULY), await seen()).toBeGreaterThan(0);
+      expect((await reached(JULY)) > 0, await seen()).toBe(path === "no withdrawal");
+    }, 300_000);
 
   boxIt("goes on in the same conversation when a blocker turned the try away after two starts fell", async () => {
     const good = await twoTurns();
