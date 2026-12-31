@@ -26,6 +26,8 @@ import type {
 const MAX_RECOVERY_TERMINAL_TURNS = 4_096;
 /** Fork: how long a stopped turn may take to say that it has ended. A Runner that hangs says nothing, and keeps its connection. */
 export const stoppedTurnTiming = { limitMs: 120_000 };
+const UNANSWERED_STOP_QUIET_MS = 35_000;
+const UNANSWERED_STOP_LIMIT_MS = 300_000;
 const MAX_RECOVERY_TERMINAL_BYTES = 8 * 1024 * 1024;
 const MAX_RECOVERY_TERMINAL_FINGERPRINT_BYTES = 256 * 1024;
 const MAX_RECOVERY_SEMANTIC_RESULT_BYTES = 8 * 1024 * 1024;
@@ -474,27 +476,32 @@ class HarnessNativeSession implements NativeSession {
   #stoppedTurnTimer: ReturnType<typeof setTimeout> | null = null;
   /** The last turn has ended and no other has begun: a Stop has nothing to wait for. */
   #betweenTurns = false;
+  #observedTurnId?: string;
+  #unansweredStop?: { turnId: string; until: number; limit: number };
   #endEventWait: ((error: Error) => void) | null = null;
 
   #limitStoppedTurn() {
     if (this.#stoppedTurnTimer !== null) return;
     const after = (wait: number) => {
       this.#stoppedTurnTimer = setTimeout(() => {
+        const remaining = (this.#unansweredStop?.until ?? 0) - Date.now();
+        if (remaining > 0) return after(remaining);
         // Nobody waits just now: the last event is still being written down. What has come in since is read first.
         if (this.#endEventWait === null) after(1_000);
         else this.#endEventWait(new NativeStoppedTurnUnansweredError());
       }, wait);
       this.#stoppedTurnTimer.unref?.();
     };
-    after(stoppedTurnTiming.limitMs);
+    after(this.#unansweredStop ? UNANSWERED_STOP_QUIET_MS : stoppedTurnTiming.limitMs);
   }
 
   #clearStoppedTurnLimit() {
     if (this.#stoppedTurnTimer !== null) clearTimeout(this.#stoppedTurnTimer);
     this.#stoppedTurnTimer = null;
+    this.#unansweredStop = undefined;
   }
 
-  /** Fork: the driver's events. After a Stop they are waited for until its limit, two minutes, is over, also when some still come. */
+  /** Fork: bound the wait for the driver's events after Stop without interrupting an append already in progress. */
   async *#eventsWithinStopLimit(): AsyncIterable<PrpEvent> {
     const events = this.#session.events()[Symbol.asyncIterator]();
     let silent = false;
@@ -603,6 +610,7 @@ class HarnessNativeSession implements NativeSession {
     this.#explicitlyCancelled = false;
     this.#stopRequested = false;
     this.#providerTurnWaitEnded = false;
+    this.#observedTurnId = undefined;
     this.#clearStoppedTurnLimit();
   }
 
@@ -631,6 +639,17 @@ class HarnessNativeSession implements NativeSession {
     const observedPendingInputs = new Map<string, Record<string, unknown>>();
     try {
       for await (const providerEvent of this.#eventsWithinStopLimit()) {
+        if (providerEvent.eventType === "turn.started") this.#observedTurnId = providerEvent.turnId;
+        // Count activity before cancellation drops ordinary output. A late reply gets the usual drain;
+        // actual writing renews the quiet period. Neither permits publication or a second interrupt.
+        const stop = this.#unansweredStop;
+        if (stop && providerEvent.turnId === stop.turnId && providerEvent.eventType.startsWith("item.")) {
+          const ack = providerEvent.payload.kind === "interrupt_acknowledgement";
+          if (!ack || providerEvent.payload.status === "acknowledged") {
+            const grace = ack ? stoppedTurnTiming.limitMs : UNANSWERED_STOP_QUIET_MS;
+            stop.until = Math.min(stop.limit, Math.max(stop.until, Date.now() + grace));
+          }
+        }
         // Stop may win publication after the provider result already settled.
         // Preserve that terminal proof, with the operator's cancelled disposition.
         let event = providerEvent;
@@ -856,6 +875,7 @@ class HarnessNativeSession implements NativeSession {
     this.#terminal = null;
     // Fork: a Stop of the turn before must not cut this one.
     this.#betweenTurns = false;
+    this.#observedTurnId = undefined;
     this.#clearStoppedTurnLimit();
     try {
       const started = await this.#session.startTurn(input);
@@ -909,7 +929,7 @@ class HarnessNativeSession implements NativeSession {
     return this.#withProtocolIntegrity(() => this.#session.settleCancelledTurn?.(input) ?? null);
   }
 
-  cancel(input: { reason: string; signal: AbortSignal; failureCleanup?: boolean }) {
+  cancel(input: Parameters<NonNullable<NativeSession["cancel"]>>[0]) {
     if (input.signal.aborted) {
       throw (
         input.signal.reason ?? new Error("native session cancellation aborted")
@@ -919,7 +939,14 @@ class HarnessNativeSession implements NativeSession {
     // interruption happens afterward as passive cleanup, so a slow or broken
     // transport cannot synthesize or publish new accepted output for the turn.
     if (input.failureCleanup === true) this.#explicitlyCancelled = true;
-    else this.revokeTurnPublication();
+    else {
+      if (!this.#stopRequested && !this.#betweenTurns && input.unconfirmedStopTurnId && input.unconfirmedStopTurnId === this.#observedTurnId) {
+        this.#clearStoppedTurnLimit();
+        const now = Date.now();
+        this.#unansweredStop = { turnId: input.unconfirmedStopTurnId, until: now + UNANSWERED_STOP_QUIET_MS, limit: now + UNANSWERED_STOP_LIMIT_MS };
+      }
+      this.revokeTurnPublication();
+    }
     const interrupt = this.#session.interrupt;
     return {
       ...(this.terminalDrainTimeoutMs === undefined ? {} : { terminalDrainTimeoutMs: this.terminalDrainTimeoutMs }),
