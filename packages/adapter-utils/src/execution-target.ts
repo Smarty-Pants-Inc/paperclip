@@ -44,6 +44,7 @@ import {
   DEFAULT_SANDBOX_CALLBACK_BRIDGE_MAX_BODY_BYTES,
   HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
   parseCanonicalSandboxBridgePath,
+  removeSandboxCallbackBridgeStart,
   runSandboxBridgeControlCommand,
   SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT,
   SANDBOX_CALLBACK_BRIDGE_HTTP2_MODE,
@@ -53,6 +54,7 @@ import {
   syncRemoteTextFileWithHashSkip,
   syncRemoteTextFilesWithHashSkip,
   syncSandboxCallbackBridgeEntrypoint,
+  type SandboxCallbackBridgeStartStep,
 } from "./sandbox-callback-bridge.js";
 import {
   createHttp2BridgeServer,
@@ -4978,6 +4980,22 @@ async function closeDuplexChannelWithinBudget(
   }
 }
 
+/** Fork: remove what a start of the bridge below that failed can have left in the box. `runtimeRootDir` is that start's own. */
+export async function removeFailedPaperclipBridgeStart(input: {
+  target: AdapterExecutionTarget | null | undefined;
+  runtimeRootDir: string;
+}): Promise<void> {
+  if (input.target?.kind !== "remote") return;
+  const bridgeRuntimeDir = path.posix.join(input.runtimeRootDir, "paperclip-bridge");
+  await removeSandboxCallbackBridgeStart({
+    runner: adapterExecutionTargetCommandRunner(input.target),
+    remoteCwd: input.target.remoteCwd,
+    bridgeRuntimeDir,
+    queueDir: path.posix.join(bridgeRuntimeDir, "queue"),
+    shellCommand: adapterExecutionTargetShellCommand(input.target),
+  });
+}
+
 export async function startAdapterExecutionTargetPaperclipBridge(input: {
   runId: string;
   target: AdapterExecutionTarget | null | undefined;
@@ -5020,6 +5038,9 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
   // default is a no-op recorder, so the surface stays inert until the host injects
   // a real recorder.
   duplexObservabilityRecorder?: DuplexObservabilityRecorder | null;
+  /** Fork: called before each box command of a file bridge's start, so a caller can name the command that failed.
+   * It may throw to end the start there. */
+  beforeStep?: (step: SandboxCallbackBridgeStartStep) => void;
 }): Promise<AdapterExecutionTargetPaperclipBridgeHandle | null> {
   if (!adapterExecutionTargetUsesPaperclipBridge(input.target)) {
     return null;
@@ -5547,9 +5568,14 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
 
   // Fork: see `abandon` on the handle.
   let abandoned = false, paused = false;
+  let endedByCaller = false;
+  const beforeStep = (step: SandboxCallbackBridgeStartStep) => {
+    try { input.beforeStep?.(step); } catch (error) { endedByCaller = true; throw error; }
+  };
   let server: Awaited<ReturnType<typeof startSandboxCallbackBridgeServer>> | null = null;
   let worker: Awaited<ReturnType<typeof startSandboxCallbackBridgeWorker>> | null = null;
   try {
+    beforeStep("create the queue folders");
     const client = createCommandManagedSandboxCallbackBridgeQueueClient({
       runner: {
         ...runner,
@@ -5594,11 +5620,12 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       timeoutMs: bridgeTimeoutMs,
       maxBodyBytes,
       shellCommand,
+      beforeStep,
     });
   } catch (error) {
     await Promise.allSettled([
       server?.stop(),
-      worker?.stop(),
+      worker?.stop({ drain: !endedByCaller }), // Fork: a caller that ends the start wants no further call in the sandbox.
       bridgeAsset.cleanup(),
     ]);
     throw error;
