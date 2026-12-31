@@ -256,6 +256,36 @@ describe("a free place goes to the most important waiting task", () => {
     expect(line([run("b", "busy"), run("i1", "idle", { agentIdle: true }), run("i2", "idle", { agentIdle: true, cutOff: true })])).toEqual(["i2", "b", "i1"]);
     expect(line([run("b", "busy"), run("f", "full", { agentRoom: 0, cutOff: true })])).toEqual(["b", "f"]);
     expect(line([run("p1", "busy", { person: true }), run("p2", "busy", { person: true, cutOff: true })])).toEqual(["p1", "p2"]);
+    // What was cut off comes back first, then what a reader of finished work has to read, then an idle agent's run.
+    expect(line([run("b", "busy"), run("i", "idle", { agentIdle: true }), run("r", "reader", { readsFinishedWork: true }),
+      run("c", "cut", { cutOff: true })])).toEqual(["c", "r", "i", "b"]);
+  });
+
+  const reading = async (priority: Priority) =>
+    waits(priority, { agentId: await agent({ role: "designer", metadata: { readsFinishedWork: true } }) });
+
+  it("uses a finished-work reader of any role as a tie-breaker, behind people and higher priorities", async () => {
+    const s = server(5);
+    const older = await waits("medium"), read = await reading("medium"), nextRead = await reading("medium");
+    const urgent = await waits("high"), asked = await waits("low", { asked: "issue_commented" });
+    await s.drain();
+    expect(s.started).toEqual([asked, urgent, read, nextRead, older].map(run => run.runId));
+  });
+
+  it("keeps the longest wait's place even with several finished-work readers", async () => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
+    const s = server(2), oldest = await waits("low"), first = await reading("high");
+    await reading("high");
+    await s.drain();
+    expect(s.started).toEqual([first.runId, oldest.runId]);
+  });
+
+  it("keeps age order without a boolean finished-work reader mark", async () => {
+    const s = server(3), older = await waits("medium");
+    const off = await waits("medium", { agentId: await agent({ metadata: { readsFinishedWork: false } }) });
+    const text = await waits("medium", { agentId: await agent({ metadata: { readsFinishedWork: "true" } }) });
+    await s.drain();
+    expect(s.started).toEqual([older.runId, off.runId, text.runId]);
   });
 
   it("asks who goes first before an agent goes on with its own next task", async () => {

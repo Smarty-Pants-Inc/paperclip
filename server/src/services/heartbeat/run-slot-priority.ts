@@ -91,6 +91,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     }),
     id: r.id, companyId: r.companyId, agentId: r.agentId, issueId: i.id, projectId: i.projectId, priority: i.priority,
     reserved: reservedRunSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
+    readsFinishedWork: sql<boolean>`coalesce(${agents.metadata}->'readsFinishedWork' = 'true'::jsonb, false)`,
     // How many more runs its agent can take now; none while the agent may not work.
     agentRoom: sql<number>`(case when ${agents.lifecycleState} = 'ready'
         and ${agents.status} not in ('paused', 'terminated', 'pending_approval') then ${maxConcurrentRunsSql()}
@@ -114,12 +115,13 @@ type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[numb
 const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
 
 /** The line at a free place: what a person asked for, then by the task's priority. Within one priority, first what a lost
- * machine or this server cut off, as it had its place already; then one run of each agent that has nothing at work, or one
- * busy agent after another could keep it waiting for hours; then the longest wait. An agent that asks (`agentIds`, its turn
- * has just ended) goes on with what a person asked of it meanwhile. `waiting` comes longest wait first. */
+ * machine or this server cut off, as it had its place already; then what a reader of finished work has to read; then one
+ * run of each agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the
+ * longest wait. An agent that asks (`agentIds`, its turn has just ended) goes on with what a person asked of it meanwhile.
+ * `waiting` comes longest wait first. */
 export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlySet<string>) {
   const line = waiting.map((run, age) => ({ ...run, age, checked: false, rank: run.person ? 0 : priorityRank(run.priority),
-    lift: run.cutOff && run.agentRoom > 0 && !run.person ? 2 : 0 }))
+    lift: run.person || run.agentRoom <= 0 ? 0 : run.cutOff ? 3 : run.readsFinishedWork ? 2 : 0 }))
     .sort((a, b) => a.rank - b.rank || (a.person ? Number(agentIds.has(b.agentId)) - Number(agentIds.has(a.agentId)) : 0) || b.lift - a.lift || a.age - b.age);
   // Only its best run, whatever the rest of its queue: with that one it is at work.
   const served = new Set<string>();
