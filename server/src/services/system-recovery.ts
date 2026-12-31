@@ -1,6 +1,5 @@
 import { notifyIssueGraphRecovery, notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { logRecoveryAssignment } from "./issue-recovery-actions.js";
-import { handOffProviderCrash } from "./native-interruption-continuation.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
@@ -107,7 +106,8 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
           eq(issueRecoveryActions.companyId, source.companyId),
           eq(issueRecoveryActions.sourceIssueId, source.issueId),
           eq(issueRecoveryActions.kind, "active_run_watchdog"),
-          inArray(issueRecoveryActions.cause, [...NATIVE_HANDOFF_CAUSES]),
+          // Fork: not a crash. Its message goes on by itself, and its own bound of 30 minutes tells a person.
+          inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES.filter(cause => cause !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE)),
           sql`${issueRecoveryActions.evidence}->>'runId' = ${next.sourceRunId}`,
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
           eq(issueRecoveryActions.ownerType, "system"),
@@ -116,15 +116,11 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
         )).orderBy(desc(issueRecoveryActions.createdAt), desc(issueRecoveryActions.id)).limit(1).for("update");
         if (sibling && run && holdStillCurrent(task, run, sibling)) {
           const now = new Date();
-          if (sibling.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
-            await handOffProviderCrash(tx as unknown as Db, sibling, "recovery_exhausted", now);
-          } else {
-            const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
-              .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
-            if (assigned) {
-              await notifyIssueGraphRecovery(tx, { companyId: source.companyId, issueId: source.issueId, runId: next.sourceRunId });
-              await logRecoveryAssignment(tx, assigned, sibling, "recovery_exhausted");
-            }
+          const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+            .where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, sibling.id), eq(issueRecoveryActions.ownerType, "system"))).returning();
+          if (assigned) {
+            await notifyIssueGraphRecovery(tx, { companyId: source.companyId, issueId: source.issueId, runId: next.sourceRunId });
+            await logRecoveryAssignment(tx, assigned, sibling, "recovery_exhausted");
           }
         }
       }
@@ -181,17 +177,49 @@ export async function loadSystemRecovery(db: Db, source: WorkspaceRecoverySource
   return readSystemRecovery(row?.evidence);
 }
 
+const RUN_ID_UUID_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
 export async function nextWorkspaceRecoveryAt(db: Db): Promise<number | null> {
-  const rows = await db.select({ at: sql<number>`case
+  // Materialize the narrow set of pending/active/unsettled-exhausted recovery
+  // actions before joining heartbeat_runs so completed historical rows never
+  // evaluate the regex runId join or correlated lease/issue probes.
+  const recoveryCandidates = db.$with("recovery_candidates").as(
+    db.select({
+      id: issueRecoveryActions.id,
+      runId: sql<string>`case when ${issueRecoveryActions.evidence}->>'runId' ~* ${RUN_ID_UUID_PATTERN}
+        then (${issueRecoveryActions.evidence}->>'runId')::uuid end`.as("run_id"),
+    }).from(issueRecoveryActions).where(and(
+      sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,policyVersion}' = '1'`,
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'`,
+      sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,schema}' = 'paperclip.workspace-recovery.v1'`,
+      sql`${issueRecoveryActions.evidence}->>'runId' ~* ${RUN_ID_UUID_PATTERN}`,
+      sql`(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
+        or ${issueRecoveryActions.evidence}->'historicalWorkspaceSource'->>'schema' = 'paperclip.historical-workspace-source.v1'
+        or ${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`,
+      sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')
+        or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'
+          and ${issueRecoveryActions.evidence}->'retainedSourceFallback' is null
+          and (${issueRecoveryActions.status} in ('active', 'escalated')
+            or (${issueRecoveryActions.cause} in ('native_continuation_requires_reconciliation', 'legacy_execution_requires_reconciliation')
+              and ${issueRecoveryActions.status} = 'resolved'
+              and ${issueRecoveryActions.outcome} = 'blocked')))
+        or (${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'
+          and ${issueRecoveryActions.evidence}->>'bootstrapPreparationSettledAt' is not null
+          and coalesce(${issueRecoveryActions.evidence}->>'bootstrapPreparationContinuation', 'pending') = 'pending'))`,
+    )).offset(0),
+  );
+  const rows = await db.with(recoveryCandidates).select({ at: sql<number>`case
     when ${retainedSourceFallbackPendingCondition()} then ${retainedSourceFallbackDueAt()}
     when ${stopProofRearmPendingCondition()} then ${stopProofRearmDueAt()}
     when ${capturePolicyRearmPendingCondition()} then ${capturePolicyRearmDueAt()}
     when jsonb_typeof(${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}') = 'number'
     then (${issueRecoveryActions.evidence}#>>'{systemRecovery,nextAttemptAt}')::bigint else 0 end` })
-    .from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
+    .from(recoveryCandidates)
+    .innerJoin(issueRecoveryActions, eq(issueRecoveryActions.id, recoveryCandidates.id))
+    .innerJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
-      eq(heartbeatRuns.id, sql`case when ${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        then (${issueRecoveryActions.evidence}->>'runId')::uuid end`),
+      eq(heartbeatRuns.id, recoveryCandidates.runId),
       sql`${heartbeatRuns.status} in ('failed', 'interrupted', 'timed_out', 'cancelled', 'succeeded')`,
     )).where(and(
       workspaceRecoverySourceEligible(true),

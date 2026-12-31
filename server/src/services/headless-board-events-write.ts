@@ -17,6 +17,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { sqlEffectiveLabelKey } from "./issue-visibility.js";
 import { publishLiveEvent } from "./live-events.js";
+import { storableJson } from "./storable-json.fork.js";
 
 export type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -236,7 +237,7 @@ export async function appendBoardEvents(
         ? input.actor.agentName ?? null
         : null;
     const actorProfile = input.actor.actorProfile ?? null;
-    const payloadObj = input.payload ?? {};
+    const payloadObj = storableJson(input.payload ?? {});
     const payloadJson = JSON.stringify(payloadObj);
     const issueIdVal = input.issueId ?? null;
 

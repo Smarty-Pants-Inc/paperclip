@@ -100,6 +100,7 @@ export const CONTINUATION_REFUSAL_EXHAUSTED_CAUSE = "automatic_continuation_refu
  * (stranded work, interrupted sessions, unknown codes) is a recovery outcome. */
 const WAITING_RECOVERY_CAUSES: Readonly<Record<string, WaitingReason>> = {
   configuration_incomplete: "credential",
+  dot_remote_workspace_access_unavailable: "credential",
   ownership_owner_unprovable: "board_confirmation",
   fresh_continuation_limit_reached: "board_confirmation",
   [CONTINUATION_REFUSAL_EXHAUSTED_CAUSE]: "board_confirmation",

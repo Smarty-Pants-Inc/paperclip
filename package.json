@@ -65,7 +65,7 @@
     "storybook-visual:baseline": "node scripts/storybook-visual-baseline.mjs",
     "test:storybook-visual": "node scripts/storybook-visual-baseline.mjs download && node scripts/storybook-visual-baseline.mjs verify && pnpm build-storybook && npx playwright test --config tests/storybook-visual/playwright.config.ts",
     "test:storybook-visual:update": "node scripts/storybook-visual-baseline.mjs download && pnpm build-storybook && npx playwright test --config tests/storybook-visual/playwright.config.ts --update-snapshots && node scripts/storybook-visual-baseline.mjs pack",
-    "test:e2e": "node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/playwright.config.ts",
+    "test:e2e": "PAPERCLIP_ANNOUNCEMENTS_ENABLED=${PAPERCLIP_ANNOUNCEMENTS_ENABLED:-false} node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/playwright.config.ts",
     "test:e2e:runner": "node cli/node_modules/tsx/dist/cli.mjs tests/runner-e2e/launch.ts",
     "test:e2e:runner:image-id": "node cli/node_modules/tsx/dist/cli.mjs tests/runner-e2e/daytona-image-content.ts",
     "test:e2e:runner:judge-first-task": "node cli/node_modules/tsx/dist/cli.mjs tests/runner-e2e/first-task-judge.ts",
@@ -99,7 +99,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.62.1",
-    "agentmail": "^0.5.31",
+    "agentmail": "^0.5.61",
     "cross-env": "^10.1.0",
     "esbuild": "^0.28.2",
     "oxc-parser": "0.127.0",
@@ -133,7 +133,7 @@
     },
     "overrides": {
       "@agentclientprotocol/codex-acp@1.6.2>@openai/codex": "0.177.4",
-      "@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk": "0.3.328",
+      "@agentclientprotocol/claude-agent-acp@0.73.0>@anthropic-ai/claude-agent-sdk": "0.3.354",
       "rollup": ">=4.59.0",
       "react": "^19.2.8",
       "react-dom": "^19.2.8",

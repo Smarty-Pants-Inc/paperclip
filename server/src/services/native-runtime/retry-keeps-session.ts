@@ -1,8 +1,10 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, lt, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
+import { readProviderFailure } from "@paperclipai/shared";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
+import { hasOutput, lastTurnRefused } from "./native-provider-failure-evidence.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
 
 /** A stopped run that says its own session can never be loaded again. */
@@ -58,20 +60,37 @@ async function canResumeLostContinuation(tx: Db, run: typeof heartbeatRuns.$infe
   return parent?.context != null && !keptSessionOnRetry(parent.context);
 }
 
+/** Fork: a person presses Retry after the server's own second try, or an earlier Retry, broke off too. The press goes on in the saved
+ * conversation, as a message does, as long as one of its last two runs got something done. After two runs that did nothing it begins a new
+ * one. So it does after a refusal, for the refused text still stands in the conversation, and when the provider rejected the request as such,
+ * for example because it is too long: the press would only send the same once more. */
+async function conversationStillWorks(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string): Promise<boolean> {
+  if (!run.nativeSessionId || readProviderFailure(record(run.resultJson).providerFailure)?.category === "invalid_request") return false;
+  const refused = await lastTurnRefused(tx, { companyId: run.companyId, issueId, agentId: run.agentId });
+  if (refused?.nativeSessionId === run.nativeSessionId) return false;
+  if (await hasOutput(tx, run, null)) return true;
+  const [before] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeIssueId, issueId),
+    eq(heartbeatRuns.nativeSessionId, run.nativeSessionId), lt(heartbeatRuns.createdAt, run.createdAt)))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return before !== undefined && hasOutput(tx, before, null);
+}
+
 /** Ours. The caller holds the issue lock and has already authenticated the task Retry
  * (a person's click, or the sweeper pressing it under a board user's Retry grant).
  * True only when the stopped run is the assignee's failed Pi run of this task, its own checkpoint names its own
  * session, the task's saved session pointer was written by that run and names that same session, no exact resume of
- * it was refused, the task has no external chat, and no earlier resume of that session failed too (one resume per
- * failed chain, unless that resume was the automatic continuation and it ended by process loss). An empty or
- * older pointer, or a session already refused as unusable, leaves Retry stock.
+ * it was refused, the task has no external chat, and no earlier resume of that session failed too, unless that
+ * resume was the automatic continuation and it ended by process loss, or the session still works for the person who
+ * presses (conversationStillWorks). An empty or older pointer, or a session already refused as unusable, leaves Retry stock.
  * It only withdraws the Retry's own fresh request: stock preparation (workspace, configuration, credential identity,
  * deleted content), checkpoint selection, the sandbox and the provider still decide whether the session resumes. */
 export async function retryKeepsSession(tx: Db, input: RetrySource): Promise<boolean> {
   return await retrySessionDecision(tx, input) === true;
 }
 
-type RetrySource = { companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string };
+/** `pressed`: a person pressed Retry. The server's own starts leave it out: they resume once per failed chain. */
+type RetrySource = { companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string; pressed?: boolean };
 
 /** Only the crash disposition worker waits for publication. An ordinary Retry still needs a positive proof now. */
 export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<boolean | "awaiting_publication"> {
@@ -93,12 +112,13 @@ export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<
   if (isPiChatStartupModelRejection(source, source.driverKind, await readPiChatTerminalAttempt(tx, source))) return false;
   // One resume per failed chain: stock's own continuation, or an earlier Retry that kept the session (or a bounded
   // retry that copied that Retry's context), already tried it. Stock's own Retry context always asks for fresh.
-  // One exception (smarty-dev#23133): this person's Retry may resume after the automatic continuation when that
-  // continuation ended by process loss with its session backup current; a lost process does not show the session
-  // is unusable. Only a person's Retry reaches this check; automatic retries stay fresh.
-  if (keptSessionOnRetry(source.contextSnapshot)) return false;
-  if (await isFailedTurnContinuationRun(tx, source, input.issueId)
-      && !await canResumeLostContinuation(tx, source, input.issueId)) return false;
+  // One exception: after the automatic continuation when that continuation ended by process loss
+  // with its session backup current; a lost process does not show the session is unusable. A person's own press is
+  // asked anew each time: it goes on while the session still works.
+  const kept = keptSessionOnRetry(source.contextSnapshot);
+  if ((kept || await isFailedTurnContinuationRun(tx, source, input.issueId))
+      && (kept || !await canResumeLostContinuation(tx, source, input.issueId))
+      && !(input.pressed && await conversationStillWorks(tx, source, input.issueId))) return false;
   // A task bound to an external chat continues a Board Retry in a fresh session as the person who pressed it, never
   // with the external requester's authority (doc/connections/GITHUB.md): it stays stock.
   const [connected] = await tx.select({ id: chatConversations.id }).from(chatConversations).where(and(

@@ -284,6 +284,23 @@ changes. A new grant with mandatory instructions can require a continuation.
 The live contract uses a distinct checkpoint fingerprint. Legacy runs keep
 their original names and offsets. See the [Runner guide](../packages/paperclip-runner/README.md).
 
+For a live call that returns `run_tool_unavailable`, search again. Use the
+exact `name` and `ref` from one fresh result only if the action is still
+permitted. For an execution denial with a verified reference, the tool
+access audit records
+`referencedCatalogEntryId` and `denialCause` on the denied call. The public
+error omits both fields. Schema reads and read-only checks do not execute
+actions or create denied-call records.
+
+While a plugin describes its workspace, Core can fetch and authorize one
+batch of assigned app actions. This work runs during `tool_authority`.
+After the plugin reports its capabilities, `tool_selection` fits direct
+actions into the remaining count and byte limits in one pass. If the
+Runner rejects the initial catalog for capacity before a turn starts,
+Core can retry once with search and call after it confirms that the first
+attempt has stopped. The retry uses the replacement task's workspace tools.
+App permissions stay the same.
+
 Test questions, saved plan revisions, approval before task handoff, status
 lookups, and `/new` preserving chat history. Hiring additionally requires the
 operator-controlled [runner API tools](runner-api-tools.md) rollout; enabling
@@ -517,7 +534,11 @@ use their separate authenticated setup.
 
 Project discovery through `list_projects` returns up to 50 compact summaries.
 It uses `GET /api/companies/:companyId/projects?view=summary&limit=50&cursor=...`;
-the cursor is optional. The database reads bounded summary projections. Agent
+the cursor is optional. `includeArchived=true` adds archived projects. Each row has
+`archivedAt` (an ISO string or `null`) and `taskCount`, the same count the full list
+returns: the project's tasks the caller may read, conversations excluded. The count
+runs once per response, for the returned page only. The database
+reads bounded summary projections. Agent
 and run trust boundaries narrow database candidates before per-project access
 checks. Projects with their own authorization policy remain candidates because
 that policy can contribute scope; every result still passes the full access check.

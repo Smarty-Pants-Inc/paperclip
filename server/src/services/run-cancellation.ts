@@ -27,6 +27,12 @@ export function readRunCancellation(result: Run["resultJson"] | undefined): RunC
     reason: entry.reason.slice(0, 512), recordedAt: entry.recordedAt };
 }
 
+/** Fork: a run whose turn didn't end after a person's Stop is cancelled later. The Stop itself is what orders the messages around it. */
+function stopTime(result: Run["resultJson"]): Date {
+  const stopped = new Date(typeof result?.turnStoppedAt === "string" ? result.turnStoppedAt : Number.NaN), now = new Date();
+  return stopped < now ? stopped : now;
+}
+
 export function requestedRunCancellation(result: Run["resultJson"], reason: string): RunCancellation {
   const queued = typeof result?.queuedCommentInterruptQueueId === "string";
   const actorType = result?.cancelledByActorType ?? result?.interruptedByActorType;
@@ -37,7 +43,7 @@ export function requestedRunCancellation(result: Run["resultJson"], reason: stri
   return { source, expected: true, initiator: {
     type: user ? "user" : agent ? "agent" : "system",
     ...(typeof actorId === "string" ? { id: actorId } : {}),
-  }, reason: reason.slice(0, 512), recordedAt: new Date().toISOString() };
+  }, reason: reason.slice(0, 512), recordedAt: stopTime(result).toISOString() };
 }
 
 const LEGACY_CONTROLLER_LEASE_LOSS_CAUSES = ["renewal_rejected", "renewal_deadline", "renewal_error"] as const;
