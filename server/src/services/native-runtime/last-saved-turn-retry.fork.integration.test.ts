@@ -1,12 +1,14 @@
 // Real queue, delivery, Runner, journal and object storage. Seed the interrupted turn at the point
 // where its sandbox has restarted. The provider and the model are the sandbox fixture's stand-ins.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
-import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { lastSavedTurn, newestRealTurn } from "./last-saved-turn.fork.js";
 
@@ -39,12 +41,28 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     await close();
     expect((await current()).runId).toBe(saved.id);
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
-    const recover = async () => {
-      await settleUnrecoverableExecutions(db, new Date(Date.now() + 60_000));
-      await deliverReconciledExecutions(db, t.heartbeat.wakeup);
+    // Draining the queue alone doesn't settle the fallen start's lease or release a waiting comment.
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: t.pluginWorkerManager });
+    const recover = async (who = "the server") => {
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      if (who === "the person") {
+        await Promise.all(await reconcileRetainedWorkspaces(db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      } else {
+        await settleUnrecoverableExecutions(db, new Date(Date.now() + 60_000));
+        await deliverReconciledExecutions(db, t.heartbeat.wakeup);
+      }
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    };
+    const afterCrash = async (failedId: string, who = "the server") => {
+      // Stop at the first successor, even if it fails. Never send another wake to make the test pass.
+      const admitted = async () => (await t.runs()).at(-1)!.id !== failedId;
+      if (!await admitted()) await waitForCondition("the next start after the crash", async () => {
+        await recover(who);
+        return admitted();
+      }, 90_000);
       return t.drain();
     };
-    return { ...t, current, shorter, saved, recover, session: { companyId, agentId, issueId, sessionId: saved.nativeSessionId! } };
+    return { ...t, current, shorter, saved, recover, afterCrash, session: { companyId, agentId, issueId, sessionId: saved.nativeSessionId! } };
   }
 
   async function cutTurn() {
@@ -82,23 +100,21 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
 
   boxIt.each(["the server", "the person"])("%s resumes the same two turns and delivers each message once", async who => {
     const t = await fallenOpening(), { db, saved, fallen, cut } = t;
+    const current = await t.current();
+    expect(current.runId, "the opening did not replace its source").toBe(saved.id);
     if (who === "the person") {
       // Model the older publication with a real, shorter archive in the very same scope. A thread ID alone cannot catch it.
-      const current = await t.current();
       await db.update(nativeHarnessBackups).set({ status: "superseded", updatedAt: new Date() }).where(eq(nativeHarnessBackups.id, current.id));
       await db.update(nativeHarnessBackups).set({ status: "current", runId: fallen.id }).where(eq(nativeHarnessBackups.id, t.shorter.id));
       expect((await t.current()).runId).toBe(fallen.id);
       await t.say(NEXT);
-    } else {
-      expect.soft((await t.current()).runId, "the opening did not replace its source").toBe(saved.id);
-      await t.recover();
     }
-    const runs = await t.drain(), next = runs.at(-1)!;
+    const runs = await t.afterCrash(fallen.id, who), next = runs.at(-1)!;
     expect(runs).toHaveLength(5);
     if (who === "the server") expect(next).toMatchObject({ retryOfRunId: fallen.id, contextSnapshot: { requireSameSession: true } });
     expect(next, next.error ?? "second opening").toMatchObject({ status: "succeeded", nativeSessionId: saved.nativeSessionId,
       runnerProfileJson: { lastSavedTurn: { savedRunId: saved.id, lostRunId: cut, missingRunIds: [cut], openingRunIds: [fallen.id],
-        retry: { failedRunId: fallen.id }, answers: 0 } } });
+        retry: { failedRunId: fallen.id, manifestSha256: current.manifestSha256 }, answers: 0 } } });
     const turns = await t.turns();
     expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
     expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
@@ -107,6 +123,7 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(turns[2]!.text!.split(NEXT)).toHaveLength(who === "the person" ? 2 : 1);
     expect(await db.select().from(issueComments).where(eq(issueComments.clientRequestId, `last-saved-turn:${cut}`))).toHaveLength(1);
     await t.recover();
+    expect(await t.drain()).toHaveLength(5);
     expect(await t.turns()).toHaveLength(3);
   }, 360_000);
 
@@ -116,8 +133,10 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     await t.start();
     const opening = (await t.runs()).at(-1)!;
     try {
+      // Count the Runner's event, not the second copy emitted for the page.
       await expect.poll(async () => (await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, opening.id),
-        eq(heartbeatRunEvents.eventType, "turn.started")))).length, { timeout: 90_000 }).toBe(1);
+        eq(heartbeatRunEvents.eventType, "turn.started"), isNotNull(heartbeatRunEvents.sourceEventId)))).length, { timeout: 90_000 }).toBe(1);
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     } finally {
       t.box.halt();
       await t.endlessTurns(false);
@@ -133,12 +152,13 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
   boxIt("after two failed openings the next message gets a fresh handoff", async () => {
     const t = await fallenOpening();
     await t.holdNextResume();
-    const second = (await t.recover()).at(-1)!;
+    const second = (await t.afterCrash(t.fallen.id)).at(-1)!;
     expect(second).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed", retryOfRunId: t.fallen.id,
       runnerProfileJson: { lastSavedTurn: { savedRunId: t.saved.id, lostRunId: t.cut } } });
     expect(await t.turns()).toHaveLength(2);
     await t.say(NEXT);
-    const runs = await t.drain(), last = runs.at(-1)!;
+    const runs = await t.afterCrash(second.id, "the person"), last = runs.at(-1)!;
+    expect(runs).toHaveLength(6);
     expect(runs.filter(run => run.runnerProfileJson?.lastSavedTurn)).toHaveLength(2);
     expect(last.status, last.error ?? "handoff").toBe("succeeded");
     expect(last.nativeSessionId).not.toBe(t.saved.nativeSessionId);
@@ -166,8 +186,9 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     await t.say(NEXT);
     const fallen = (await t.drain()).at(-1)!;
     expect(fallen.errorCode).toBe("native_provider_process_crashed");
-    const runs = await t.recover();
-    expect(runs.at(-1)).toMatchObject({ status: "succeeded", contextSnapshot: { requireSameSession: true }, nativeSessionId: t.saved.nativeSessionId });
+    const runs = await t.afterCrash(fallen.id);
+    expect(runs).toHaveLength(4);
+    expect(runs.at(-1)).toMatchObject({ status: "succeeded", retryOfRunId: fallen.id, contextSnapshot: { requireSameSession: true }, nativeSessionId: t.saved.nativeSessionId });
     expect(runs.every(run => !run.runnerProfileJson?.lastSavedTurn && !run.runnerProfileJson?.historyContinueAfter)).toBe(true);
     expect(await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.agentId, t.agentId),
       eq(heartbeatRunEvents.eventType, "native.last_saved_turn.selected")))).toEqual([]);
