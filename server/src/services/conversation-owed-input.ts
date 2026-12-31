@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
-import { authoredReportReplySql } from "./queued-comment-delivery.js";
+import { authoredReportReplySql, reportRunNamesSql } from "./queued-comment-delivery.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
@@ -130,7 +130,12 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and coalesce(reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
             -- A report can also post progress and prepare files. Only the comment acknowledged
             -- by its completion delivery can answer the person who joined the opening.
-            and (answer_run.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed' or exists (
+            -- A message that joined the report's turn needs no such receipt: the checks below ask whether the reply names it.
+            and (answer_run.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed'
+              or answer_run.result_json->'queuedSteeringAcknowledgements'->(person.id::text)->>'status' = 'acknowledged'
+              or ${reportRunNamesSql({ id: sql`answer_run.id`, companyId: sql`answer_run.company_id`, agentId: sql`answer_run.agent_id`,
+                status: sql`answer_run.status`, resultJson: sql`answer_run.result_json`, issueId: sql`person.issue_id` }, sql`person.id`)}
+              or exists (
               select 1 from chat_completion_deliveries answered
               where answered.company_id = person.company_id and answered.target_run_id = answer_run.id
                 and answered.status in ('delivered', 'superseded') and answered.response_comment_id = reply.id

@@ -43,7 +43,7 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { hasRetiredCaseHandoffContinuation, RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { leavesOldReopenedAnswer } from "../chat-completion-delivery.js";
+import { acknowledgeChatCompletionReply, leavesOldReopenedAnswer, reopenedReportNotice, reportingReply } from "../chat-completion-delivery.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
@@ -1584,6 +1584,8 @@ async function recoverCommittedNativeChatResponseInScope(
             await notifyChatRunMilestones(tx, input);
             const continuousReplies = { ...record(record(run.resultJson).continuousReplies) };
             let commentId: string | null = null;
+            // One text alone can settle a finished task's report.
+            const reporting = await reportingReply(tx, run.id, replies);
             for (const reply of replies) {
               // Include soft-deleted comments in the lookup. Replaying a reply
               // must not resurrect it or turn a same-text note into its receipt.
@@ -1592,7 +1594,7 @@ async function recoverCommittedNativeChatResponseInScope(
                 commentId = existing.id;
               } else {
                 const comment = await issueService(db).addComment(issue.id, reply.text, { agentId: run.agentId, runId: run.id },
-                  { authorizationReason: replyAuthorization, completionReply: true, clientRequestId: reply.key }, tx);
+                  { authorizationReason: replyAuthorization, completionReply: reply === reporting, clientRequestId: reply.key }, tx);
                 if (comment.clientRequestId !== reply.key || comment.createdByRunId !== run.id || comment.authorAgentId !== run.agentId) {
                   throw new Error("Steered chat reply did not return its exact comment");
                 }
@@ -1607,6 +1609,14 @@ async function recoverCommittedNativeChatResponseInScope(
               }
               // The source event lets a reader find this reply's native completion exactly.
               continuousReplies[reply.key] = { commentId, questionCommentIds: reply.questionCommentIds, sourceEventId: reply.sourceEventId };
+            }
+            // Each finished task is settled by the saved text that links it: with several tasks, not by one text alone.
+            for (const reply of replies) if (reply !== reporting) {
+              const linked = (continuousReplies[reply.key] as { commentId: string }).commentId;
+              const reopened = await acknowledgeChatCompletionReply(tx, run.id, linked);
+              if (!reopened.length) continue;
+              const notice = reopenedReportNotice(`${run.id}:${linked}`, reopened, new Date());
+              await issueService(db).addComment(issue.id, notice.body, {}, notice.options, tx);
             }
             await tx.update(heartbeatRuns).set({
               resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({

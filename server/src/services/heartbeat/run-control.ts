@@ -925,6 +925,7 @@ const releaseSourceRunStatement = preparedStatement((db: Db) =>
       fallenCrashStart: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted', 'cancelled')
         and (${heartbeatRuns.contextSnapshot}->>'crashStartKept' is not null
           or (${heartbeatRuns.retryOfRunId} is not null and ${heartbeatRuns.contextSnapshot}->>'recoveryActionId' is not null))`,
+      reportsTask: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'chat_task_completed', false)`,
       resultJson: sql<Record<string, unknown>>`jsonb_build_object(
         'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
         'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
@@ -1991,6 +1992,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } else {
         await applyWakeQueuePostCommitEffects(postCommitEffects);
       }
+      // A report's turn can have taken the waiting message. An open page may have read the queue before the drain
+      // retired that message's receipt, and no further turn need follow: without a word it keeps showing it as queued.
+      if (source?.reportsTask && source.issueId) publishLiveEvent({ companyId: run.companyId,
+        type: "issue.queued_comments.updated", payload: { issueId: source.issueId } });
       if (source?.issueId && isUuidLike(source.issueId) && !options.resumeStrandedQueue) await markGivenBackMessagesWaiting(run, source.issueId)
         .catch(err => logger.warn({ err, runId: run.id }, "a message the ended run gave back waits without its reason"));
       // A completion report held while this conversation turn had not reached the provider goes now, at run end.

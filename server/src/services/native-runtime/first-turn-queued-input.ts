@@ -226,7 +226,7 @@ function chatJoinHasOneMessage(issue: { conversationAgentId: string | null } | u
 }
 
 /** The chat's own report run (chat-completion-delivery.ts) and a message of the chat's person, in the chat's current session. */
-function chatReportRunTakesPersonMessage(
+export function chatReportRunTakesPersonMessage(
   wake: { requestedByActorType: string | null; requestedByActorId: string | null },
   run: { agentId: string; responsibleUserId: string | null; contextSnapshot?: unknown },
   issue: { conversationAgentId: string | null; conversationUserId: string | null; conversationSessionGeneration: number | null },

@@ -19,6 +19,10 @@ import { emergencyResumeCompany, emergencyStopCompany } from "../services/compan
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
+import { conversationOwedInputs } from "../services/conversation-owed-input.js";
+import { issueService } from "../services/issues.js";
+import { ensureSteeredWakeRelease, steeredReleaseHoldsChat } from "../services/pending-steered-wake-release.js";
+import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
 import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { crossProcessWorkEnabled, startCrossProcessWork } from "../services/cross-process-work.js";
@@ -35,7 +39,7 @@ import { createStorageService } from "../storage/service.js";
 
 type Backend = NonNullable<runs.HeartbeatServiceOptions["nativeSessionBackendFactory"]>;
 type Turn = { run: string; pid: number; opening: string; inbox: { id: string; text: string }[] };
-type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers";
+type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers" | "message, then report" | "message, then two reports" | "one answer for both, then a note";
 const shared = crossProcessWorkEnabled();
 const service = runs.heartbeatService;
 
@@ -76,6 +80,34 @@ function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Prom
         if (finish !== "cancel") {
           const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run));
           const answers = [row?.context?.wakeCommentId, ...inbox.map(m => m.id)].filter(Boolean);
+          // The joined message is answered first, and the finished task is reported after it, with its link.
+          if (finish === "message, then report") {
+            yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
+              text: "The planter is 30 cm wide.", answers: inbox.map(m => m.id) }, `${turnId}:final:b0`);
+            yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
+              text: "Counted: [GRD-7](/GRD/issues/GRD-7).", answers: [] }, `${turnId}:final:b1`);
+            yield event("turn.completed", { status: "completed" });
+            return;
+          }
+          // Two finished tasks: the joined message is answered first, then each task is reported in a text of its own.
+          if (finish === "message, then two reports") {
+            yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
+              text: "The planter is 30 cm wide.", answers: inbox.map(m => m.id) }, `${turnId}:final:b0`);
+            for (const [index, task] of ["GRD-17", "GRD-19"].entries()) yield event("item.completed", { kind: "agentMessage",
+              channel: "final", providerPhase: "final_answer", text: `Counted: [${task}](/GRD/issues/${task}).`, answers: [] },
+              `${turnId}:final:b${index + 1}`);
+            yield event("turn.completed", { status: "completed" });
+            return;
+          }
+          // One text answers the opening and the joined message but names the joined one only, then a note names nothing.
+          if (finish === "one answer for both, then a note") {
+            yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
+              text: "The bench is oak. The planter is 30 cm wide.", answers: inbox.map(m => m.id) }, `${turnId}:final:b0`);
+            yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
+              text: "Those are today's figures.", answers: [] }, `${turnId}:final:b1`);
+            yield event("turn.completed", { status: "completed" });
+            return;
+          }
           // What opened the reply first, naming no message, then the messages that joined it.
           if (finish === "two answers") yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
             text: "The watering is on time.", answers: [] }, `${turnId}:final:b0`);
@@ -269,7 +301,7 @@ if (process.argv[2] === "--report-server") {
       expect(board.entries.every((e: { automaticHold?: string }) => !e.automaticHold)).toBe(true);
     }, 120_000);
 
-    it.each(["answer", "fail"] as const)("report: %s, then three waiting texts before two live ones", async outcome => {
+    it.each(["answer", "fail"] as const)("report: %s, with three texts sent during it and two after", async outcome => {
       const taskId = randomUUID(), delivery = randomUUID(), finish = hold(0), next = hold(1);
       await db.insert(issues).values({ id: taskId, companyId, title: "Garden task", status: "done", assigneeAgentId: agentId });
       await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
@@ -283,22 +315,131 @@ if (process.argv[2] === "--report-server") {
       await start();
       if (!shared) await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
       const report = await turn(0);
-      for (const word of words.slice(0, 3)) await send(word);
-      expect((await queue()).sendWouldSteer).toBe(false);
+      const sent: string[] = [];
+      for (const word of words.slice(0, 3)) sent.push(await send(word));
+      // The texts go into the report's turn, also when it runs on another server.
+      await waitForCondition("the texts are in the report's turn", async () => {
+        await look();
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, report.run));
+        return Object.keys((run!.resultJson?.queuedSteeringAcknowledgements as object | undefined) ?? {}).length === sent.length;
+      }, 30_000);
+      // The other server's model keeps its own inputs.
+      const taken = words.slice(0, 3), here = child ? [""] : ["", ...taken];
+      expect(inputs(report)).toEqual(here);
       if (child) child.send(outcome); else finish(outcome);
+      // A turn that fails gives back what it took: the texts wait in their order behind the failed turn's recovery.
+      if (outcome === "fail") {
+        await waitForCondition("the texts are given back", async () => (await queue()).executionWait?.reason === "execution_recovery", 30_000);
+        expect((await queue()).entries[0].comment.id).toBe(sent[0]);
+        const waiting = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution")));
+        expect(waiting.map(wake => (wake.payload?._paperclipWakeContext as { wakeCommentIds?: string[] }).wakeCommentIds)).toEqual([sent]);
+        expect(turns).toHaveLength(1);
+        // Nothing may stay waiting for a later case's dispatcher to start.
+        await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.agentId, agentId));
+        return;
+      }
+      await send(words[3]!);
       const second = await turn(1);
       if (shared) {
         console.info("Report and next controller PIDs", report.pid, second.pid);
         expect(second.pid).not.toBe(report.pid);
       }
-      for (const word of words.slice(3, 5)) await send(word);
+      await send(words[4]!);
       await look(); next();
       const actual = await settled();
       const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, report.run));
       expect(row?.contextSnapshot?.wakeReason).toBe("chat_task_completed");
-      expect(row?.status).toBe(outcome === "fail" ? "failed" : "succeeded");
-      expect(actual).toEqual([[""], words.slice(0, 5)]);
+      expect(row?.status).toBe("succeeded");
+      expect(actual).toEqual([here, words.slice(taken.length, 5)]);
     }, 180_000);
+
+    it("a report written after the answer to a joined message is the one that settles it", async () => {
+      const taskId = randomUUID(), delivery = randomUUID(), finish = hold(0);
+      await db.insert(issues).values({ id: taskId, companyId, identifier: "GRD-7", title: "Garden task", status: "done", assigneeAgentId: agentId });
+      await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
+      await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
+      await start();
+      await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
+      const report = await turn(0);
+      await send(words[0]!); await look();
+      expect(inputs(report)).toEqual(["", words[0]]);
+      finish("message, then report");
+      expect(await settled()).toEqual([["", words[0]]]);
+      expect(await posted(report)).toEqual(["The planter is 30 cm wide.", "Counted: [GRD-7](/GRD/issues/GRD-7)."]);
+      const [row] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, delivery));
+      const [linked] = await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.id, row!.responseCommentId!));
+      // Delivered by the text that links the task: the delivery sends it no second time.
+      expect([row!.status, linked?.body]).toEqual(["delivered", "Counted: [GRD-7](/GRD/issues/GRD-7)."]);
+    }, 120_000);
+
+    it.each(["answer", "one answer for both, then a note"] as const)("a report turn whose reply is '%s', without the task, leaves only the report owed", async reply => {
+      const taskId = randomUUID(), delivery = randomUUID(), first = await ending(), next = hold(1);
+      await db.insert(issues).values({ id: taskId, companyId, identifier: reply === "answer" ? "GRD-8" : "GRD-9", title: "Garden task", status: "done", assigneeAgentId: agentId });
+      await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
+      await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
+      await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
+      const opening = await send(words[1]!);
+      first();
+      const report = await turn(1);
+      await send(words[2]!); await look();
+      expect(inputs(report)).toEqual([words[1], words[2]]);
+      next(reply);
+      // The opening is answered by this reply too: it isn't asked a second time.
+      expect((await settled()).slice(1)).toEqual([[words[1], words[2]]]);
+      expect((await conversationOwedInputs(db, companyId, [issueId])).has(issueId)).toBe(false);
+      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [opening] })).toEqual(new Set([opening]));
+      const [owed] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, delivery));
+      expect(owed!.status).not.toBe("delivered");
+    }, 120_000);
+
+    it.each(["the task is opened again", "the report's text is refused"])("a message in a report's turn is answered once when %s", async why => {
+      const refused = why === "the report's text is refused";
+      const taskId = randomUUID(), delivery = randomUUID(), finish = hold(0);
+      await db.insert(issues).values({ id: taskId, companyId, title: "Garden task", status: "done", assigneeAgentId: agentId });
+      await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
+      await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
+      await start();
+      await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
+      const report = await turn(0);
+      await send(words[0]!); await look();
+      expect(inputs(report)).toEqual(["", words[0]]);
+      // A delivery that was given up refuses the turn's text. A task that was opened again doesn't: its report is still posted.
+      if (refused) await db.update(chatCompletionDeliveries).set({ status: "exhausted" }).where(eq(chatCompletionDeliveries.id, delivery));
+      else await issueService(db).update(taskId, { status: "todo" });
+      finish();
+      expect(await settled()).toEqual(refused ? [["", words[0]], [words[0]]] : [["", words[0]]]);
+      expect(await posted(report)).toEqual(refused ? [] : ["Garden reply."]);
+      // The recovery worker's later pass over that turn, as it can come right after the message was given back.
+      await ensureSteeredWakeRelease(db, { companyId, runId: report.run });
+      await owner!.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+      expect(await steeredReleaseHoldsChat(db, companyId, issueId)).toBe(false);
+    }, 120_000);
+
+    it("two finished tasks, each reported in a text of its own, are each settled by that text", async () => {
+      const finish = hold(0), reports: string[] = [];
+      for (const identifier of ["GRD-17", "GRD-19"]) {
+        const taskId = randomUUID(), delivery = randomUUID();
+        await db.insert(issues).values({ id: taskId, companyId, identifier, title: "Garden task", status: "done", assigneeAgentId: agentId });
+        await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
+        await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
+        reports.push(delivery);
+      }
+      await start();
+      await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(reports[0]!);
+      const report = await turn(0);
+      await send(words[0]!); await look();
+      expect(inputs(report)).toEqual(["", words[0]]);
+      finish("message, then two reports");
+      expect(await settled()).toEqual([["", words[0]]]);
+      const rows = await db.select({ status: chatCompletionDeliveries.status, body: issueComments.body }).from(chatCompletionDeliveries)
+        .leftJoin(issueComments, eq(issueComments.id, chatCompletionDeliveries.responseCommentId))
+        .where(inArray(chatCompletionDeliveries.id, reports));
+      // Both delivered, each by the text that links its task: neither is sent a second time.
+      expect(rows.sort((a, b) => String(a.body).localeCompare(String(b.body)))).toEqual([
+        { status: "delivered", body: "Counted: [GRD-17](/GRD/issues/GRD-17)." },
+        { status: "delivered", body: "Counted: [GRD-19](/GRD/issues/GRD-19)." }]);
+    }, 120_000);
 
     it.each(["first", "second", "twice"])("answer now: %s", async choice => {
       await ending();

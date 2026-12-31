@@ -3156,6 +3156,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // Each question owns a slot; an unread reservation cannot split activity.
     for (const [commentId, { runId }] of receiptsByCommentId) {
       const point = inputHeardPoints.get(commentId);
+      // The page may have taken a message for a steered one while it was on its way into the live run. Once it is one of
+      // the turn's opening messages, and no steer of it was heard, it has no slot of its own.
+      if (!point && openingInputsByRun.get(runId)?.questionIds.has(commentId)) continue;
       const read = point?.runId === runId ? point : undefined;
       // Unknown reserves a slot but cannot split output or release the pin.
       const readMs = read?.atMs ?? Infinity;

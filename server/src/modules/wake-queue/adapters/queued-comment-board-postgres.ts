@@ -38,6 +38,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
 import {
+  chatReportRunTakesPersonMessage,
   deferredWakeIsChatRequest,
   firstTurnClaimedCommentIds,
   firstTurnQueuedCommentIds,
@@ -378,14 +379,31 @@ function pauseSaved(wake: typeof agentWakeupRequests.$inferSelect) {
   return wait.savedAtPauseStop === true || wait.trigger === "pause_lifted";
 }
 
-/** Why a later message is held from this run, so that the release drain takes it: a report run publishes only its
- * opening reply, never a separate reply to a steer, and an opening of several messages lets it in only when one reply can
- * be shown to cover them all (severalMessageOpening). A failed read holds it. */
+type ReportWake = Pick<IssueQueueWake, "payload"> & Partial<Pick<IssueQueueWake, "requestedByActorType" | "requestedByActorId">>;
+
+/** A finished task's report takes into its live turn only what its first turn would take (first-turn-queued-input.ts):
+ * the chat person's own message of the chat's current session. Anything else waits for a turn of its own. Without a
+ * requester the question is about the chat person's next message. */
+async function reportTurnRefuses(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id" | "contextSnapshot">, wake: ReportWake) {
+  if (run.contextSnapshot?.wakeReason !== "chat_task_completed") return false;
+  const [row] = await executor.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId,
+    conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+    conversationSessionGeneration: issues.conversationSessionGeneration,
+  }).from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
+    sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`)).where(eq(heartbeatRuns.id, run.id));
+  return !row || !chatReportRunTakesPersonMessage(wake.requestedByActorType === undefined
+    ? { requestedByActorType: "user", requestedByActorId: row.conversationUserId }
+    : { requestedByActorType: wake.requestedByActorType, requestedByActorId: wake.requestedByActorId ?? null },
+    { agentId: row.agentId, responsibleUserId: row.responsibleUserId, contextSnapshot: run.contextSnapshot }, row);
+}
+
+/** Why a later message is held from this run, so that the release drain takes it: an opening of several messages lets
+ * it in only when one reply can be shown to cover them all (severalMessageOpening). A failed read holds it. */
 async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id" | "companyId" | "driverKind" | "contextSnapshot">,
-  wake: Pick<IssueQueueWake, "payload">) {
+  wake: ReportWake) {
   // Parked input has no independent turn. Interaction responses have their own delivery contract.
   if (wake.payload?.preDispatchInputOnly === true || isInteractionWake(wake)) return null;
-  if (run.contextSnapshot?.wakeReason === "chat_task_completed") return "The agent is reporting a finished task.";
+  if (await reportTurnRefuses(executor, run, wake)) return "The agent is reporting a finished task.";
   const several = await severalMessageOpening(executor, run).catch(() => ({ name: null }));
   return several && !several.name ? "The agent is answering a batch of messages." : null;
 }
