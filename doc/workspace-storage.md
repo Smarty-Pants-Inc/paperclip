@@ -729,8 +729,8 @@ such saves. After the first one, don't go back to a build that doesn't.
 
 **How it is made.** The base is chosen and named in the transaction that reserves the
 save. The sandbox captures the whole folder as always. Then a second process in the
-sandbox makes the delta out of that finished archive. It doesn't read the folder again. It
-has 30 seconds. The server fetches only the delta and checks it against the base's list.
+sandbox makes the delta out of that finished archive. It doesn't read the folder again. With
+the count of Git's objects it has 30 seconds. The server fetches only the delta and checks it against the base's list.
 
 **When something about the base fails,** the same save starts over whole, once, from the
 whole archive that is still in the sandbox. A base that the store no longer has, also
@@ -745,7 +745,8 @@ while the store has its base. The list holds every file's hash.
 **`metadata.folder` of a save has the folder's real size,** `bytes` and `files`, for every
 save of a folder that the setting covers, whole ones too. If a folder has lost more than
 half of either since the save before, that save and its base get no end date
-(`metadata.keptBeforeShrink`), and the cleanup leaves them alone.
+(`metadata.keptBeforeShrink`), and the cleanup leaves them alone. That holds with `beside`
+too, and where this server's own cleanup is on: more is kept than before, never less.
 
 **After a lost base** a start is refused by name and the loss goes on record. A sandbox that
 still has the task's folder is then the only place with all its files, so the server
@@ -753,21 +754,34 @@ stops it and doesn't remove it. No start uses it by itself.
 
 **`beside` is for a trial.** Every save is whole, written as without the setting, and
 counts. The delta of the same moment is laid beside it. Nothing about it can fail the
-save, and the end of a turn waits at most 30 seconds in the sandbox and 60 on the server
-for it. It has no row. `metadata.beside` on the whole save's row says where it is, on which
-base, and both sums. Its objects lie under `<company>/workspace-snapshots-beside/`, which
-no code that opens a save accepts, and no cleanup looks at. Let the bucket expire that
-prefix. Nothing keeps the base of such a delta.
+save, and it holds the end of a turn for **ten seconds at most, in all**: the question about
+the base, the sandbox's work on the delta, and its way to the store. Then it is given up. It
+has no row. `metadata.beside` on the whole save's row says where it is, on which base, both
+sums, and how long it held the turn (`heldMs`). Its objects lie under
+`<company>/workspace-snapshots-beside/`, which no code that opens a save accepts, and no
+cleanup looks at. Let the bucket expire that prefix. Nothing keeps the base of such a delta.
+
+**A trial that leaves no delta says so on the whole save's row,** in `metadata.besideResult`:
+the result, its reason, the base and `heldMs`. The row has it from the moment the save
+counts, so a server that ends in the middle can't lose one. Where the rules above ask for a
+whole save, or the sandbox has no list of the base, there is no trial and no entry.
+
+| `result` | meaning | `reason` |
+|---|---|---|
+| `different` | the delta didn't fit the whole save, or a part was damaged; also an error in the server log | `delta`, `base`, `transfer` |
+| `given_up` | it couldn't be done, and says nothing about the two | `too_slow`, `base_gone`, `base_unanswered`, `sandbox`, `server_ended`, `failed` |
 
 **The server that made a pair compares it by itself,** once both are in the store. A process
 of its own reads the whole save, the delta and the base back from the store, not from the
 server's own copies. It puts the delta together with its base without writing the result, and
-checks the list and every file's bytes on both sides. It changes neither save.
+checks the list and every file's bytes on both sides. Then it makes the last check of a
+start: each repository has the Git objects that the sandbox counted. It changes neither save.
 
 - One pair at a time on each server. No save, no end of a turn and no cleanup waits for it.
 - At most five pairs wait. Of one more, any of the six is left out, by lot.
 - It needs room in the server's temporary folder for the three objects and the larger one
   of the whole save and the base once more, and leaves 5% of the disk free, 256 MiB at least.
+  When those are read, the Git objects of the folder take the place of the larger one.
 - It ends with its server, and after an hour at the latest. A pair that was waiting or being
   compared when the server ended has no result, and nobody takes it up again.
 
@@ -777,17 +791,20 @@ seconds, the number of entries in the list and the three sizes:
 | `result` | meaning | `reason` |
 |---|---|---|
 | `equal` | the same folder, file by file | |
-| `different` | not the same, also as an error in the server log | `sum`, or the damaged part: `delta`, `base`, `whole` |
+| `different` | not the same, also as an error in the server log | `sum`, or the damaged part: `delta`, `base`, `whole`, `git` |
 | `not_compared` | it says nothing about the pair and never counts as equal | `base_gone`, `delta_gone`, `whole_gone`, `no_room`, `process_ended`, `process_not_started`, `failed` |
 | `left_out` | by lot, because too many waited | |
 
-One question counts them all. `not yet` for a pair that is older than a few hours means that
-its server ended first:
+One question counts them all, the trials without a delta too. Every `different` counts against
+the setting, wherever it was found. `not yet` for a pair that is older than a few hours means
+that its server ended first:
 
 ```sql
-select coalesce(metadata->'beside'->'compared'->>'result', 'not yet') as result,
-  metadata->'beside'->'compared'->>'reason' as reason, count(*), min(created_at), max(created_at)
-from execution_workspace_snapshots where company_id = '<company-uuid>' and metadata ? 'beside'
+select coalesce(metadata->'besideResult'->>'result', metadata->'beside'->'compared'->>'result', 'not yet') as result,
+  coalesce(metadata->'besideResult'->>'reason', metadata->'beside'->'compared'->>'reason') as reason,
+  count(*), min(created_at), max(created_at)
+from execution_workspace_snapshots
+where company_id = '<company-uuid>' and metadata ?| array['beside', 'besideResult']
 group by 1, 2 order by 1, 2;
 ```
 
