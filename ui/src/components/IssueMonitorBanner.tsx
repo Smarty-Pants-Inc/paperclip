@@ -122,7 +122,7 @@ export function buildMonitorSurfaceCopy(
       bannerTitle: "Waiting for computer update",
       stripTitle: "Waiting for computer update",
       bannerMeta: ["The agent computer is applying an update. Work starts automatically when it finishes."],
-      stripMeta: ["Work starts automatically when the computer update finishes."],
+      stripMeta: ["The agent’s computer is updating."],
       stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
@@ -134,7 +134,7 @@ export function buildMonitorSurfaceCopy(
       bannerTitle: "Waiting for Runner update",
       stripTitle: "Waiting for Runner update",
       bannerMeta: ["The remote Runner is updating to match this Paperclip version. Work starts automatically when it finishes."],
-      stripMeta: ["Work starts automatically when the Runner update finishes."],
+      stripMeta: ["The Runner is updating."],
       stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
@@ -159,7 +159,7 @@ export function buildMonitorSurfaceCopy(
       bannerTitle: "Waiting for file storage",
       stripTitle: "Waiting for file storage",
       bannerMeta: ["File storage is temporarily unavailable. Work resumes automatically when it recovers."],
-      stripMeta: ["Work resumes automatically when file storage recovers."],
+      stripMeta: ["File storage is unavailable."],
       stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
@@ -171,19 +171,19 @@ export function buildMonitorSurfaceCopy(
       bannerTitle: "Waiting for AI connection",
       stripTitle: "Waiting for AI connection",
       bannerMeta: ["Another task is using this AI connection. Work starts automatically when it is free."],
-      stripMeta: ["Work starts automatically when the AI connection is free."],
+      stripMeta: ["Another task is using this AI account."],
       stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
     };
   }
 
-  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "agent_directory_wait") {
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && (scheduledRetryReason === "agent_directory_wait" || scheduledRetryReason === "agent_directory_busy")) {
     return {
       bannerTitle: "Waiting for agent files",
       stripTitle: "Waiting for agent files",
       bannerMeta: ["Another run is finishing up with this agent’s files. Work starts automatically when it is done."],
-      stripMeta: ["Work starts automatically when the agent’s files are ready."],
+      stripMeta: ["Another turn is using the agent’s files."],
       stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
@@ -237,8 +237,8 @@ export function buildMonitorSurfaceCopy(
   }
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "ai_connection_pool_wait") {
     return {
-      bannerTitle: "Pool exhausted",
-      stripTitle: "Pool exhausted",
+      bannerTitle: "No AI account is free.",
+      stripTitle: "No AI account is free.",
       bannerMeta: [`Usage recheck ${eta} · ${absolute} (your time)`, "Tasks with a selected account keep it while waiting. Work resumes when usage permits or the agent uses a different account."],
       stripMeta: [`Usage recheck ${eta} · ${absolute}`, "Tasks with a selected account keep it while waiting."],
       stripHint: "Sending a reply checks usage again now. The agent starts as soon as usage is available.",

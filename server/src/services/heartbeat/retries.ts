@@ -6,7 +6,7 @@ import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
-import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
+import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
 import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
@@ -87,6 +87,7 @@ import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
   WORKSPACE_BUSY_RETRY_REASON,
+  AGENT_DIRECTORY_BUSY_RETRY_REASON,
   AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON,
   PROVIDER_LIMIT_WAIT_RETRY_REASON,
@@ -208,6 +209,14 @@ export function usesServerRestartLane(run: LaneRun, preparationLaneTakesRun?: bo
     resultJson: run.resultJson ?? null, controllerBootId: run.controllerBootId ?? null, controllerProcess: run.controllerProcess });
 }
 
+// Earlier versions used two-minute checks. Keep the hour-long window
+// for a direct task turn, without changing old or automatic wait budgets.
+const minuteUpdateAttempts = WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts * 2;
+function minuteUpdate(run: Parameters<typeof executionFailureRetryCount>[0]) {
+  return run.scheduledRetryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason &&
+    run.contextSnapshot?.minuteRuntimeUpdate === true;
+}
+
 export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailureRetryCount>[0]
   & Partial<Parameters<typeof isServerReplacementInterruption>[0]>, now = new Date()): boolean {
   // A restart or replacement is not a failure: only its own bound applies
@@ -218,7 +227,8 @@ export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailur
     : run.errorCode === STORAGE_UNAVAILABLE_CODE
       ? executionRetryAttemptCount(run, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) >= STORAGE_UNAVAILABLE_RETRY.maxAttempts
       : run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-        ? executionRetryAttemptCount(run, WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason) >= WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts
+        ? executionRetryAttemptCount(run, WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason) >=
+          (minuteUpdate(run) ? minuteUpdateAttempts : WORKSPACE_RUNTIME_UPDATING_RETRY.maxAttempts)
         : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
         || executionRetryAttemptCount(run, INTERRUPTED_PREPARATION_RETRY_REASON) >= INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS;
 }
@@ -641,6 +651,17 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const retryReason = opts?.retryReason ??
       (usesServerRestartLane(run, interruptedPreparation) ? SERVER_RESTART_RETRY_REASON
         : interruptedPreparation ? INTERRUPTED_PREPARATION_RETRY_REASON : BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON);
+    // Keep faster checks (notably the 5–15 second agent directory backoff).
+    // Persist the cadence on the retry: exhaustion and restart must agree.
+    const updating = retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason;
+    const minuteCheck = updating && run.scheduledRetryReason === retryReason
+      ? minuteUpdate(run)
+      : (opts?.delayMs ?? 0) > 60_000 && (isPreparationWaitRetryReason(retryReason) ||
+        retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) &&
+        (await personTaskRunIds(db, [run.id])).has(run.id);
+    if (minuteCheck) {
+      opts = { ...opts, delayMs: 60_000, ...(updating ? { maxAttempts: minuteUpdateAttempts } : {}) };
+    }
     const wakeReason =
       opts?.wakeReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON;
     // Interrupted preparation spent no provider work: its own lane, bounded
@@ -891,6 +912,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(parkQuota ? parseObject(quotaWait.recoveredInput) : {}),
         ...contextSnapshot,
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
+        ...(updating ? { minuteRuntimeUpdate: minuteCheck } : {}),
         retryOfRunId: run.id,
         // The normal transient backoff must not outlive a newly linked approval.
         ...(opts?.workspaceWait ? workspaceWaitContext(opts.workspaceWait) : {}),

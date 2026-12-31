@@ -22,6 +22,18 @@ describe("task resource checks", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end(); await pg?.cleanup(); });
 
+  it.each([
+    ["ai_connection_busy", 104_000], ["ai_connection_pool_wait", 122_000], ["storage_unavailable_wait", 60_000],
+    ["runner_revision_wait", 60_000], ["runtime_update_wait", 120_000], ["agent_directory_busy", 10_000],
+  ] as const)("checks %s in a minute for direct input only", async (reason, delay) => {
+    for (const person of [true, false]) {
+      const t = await waiting(reason, delay, person);
+      const retry = await t.read();
+      expect(retry.scheduledRetryAt!.getTime() - t.now.getTime()).toBe(person ? Math.min(60_000, delay) : delay);
+    }
+  });
+
+
   async function waiting(reason: string, delayMs: number, person = true, context: Record<string, unknown> = {}) {
     const issueId = randomUUID(), id = randomUUID(), wake = randomUUID(), commentId = randomUUID(), now = new Date();
     await db.insert(issues).values({ id: issueId, companyId, title: "Waiting", status: "in_progress", responsibleUserId: user, assigneeAgentId: agentId });

@@ -101,7 +101,7 @@ it("tells a user that a reply rechecks usage and keeps Check now vertically cent
     <IssueMonitorComposerStrip issue={waitingIssue("ai_connection_pool_wait")} onCheckNow={() => {}} />,
   );
   const strip = container.querySelector('[data-testid="issue-monitor-composer-strip"]');
-  expect(strip?.textContent).toContain("Pool exhausted");
+  expect(strip?.textContent).toContain("No AI account is free.");
   expect(strip?.textContent).not.toContain("wakes the agent now");
 
   const hint = Array.from(container.querySelectorAll("p")).find((node) =>
@@ -119,7 +119,7 @@ it("tells a user that a reply rechecks usage and keeps Check now vertically cent
   expect(leftColumn).not.toBeNull();
   expect(leftColumn).not.toBe(row);
   expect(leftColumn!.parentElement).toBe(row);
-  expect(leftColumn!.textContent).toContain("Pool exhausted");
+  expect(leftColumn!.textContent).toContain("No AI account is free.");
   expect(leftColumn!.contains(hint!)).toBe(true);
   expect(leftColumn!.contains(button!)).toBe(false);
   expect(row!.contains(hint!)).toBe(true);
@@ -249,7 +249,7 @@ it("restores the PR review links and Check status after the active run ends", ()
 
 it.each([
   ["workspace_busy", "Waiting for workspace"],
-  ["ai_connection_pool_wait", "Pool exhausted"],
+  ["ai_connection_pool_wait", "No AI account is free."],
   ["provider_limit_wait", "Provider usage limit"],
   ["runtime_update_wait", "Waiting for computer update"],
   ["runner_revision_wait", "Waiting for Runner update"],

@@ -44,6 +44,7 @@ const RETRY_REASON_LABELS: Record<string, string> = {
   storage_unavailable_wait: "Waiting for storage",
   ai_connection_busy: "Waiting for AI connection",
   agent_directory_wait: "Waiting for agent files",
+  agent_directory_busy: "Waiting for agent files",
   workspace_busy: "Waiting for workspace",
   runtime_update_wait: "Waiting for computer update",
   runner_revision_wait: "Waiting for Runner update",

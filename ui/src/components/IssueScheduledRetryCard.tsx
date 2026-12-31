@@ -31,6 +31,7 @@ const ON_SCHEDULE_QUIET_SYSTEM_WAIT_REASONS = new Set([
   "storage_unavailable_wait",
   "ai_connection_busy",
   "agent_directory_wait",
+  "agent_directory_busy",
   "interrupted_preparation",
   "server_restart",
   // The turn goes on by itself within seconds.
