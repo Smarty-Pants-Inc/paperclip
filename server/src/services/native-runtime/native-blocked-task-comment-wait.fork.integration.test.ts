@@ -4,6 +4,8 @@
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
 // The same holds for a task that waits for another one and still says "in progress", "todo" or "in review".
 import { randomUUID } from "node:crypto";
+import { appendFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds,
@@ -45,7 +47,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
   }
 
   /** One turn on the other server, which keeps the session warm. Then a comment starts a run here, and it waits. */
-  async function commentWaits(status: Status, dependency: boolean, refused?: "saved" | "missing", colleague = false) {
+  async function commentWaits(status: Status, dependency: boolean, refused?: "saved" | "missing" | "stale", colleague = false) {
     const other = await t.otherServer();
     await t.say("Check March.", {}, other.wakeup);
     const [first] = await t.drain();
@@ -60,13 +62,23 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       await t.db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, first!.id));
       // A stale expiry without a holder: the exception for a released turn still refuses this save once the task moves.
       const [owner] = await t.db.update(nativeRunFinalizations).set({ phase: "retryable_failure", failureCode: "completion_evidence_incomplete",
-        leaseExpiresAt: new Date(0), failureDetail: { outstanding: "evidence" } }).where(eq(nativeRunFinalizations.runId, first!.id)).returning();
-      expect(owner).toMatchObject({ leaseOwner: null, resultId: expect.any(String), controllerBootId: expect.any(String) });
+        leaseExpiresAt: new Date(0), nextAttemptAt: new Date(Date.now() + 600_000), failureDetail: { outstanding: "evidence" } })
+        .where(eq(nativeRunFinalizations.runId, first!.id)).returning();
+      expect(owner).toMatchObject({ controllerPid: other.child.pid, leaseOwner: null, recoveryState: null,
+        resultId: expect.any(String), controllerBootId: expect.any(String) });
       expect(await t.db.select().from(nativeRunResults).where(eq(nativeRunResults.id, owner!.resultId!))).toMatchObject([{ schemaStatus: "accepted" }]);
       const backups = await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id));
       expect(backups).toMatchObject([{ status: "current" }]);
+      expect([...t.boxes.values()].map(box => box.runners()), "the save was made while warm").toEqual([1]);
       savedId = backups[0]!.id;
       if (refused === "missing") await t.db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.runId, first!.id));
+      if (refused === "stale") {
+        // A last write to the transcript need not send another event to the server.
+        const root = [...t.boxes.values()][0]!.outside("/box");
+        const history = (await readdir(root, { recursive: true })).filter(name => name.endsWith("pi-sessions/model/session.jsonl"));
+        expect(history).toHaveLength(1);
+        await appendFile(join(root, history[0]!), '{"type":"message","message":{"role":"assistant","content":"Late reply"}}\n');
+      }
     }
     const blocker = dependency ? await openBlocker() : randomUUID();
     await t.db.update(issues).set({ status, completedAt: null }).where(eq(issues.id, t.issueId));
@@ -81,10 +93,12 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await t.drain();
     const second = (await t.runs())[1]!;
     const claim = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.id)))[0]!;
-    expect((await claim()).failureDetail, "it waits for the other server").toMatchObject({ waitingForOwner: { runId: first!.id } });
-    // The other server hears the request, closes its session and says so on its run.
     const owner = async () => (await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id)))[0]!;
-    if (refused === "missing") {
+    expect(second, second.error ?? "the comment was admitted").toMatchObject({ status: "running", nativeSessionId: first!.nativeSessionId });
+    expect((await claim()).failureDetail, "it waits for the other server").toMatchObject({
+      waitingForOwner: { runId: first!.id, controllerBootId: (await owner()).controllerBootId } });
+    expect(await t.heard(WORDS)).toBe(0);
+    if (refused === "missing" || refused === "stale") {
       await expect.poll(async () => (await t.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
         .where(sql`${heartbeatRunEvents.runId} = ${first!.id} and ${heartbeatRunEvents.eventType} = 'native.warm_session_close_failed'`))[0]?.payload,
         { timeout: 15_000 })
@@ -93,37 +107,49 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     } else {
       await expect.poll(async () => (await owner()).failureDetail, { timeout: refused ? 15_000 : 30_000, interval: 250 })
         .toMatchObject({ warmSessionClosed: { controllerBootId: (await owner()).controllerBootId } });
-      if (refused) expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id)),
-        "the close did not make another save").toMatchObject([{ id: savedId, status: "current" }]);
+    }
+    if (refused) {
+      expect(await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id)),
+        "the close did not make another save").toMatchObject([{ id: savedId, status: refused === "missing" ? "superseded" : "current" }]);
+      expect([...t.boxes.values()].map(box => box.runners()), "the old Runner has exited").toEqual([0]);
     }
     return { comment: comment!, first: first!, second, claim, owner, blocker };
   }
 
   async function recheck(second: typeof heartbeatRuns.$inferSelect) {
-    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
-      .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
-    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    const due = new Date(Date.now() - 1_000);
+    const [waiting] = await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: due })
+      .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`)
+      .returning({ runId: nativeRunFinalizations.runId });
+    if (waiting) {
+      // Reap only this wait, not earlier cases whose boxes have been removed. Drain cancels unfired timers.
+      t.heartbeat.scheduleNativeSessionResumeDispatch(second.id, due);
+      await expect.poll(async () => (await t.db.select({ next: nativeRunFinalizations.nextAttemptAt }).from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, second.id)))[0]!.next, { timeout: 15_000 }).not.toEqual(due);
+    }
     await t.heartbeat.drainActiveRunExecutions();
   }
 
-  boxIt.each(["saved", "missing"] as const)("the other server loses storage ownership at close; the turn's current save is %s", async saved => {
+  boxIt.each(["saved", "missing", "stale"] as const)("the other server loses storage ownership at close; the turn's current save is %s", async saved => {
     const { first, second, owner, claim } = await commentWaits("in_progress", false, saved);
-    expect((await owner()).failureDetail).toMatchObject({ outstanding: "evidence" });
+    expect(await owner()).toMatchObject({ phase: "retryable_failure", failureCode: "completion_evidence_incomplete",
+      leaseOwner: null, leaseExpiresAt: new Date(0), failureDetail: { outstanding: "evidence" } });
     await recheck(second);
-    if (saved === "missing") {
+    if (saved !== "saved") {
+      expect((await t.runs())[1]).toMatchObject({ id: second.id, status: "running" });
       expect((await owner()).failureDetail).not.toHaveProperty("warmSessionClosed");
       expect((await claim()).failureDetail).toMatchObject({ waitingForOwner: { runId: first.id } });
       expect(await t.heard(WORDS)).toBe(0);
       return;
     }
-    expect((await t.runs())[1]).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.runs())[1]).toMatchObject({ id: second.id, status: "succeeded", nativeSessionId: first.nativeSessionId });
     const [opened, resumed] = await t.opens();
     expect(resumed).toEqual({ event: "resume", thread: opened!.thread });
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
   }, 200_000);
 
-  boxIt.each(["nothing", "item.completed", "tool.execution.completed", "turn.submitted"] as const)(
+  boxIt.each(["nothing", "item.completed", "tool.execution.completed", "turn.submitted", "pending upload"] as const)(
     "between the saved turn and the end of its run: %s", async eventType => {
       const other = await t.otherServer();
       const [first] = await t.wake();
@@ -134,23 +160,35 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id));
       expect(owner!.failureDetail?.warmSessionClosed).toBeUndefined();
       const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first!.id));
-      const savedAt = new Date((lease!.metadata!.nativeHarnessBackup as { completedAt: string }).completedAt);
+      const stamp = lease!.metadata!.nativeHarnessBackup as { completedAt: string; manifestSha256: string };
+      const savedAt = new Date(stamp.completedAt);
+      const copies = await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id));
+      expect(copies.filter(row => row.status === "current")).toMatchObject([{ manifestSha256: stamp.manifestSha256 }]);
+      expect([...t.boxes.values()].map(box => box.runners())).toEqual([0]);
       const finishedAt = new Date();
       expect(savedAt.getTime()).toBeLessThan(finishedAt.getTime());
       await t.db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, first!.id));
-      if (eventType !== "nothing") await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: first!.id, agentId: t.agentId,
+      if (eventType === "pending upload") {
+        const current = copies.find(row => row.status === "current")!;
+        await t.db.insert(nativeHarnessBackups).values({ companyId: t.companyId, issueId: t.issueId, runId: first!.id,
+          scopeDigest: current.scopeDigest, manifestSha256: current.manifestSha256, status: "pending", reference: {} });
+      } else if (eventType !== "nothing") await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: first!.id, agentId: t.agentId,
         seq: 1_000_000, eventType, createdAt: eventType === "turn.submitted" ? savedAt : finishedAt,
         sourceInstanceId: first!.runnerInstanceId, sourceEventId: randomUUID(), sourceSeq: 1_000_000,
         payload: eventType === "item.completed" ? { prpEvent: { payload: { kind: "steering_acknowledgement" } } } : {} });
       await t.say(WORDS, {}, other.wakeup);
       const [, second] = await t.runs();
+      const [claim] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second!.id));
       if (eventType !== "nothing") {
-        const [claim] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second!.id));
+        expect(second).toMatchObject({ status: "running", nativeSessionId: first!.nativeSessionId });
         expect(claim!.failureDetail).toMatchObject({ waitingForOwner: { runId: first!.id } });
         expect(await t.heard(WORDS)).toBe(0);
         return;
       }
-      expect(second).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+      expect(claim!.failureDetail?.waitingForOwner, "no hand-over needed after the sweep").toBeUndefined();
+      expect(second, second!.error ?? "the first start after the sweep").toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+      const [opened, resumed] = await t.opens();
+      expect(resumed).toEqual({ event: "resume", thread: opened!.thread });
       expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
       expect(await t.heard(WORDS)).toBe(1);
     }, 200_000);

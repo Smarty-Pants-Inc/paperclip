@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
 import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
   reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, notExists, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
@@ -156,7 +156,7 @@ async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner:
     // The task still needs evidence, but the turn finished. Let its captured owner finish saving
     // under the same successor and publication fences as a committed turn, never acquire a new owner.
     const [finished] = owner.runId === authorityRunId && owned.resultId
-      ? await selectFinishedTurnAwaitingEvidence(tx, owner, owned.resultId).for("share", { of: heartbeatRuns }) : [];
+      ? await selectFinishedTurnAwaitingEvidence(tx, owner, owned.resultId, "publish").for("share", { of: heartbeatRuns }) : [];
     if (!finished) fail("owner_superseded");
   }
   await validateNativeRunnerCheckpointOwner(tx, owner, owned, false);
@@ -312,23 +312,33 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }
 
-/** The caller verified these bytes. Check the capture time, not the end of the upload or the run's bookkeeping.
- * A turn can be followed by another turn, a steering acknowledgement (item.completed), or a last tool result.
- * Count work on the conversation even when a later run did it. The close itself can add Runner lifecycle events. */
-export async function isCurrentWarmTurnBackup(db: Pick<Db, "select">, input: {
+export type WarmTurnPublication = {
   companyId: string; issueId: string; agentId: string; runId: string; normalizedSessionId: string; runnerInstanceId: string;
-  controllerBootId: string; controllerGeneration: number; scopeDigest: string; manifestSha256: string; completedAt: Date; backupId?: string;
-}): Promise<boolean> {
+  controllerBootId: string; controllerGeneration: number; scopeDigest: string; manifestSha256: string; completedAt: Date;
+};
+
+// A sweep doesn't write warmSessionClosed. Tie its exit and stopped-file receipt to the exact
+// object it finished publishing. A reader must still check the turn and the current owner below.
+export async function recordSweptBackup(db: Db, input: WarmTurnPublication & { backupId: string }) {
+  const swept = { controllerBootId: input.controllerBootId, controllerGeneration: input.controllerGeneration };
+  await db.update(nativeHarnessBackups).set({
+    reference: sql`${nativeHarnessBackups.reference} || ${JSON.stringify({ swept })}::jsonb`,
+  }).where(and(scope(input), eq(nativeHarnessBackups.id, input.backupId), eq(nativeHarnessBackups.runId, input.runId),
+    eq(nativeHarnessBackups.manifestSha256, input.manifestSha256), eq(nativeHarnessBackups.status, "current")));
+}
+
+/** A turn can be followed by another turn, a steering acknowledgement or a last tool result.
+ * Count work on the conversation even when a later run did it. The close itself can add Runner lifecycle events.
+ * Only the closing owner knows the exact publication id. A peer needs the owner's receipt on the copy it verified. */
+export function currentWarmTurnBackup(db: Pick<Db, "select">, input: WarmTurnPublication & { backupId?: string }) {
   const { companyId, runId, completedAt } = input;
-  if (!Number.isFinite(completedAt.getTime())) return false;
-  const [last] = await db.select({ type: heartbeatRunEvents.eventType, source: heartbeatRunEvents.sourceInstanceId,
-    pending: sql<boolean>`(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,awaitingProviderTurn}') = 'true'
-      or (${heartbeatRunEvents.payload} #>> '{prpEvent,payload,providerTerminalObserved}') = 'false'` })
+  const last = db.select({ type: heartbeatRunEvents.eventType, source: heartbeatRunEvents.sourceInstanceId,
+    at: heartbeatRunEvents.createdAt, payload: heartbeatRunEvents.payload })
+    // Our own server repeats the end of a turn for the page, without a source. Only the Runner's own event counts.
     .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
-      inArray(heartbeatRunEvents.eventType, ["turn.submitted", "turn.accepted", "turn.started", "turn.completed", "turn.cancelled", "turn.interrupted", "turn.failed"])))
-    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  if (!last || last.pending || last.source !== input.runnerInstanceId || !["turn.completed", "turn.cancelled"].includes(last.type)) return false;
-  const [later] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+      isNotNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType, ["turn.submitted", "turn.accepted", "turn.started", "turn.completed", "turn.cancelled", "turn.interrupted", "turn.failed"])))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1).as("last_turn_event");
+  const later = db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
     .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId)).where(and(
       eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRuns.companyId, companyId),
       or(eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), eq(heartbeatRunEvents.sourceInstanceId, input.runnerInstanceId)),
@@ -337,20 +347,32 @@ export async function isCurrentWarmTurnBackup(db: Pick<Db, "select">, input: {
         and(isNotNull(heartbeatRunEvents.sourceEventId), notInArray(heartbeatRunEvents.eventType,
           ["runner.drain", "runner.draining", "runner.suspending", "runner.suspended", "runner.shutdown", "runner.stopped", "runner.disconnected"])))))
     .limit(1);
-  if (later) return false;
-  const [current] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
+  const pending = db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
+    .where(and(scope(input), eq(nativeHarnessBackups.status, "pending")));
+  // One snapshot, also usable as an EXISTS guard on the owner's close record.
+  return db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
+    .innerJoin(last, and(eq(last.source, input.runnerInstanceId), lt(last.at, completedAt),
+      inArray(last.type, ["turn.completed", "turn.cancelled"]),
+      sql`${last.payload} #>> '{prpEvent,payload,awaitingProviderTurn}' is distinct from 'true'`,
+      sql`${last.payload} #>> '{prpEvent,payload,providerTerminalObserved}' is distinct from 'false'`))
     .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId))
     .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
     .innerJoin(nativeRunResults, eq(nativeRunResults.id, nativeRunFinalizations.resultId))
     .where(and(scope(input), eq(nativeHarnessBackups.issueId, input.issueId), eq(nativeHarnessBackups.runId, runId),
-      input.backupId ? eq(nativeHarnessBackups.id, input.backupId) : undefined, gte(nativeHarnessBackups.createdAt, completedAt),
+      input.backupId ? eq(nativeHarnessBackups.id, input.backupId) : and(
+        sql`${nativeHarnessBackups.reference} #>> '{swept,controllerBootId}' = ${input.controllerBootId}`,
+        sql`${nativeHarnessBackups.reference} #>> '{swept,controllerGeneration}' = ${String(input.controllerGeneration)}`),
+      notExists(later), notExists(pending), gte(nativeHarnessBackups.createdAt, completedAt),
       eq(nativeHarnessBackups.status, "current"), eq(nativeHarnessBackups.manifestSha256, input.manifestSha256),
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), eq(heartbeatRuns.runnerInstanceId, input.runnerInstanceId),
       eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.finishedAt), eq(nativeRunResults.schemaStatus, "accepted"),
       eq(nativeRunFinalizations.controllerBootId, input.controllerBootId), eq(nativeRunFinalizations.controllerGeneration, input.controllerGeneration),
       isNull(nativeRunFinalizations.leaseOwner))).limit(1);
-  return !!current;
+}
+
+export async function isCurrentWarmTurnBackup(db: Pick<Db, "select">, input: WarmTurnPublication & { backupId?: string }): Promise<boolean> {
+  return Number.isFinite(input.completedAt.getTime()) && (await currentWarmTurnBackup(db, input)).length === 1;
 }
 
 interface TurnEndKeep {
