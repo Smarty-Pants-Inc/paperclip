@@ -20,7 +20,8 @@ import { stableHash } from "../tool-catalog-hash.js";
 import { AFTER_A_REFUSAL, AFTER_ANOTHER_REFUSAL, isOpenAiFlagRefusal, isPiPolicyRefusal, OTHER_WORDS } from "./native-provider-failure.js";
 import { lastTurnRefused, type PiRefusal, readRefusedRunsBefore } from "./native-provider-failure-evidence.js";
 import { freshSessionSince, freshSessionBegun, holdRefusedTask } from "./refused-conversation.fork.js";
-import { isPersonsStart, holdsPersonsMessage } from "../refused-task-hold.fork.js";
+import { personRequestedStart } from "../refused-task-hold.fork.js";
+import { redactNativeReplyText } from "../../redaction.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { applyPiChatModelCorrection } from "./pi-chat-model-retry.js";
 import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
@@ -139,12 +140,12 @@ function familyOf({ asked, answered }: Asked, failure: ProviderFailure | null): 
 function modelName({ asked, answered }: Asked) {
   const id = idOf, answering = id(answered ?? asked);
   if (!answering) return "A model";
-  return getModelAnswerNames().find(answer => answer.saved === id(asked))?.shown
-    ?? [...claudeModels, ...codexModels].find(entry => entry.id === answering)?.label ?? answering;
+  return redactNativeReplyText(getModelAnswerNames().find(answer => answer.saved === id(asked))?.shown
+    ?? [...claudeModels, ...codexModels].find(entry => entry.id === answering)?.label ?? answering);
 }
 
 const reason = (failure: ProviderFailure | null) => {
-  const line = failure?.message.trim().split(/\r?\n/)[0]?.trim() ?? "";
+  const line = redactNativeReplyText(failure?.message ?? "").trim().split(/\r?\n/)[0]?.trim() ?? "";
   return line ? ` ("${Array.from(line).slice(0, 200).join("")}")` : "";
 };
 const providerOf = (run: Run) =>
@@ -158,7 +159,7 @@ const launchedModel = sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> 
  * out: inside the subquery a bare column name would be the event's own. */
 const answeringModel = sql<string | null>`coalesce(case when ${heartbeatRuns.resultJson}->'providerFailure' is not null then (
   select refused.payload #>> '{prpEvent,payload,error,responseModel}' from ${heartbeatRunEvents} refused
-  where refused.run_id = "heartbeat_runs"."id" and refused.event_type = 'turn.failed' and refused.payload #>> '{prpEvent,sourceKind}' = 'runner'
+  where refused.company_id = "heartbeat_runs"."company_id" and refused.run_id = "heartbeat_runs"."id" and refused.event_type = 'turn.failed' and refused.payload #>> '{prpEvent,sourceKind}' = 'runner'
   order by refused.seq desc limit 1) end,
   ${heartbeatRuns.runnerProfileJson} #>> '{providerResponseModel,name}')`;
 /** How many of the newest runs are looked at for the last answer to a name. A refusal is rare, and the reads stop there. */
@@ -396,6 +397,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
     const both = history.some(one => !same(one, history[0]!));
     const how = stage === "execution_approval_requested" ? "choose one under Approvers."
       : stage === "execution_review_requested" ? "choose one under Reviewers." : "write here which one.";
+    result.review = true;
     result.stop = `${refusalNames(history)} refused this task's text${both ? "" : ` in ${reviewer?.name ?? "the agent"}'s review`}. Give the review to an agent on another model: ${how}`;
     return result;
   }
@@ -607,12 +609,11 @@ export async function refusalReminder(db: Db, issue: Pick<Issue, "companyId" | "
     : `${why}, but ${who} refused its text, and no turn has worked since. ${end}`;
 }
 
-async function personRequestedRun(db: Db, issue: OfTask, run: Run) {
+async function personRequestedRun(db: Db, issue: OfTask, run: Run, last: Awaited<ReturnType<typeof lastTurnRefused>>) {
   if (!run.wakeupRequestId) return false;
   const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId),
     eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, run.agentId)));
-  return !!wake && (await isPersonsStart(db, issue, wake.requestedByActorType, wake.requestedByActorId,
-    wake.payload, wake.reason, run.contextSnapshot?.wakeReason) || await holdsPersonsMessage(db, issue.companyId, wake.id));
+  return !!wake && personRequestedStart(db, issue, { ...wake, wakeReason: run.contextSnapshot?.wakeReason }, last);
 }
 
 export type ModelForRun = {
@@ -654,10 +655,10 @@ export async function modelAfterRefusalForRun(db: Db, input: { run: Run; agent: 
   const own = chosen && isNativePiAgent(agent) && conversationOf(chosen).agentId === agent.id ? chosen : null;
   const holds = own ? { connection: connectionOf(own) } : undefined;
   const change = await standingChange(db, issue);
-  const person = await personRequestedRun(db, issue, run);
   const first = history[0]!;
   const both = history.some(one => !same(first, one));
   const last = await lastTurnRefused(db, { companyId: issue.companyId, issueId: issue.id });
+  const person = await personRequestedRun(db, issue, run, last);
   const reset = last && await freshSessionSince(db, { companyId: issue.companyId, issueId: issue.id, agentId: agent.id }, last.id);
   const byPerson = !!reset || (personsOwn && !last && person) || !!(chosen && input.newConversation && await personBegan(db, run, issue.id, chosen));
   if (!change) {
@@ -683,7 +684,8 @@ export async function modelAfterRefusalForRun(db: Db, input: { run: Run; agent: 
     // Somebody was faster: what the task says now is judged again.
     if (!current || !last?.details || !isServersChoice(last, current.assigneeAdapterOverrides)) return { overrides: current?.assigneeAdapterOverrides ?? null, again: current };
     const overrides = withoutServerChoice(current.assigneeAdapterOverrides, last.details.before);
-    await tx.update(issues).set({ assigneeAdapterOverrides: overrides, updatedAt: new Date() }).where(eq(issues.id, issue.id));
+    await tx.update(issues).set({ assigneeAdapterOverrides: overrides, updatedAt: new Date() })
+      .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
     const { publication } = await persistActivity(tx as unknown as Db, { ...changeActivity(issue, run.id), action: "issue.updated", details: { assigneeAdapterOverrides: overrides,
       source: ENDED, byPerson, _previous: { assigneeAdapterOverrides: current.assigneeAdapterOverrides ?? null } } });
     return { overrides, publication };
@@ -715,11 +717,21 @@ async function keepsServersChoice(db: Db, input: { run: Run; agent: typeof agent
     if (!current) return {};
     // Somebody was faster: what the task says now is judged again.
     if (current.assigneeAgentId !== issue.assigneeAgentId || stableHash(current.assigneeAdapterOverrides ?? null) !== stableHash(issue.assigneeAdapterOverrides ?? null)) return { again: current };
-    if (held !== null) {
-      await holdRefusedTask(tx as unknown as Db, current, held);
-      return {};
+    // The choice was made for a different time or agent. Recheck both pins and the agent used for the
+    // connection and policy checks while the task and the recipient's configuration are locked.
+    const [recipient] = await tx.select().from(agents).where(and(eq(agents.companyId, issue.companyId),
+      eq(agents.id, agent.id))).for("share");
+    const stop = !recipient || recipient.adapterType !== agent.adapterType || agentChoiceOf(recipient) !== agentChoiceOf(agent)
+      ? `${first} refused this task's text. The agent's settings changed. ${AFTER_A_REFUSAL}`
+      : keepsItsModel(current, recipient)
+        ? `${first} refused this task's text. This work is marked to stay on its model. ${AFTER_A_REFUSAL}`
+        : held;
+    if (stop !== null) {
+      await holdRefusedTask(tx as unknown as Db, current, stop);
+      return { stop };
     }
-    await tx.update(issues).set({ assigneeAdapterOverrides: overrides, updatedAt: new Date() }).where(eq(issues.id, issue.id));
+    await tx.update(issues).set({ assigneeAdapterOverrides: overrides, updatedAt: new Date() })
+      .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
     await insertIssueComment(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, authorType: "system",
       body: `${whoRefused(change)} refused this task's text before. The work stays on ${name}.`, presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false } });
     return { publication: (await persistActivity(tx as unknown as Db, { ...changeActivity(issue, run.id), action: "issue.updated", details: { ...change, assigneeAdapterOverrides: overrides, source: KEPT,
@@ -727,7 +739,7 @@ async function keepsServersChoice(db: Db, input: { run: Run; agent: typeof agent
   });
   if (written.again) return { settings: { overrides: written.again.assigneeAdapterOverrides }, ...await modelAfterRefusalForRun(db, { run, agent, issue: written.again, newConversation: true }) };
   if (written.publication) publishActivity(written.publication);
-  return held !== null ? { held } : { settings: { overrides }, connection };
+  return written.stop ? { held: written.stop } : { settings: { overrides }, connection };
 }
 
 /** Whether the next turn of the task runs on another model than the one that refused it: by the task's own choice, else by the agent's

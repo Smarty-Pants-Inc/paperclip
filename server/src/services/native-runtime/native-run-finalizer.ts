@@ -2654,7 +2654,10 @@ export async function finalizeNativeRun(input: {
         authoritativeDecision: decision.toStatus,
         finalizationPolicyVersion: decision.policyVersion,
         finalizationReasonCode: decision.reasonCode,
-        ...(refusedTurn && !isConversation(authoritativeIssue) ? { afterRefusal: refusedTurn.stop } : {}),
+        ...(refusedTurn && !isConversation(authoritativeIssue) ? {
+          afterRefusal: redactNativeResultText(refusedTurn.stop),
+          refusedReview: refusedTurn.review || !!reviewContext,
+        } : {}),
         // Only the locked status transaction can mint this presentation
         // proof. Never carry a runner-provided marker forward.
         externalChatReviewPresentation: record(

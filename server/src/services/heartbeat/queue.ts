@@ -86,7 +86,7 @@ import { assertTaskRetryConversationAllowed, deferRetryDuringSetupCleanup, PERSO
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
-import { carrySavedStarts, isPersonsStart, refusedTaskAwaitsPerson, saveStartForPerson } from "../refused-task-hold.fork.js";
+import { carrySavedStarts, holdAnsweredReview, isPersonsStart, refusedTaskAwaitsPerson, saveStartForPerson } from "../refused-task-hold.fork.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, noBlockedDecisionSql, noNewerTaskRunSql, personStopPressedAt, returnedPersonRetry, savedDecision, stoppersWordsAmong, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
@@ -6862,8 +6862,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && reason !== ISSUE_REVIEW_PATH_LOST_WAKE_REASON &&
               !await isPersonsStart(tx, issue, opts.requestedByActorType, opts.requestedByActorId, payload, reason, enrichedContextSnapshot.wakeReason) &&
               await refusedTaskAwaitsPerson(tx, issue)) {
-            if (!issue.conversationAgentId && !issue.executionRunId && (issue.status === "todo" || issue.status === "in_progress" ||
-                (issue.status === "in_review" && payload?.mutation === "interaction"))) {
+            if (!issue.executionRunId && payload?.mutation === "interaction" && issue.status === "in_review") {
+              await holdAnsweredReview(tx as unknown as Db, issue);
+            } else if (!issue.conversationAgentId && !issue.executionRunId && (issue.status === "todo" || issue.status === "in_progress")) {
               await holdRefusedTaskAgain(tx as unknown as Db, issue, payload?.mutation === "interaction"
                 ? "A card of this task is answered" : "This task is waiting");
             }

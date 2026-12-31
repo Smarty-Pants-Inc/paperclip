@@ -6,13 +6,12 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, heartbeatRuns, issueQuestionResponseDeliveries, issues, issueThreadInteractions } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
 import { wakeConnectionIntentAfterResolution } from "../services/connection-intent-delivery.js";
-import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { issueService } from "../services/issues.js";
@@ -30,7 +29,6 @@ const KINDS: Kind[] = ["a question", "a confirmation"], WHEN = ["while the refus
 
 describe.skipIf(!support.supported)("an answer to a card of a refused task (fork)", () => {
   const { seed, expectStarted } = settingsChangeFixture();
-  afterEach(() => { resetProcessRunAdmissionForTests(); });
   /** This task's own turns: the cases share one company, and another one's run can be started here. */
   const turns = (t: Seeded) => t.turns.filter(turn => turn.program.launch.binding.agentId === t.agentId);
   const models = (t: Seeded) => turns(t).map(turn => (turn.program.launch.provider as { model: string }).model);
@@ -52,7 +50,7 @@ describe.skipIf(!support.supported)("an answer to a card of a refused task (fork
       options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] } }
     : { kind: "request_confirmation", title, resolverPolicy: "anyone", continuationPolicy: "wake_assignee", sourceRunId: asker!.id, payload: { version: 1, prompt: title } }, { agentId: t.agentId })).id;
   };
-  /** The answer over the task's own route. The route's server starts no run: it has no scripted provider. */
+  /** The answer over the task's own route. The route uses the same server and scripted provider as the task. */
   const answers = async (t: Seeded, card: string, kind: Kind, who: "an agent" | "a person" = "an agent") => {
     let actor: Record<string, unknown> = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false, memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] };
     if (who === "an agent") {
@@ -61,12 +59,9 @@ describe.skipIf(!support.supported)("an answer to a card of a refused task (fork
       const [run] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: peer!.id, issueId: other!.id, status: "running", startedAt: new Date(), responsibleUserId: t.owner, contextSnapshot: { issueId: other!.id } }).returning();
       actor = { type: "agent", source: "agent_jwt", companyId: t.companyId, agentId: peer!.id, runId: run!.id };
     }
-    const app = express().use(express.json(), (req, _res, next) => { req.actor = actor as never; next(); }).use("/api", issueRoutes(t.db, {} as never)).use(errorHandler);
-    closeProcessRunAdmission();
-    try {
-      const answer = await request(app).post(`/api/issues/${t.issueId}/interactions/${card}/${kind === "a question" ? "respond" : "accept"}`).send(kind === "a question" ? { answers: [{ questionId: "scope", optionIds: ["yes"] }] } : {});
-      expect(answer.status, JSON.stringify(answer.body)).toBe(200);
-    } finally { resetProcessRunAdmissionForTests(); }
+    const app = express().use(express.json(), (req, _res, next) => { req.actor = actor as never; next(); }).use("/api", issueRoutes(t.db, {} as never, { heartbeat: t.heartbeat })).use(errorHandler);
+    const answer = await request(app).post(`/api/issues/${t.issueId}/interactions/${card}/${kind === "a question" ? "respond" : "accept"}`).send(kind === "a question" ? { answers: [{ questionId: "scope", optionIds: ["yes"] }] } : {});
+    expect(answer.status, JSON.stringify(answer.body)).toBe(200);
   };
   const wakesOf = async (t: Seeded, card: string) => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId))).filter(wake => wake.payload?.interactionId === card || (wake.payload?._paperclipWakeContext as { interactionId?: string } | undefined)?.interactionId === card);
   /** Everything so far lies ten minutes further back, the refusal too: an answer of five minutes ago came after it. */
@@ -128,7 +123,8 @@ describe.skipIf(!support.supported)("an answer to a card of a refused task (fork
       expect(toldOf(t, 2)).toEqual([[card, kind === "a question" ? "answered" : "accepted"]]);
       expect(turns(t)[2]!.message).toContain("Here is another text.");
       expect(await wakesOf(t, card)).toMatchObject([{ id: saved!.id, status: "coalesced", runId: (await t.runs()).at(-1)!.id }]);
-      if (kind === "a question") expect(await delivery()).toMatchObject({ status: "fallback_queued" });
+      // Once the next turn has accepted the answer, it is no longer owed to a fallback wake.
+      if (kind === "a question") expect(await delivery()).toMatchObject({ status: "delivered", targetRunId: turns(t)[2]!.runId });
     }, 120_000);
 
     it("a person presses Retry instead: the same", async () => {
@@ -205,7 +201,6 @@ describe.skipIf(!support.supported)("an answer to a card of a refused task (fork
         card = await asks(t, "a question");
         t.gate.leavesOpen = { waitsFor };
         await t.message("I will answer shortly.");
-console.log("BL", JSON.stringify([(await task(t)).status,(await task(t)).unblockDescriptor, (await t.runs()).at(-1)!.resultJson?.finalizationReasonCode]));
         expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: waitsFor } });
       };
       const { t, count } = await refused({ status: "as it is", before, during: when === "after it" ? undefined : t => answers(t, card, "a question") });
@@ -259,7 +254,6 @@ console.log("BL", JSON.stringify([(await task(t)).status,(await task(t)).unblock
           payload: { ...context, mutation: "interaction" }, contextSnapshot: { ...context, wakeReason: "issue_commented", source: "tool_action_review" } });
       }
       await settles(t);
-      console.log("CO", what, JSON.stringify((await t.runs()).map(r => [r.status, r.errorCode, r.error])));
       expect(models(t)).toEqual([SOL, SOL, SOL]);
     }, 120_000);
 

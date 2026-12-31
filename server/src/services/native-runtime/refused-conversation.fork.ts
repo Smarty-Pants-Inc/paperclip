@@ -44,9 +44,14 @@ export async function refusedTurnGoesOn(db: Db, task: { companyId: string; issue
 /** Whether a person has begun a fresh session for this task, or for all of the agent's, after that run's turn was refused. A person can
  * press it while the run still saves its files, so the refusal itself counts, and the run's end only where its events are gone. */
 export function freshSessionSince(db: Db, task: { companyId: string; issueId: string; agentId: string }, refusedRunId: string): Promise<boolean> {
-  const refusedAt = sql`coalesce((select max(${heartbeatRunEvents.createdAt}) from ${heartbeatRunEvents} where ${heartbeatRunEvents.runId} = ${refusedRunId}
-    and ${heartbeatRunEvents.eventType} = 'turn.failed'), (select ${heartbeatRuns.finishedAt} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${refusedRunId}))`;
-  return freshSessionBegun(db, task, refusedAt);
+  return freshSessionBegun(db, task, refusalTime(task.companyId, refusedRunId));
+}
+
+export function refusalTime(companyId: string, runId: string) {
+  return sql`coalesce((select max(${heartbeatRunEvents.createdAt}) from ${heartbeatRunEvents}
+    where ${heartbeatRunEvents.companyId} = ${companyId} and ${heartbeatRunEvents.runId} = ${runId}
+      and ${heartbeatRunEvents.eventType} = 'turn.failed'), (select ${heartbeatRuns.finishedAt} from ${heartbeatRuns}
+    where ${heartbeatRuns.companyId} = ${companyId} and ${heartbeatRuns.id} = ${runId}))`;
 }
 
 /** The same, after this moment. */

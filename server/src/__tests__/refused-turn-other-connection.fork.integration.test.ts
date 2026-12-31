@@ -257,6 +257,22 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     return { id, give, works };
   };
 
+  it.each(["task", "agent"])("a model-change pin on the %s prevents reapplying the listed model on handoff", async where => {
+    const { t } = await begin();
+    await t.run();
+    expect(models(t)).toEqual([SOL, SOL, OPUS]);
+    const other = await colleague(t);
+    await other.give(other.id);
+    const pin = { "model-change": "never" };
+    if (where === "task") await t.db.update(issues).set({ kvLabels: pin }).where(eq(issues.id, t.issueId));
+    else await t.db.update(agents).set({ metadata: pin }).where(eq(agents.id, other.id));
+    await other.works(other.id);
+    expect(models(t)).toEqual([SOL, SOL, OPUS]);
+    expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: {
+      owner: "board", action: expect.stringContaining("marked to stay on its model"),
+    } });
+  }, 120_000);
+
   it("the task goes to another agent, whose turn is refused, and back: the first agent, whom nobody refused, does not take it back to OpenAI either", async () => {
     const { t, claude } = await begin(), other = await colleague(t);
     await other.give(other.id);

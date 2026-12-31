@@ -4073,6 +4073,7 @@ export function issueRoutes(
   db: Db,
   storage: StorageService,
   opts: {
+    heartbeat?: ReturnType<typeof heartbeatService>;
     chatRunRetries?: Pick<
       ChatChannelService,
       "prepareFailedChatRunRetry" | "processFailedChatRunRetry"
@@ -4132,7 +4133,7 @@ export function issueRoutes(
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
   const secretProposals = createSecretProposalsService(db);
-  const heartbeat = heartbeatService(db, {
+  const heartbeat = opts.heartbeat ?? heartbeatService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
   });
   const commentWasCreatedByAssigneeRun = async (

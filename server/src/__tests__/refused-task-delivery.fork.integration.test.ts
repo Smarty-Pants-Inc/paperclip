@@ -2,11 +2,10 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, heartbeatRuns, issueComments, issueRelations, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
-import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { issueService } from "../services/issues.js";
@@ -23,7 +22,6 @@ type What = "an agent's answer" | "a child's report";
 
 describe.skipIf(!support.supported)("starts and delivery after a provider refusal", () => {
   const { seed, expectStarted } = settingsChangeFixture();
-  afterEach(() => { resetProcessRunAdmissionForTests(); });
   const who = (t: Seeded, names: Record<string, string>) => t.turns.map(turn => `${names[turn.program.launch.binding.agentId] ?? "?"}:${(turn.program.launch.provider as { model: string }).model.split("/")[1]}`);
   const task = async (t: Seeded) => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
   const settles = async (t: Seeded, server = t.heartbeat, times = 3) => {
@@ -48,14 +46,11 @@ describe.skipIf(!support.supported)("starts and delivery after a provider refusa
   };
   const personActor = (t: Seeded) => ({ type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false, memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] });
   const route = async (t: Seeded, actor: unknown, method: "patch" | "post", path: string, body: Record<string, unknown>) => {
-    const app = express().use(express.json(), (req, _res, next) => { req.actor = actor as never; next(); }).use("/api", issueRoutes(t.db, {} as never)).use(errorHandler);
-    closeProcessRunAdmission();
-    try {
-      const answer = await request(app)[method](`/api/issues/${t.issueId}${path}`).send(body);
-      const next = body.assigneeAgentId as string | undefined;
-      if (next && answer.status === 200) await expect.poll(async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, next))).length, { timeout: 20_000 }).toBeGreaterThan(0);
-      return answer;
-    } finally { resetProcessRunAdmissionForTests(); }
+    const app = express().use(express.json(), (req, _res, next) => { req.actor = actor as never; next(); }).use("/api", issueRoutes(t.db, {} as never, { heartbeat: t.heartbeat })).use(errorHandler);
+    const answer = await request(app)[method](`/api/issues/${t.issueId}${path}`).send(body);
+    const next = body.assigneeAgentId as string | undefined;
+    if (next && answer.status === 200) await expect.poll(async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, next))).length, { timeout: 20_000 }).toBeGreaterThan(0);
+    return answer;
   };
   const asks = async (t: Seeded) => {
     const [asker] = await t.runs(), title = "Is the count of the frogs right?";
@@ -204,7 +199,7 @@ describe.skipIf(!support.supported)("starts and delivery after a provider refusa
       await t.db.insert(issues).values({ id: child, parentId: t.issueId, companyId: t.companyId, title: "Count the frogs", status: "in_progress", assigneeAgentId: (actor as { agentId?: string }).agentId ?? t.agentId, responsibleUserId: t.owner });
       const reported = async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId))).filter(wake => JSON.stringify(wake.payload).includes(child));
       const ends = async () => {
-        const app = express().use(express.json(), (req, _res, next) => { req.actor = actor as never; next(); }).use("/api", issueRoutes(t.db, {} as never)).use(errorHandler);
+        const app = express().use(express.json(), (req, _res, next) => { req.actor = actor as never; next(); }).use("/api", issueRoutes(t.db, {} as never, { heartbeat: t.heartbeat })).use(errorHandler);
         const answer = await request(app).patch(`/api/issues/${child}`).send({ status: how.includes("cancels") ? "cancelled" : "done", comment: REPORT });
         expect(answer.status, JSON.stringify(answer.body)).toBe(200);
         await expect.poll(async () => (await reported()).length, { timeout: 20_000 }).toBeGreaterThan(0);
@@ -213,7 +208,7 @@ describe.skipIf(!support.supported)("starts and delivery after a provider refusa
       t.gate.refuses = () => FLAGGED;
       if (when !== "after the refusal") t.gate.duringTurn = async () => { t.gate.duringTurn = undefined; await ends(); };
       await t.run();
-      if (when === "after the refusal") { closeProcessRunAdmission(); try { await ends(); } finally { resetProcessRunAdmissionForTests(); } }
+      if (when === "after the refusal") await ends();
       await settles(t);
       const first = who(t, names);
       t.gate.refuses = undefined; t.gate.speaksFirst = undefined; t.gate.leavesOpen = "review";

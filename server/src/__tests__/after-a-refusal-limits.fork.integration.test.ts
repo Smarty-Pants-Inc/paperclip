@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, issueComments, issues, projectAccessMembers, projects } from "@paperclipai/db";
+import { activityLog, agents, companies, heartbeatRunEvents, issueComments, issues, projectAccessMembers, projects } from "@paperclipai/db";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { settingsChangeFixture, support, type Seeded } from "./helpers/settings-change-conversation.fork.js";
@@ -135,6 +135,25 @@ describe.skipIf(!support.supported)("what the server does not do of its own acco
         await expectHeld(t, [SONNET, SONNET, SOL, SOL], /names no model after it that is known to be another one than those that refused this task\./);
         expect(await changes(t)).toBe(0);
       }, 120_000);
+
+    it("a different company's event cannot replace the recorded answer to a model name", async () => {
+      const alias = `gateway/claude-next-${randomUUID().slice(0, 8)}`;
+      const answer = `claude-one-${randomUUID().slice(0, 8)}`;
+      const previous = await begin(alias, [], []);
+      previous.gate.refusesUncounted = true;
+      previous.gate.refuses = () => ({ words: DECLINED, answeredBy: answer });
+      const { row } = await previous.run();
+      const [foreign] = await previous.db.insert(companies).values({ name: "Other store", issuePrefix: randomUUID().slice(0, 8) }).returning();
+      await previous.db.insert(heartbeatRunEvents).values({
+        companyId: foreign!.id, agentId: previous.agentId, runId: row.id, seq: 1_000_000, eventType: "turn.failed",
+        payload: { prpEvent: { sourceKind: "runner", payload: { error: { responseModel: "different" } } } },
+      });
+      const t = await begin(OPUS, [], [{ from: OPUS, to: alias }]);
+      t.gate.refusesUncounted = true;
+      t.gate.refuses = () => ({ words: DECLINED, answeredBy: answer });
+      await t.run();
+      await expectHeld(t, [OPUS, OPUS], /names no model after it that has not refused this task/);
+    }, 120_000);
 
     it("a name that a refusal of another task has carried counts too", async () => {
       const next = `gateway/claude-next-${randomUUID().slice(0, 8)}`, ONE = `claude-one-${randomUUID().slice(0, 8)}`;

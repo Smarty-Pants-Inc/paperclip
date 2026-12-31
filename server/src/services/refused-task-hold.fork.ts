@@ -1,6 +1,6 @@
 // Fork: a task whose last turn the AI provider refused waits for a person. Every road that could start it by itself
 // asks here, under the task's lock, and keeps what it wanted to say until a person continues the task.
-import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueThreadInteractions, type Db, type issues } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
@@ -12,10 +12,11 @@ type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgent
   Partial<Pick<typeof issues.$inferSelect, "status" | "conversationAgentId" | "assigneeAdapterOverrides">>;
 
 /** The hold follows the task, not its current status or assignee. Losing a session does not release it. */
-export async function refusedTaskAwaitsPerson(db: Pick<Db, "select">, task: Task): Promise<boolean> {
+export async function refusedTaskAwaitsPerson(db: Pick<Db, "select">, task: Task, wake?: SavedStart): Promise<boolean> {
   const scope = { companyId: task.companyId, issueId: task.id };
   const last = await lastTurnRefused(db as Db, scope);
   if (!last) return false;
+  if (wake && await personRequestedStart(db, task, wake, last)) return false;
   if (!task.assigneeAgentId) return true;
   const { freshSessionSince } = await import("./native-runtime/refused-conversation.fork.js");
   if (await freshSessionSince(db as Db, { ...scope, agentId: task.assigneeAgentId }, last.id)) return false;
@@ -41,6 +42,18 @@ export async function isPersonsStart(db: Pick<Db, "select">, task: Pick<Task, "i
   return !!answer?.user || (actorId === "connection-reconciliation" && answer?.kind === "connection_intent" && answer.status !== "pending");
 }
 
+/** An answered card can remove the last review path. The saved wake itself isn't a reviewer.
+ * Called under the task lock, both at admission and when the refused turn releases its queue. */
+export async function holdAnsweredReview(db: Db, task: Pick<typeof issues.$inferSelect,
+  "id" | "companyId" | "status" | "conversationAgentId" | "assigneeAgentId" | "blockedTransitionAt">) {
+  if (task.status !== "in_review" || task.conversationAgentId) return;
+  const { listIssueReviewAttentionMap } = await import("./issue-review-attention.js");
+  const review = await listIssueReviewAttentionMap(db, task.companyId, [task], { preloaded: { activeWakes: [] } });
+  if (review.get(task.id)?.state !== "stalled") return;
+  const { holdRefusedTaskAgain } = await import("./native-runtime/refused-conversation.fork.js");
+  await holdRefusedTaskAgain(db, task, "A card of this task is answered");
+}
+
 /** Keeps a start for the person's turn. A sweep that asks again finds its first request. */
 export async function saveStartForPerson(tx: Db, start: typeof agentWakeupRequests.$inferInsert): Promise<void> {
   if (start.idempotencyKey) {
@@ -54,16 +67,30 @@ export async function saveStartForPerson(tx: Db, start: typeof agentWakeupReques
   await tx.insert(agentWakeupRequests).values({ ...start, status: "deferred_issue_execution" });
 }
 
-/** Whether a person's own message was merged into this saved start. */
-export async function holdsPersonsMessage(tx: Pick<Db, "select">, companyId: string, wakeId: string): Promise<boolean> {
-  // Any match suffices. Walk the company/agent/status index in agent order rather
-  // than narrowing by agent or payload issueId, which old receipts need not share.
-  const [merged] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "coalesced"),
-    eq(agentWakeupRequests.requestedByActorType, "user"),
-    sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' = ${wakeId}`,
-  )).orderBy(agentWakeupRequests.agentId).limit(1);
-  return Boolean(merged);
+type SavedStart = Pick<typeof agentWakeupRequests.$inferSelect,
+  "id" | "agentId" | "requestedByActorType" | "requestedByActorId" | "reason" | "payload"> & { wakeReason?: unknown };
+
+/** A queued message is not permission to retry a review that was refused later. Compare each original receipt,
+ * not the last update time of the merged wake. Ordinary messages and chat continuations retain their own rules. */
+export async function personRequestedStart(db: Pick<Db, "select">, task: Pick<Task, "id" | "companyId">, wake: SavedStart,
+  last: Awaited<ReturnType<typeof lastTurnRefused>>): Promise<boolean> {
+  const { refusalTime } = await import("./native-runtime/refused-conversation.fork.js");
+  const after = last?.review ? refusalTime(task.companyId, last.id) : null;
+  const direct = await isPersonsStart(db, task, wake.requestedByActorType, wake.requestedByActorId, wake.payload, wake.reason, wake.wakeReason);
+  if (direct && !after) return true;
+  const w = agentWakeupRequests;
+  const candidates = await db.select({ id: w.id, reason: w.reason, payload: w.payload }).from(w).where(and(
+    eq(w.companyId, task.companyId), eq(w.agentId, wake.agentId),
+    after ? gt(w.requestedAt, after) : undefined,
+    or(direct ? eq(w.id, wake.id) : undefined, and(eq(w.status, "coalesced"), eq(w.requestedByActorType, "user"),
+      sql`${w.payload}->>'coalescedIntoWakeupRequestId' = ${wake.id}`)),
+  ));
+  for (const row of candidates) {
+    if (row.id === wake.id) return true;
+    const context = row.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | undefined;
+    if (await isPersonsStart(db, task, "user", null, row.payload, row.reason, context?.wakeReason)) return true;
+  }
+  return false;
 }
 
 /** What finished subtasks and other agents' answers had to say while the task waited goes into the turn a person started.
