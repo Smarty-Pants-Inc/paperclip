@@ -410,9 +410,9 @@ async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id"
   return several && !several.name ? "The agent is answering a batch of messages." : null;
 }
 
-/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. What the queue passes over
- * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, an automatic wake-up without a message
- * (a finished task's report, a monitor), or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
+/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run, if a message did. What the queue passes over
+ * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, a wake-up without a message (a finished
+ * task's report, a monitor, an answered card, which goes next), or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
@@ -430,15 +430,19 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
         and case when ${c.id} is not null then ${currentConversationCommentCondition()}
-          else ${w.requestedByActorType} = 'user' or ${w.payload} ?| array['commentId', 'interactionId'] end))`)).orderBy(c.createdAt, c.id);
+          else ${w.payload} ? 'commentId' end))`)).orderBy(c.createdAt, c.id);
   const waiting = await waitingFileCommentIds(executor, issue, activeRun.id, all.flatMap(row => row.filed && row.id ? [row.id] : []));
   const rows = all.filter(row => !row.filed || !waiting.has(row.id!));
   // Several receipts of the opening can belong to this run (a delivery tried again merges into it). One that still waits would steer the opening in twice.
   // A text put aside or changed only after this reply began moves nobody else's line: the older ones still join in their order.
   const counted = rows.filter(row => !row.changed || row.held || row.run === activeRun.id), [opening] = counted;
   if (counted.some(row => row.changed)) return counted.some(row => row.held) ? Infinity : created;
-  return opening?.user && opening.at && opening.run === activeRun.id && opening.id === activeRun.contextSnapshot?.wakeCommentId &&
-    counted.every(row => row.ordinary && row.user === opening.user && (row.run === activeRun.id || row.id !== opening.id)) ? opening.at.getTime() : created;
+  const oneOwner = !!opening?.user && counted.every(row => row.ordinary && row.user === opening.user);
+  // No message opened this reply, a monitor's wake-up did: the oldest waiting text goes in first, or a later one would pass it.
+  if (!activeRun.contextSnapshot?.wakeCommentId && !queuedCommentIdsFromRunContext(activeRun.contextSnapshot).length)
+    return oneOwner && opening!.at ? opening!.at.getTime() : created;
+  return oneOwner && opening!.at && opening!.run === activeRun.id && opening!.id === activeRun.contextSnapshot?.wakeCommentId &&
+    counted.every(row => row.run === activeRun.id || row.id !== opening!.id) ? opening!.at.getTime() : created;
 }
 
 // The messages whose files the live turn can't take, by steerableCopy's own check. Read the attachment registry
