@@ -7,6 +7,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { returnAgentMessage } from "./agent-message-state.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 
 /** Admission has saved this refusal on the caller's durable deferred receipt.
@@ -89,7 +90,8 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
 
 /** One durable system notice per task, not per comment or recovery action.
  * The existing task lock serializes count/upsert with admission and restart
- * reconciliation. This is visibility only: no wake, replay, or status change. */
+ * reconciliation. This is visibility only: no wake, replay, or status change.
+ * An agent whose request waits here is told by the regular check. */
 export async function upsertParkedAgentMessageNotice(db: Db, scope: { companyId: string; issueId: string }) {
   const title = "Agent messages waiting";
   return db.transaction(async transaction => {
@@ -118,7 +120,10 @@ export async function upsertParkedAgentMessageNotice(db: Db, scope: { companyId:
         ne(issueComments.authorAgentId, task.agentId), isNull(issueComments.deletedAt),
         sql`nullif(trim(${issueComments.body}), '') is not null`)) : [];
       const delivered = await deliveredQueuedCommentIds(tx, { ...scope, agentId: task.agentId, commentIds: comments.map(comment => comment.id) });
-      count = comments.filter(comment => !delivered.has(comment.id)).length;
+      const parked = comments.filter(comment => !delivered.has(comment.id));
+      count = parked.length;
+      // The stopped task waits for somebody to clear it, so the senders hear that now. This only marks their requests; the regular check tells them.
+      for (const comment of parked) await returnAgentMessage(tx, comment.id, "task_held");
     }
     if (!notice && !count) return;
     const body = task.status !== "blocked"
