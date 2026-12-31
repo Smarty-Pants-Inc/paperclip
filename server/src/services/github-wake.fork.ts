@@ -240,10 +240,29 @@ export async function pollGitHubWatches(db: Db, now = new Date(), signal = Abort
   pruneGitHubChecks(db, active);
 }
 
+// The next look any booked watch still needs. Without one this worker rests,
+// and a booking wakes it. This is wider than eligible() on purpose: a turn that
+// ends, a pause or a hold that is lifted does not notify this queue.
+export async function nextGitHubLookAt(db: Pick<Db, "select">, now = Date.now()) {
+  const [booked] = await db.select({ at: sql<string | null>`min((${watchState}->>'nextPollAt')::bigint)` }).from(issues)
+    .where(and(gt(issues.monitorNextCheckAt, new Date(now)), sql`${watchState}->>'nextPollAt' is not null`));
+  return booked?.at == null ? null : Math.max(nextSlot(now), Number(booked.at));
+}
+
 export function registerGitHubWatches(db: Db, coordinator: Parameters<typeof registerDeadlineWork>[0], canRun: () => boolean) {
+  // A booking only sets the clock again: its own lookup has just happened, and
+  // the first shared look belongs to the next slot. One read, not a claim.
+  let due = 0;
   return registerDeadlineWork(coordinator, DELIVERY_QUEUES.githubMonitors, {
     canRun, retryMs: interval,
-    run: signal => pollGitHubWatches(db, new Date(), AbortSignal.any([signal, AbortSignal.timeout(90_000)])),
-    next: async () => nextSlot(Date.now()),
+    run: async signal => {
+      if (Date.now() < due) return;
+      await pollGitHubWatches(db, new Date(), AbortSignal.any([signal, AbortSignal.timeout(90_000)]));
+    },
+    next: async () => {
+      const at = await nextGitHubLookAt(db);
+      due = at ?? Infinity;
+      return at;
+    },
   });
 }
