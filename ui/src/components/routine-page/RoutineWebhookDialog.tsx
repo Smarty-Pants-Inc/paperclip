@@ -97,7 +97,9 @@ export function RoutineWebhookDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <fieldset disabled={busy} className="flex min-h-0 min-w-0 flex-1 flex-col gap-5 overflow-y-auto px-6 pb-6">
+        {/* The div scrolls, not the fieldset: browsers don't scroll a fieldset that is a shrinking flex item. */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6">
+        <fieldset disabled={busy} className="flex min-w-0 flex-col gap-5">
           {!trigger ? (
             <div role="radiogroup" aria-label="What’s sending the webhook?" className="flex flex-col gap-2">
               {SENDERS.map(({ sender: value, label, Icon }) => (
@@ -174,6 +176,7 @@ export function RoutineWebhookDialog({
           )}
           {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
         </fieldset>
+        </div>
 
         <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-6 py-4">
           {!trigger ? (
