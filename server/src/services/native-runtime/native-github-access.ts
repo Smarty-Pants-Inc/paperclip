@@ -77,6 +77,9 @@ export async function createNativeGitHubAccess(input: {
     runId: `native-github-${createHash("sha256").update(input.launcherKey).digest("hex").slice(0, 32)}`,
     target: input.target,
   };
+  // Within this start the later writing counts as well, and its end counts most: a late command must not bring an old bridge's address back.
+  let writings = 0;
+  const nextWriting = () => start ? { ...launcherLocation, start: `${start}-${String(++writings).padStart(6, "0")}` } : launcherLocation;
   const launcherDirectory = githubOperationLauncherDirectory(launcherLocation);
   const launcherOwner = Symbol("GitHub launcher owner");
   let active: Binding | null = null;
@@ -180,7 +183,7 @@ export async function createNativeGitHubAccess(input: {
       // that end, it could be gone first, and the bridge stayed in the sandbox for good, with its port.
       stopBridge().finally(() => ownFolder || removeLaunchers ? cleanupGitHubOperationLaunchers(location) : undefined),
       new Promise<void>(resolve => server.close(() => resolve())),
-      ...(ownFolder && removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
+      ...(ownFolder && removeLaunchers ? [cleanupGitHubOperationLaunchers(nextWriting())] : []),
     ]);
     if (results.some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
@@ -254,7 +257,7 @@ export async function createNativeGitHubAccess(input: {
     const stageLaunchers = (broker: { url: string; token: string }, startStop?: AbortSignal) => {
       launcherOwners.set(launcherDirectory, launcherOwner);
       return time("github_access_launchers", () => prepareLaunchers({
-        ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
+        ...nextWriting(), cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
         env: {
           ...githubBrokerEnvironment({ PATH: input.env.PATH }, broker),
           // Never retain an old run's bridge authentication override.
