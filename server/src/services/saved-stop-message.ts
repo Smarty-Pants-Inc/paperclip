@@ -198,7 +198,8 @@ async function stoppedSaves(tx: Db, companyId: string, issueId: string, agentId:
       sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,provider,kind}' = 'pi_rpc'`,
       // No executor still owns the stopped run.
       inArray(nativeRunFinalizations.phase, ["terminal_failure", "applied"]), isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.resultId),
-      sql`exists (select 1 from ${heartbeatRuns} stopped where stopped.id = ${heartbeatRuns.id} and ${stoppedBeforeProviderTurnCondition()})`))
+      sql`exists (select 1 from ${heartbeatRuns} stopped where stopped.company_id = ${companyId} and stopped.id = ${heartbeatRuns.id}
+        and ${stoppedBeforeProviderTurnCondition()})`))
     .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id));
   return rows.filter(({ stopped }) => hasAcknowledgedNativeRunStopRequest(stopped) && hasRecordedUserStopRequest(stopped) &&
     parseObject(stopped.resultJson?.nativeCancellation).beforeProviderTurn === true && !stopped.resultJson?.firstTurnDispatchCommitted);

@@ -403,16 +403,29 @@ describe("a person's block wins over their older message (fork)", () => {
         return rows.length >= holds && ended(await task.runFor(message)) && rows.map(row => row.kind);
       });
       expect(found).toEqual(["native-workspace", "native-continuation"].slice(0, holds));
-      return { c, task, save, stoppedMessage: message, stoppedRun: run };
+      return { c, task, save, holds, stoppedMessage: message, stoppedRun: run };
     }
     type Stopped = Awaited<ReturnType<typeof stopped>>;
     /** The message is answered once, the stopped one isn't played again, and the person's next message is answered after it. */
-    async function expectAnswered({ task, stoppedMessage }: Stopped, message: string) {
-      const first = await expectDeliveredOnce(task, message), next = await expectDeliveredOnce(task, await task.say(FOURTH));
+    async function expectAnswered(s: Stopped, message: string) {
+      const { task, stoppedMessage } = s, first = await expectDeliveredOnce(task, message), next = await expectDeliveredOnce(task, await task.say(FOURTH));
       expect(first.startedAt!.getTime()).toBeLessThan(next.startedAt!.getTime());
       expect(await task.deliveries(message)).toHaveLength(1);
       expect(await task.deliveries(stoppedMessage)).toEqual([]);
+      await expectWholeLog(s);
       return first;
+    }
+    /** Nothing of the stopped run's log is lost, also when the message started before that log was final: then a read completes it. */
+    async function expectWholeLog({ stoppedRun, holds }: Stopped) {
+      const read = async () => (await server.api<{ content: string }>("GET", `/heartbeat-runs/${stoppedRun.id}/log?limitBytes=1000000`)).content;
+      const content = await until("the stopped run's log to be final", async () => {
+        const now = await read(), [row] = await server.db.execute<{ bytes: string | null }>(sql`select log_bytes::text bytes from heartbeat_runs where id = ${stoppedRun.id}`);
+        return row!.bytes === String(Buffer.byteLength(now)) && { now };
+      });
+      const lines = content.now.split("\n").filter(Boolean).map(line => JSON.parse(line) as { seq: number; chunk: string });
+      expect(lines.map(line => line.seq)).toEqual(lines.map((_line, index) => index + 1));
+      // With one hold the Stop came before the Runner was asked for, so there is nothing to tell.
+      if (holds === 2) expect(lines.map(line => line.chunk).join("")).toContain("The connection to the sandbox was lost");
     }
     const cleanedUp = (run: Run) => until("the stopped run's sandbox to be cleaned up", async () =>
       [...await server.db.execute(sql`select 1 from environment_leases where heartbeat_run_id = ${run.id} and cleanup_status = 'success'`)][0]);
@@ -678,4 +691,29 @@ describe("a person's block wins over their older message (fork)", () => {
       await expectDeliveredOnce(task, message);
     }, CASE_MS);
   });
+
+  // Straight in the file's own block: a block of one case would be empty in the other two parts.
+  it("on a server with two companies, a block in one holds nothing back in the other, and somebody from outside neither reads nor frees what waits", async () => {
+    const { api, blake, db, given } = server, one = await server.company({ withBlake: false }), two = await server.company();
+    const task = await open(one), other = await open(two);
+    for (const each of [task, other]) await expectDeliveredOnce(each, await each.say(FIRST));
+    for (const { agentId } of [one, two]) await api("POST", `/agents/${agentId}/pause`, {});
+    const message = await task.say(SECOND), theirs = await other.say(THIRD);
+    for (const [each, id] of [[task, message], [other, theirs]] as const) await until("the message to wait", async () => (await each.waiting()).includes(id));
+    await until("the server's own block", async () => (await task.read()).status === "blocked"); // The person's comes on top of it.
+    await task.change(BLOCK);
+    // Blake belongs to the other company only.
+    for (const attempt of [() => api("GET", `/issues/${task.id}/queued-comments`, undefined, blake), () => task.change({ status: "todo" }, blake), () => task.say(FOURTH, blake)])
+      await expect(attempt()).rejects.toThrow(/ answered 40[34]:/);
+    for (const { agentId } of [one, two]) await api("POST", `/agents/${agentId}/resume`, {});
+    await expectDeliveredOnce(other, theirs);
+    await expectStillWaiting(one, task, message);
+    await task.change({ status: "todo" });
+    await expectDeliveredOnce(task, message);
+    // Neither agent was given a word from the other company, and no run or request stands in the wrong one.
+    const words = async (of: Task) => JSON.stringify(await Promise.all((await of.runs()).map(run => given(run.id))));
+    expect([await words(task), await words(other)].map(text => [text.includes(SECOND), text.includes(THIRD)])).toEqual([[true, false], [false, true]]);
+    expect([...await db.execute(sql`select run.id from heartbeat_runs run join issues task on task.id = run.issue_id where run.company_id <> task.company_id
+      union all select wake.id from agent_wakeup_requests wake join issues task on task.id::text = wake.payload->>'issueId' where wake.company_id <> task.company_id`)]).toEqual([]);
+  }, CASE_MS);
 });

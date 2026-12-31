@@ -1838,7 +1838,12 @@ describe("a person's message after a startup Stop starts a run once the task's r
     await passes(f);
     await passes(f);
     // On a task the comment route reopens it, and the message goes along with the new one by the ordinary way, as before.
-    if (chat) expect(await logIsFinal(f)).toBe(true);
+    // In a chat the log is final before that. On a task the next message does not wait for it, as before: then whoever reads the log completes it.
+    if (!chat) await waitForReal(async () => {
+      await app(PERSON).get(`/api/heartbeat-runs/${f.runId}/log`).expect(200);
+      expect(await logIsFinal(f)).toBe(true);
+    }, { timeout: 10_000 });
+    expect(await logIsFinal(f)).toBe(true);
     const started = (await laterRuns(f)).filter(run => run.status !== "cancelled");
     expect(started.map(run => run.contextSnapshot?.wakeCommentIds).flat()[0]).toBe(commentId);
     await expectRecordsKept(f, { [commentId]: "Only April, please.", [next]: "Hello again?" });

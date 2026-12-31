@@ -61,6 +61,14 @@ for (const [place, aside, LINE] of [
       const started = (await runsOf(task.id)).filter(run => run.status !== "cancelled").length;
       expect([await waiting(), started]).toEqual([1, 0]);
       await page.screenshot({ path: test.info().outputPath("waits.png") });
+      // The same page as wide as a phone.
+      const computer = page.viewportSize()!;
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(line, "on a phone").toHaveCount(1);
+      await line.scrollIntoViewIfNeeded();
+      await expect(line, "whole on a phone").toBeInViewport({ ratio: 1 });
+      await page.screenshot({ path: test.info().outputPath("waits-on-a-phone.png") });
+      await page.setViewportSize(computer);
 
       await json(await request.patch(`/api/issues/${task.id}`, { data: { status: "todo" } }));
       await expect(line).toHaveCount(0, { timeout: 60_000 });

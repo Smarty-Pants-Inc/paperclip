@@ -258,8 +258,9 @@ export async function startSandboxServer() {
       const response = await fetch(origin + "/api" + path, { method, headers: { ...who, "content-type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body) });
       const text = await response.text();
-      // An invitation's path is the invitation itself, so it stays out of the log.
-      if (!response.ok) throw new Error(`${method} ${path.replace(/^\/invites\/[^/]+/, "/invites/…")} answered ${response.status}: ${text.slice(0, 300)}`);
+      // An invitation's path is the invitation itself, and an answer can repeat it, so neither goes into the log.
+      if (!response.ok) throw new Error(path.startsWith("/invites/") ? `${method} /invites/… answered ${response.status}`
+        : `${method} ${path} answered ${response.status}: ${text.slice(0, 300)}`);
       return JSON.parse(text) as T;
     }
     const accept = (url: string, person: Person) => api("POST", "/invites/" + new URL(url, origin).pathname.split("/").at(-1) + "/accept", { requestType: "human" }, person);
@@ -269,11 +270,13 @@ export async function startSandboxServer() {
     await api("PATCH", "/instance/settings/experimental", { enableNativeRunner: true });
     await api("POST", "/plugins/install", { packageName: join(root, "plugin"), isLocalPath: true });
 
-    /** A company with Blake as a member, and one Pi agent that works on one task at a time. */
-    async function company() {
+    /** A company with Blake as a member, unless a case says otherwise, and one Pi agent that works on one task at a time. */
+    async function company({ withBlake = true } = {}) {
       const companyId = (await api("POST", "/companies", { name: "Bridge inspection" })).id;
-      const { inviteUrl } = await api<{ inviteUrl: string }>("POST", `/companies/${companyId}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
-      await accept(inviteUrl, blake);
+      if (withBlake) {
+        const { inviteUrl } = await api<{ inviteUrl: string }>("POST", `/companies/${companyId}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
+        await accept(inviteUrl, blake);
+      }
       const environment = await api("POST", `/companies/${companyId}/environments`, { name: "Inspection " + companyId, driver: "sandbox", config: { provider: "loopback" } });
       // Written, not created: the route's setup of an agent signs in to a live provider account.
       const agent = async (agentName: string) => (await db.insert(agents).values({ companyId, name: agentName, role: "engineer", status: "active",
