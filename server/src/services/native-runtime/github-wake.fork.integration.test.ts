@@ -5,6 +5,7 @@ import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, connectionGrants, createDb,
   heartbeatRuns, issues, toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
+import type { IssueExecutionMonitorState } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRemoteMcpToolFixture } from "../../__tests__/helpers/tool-gateway-service-harness.js";
 import { secretService } from "../secrets.js";
@@ -23,8 +24,18 @@ describe("GitHub events on native one-shot monitors", () => {
   let companyId: string, agentId: string, connectionId: string, now: number;
   let requests: string[], calls: number, pulls: Map<number, string>;
   type CheckRun = { status: string; conclusion?: string };
-  let run: CheckRun | null, otherRun: CheckRun | null, nodeCounts: number[];
-  let answer: ((signal: AbortSignal) => Promise<Response>) | undefined;
+  let run: CheckRun | null, otherRun: CheckRun | null;
+  type Request = { url: URL; headers: Headers };
+  let checks: Request[], answer: ((signal: AbortSignal, request: Request) => Promise<Response>) | undefined;
+  const completed = { status: "completed", conclusion: "success" };
+  const running = { status: "in_progress" };
+
+  function result(name: string, runs: CheckRun[], headers?: HeadersInit) {
+    return Response.json({ total_count: runs.length, check_runs: runs.map(r => ({ name, ...r })) }, { headers });
+  }
+  function stall(signal: AbortSignal) {
+    return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  }
 
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("monitor-github-", { localOnly: true });
@@ -39,14 +50,14 @@ describe("GitHub events on native one-shot monitors", () => {
 
   // Only the wire to GitHub is replaced. Use the real installation, agent,
   // grant, vault, booking receipt and a second database connection.
-  async function install(owner: string) {
+  async function install(owner: string, installation = owner === "acme" ? "456" : "789") {
     const { application, connection } = await createRemoteMcpToolFixture(db, companyId);
-    await db.update(toolApplications).set({ name: "GitHub " + owner }).where(eq(toolApplications.id, application.id));
+    await db.update(toolApplications).set({ name: "GitHub " + owner + " " + installation }).where(eq(toolApplications.id, application.id));
     const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     const secret = await secretService(db).create(companyId, { name: randomUUID(), provider: "local_encrypted", value: key });
     await db.update(toolConnections).set({ config: {
       sourceTemplateKey: "github", connectionMethodKey: "app-installation",
-      methodConfig: { appId: "1234", installationId: owner === "acme" ? "456" : "789",
+      methodConfig: { appId: "1234", installationId: installation,
         repositories: `${owner}/widget`, permissionProfile: "custom",
         customPermissions: JSON.stringify({ contents: "read", checks: "read", pull_requests: "read" }) },
     } }).where(eq(toolConnections.id, connection.id));
@@ -58,64 +69,48 @@ describe("GitHub events on native one-shot monitors", () => {
   }
 
   beforeEach(async () => {
-    now = Date.now();
+    // Start right before the slot changes, on the same clock used by booking.
+    now = Math.floor(Date.now() / 120_000) * 120_000 - 100;
+    vi.useFakeTimers({ toFake: ["Date"], now });
     companyId = randomUUID(); agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Timers", issuePrefix: "T" + companyId.slice(0, 7) });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "active" });
     connectionId = await install("acme");
-    calls = 0; requests = []; pulls = new Map(); run = null; otherRun = null; nodeCounts = []; answer = undefined;
+    calls = 0; requests = []; pulls = new Map(); run = null; otherRun = null; checks = []; answer = undefined;
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       calls++;
       const path = new URL(url).pathname;
-      const owner = path.includes("456") ? "acme" : "second";
+      const owner = path.includes("789") ? "second" : "acme";
       if (path.endsWith("/access_tokens")) return Response.json({
-        token: "fixture-" + owner, expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        token: "fixture-" + (path.includes("999") ? "other" : owner), expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
       if (path.startsWith("/app/installations/")) return Response.json({ account: { login: owner }, repository_selection: "selected" });
+      const request = { url: new URL(url), headers: new Headers(init.headers) };
+      const auth = request.headers.get("authorization");
+      if (path.endsWith("/check-runs")) {
+        const { searchParams } = request.url;
+        const name = searchParams.get("check_name");
+        requests.push(url); checks.push(request);
+        if ((init.method ?? "GET") !== "GET" || !/^\/repos\/acme\/widget\/commits\/[0-9a-f]{40}\/check-runs$/.test(path)
+          || !name || searchParams.get("filter") !== "latest" || searchParams.get("per_page") !== "100"
+          || !["Bearer fixture-acme", "Bearer fixture-other"].includes(auth ?? "")) return new Response(null, { status: 400 });
+        if (answer) return answer(init.signal!, request);
+        return result(name, name === "agent-tests abc" && run ? [run, otherRun ?? run] : []);
+      }
       if (path !== "/graphql") throw new Error("Unexpected external call");
       const query = JSON.parse(String(init.body)).query as string;
       requests.push(query);
-      if (answer) return answer(init.signal!);
-      // Count the entire question up front: an oversized selection rejects
-      // even the pull requests that share its batch.
-      const fields = query.split(/(?=w\d+:repository\()/).slice(1);
-      const limits = fields.map(field => {
-        const suites = /checkSuites\(first:(\d+)([^)]*)\)/.exec(field);
-        const runs = /checkRuns\(first:(\d+),filterBy:\{checkName:("(?:[^"\\]|\\.)*"),checkType:LATEST\}/.exec(field);
-        return { suites: Number(suites?.[1] ?? 0), filtered: !!suites?.[2], runs: Number(runs?.[1] ?? 0),
-          name: runs ? JSON.parse(runs[2]!) as string : null };
-      });
-      const nodes = limits.reduce((total, l) => total + 2 + l.suites * (1 + l.runs), 0);
-      nodeCounts.push(nodes);
-      if (nodes > 500_000) return Response.json({ errors: [{ type: "MAX_NODE_LIMIT_EXCEEDED" }] });
-      // Well below that limit the real GitHub gives up on the runs of every
-      // commit in the question; the pull requests beside them still answer.
-      const tooMuch = limits.reduce((total, l) => total + l.suites, 0) > 500;
-      const errors: { type: string; path: unknown[] }[] = [];
+      if (answer) return answer(init.signal!, request);
       const data: Record<string, unknown> = {};
-      for (const [index, field] of fields.entries()) {
-        const [, alias, repoOwner, number, oid] = /^(w\d+):repository\(owner:"([^"]+)",name:"widget"\)\{(?:pullRequest\(number:(\d+)\)|object\(oid:"([^"]+)"\))/.exec(field)!;
-        if (new Headers(init.headers).get("authorization") !== "Bearer fixture-" + repoOwner) return new Response(null, { status: 403 });
-        if (number) {
-          data[alias!] = { pullRequest: { state: pulls.get(Number(number)) ?? "OPEN" } };
-          continue;
-        }
-        // GitHub returns no suites for the suite-level name filter. The
-        // matching runs belong to two different suites, beyond the first three.
-        const l = limits[index]!;
-        const total = l.filtered ? 0 : 20;
-        if (tooMuch) errors.push({ type: "RESOURCE_LIMITS_EXCEEDED", path: [alias, "object", "checkSuites", "nodes", 0, "checkRuns"] });
-        const suites = Array.from({ length: Math.min(l.suites, total) }, (_, i) => {
-          const match = i === 7 ? run : i === 19 ? otherRun ?? run : null;
-          const matches = match && l.name === "agent-tests abc" ? [{ name: l.name, ...match }] : [];
-          return { checkRuns: { pageInfo: { hasNextPage: matches.length > l.runs }, nodes: matches.slice(0, l.runs) } };
-        });
-        data[alias!] = { object: { oid, checkSuites: { pageInfo: { hasNextPage: total > l.suites }, nodes: suites } } };
+      for (const [, alias, repoOwner, number] of query.matchAll(/(w\d+):repository\(owner:"([^"]+)",name:"widget"\)\{pullRequest\(number:(\d+)\)/g)) {
+        if (auth !== "Bearer fixture-" + repoOwner) return new Response(null, { status: 403 });
+        data[alias!] = { pullRequest: { state: pulls.get(Number(number)) ?? "OPEN" } };
       }
-      return Response.json({ data, ...(errors.length ? { errors } : {}) });
+      return Response.json({ data });
     });
   });
   afterEach(async () => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
   });
@@ -179,35 +174,35 @@ describe("GitHub events on native one-shot monitors", () => {
 
   it("waits for every matching run, reports a failure ahead of success, and ignores other names", async () => {
     const w = await waiter();
-    run = { status: "COMPLETED", conclusion: "SUCCESS" };
-    otherRun = { status: "QUEUED" };
+    run = completed;
+    otherRun = { status: "queued" };
     await w.book([check, "widget@" + sha + ":other"]);
     expect((await w.read()).executionPolicy?.monitor).toMatchObject({ wakeWhen: [check, "widget@" + sha + ":other"] });
     await w.release();
-    otherRun = { status: "IN_PROGRESS" };
+    otherRun = { status: "in_progress" };
     await tick(32);
-    expect(event(await w.read())).toBe("other on 1a2b3c4 didn't appear within 30 minutes");
+    expect(event(await w.read())).toBe("GitHub doesn't show other on 1a2b3c4 after 30 minutes");
 
     const single = await waiter();
     await single.book([check]); await single.release();
     await tick(32);
     expect((await single.read()).monitorNextCheckAt).toEqual(single.date);
-    otherRun = { status: "COMPLETED", conclusion: "FAILURE" };
+    otherRun = { status: "completed", conclusion: "failure" };
     await tick(34, peer);
     expect(event(await single.read())).toBe("agent-tests abc on 1a2b3c4 is done: failure (another run of it: success)");
   });
 
-  it.each(["NEUTRAL", "SKIPPED"])("puts a bad result before %s at booking", async good => {
+  it.each(["neutral", "skipped"])("puts a bad result before %s at booking", async good => {
     const w = await waiter();
-    run = { status: "COMPLETED", conclusion: good };
-    otherRun = { status: "COMPLETED", conclusion: "TIMED_OUT" };
+    run = { status: "completed", conclusion: good };
+    otherRun = { status: "completed", conclusion: "timed_out" };
     expect(await w.book([check])).toMatchObject({ notices: [
       "agent-tests abc on 1a2b3c4 is done: timed_out (another run of it: " + good.toLowerCase() + ")", "Nothing was booked.",
     ] });
     expect((await w.read()).monitorNextCheckAt).toBeNull();
   });
 
-  it("asks for 99 checks and a merge in bounded questions, at most 500 suites each", async () => {
+  it("asks for the merge before 99 separate checks, even when listed last", async () => {
     const waiters = [];
     for (let i = 0; i < 10; i++) {
       const w = await waiter();
@@ -218,17 +213,276 @@ describe("GitHub events on native one-shot monitors", () => {
       if (i === 9) names.reverse();
       await w.book(names); await w.release(); waiters.push(w);
     }
-    requests = []; nodeCounts = []; pulls.set(99, "MERGED");
-    run = { status: "COMPLETED", conclusion: "SUCCESS" };
+    requests = []; checks = []; pulls.set(99, "MERGED");
+    run = completed;
     await tick();
-    expect(nodeCounts).toHaveLength(20);
-    expect(nodeCounts.reduce((total, nodes) => total + nodes, 0)).toBe(109_100);
-    for (const request of requests) expect(request.match(/checkSuites\(first:100\)/g)!.length).toBeLessThanOrEqual(5);
-    expect(requests.join("").match(/checkSuites\(first:100\)/g)).toHaveLength(99);
-    expect(requests.join("").match(/checkRuns\(first:10,filterBy:/g)).toHaveLength(99);
+    expect(requests[0]).toContain("pullRequest(number:99)");
+    expect(requests[0]).not.toContain("object(");
+    expect(checks).toHaveLength(99);
+    expect(new Set(checks.map(r => r.url.href)).size).toBe(checks.length);
     expect(event(await waiters[0]!.read())).toContain("is done: success");
     expect(event(await waiters[9]!.read())).toBe("widget#99 was merged");
   }, 30_000);
+
+  it("finds one literal name on a commit with 2,200 suites and never asks for a suite page", async () => {
+    const name = 'build / #4 + a&b?ref="é"';
+    const w = await waiter();
+    const suites = Array.from({ length: 2200 }, (_, id) => ({ name: id === 2199 ? name : "unrelated", ...completed, check_suite: { id } }));
+    answer = async (_, { url }) => {
+      const matches = suites.filter(s => s.name === url.searchParams.get("check_name"));
+      return Response.json({ total_count: matches.length, check_runs: matches });
+    };
+    expect(await w.book([`widget@${sha}:${name}`])).toMatchObject({ notices: [
+      name + " on 1a2b3c4 is done: success", "Nothing was booked.",
+    ] });
+    expect(requests).toHaveLength(1);
+    expect(checks[0]?.url.pathname).toBe(`/repos/acme/widget/commits/${sha}/check-runs`);
+  });
+
+  // Refuse just one timer's write, not the other timers of the same agent.
+  async function refuseWrite(issueId: string, look: () => Promise<void>, stage: "wake" | "claim" | "queue" = "wake") {
+    const condition = stage === "wake" ? sql`new.monitor_next_check_at is distinct from old.monitor_next_check_at`
+      : stage === "queue" ? sql`new.execution_state #> '{monitor,github,deferredSince}' is not null` : sql`true`;
+    await db.update(issues).set({ title: "Reject this wake" }).where(eq(issues.id, issueId));
+    await db.execute(sql`create function refuse_github_wake() returns trigger language plpgsql as $$
+      begin raise exception 'fixture rejected this wake'; end $$`);
+    try {
+      await db.execute(sql`create trigger refuse_github_wake before update on issues
+        for each row when (old.title = 'Reject this wake' and ${condition}) execute function refuse_github_wake()`);
+      await look();
+    } finally {
+      await db.execute(sql`drop function refuse_github_wake() cascade`);
+    }
+  }
+
+  it("claims other timers when one row refuses the batched claim", async () => {
+    const a = await waiter(), b = await waiter();
+    for (const w of [a, b]) { await w.book(["widget#8"]); await w.release(); }
+    pulls.set(8, "MERGED");
+    await refuseWrite(a.issueId, () => tick(), "claim");
+    expect(event(await a.read())).toBeUndefined();
+    expect(event(await b.read())).toBe("widget#8 was merged");
+  });
+
+  it("saves the remaining queue even if one timer refuses its end-of-look write", async () => {
+    const a = await waiter(), b = await waiter();
+    for (const w of [a, b]) {
+      await w.book([check, `widget@${sha}:other`]); await w.release();
+    }
+    const controller = new AbortController();
+    answer = async () => { controller.abort(); return new Response(null, { status: 503 }); };
+    const { pollGitHubWatches } = await import("../github-wake.fork.js");
+    await refuseWrite(a.issueId, () => pollGitHubWatches(db, new Date(now + 2 * minute), controller.signal), "queue");
+    expect(((await a.read()).executionState?.monitor as IssueExecutionMonitorState)?.github?.deferredSince).toBeUndefined();
+    expect(((await b.read()).executionState?.monitor as IssueExecutionMonitorState)?.github?.deferredSince).toHaveProperty(`widget@${sha}:other`);
+  });
+
+  it("handles a refused merge write while check logins are resolving, without an unhandled rejection", async () => {
+    const merge = await waiter();
+    await merge.book(["widget#8"]); await merge.release();
+    const workers = Array.from({ length: 8 }, () => randomUUID());
+    await db.insert(agents).values(workers.map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner", status: "idle" })));
+    const jobs = [];
+    for (const id of workers) {
+      const job = await waiter(id);
+      await job.book([check]); await job.release();
+      jobs.push(job);
+    }
+    pulls.set(8, "MERGED"); run = completed;
+    // Vitest also fails the suite on an unhandled promise rejection.
+    await refuseWrite(merge.issueId, () => tick());
+    expect(event(await merge.read())).toBeUndefined();
+    for (const job of jobs) expect(event(await job.read())).toContain("is done: success");
+    await tick(4, peer);
+    expect(event(await merge.read())).toBe("widget#8 was merged");
+  }, 30_000);
+
+  it("wakes the other eleven checks in the same look after one refused check write", async () => {
+    const jobs = [];
+    for (let i = 0; i < 12; i++) {
+      const job = await waiter();
+      await job.book(["widget@" + i.toString(16).padStart(40, "0") + ":agent-tests abc"]);
+      await job.release();
+      jobs.push(job);
+    }
+    const rejected = jobs[0]!;
+    checks = []; run = completed;
+    await refuseWrite(rejected.issueId, () => tick());
+    expect(checks).toHaveLength(12);
+    expect((await rejected.read()).monitorNextCheckAt).toEqual(rejected.date);
+    for (const job of jobs.slice(1)) expect(event(await job.read())).toContain("is done: success");
+    await tick(4, peer);
+    expect(checks).toHaveLength(13);
+    expect(event(await rejected.read())).toContain("is done: success");
+  }, 30_000);
+
+  it("keeps the merge before timeout and starts the next look with the names it never reached", async () => {
+    const merge = await waiter(), jobs = await waiter();
+    const names = Array.from({ length: 10 }, (_, i) => "job-" + i);
+    await merge.book(["widget#8"]); await merge.release();
+    await jobs.book(names.map(name => `widget@${sha}:${name}`)); await jobs.release();
+    const controller = new AbortController();
+    checks = []; requests = [];
+    answer = async (signal, { url }) => {
+      if (url.pathname === "/graphql") {
+        if (requests.length > 1) controller.abort();
+        return Response.json({ data: { w0: { pullRequest: { state: "MERGED" } } } });
+      }
+      if (checks.length === 5) controller.abort();
+      return signal.aborted ? new Response(null, { status: 503 }) : stall(signal);
+    };
+    const { pollGitHubWatches } = await import("../github-wake.fork.js");
+    await pollGitHubWatches(db, new Date(now + 2 * minute), controller.signal);
+    expect(event(await merge.read())).toBe("widget#8 was merged");
+    expect(controller.signal.aborted).toBe(true);
+    expect(checks).toHaveLength(5);
+    const asked = checks.map(r => r.url.searchParams.get("check_name"));
+    checks = []; answer = undefined;
+    await tick(4, peer);
+    expect(checks.slice(0, 5).map(r => r.url.searchParams.get("check_name")).sort()).toEqual(names.filter(n => !asked.includes(n)));
+  });
+
+  it("asks for 300 checks at half a second each within one look, at most five at once", async () => {
+    run = running;
+    for (let i = 0; i < 30; i++) {
+      const w = await waiter();
+      await w.book(Array.from({ length: 10 }, (_, j) =>
+        "widget@" + (10 * i + j).toString(16).padStart(40, "0") + ":agent-tests abc"));
+      await w.release();
+    }
+    checks = [];
+    let active = 0, peak = 0, answered = 0;
+    answer = async signal => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 500));
+      active--;
+      if (!signal.aborted) answered++;
+      return result("agent-tests abc", [running]);
+    };
+    await tick();
+    expect(peak).toBe(5);
+    expect(answered).toBe(300);
+    expect(new Set(checks.map(r => r.url.pathname)).size).toBe(300);
+  }, 110_000);
+
+  it("delivers the other result while one check hangs, and aborts that request after ten seconds", async () => {
+    const slow = await waiter(), fast = await waiter();
+    await slow.book([check]); await slow.release();
+    await fast.book([`widget@${sha}:fast`]); await fast.release();
+    let atAbort: ReturnType<typeof fast.read> | undefined;
+    const start = performance.now();
+    answer = async (signal, { url }) => {
+      if (url.searchParams.get("check_name") === "fast") return result("fast", [completed]);
+      signal.addEventListener("abort", () => { atAbort = fast.read(); }, { once: true });
+      return stall(signal);
+    };
+    await tick();
+    expect(performance.now() - start).toBeLessThan(12_000);
+    expect(atAbort).toBeDefined();
+    expect(event(await atAbort!)).toBe("fast on 1a2b3c4 is done: success");
+    expect((await slow.read()).monitorNextCheckAt).toEqual(slow.date);
+  }, 20_000);
+
+  it("keeps completed booking answers and books only the names still outstanding at 4.5s", async () => {
+    const w = await waiter();
+    answer = async (signal, { url }) => url.searchParams.get("check_name") === "fast"
+      ? result("fast", [completed]) : stall(signal);
+    const start = performance.now();
+    expect(await w.book([check, `widget@${sha}:fast`])).toMatchObject({
+      notices: ["fast on 1a2b3c4 is done: success"], monitor: { wakeWhen: [check] },
+    });
+    expect(performance.now() - start).toBeLessThan(5_000);
+    await w.release();
+    answer = undefined; run = completed;
+    await tick();
+    expect(event(await w.read())).toContain("is done: success");
+  });
+
+  it("uses 304 for absence, but never infers absence from a cold 304 after a server restart", async () => {
+    const w = await waiter();
+    answer = async () => result("agent-tests abc", [], { etag: '"missing"' });
+    await w.book([check]); await w.release();
+    answer = async () => new Response(null, { status: 304 });
+    await tick(28);
+    expect(checks.at(-1)?.headers.get("if-none-match")).toBe('"missing"');
+    // Another server has the same durable state and no in-memory validators.
+    await tick(32, peer);
+    expect(checks.at(-1)?.headers.has("if-none-match")).toBe(false);
+    expect(event(await w.read())).toBeUndefined();
+    await tick(34);
+    expect(event(await w.read())).toBe("GitHub doesn't show agent-tests abc on 1a2b3c4 after 30 minutes");
+    const fresh = await waiter();
+    await fresh.book([check]);
+    expect(checks.at(-1)?.headers.has("if-none-match")).toBe(false);
+  });
+
+  it("shares one read per login, never its validator or answer with the other login for the same test", async () => {
+    const other = randomUUID(), shared = randomUUID();
+    await db.insert(agents).values([other, shared].map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner", status: "idle" })));
+    const second = await install("acme", "999");
+    await db.update(toolConnectionInstalls).set({ targetType: "agent", targetId: other }).where(eq(toolConnectionInstalls.connectionId, second));
+    await db.update(toolConnectionInstalls).set({ targetType: "agent", targetId: agentId }).where(eq(toolConnectionInstalls.connectionId, connectionId));
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: shared });
+    const a = await waiter(), b = await waiter(shared), c = await waiter(other);
+    const secondLogin = (r: Request) => r.headers.get("authorization") === "Bearer fixture-other";
+    answer = async (_, r) => result("agent-tests abc", [running], { etag: secondLogin(r) ? '"two"' : '"one"' });
+    for (const w of [a, b, c]) { await w.book([check]); await w.release(); }
+    checks = [];
+    answer = async (_, r) => secondLogin(r) ? new Response(null, { status: 304 }) : result("agent-tests abc", [completed]);
+    await tick();
+    expect(checks).toHaveLength(2);
+    expect(checks.find(secondLogin)?.headers.get("if-none-match")).toBe('"two"');
+    expect(checks.find(r => !secondLogin(r))?.headers.get("if-none-match")).toBe('"one"');
+    expect(event(await a.read())).toContain("is done: success");
+    expect(event(await b.read())).toBe(event(await a.read()));
+    expect(event(await c.read())).toBeUndefined();
+  });
+
+  it("does not defer other names on the same task on a failed request with Retry-After", async () => {
+    const w = await waiter();
+    answer = async (_, { url }) => url.searchParams.get("check_name") === "broken"
+      ? new Response(null, { status: 503, headers: { "retry-after": "600" } })
+      : result("agent-tests abc", [running], { "x-ratelimit-remaining": "3000",
+        "x-ratelimit-reset": String(Math.ceil((now + 10 * minute) / 1000)) });
+    await w.book([`widget@${sha}:broken`, check]); await w.release();
+    checks = []; answer = undefined; run = completed;
+    await tick(2, peer);
+    expect(checks.map(r => r.url.searchParams.get("check_name"))).toEqual(["agent-tests abc"]);
+    expect(event(await w.read())).toContain("is done: success");
+  });
+
+  it("rechecks the grant after a conditional read, before using the cached absence", async () => {
+    const w = await waiter();
+    answer = async () => result("agent-tests abc", [], { etag: '"first"' });
+    await w.book([check]); await w.release();
+    answer = async () => {
+      await peer.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.connectionId, connectionId));
+      return new Response(null, { status: 304 });
+    };
+    await tick(32);
+    expect(checks.at(-1)?.headers.get("if-none-match")).toBe('"first"');
+    expect(event(await w.read())).toBeUndefined();
+  });
+
+  it("reserves the last 3,000 requests for the login across bookings and servers, but still reads pulls", async () => {
+    const other = randomUUID();
+    await db.insert(agents).values({ id: other, companyId, name: other, adapterType: "paperclip_runner", status: "idle" });
+    const first = await waiter(), second = await waiter(other);
+    answer = async () => result("agent-tests abc", [running], {
+      "x-ratelimit-remaining": "2999", "x-ratelimit-reset": String(Math.floor((now + 10 * minute) / 1000)),
+    });
+    await first.book([check]); await first.release();
+    answer = undefined;
+    await second.book([check, "widget#7"]); await second.release();
+    pulls.set(7, "MERGED");
+    await tick(2, peer);
+    expect(event(await second.read())).toBe("widget#7 was merged");
+    expect(checks).toHaveLength(1);
+    run = completed;
+    await tick(10, peer);
+    expect(event(await first.read())).toContain("is done: success");
+    expect(checks).toHaveLength(2);
+  });
 
   it("omits completed names, reports an unreadable repository without probing it, and replays without a request", async () => {
     const w = await waiter();
@@ -237,7 +491,7 @@ describe("GitHub events on native one-shot monitors", () => {
     await expect(w.book(["widget@abc:job"])).rejects.toThrow();
     await expect(w.book(Array(11).fill("widget#1"))).rejects.toThrow();
     expect(calls).toBe(0);
-    pulls.set(1, "MERGED"); run = { status: "COMPLETED", conclusion: "FAILURE" };
+    pulls.set(1, "MERGED"); run = { status: "completed", conclusion: "failure" };
     const key = randomUUID();
     const names = ["widget#1", "acme/widget#2", check, "other/private#8"];
     const receipt = await w.book(names, key);
@@ -318,11 +572,11 @@ describe("GitHub events on native one-shot monitors", () => {
       await w.release();
       waiters.push(w);
     }
-    pulls.set(4, "CLOSED"); run = { status: "COMPLETED", conclusion: "SUCCESS" };
+    pulls.set(4, "CLOSED"); run = { status: "completed", conclusion: "success" };
     requests = [];
     await Promise.all([tick(), tick(2, peer)]);
     await tick(4, peer);
-    expect(requests).toHaveLength(1);
+    expect(requests.filter(r => r.includes("pullRequest"))).toHaveLength(1);
     expect(requests[0]?.match(/pullRequest/g)).toHaveLength(1);
     for (const w of waiters) {
       const row = await w.read();
@@ -344,27 +598,27 @@ describe("GitHub events on native one-shot monitors", () => {
     expect(requests).toHaveLength(0);
     expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
     await tick(42, peer);
-    expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 didn't appear within 30 minutes");
+    expect(event(await w.read())).toBe("GitHub doesn't show agent-tests abc on 1a2b3c4 after 30 minutes");
   });
 
   it("keeps a seen check through a disappearance, then wakes on a failed conclusion", async () => {
     const w = await waiter();
-    run = { status: "IN_PROGRESS" };
+    run = running;
     await w.book([check]); await w.release();
     run = null;
     await tick(32);
     expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
-    run = { status: "COMPLETED", conclusion: "FAILURE" };
+    run = { status: "completed", conclusion: "failure" };
     await tick(34);
     expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: failure");
   });
 
   it("books on a stalled lookup within five seconds, then survives a failed read", async () => {
     const w = await waiter();
-    answer = signal => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
-    const start = Date.now();
+    answer = stall;
+    const start = performance.now();
     await w.book(["widget#4"]);
-    expect(Date.now() - start).toBeLessThan(5_000);
+    expect(performance.now() - start).toBeLessThan(5_000);
     await w.release();
     answer = async () => new Response(null, { status: 503 });
     await tick();
@@ -484,6 +738,24 @@ describe("GitHub events on native one-shot monitors", () => {
     expect(event(await w.read())).toBe("acme/widget#2 was merged");
   });
 
+  it("books with a signed-in GitHub account without waiting for the lock it holds itself", async () => {
+    const secret = await secretService(db).create(companyId, { name: randomUUID(), provider: "local_encrypted", value: "fixture-acme" });
+    await db.update(toolConnections).set({ credentialPolicy: "per_agent", config: { sourceTemplateKey: "github", connectionMethodKey: "oauth" } })
+      .where(eq(toolConnections.id, connectionId));
+    await db.update(connectionGrants).set({ kind: "agent", subjectAgentId: agentId, isDefault: false,
+      providerTenant: { github: { userId: "1", login: "worker", installationCount: 1, repositoryCount: 1 } } as never,
+      credentialSecretRefs: [{ secretId: secret.id, configPath: "oauth.access_token" }],
+    }).where(eq(connectionGrants.connectionId, connectionId));
+    const w = await waiter();
+    pulls.set(1, "MERGED");
+    const start = performance.now();
+    const receipt = await w.book(["acme/widget#1", "acme/widget#2"]);
+    expect(performance.now() - start).toBeLessThan(3_000);
+    expect(JSON.stringify(receipt)).toContain("widget#1 was merged");
+    await w.release(); pulls.set(2, "MERGED"); await tick();
+    expect(event(await w.read())).toBe("acme/widget#2 was merged");
+  }, 30_000);
+
   it("discards an answer when the grant was revoked during the read", async () => {
     const w = await waiter();
     await w.book(["widget#4"]); await w.release();
@@ -509,23 +781,19 @@ describe("GitHub events on native one-shot monitors", () => {
   it("never concludes from a partial page, even if all visible runs succeeded", async () => {
     const w = await waiter();
     await w.book([check]); await w.release();
-    for (const partial of ["suites", "runs"]) {
-      answer = async () => Response.json({ data: { w0: { object: { oid: sha, checkSuites: {
-        pageInfo: { hasNextPage: partial === "suites" }, nodes: [{ checkRuns: {
-          pageInfo: { hasNextPage: partial === "runs" },
-          nodes: [{ name: "agent-tests abc", status: "COMPLETED", conclusion: "SUCCESS" }],
-        } }],
-      } } } } });
-      await tick(partial === "suites" ? 32 : 34);
+    for (const count of [100, 1]) {
+      answer = async () => Response.json({ total_count: 101,
+        check_runs: Array.from({ length: count }, () => ({ name: "agent-tests abc", ...completed })) });
+      await tick(count === 100 ? 32 : 34);
       expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
     }
-    answer = undefined; run = { status: "COMPLETED", conclusion: "SUCCESS" };
+    answer = undefined; run = { status: "completed", conclusion: "success" };
     await tick(36);
     expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: success");
   });
 
   it("asks for 40 checks on distinct commits in questions GitHub answers, once per pass for the full hour", async () => {
-    run = { status: "IN_PROGRESS" };
+    run = running;
     for (let i = 0; i < 4; i++) {
       const w = await waiter();
       await w.book(Array.from({ length: 10 }, (_, j) =>
@@ -533,16 +801,18 @@ describe("GitHub events on native one-shot monitors", () => {
       await w.release();
     }
     const bookingCalls = calls;
-    nodeCounts = [];
+    checks = [];
+    answer = async (_, { headers }) => headers.get("if-none-match") === '"busy"'
+      ? new Response(null, { status: 304 })
+      : result("agent-tests abc", [running], { etag: '"busy"' });
     for (let i = 1; i <= 30; i++) await tick(i * 2);
-    // Five commits a question: eight questions a pass, and the same 40 points as one question would cost.
-    expect(calls - bookingCalls).toBe(30 * 8);
-    expect(nodeCounts).toEqual(Array(30 * 8).fill(5 * 1_102));
+    expect(calls - bookingCalls).toBe(30 * 40);
+    expect(checks.filter(r => r.headers.get("if-none-match") === '"busy"')).toHaveLength(29 * 40);
     console.info("GitHub monitor: 40 checks, one hour", { total: calls, bookingCalls, queries: requests.length });
   }, 60_000);
 
-  it("wakes all 40 when their checks are done, although GitHub refuses them in one question", async () => {
-    run = { status: "IN_PROGRESS" };
+  it("wakes all four monitors when the 40 checks finish", async () => {
+    run = running;
     const all = [];
     for (let i = 0; i < 4; i++) {
       const w = await waiter();
@@ -551,7 +821,7 @@ describe("GitHub events on native one-shot monitors", () => {
       await w.release();
       all.push(w);
     }
-    run = { status: "COMPLETED", conclusion: "SUCCESS" };
+    run = completed;
     await tick(4);
     for (const w of all) expect(event(await w.read())).toContain("is done: success");
   }, 60_000);
