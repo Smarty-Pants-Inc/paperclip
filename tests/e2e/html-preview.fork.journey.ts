@@ -17,6 +17,20 @@ document.getElementById("q").addEventListener("input", draw); draw();
 const second = document.createElement("iframe"); second.title = "Slip"; second.srcdoc = "<p>Slip for order 1043</p>"; document.body.append(second);
 </script></body></html>`;
 
+// A report that writes itself piece by piece, and one that keeps its slip in a variable.
+const PIECES = `<h2>Order summary</h2><script>
+document.write('<p id="total">Total: $'); document.write('12'); document.write('.50'); document.write('</p>');
+document.write('<label>Invoice <input value="INV-'); document.write('1042'); document.write('"></label>');
+for (const letter of '<p id="note">Sources, docs: a, b</p>') document.write(letter);
+document.write('<ifr' + 'ame title="Written slip" src'); document.write('doc="<p>Pack 3 boxes</p>"></ifr' + 'ame>');
+</script>`;
+const VARIABLE = `<h2>Shipping</h2><iframe title="Slip"></iframe><p id="same"></p>
+<script>
+const srcdoc = "<p>Pack 2 boxes</p>";
+document.querySelector("iframe").srcdoc = srcdoc;
+document.getElementById("same").textContent = srcdoc === "<p>Pack 2 boxes</p>" ? "Slip is ready" : "Slip changed";
+</script>`;
+
 async function json(response: APIResponse) {
   expect(response.ok(), `${response.status()}: ${await response.text()}`).toBe(true);
   return response.json();
@@ -54,6 +68,25 @@ for (const [form, viewport] of [["desktop", DESKTOP], ["phone", PHONE]] as const
     await expect(report.frameLocator('iframe[title="Label"]').getByText("Label for order 1042")).toBeVisible();
     await expect(report.frameLocator('iframe[title="Slip"]').getByText("Slip for order 1043")).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath(`html-preview-${form}.png`) });
+  });
+}
+
+for (const [form, viewport] of [["desktop", DESKTOP], ["phone", PHONE]] as const) {
+  test(`a file that writes itself in pieces shows them unchanged (${form})`, async ({ page, request }) => {
+    await page.setViewportSize(viewport);
+    const report = await openReport(page, request, PIECES);
+    await expect(report.locator("#total")).toHaveText("Total: $12.50", { timeout: 30_000 });
+    expect(await report.locator("#total").textContent()).toBe("Total: $12.50");
+    await expect(report.getByLabel("Invoice")).toHaveValue("INV-1042");
+    expect(await report.locator("#note").textContent()).toBe("Sources, docs: a, b");
+    await expect(report.frameLocator('iframe[title="Written slip"]').getByText("Pack 3 boxes")).toBeVisible();
+  });
+
+  test(`a file may keep an inner frame's page in a variable of that name (${form})`, async ({ page, request }) => {
+    await page.setViewportSize(viewport);
+    const report = await openReport(page, request, VARIABLE);
+    await expect(report.frameLocator('iframe[title="Slip"]').getByText("Pack 2 boxes")).toBeVisible({ timeout: 30_000 });
+    await expect(report.getByText("Slip is ready")).toBeVisible();
   });
 }
 
