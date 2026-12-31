@@ -124,7 +124,7 @@ export function CompanyEmergencyStopCard({
                 {isVerified
                   ? "Company stopped — no active runs, leases, or sandboxes on record"
                   : isDraining
-                    ? "Emergency STOP in progress — cancelling runs and terminating sandboxes..."
+                    ? "Emergency STOP in progress — cancelling runs and stopping sandboxes..."
                     : `Company stopped — ${unconfirmedLeaseCount} provider sandbox termination ${unconfirmedLeaseCount === 1 ? "receipt" : "receipts"} still unconfirmed`}
               </div>
               {isVerified && olderRequests > 0 && (
@@ -188,7 +188,7 @@ export function CompanyEmergencyStopCard({
               </div>
               <CardTitle className="mt-1 text-base">{companyName}</CardTitle>
               <CardDescription className="mt-1">
-                Blocks all new starts and retries, cancels queued and running work, terminates active Daytona sandboxes, and keeps the UI online so you can verify stop proof.
+                Blocks all new starts and retries, cancels queued and running work, stops active sandboxes, and keeps the UI online so you can verify stop proof.
               </CardDescription>
             </div>
 
@@ -210,8 +210,8 @@ export function CompanyEmergencyStopCard({
               </div>
               <p className="text-xs text-muted-foreground">
                 This will immediately block all manual, scheduled, webhook, and retry starts, cancel{" "}
-                <strong>{activeWorkTotal} active</strong> and <strong>{queuedTotal} queued</strong> runs, and terminate{" "}
-                <strong>{status.liveProviderSandboxes} active sandboxes</strong>. The company stays stopped across restarts until you click Resume.
+                <strong>{activeWorkTotal} active</strong> and <strong>{queuedTotal} queued</strong> runs, and stop{" "}
+                <strong>{status.liveProviderSandboxes} active sandboxes</strong>. The company stays stopped across restarts until you click Resume. Agents that are at work will begin a new conversation afterwards. Their files and the task's messages stay.
               </p>
               <Input
                 value={reasonDraft}
@@ -284,7 +284,7 @@ export function CompanyEmergencyStopCard({
                 neutral={!isStopped}
               />
               <VerificationRow
-                label="Provider sandboxes (Daytona environment_leases)"
+                label="Provider sandboxes (environment_leases)"
                 value={
                   unconfirmedLeaseCount === 0
                     ? `0 live · ${status.terminationReceipts} termination ${status.terminationReceipts === 1 ? "receipt" : "receipts"}`
