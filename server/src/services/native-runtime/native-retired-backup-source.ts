@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, gt, inArray, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, exists, gt, inArray, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
@@ -120,7 +120,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if (idleSource && !await idleWarmSourceRetiresBackup(db, lease, input)) return false;
     // Provider work recorded after the checkpoint means the destroyed sandbox
     // held newer state than this backup. Restoring would silently rewind it.
-    const later = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
+    const later = db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
       .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId))
       .where(and(
         eq(heartbeatRunEvents.companyId, input.companyId),
@@ -130,9 +130,13 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_DURABLE_EVENT_TYPES]),
         gt(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)),
       )).limit(1);
-    if (later.length) return false;
+    if ((await later).length) return false;
     if (!idleSource) return true;
-    if (await supersedeIdleWarmSource(db, lease, input)) return true;
+    // A late event or a new target holder need not change the source lease. Check both in the replacement claim itself.
+    const replacement = lease.status === "pending_cleanup" && readReplaceBeforeReuseMarker(lease.metadata);
+    const guard = replacement ? and(notExists(later),
+      unstartedReplacementTarget(db, lease.companyId, input, replacement.predecessorRunId)) : undefined;
+    if (await supersedeIdleWarmSource(db, lease, input, guard)) return true;
     // Retry once only if a background stop-only settlement (pending_cleanup ->
     // released) raced the CAS on the first read.
     if (lease.status !== "pending_cleanup") return false;
@@ -150,11 +154,11 @@ export { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js
  */
 async function supersedeIdleWarmSource(db: Db, lease: typeof environmentLeases.$inferSelect, input: {
   companyId: string; currentRunId: string; manifestSha256: string; targetProviderLeaseId?: string | null;
-}) {
+}, guard?: ReturnType<typeof and>) {
   if (lease.companyId !== input.companyId) return false;
   return supersedeReusableSandboxLease(db, lease, { reason: "harness_backup_restored_elsewhere",
     supersededByRunId: input.currentRunId, supersededByProviderLeaseId: input.targetProviderLeaseId ?? null,
-    manifestSha256: input.manifestSha256 });
+    manifestSha256: input.manifestSha256, guard });
 }
 
 const TERMINAL_SOURCE_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
@@ -239,18 +243,17 @@ async function idleWarmSourceRetiresBackup(
     if (replacement.runId !== lease.heartbeatRunId || receipt?.state !== "stopped" || !hasBoundRemoteStopReceipt(lease)
       || !run.finishedAt || !lease.releasedAt || !(stopped > run.finishedAt.getTime() && stopped >= lease.acquiredAt.getTime()
         && stopped <= lease.releasedAt.getTime() && stopped <= Date.now())) return false;
-    if (!await unstartedReplacementTarget(db, lease.companyId, input, replacement.predecessorRunId)) return false;
   }
   return !await nativeWorkspaceExportPendingForResource(db, lease, input.currentRunId);
 }
 
 // The later-work scan excludes this run. A missing file must not rewind a Runner launched
 // by an earlier controller. Only this admission's own pre-launch request is harmless.
-async function unstartedReplacementTarget(db: Db, companyId: string, input: {
+function unstartedReplacementTarget(db: Db, companyId: string, input: {
   currentRunId: string; targetProviderLeaseId?: string | null; currentLaunchRequestSeq?: number;
 }, predecessorRunId: string | null) {
   const { currentRunId, targetProviderLeaseId, currentLaunchRequestSeq } = input;
-  if (!targetProviderLeaseId) return false;
+  if (!targetProviderLeaseId) return sql`false`;
   const otherHolder = db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
     eq(environmentLeases.companyId, companyId), eq(environmentLeases.providerLeaseId, targetProviderLeaseId),
     sql`${environmentLeases.heartbeatRunId} is distinct from ${currentRunId}`));
@@ -259,11 +262,11 @@ async function unstartedReplacementTarget(db: Db, companyId: string, input: {
     currentLaunchRequestSeq === undefined ? undefined : or(ne(heartbeatRunEvents.eventType, PROCESS_START_REQUESTED),
       ne(heartbeatRunEvents.seq, currentLaunchRequestSeq))));
   // Runtime selection can copy the stopped predecessor's identity back onto a retry.
-  const [unstarted] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const unstarted = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, currentRunId), notExists(otherHolder), notExists(priorStart),
     or(and(isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt)),
       predecessorRunId ? sql`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId' = ${predecessorRunId}` : undefined)));
-  return !!unstarted;
+  return exists(unstarted);
 }
 
 /**
