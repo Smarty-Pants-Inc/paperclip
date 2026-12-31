@@ -5,7 +5,7 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { nextMessageCheck, type AgentMessage } from "./agent-message-state.js";
 
 export type MessageTarget = Pick<typeof issues.$inferSelect, "status" | "assigneeAgentId" | "assigneeUserId" |
-  "executionState" | "completedAt" | "blockedOwnerNotifiedAt" | "executionRunId" | "checkoutRunId">;
+  "executionState" | "completedAt" | "blockedOwnerNotifiedAt" | "executionRunId" | "checkoutRunId" | "statusVersion" | "parentId">;
 
 export interface MessageIntent {
   note?: boolean;
@@ -56,8 +56,10 @@ export async function rememberAgentMessage(tx: Db, issue: MessageTarget, comment
     : intent.held ? "task_held" : state === "returned" ? "issue_done" : receiver?.status === "paused" ? "paused" : null;
   await tx.insert(agentMessages).values({ commentId: comment.id, companyId, issueId, senderAgentId, senderRunId,
     senderIssueId: sender?.issueId && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(sender.issueId) ? sender.issueId : null,
-    receiverAgentId, kind: note ? "note" : "request", state, reason, depth: (sender?.depth ?? 0) + (note ? 0 : 1),
-    previous: reopened ? { status: before.status, completedAt: before.completedAt, executionState: before.executionState,
+    createdAt: sql`statement_timestamp()`, receiverAgentId, kind: note ? "note" : "request", state, reason, depth: (sender?.depth ?? 0) + (note ? 0 : 1),
+    // The previous version identifies its chat completion without copying that audience's private information.
+    previous: reopened ? { status: before.status, statusVersion: before.statusVersion, parentId: before.parentId,
+      completedAt: before.completedAt, executionState: before.executionState,
       blockedOwnerNotifiedAt: before.blockedOwnerNotifiedAt } : null,
     dueAt: state === "waiting" ? nextMessageCheck() : state === "returned" ? new Date() : null });
 }

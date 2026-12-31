@@ -1982,7 +1982,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
   }
 
   function peerWakeWithoutRun(deferred: boolean, reason: string | null, until?: Date) {
-    const delivery = startReceipt(null, deferred, reason, until);
+    // A direct wake has no saved text: without a queue receipt there is no retry.
+    const delivery = !deferred && reason && ["paused", "budget.blocked", "company.inactive", "issue_tree_hold_active"].includes(reason)
+      ? { woken: false, reason, message: `Not delivered: ${reason}. Ask the owner to resume work, then retry.` }
+      : startReceipt(null, deferred, reason, until);
     return deferred
       ? { delivery, status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true }
       : { delivery, status: "skipped", reason: reason ?? "heartbeat.not_admitted" };
@@ -7825,6 +7828,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
             }
           : {}),
       },
+    }).catch(error => {
+      if (peerWake && wakeSkipReason && ["agent.not_invokable", "budget.blocked"].includes(wakeSkipReason)) {
+        if (agent.status === "paused") wakeSkipReason = "paused";
+        return null;
+      }
+      throw error;
     });
 
     if (!run) {
@@ -8056,7 +8065,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (typeof body.idempotencyKey === "string" && body.idempotencyKey.length > 0) {
       wakeOpts.idempotencyKey = body.idempotencyKey;
     }
-    const run = await heartbeat.wakeup(id, wakeOpts);
+    const run = await heartbeat.wakeup(id, wakeOpts).catch(error => {
+      if (peerWake && skipReason && ["agent.not_invokable", "budget.blocked"].includes(skipReason)) {
+        if (agent.status === "paused") skipReason = "paused";
+        return null;
+      }
+      throw error;
+    });
 
     if (!run) {
       res.status(202).json(peerWake ? peerWakeWithoutRun(deferred, skipReason, until) : { status: "skipped" });

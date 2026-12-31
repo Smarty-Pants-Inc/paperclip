@@ -9,6 +9,7 @@ export type NativeReconciliationFacts = {
   authoritativeStatusChanged?: boolean;
   newEvidenceSatisfiesContract?: boolean;
   hasPendingChildCompletion?: boolean;
+  hasUnreadAgentMessage?: boolean;
   dependencyResolved?: boolean;
   authorizedResume?: boolean;
   statusVersionAdvanced?: boolean;
@@ -63,6 +64,11 @@ export function resolveNativeReconciliationStatus(input: {
       { kind: "increment_status_version" },
       { kind: "schedule_reconciliation" },
     ]);
+  }
+  if (input.facts.hasUnreadAgentMessage && (input.facts.newEvidenceSatisfiesContract ||
+      input.facts.workspaceOperationPending || input.facts.canonicalReplay)) {
+    return { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, statusAction: "in_progress", toStatus: "in_progress",
+      reasonCode: "unread_agent_request", unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
   }
   if (input.facts.newEvidenceSatisfiesContract) {
     if (input.facts.hasPendingChildCompletion) {

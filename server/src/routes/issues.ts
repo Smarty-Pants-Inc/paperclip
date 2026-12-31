@@ -7995,7 +7995,11 @@ export function issueRoutes(
       issue.companyId,
       issue.id,
     );
-    if (activePauseHold) {
+    // A message on an open task needs no state transition. The queue still
+    // checks the hold, and the sender gets the waiting receipt, not a lost write.
+    const waitingMessage = req.actor.type === "agent" && options.resumeIntent === true &&
+      (issue.status === "todo" || issue.status === "in_progress");
+    if (activePauseHold && !waitingMessage) {
       res.status(409).json({
         error: "Issue follow-up blocked by active subtree pause hold",
         details: {
@@ -18596,8 +18600,19 @@ export function issueRoutes(
               ) => {
                 await assertNoRefusedText?.(tx, lockedIssue, lockedPatch);
                 beforeCommentUpdate = lockedIssue;
-                if (actor.actorType === "agent" && commentBody && lockedIssue.status === "cancelled" &&
-                    lockedPatch.status && lockedPatch.status !== "cancelled") throw conflict("The task was cancelled before this change");
+                if (actor.actorType === "agent" && commentBody) {
+                  if (lockedIssue.status === "cancelled" && lockedPatch.status && lockedPatch.status !== "cancelled") {
+                    throw conflict("The task was cancelled before this change");
+                  }
+                  if (resumeRequested && lockedIssue.assigneeAgentId !== existing.assigneeAgentId) {
+                    throw conflict("The task changed assignee before this request");
+                  }
+                  if (resumeRequested && effectiveMoveToTodoRequested && lockedIssue.status === "done" && !lockedPatch.status) {
+                    await assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, status: "todo" });
+                    lockedPatch.status = "todo";
+                    lockedPatch.completedAt = null;
+                  }
+                }
                 if (!needsLockedIssueHook) return;
                 const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
@@ -23955,6 +23970,7 @@ export function issueRoutes(
               : "done",
           actorAgentId: actor.agentId ?? null,
           actorUserId: actor.actorType === "user" ? actor.actorId : null,
+          ...(actor.agentId && actor.runId ? { finishingRunId: actor.runId } : {}),
           ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
         };
 
@@ -24088,6 +24104,8 @@ export function issueRoutes(
           requestedByActorId: actor.actorId,
         });
       } else {
+        const reopenPublications: ActivityPublication[] = [];
+        const reopenActions: IssuePostCommitAction[] = [];
         const commentOptions = {
           authorType:
             req.body.authorType ??
@@ -24112,14 +24130,18 @@ export function issueRoutes(
             commentOnly: isDirectParentReportDecision(commentAccessDecision),
             reopen: actor.actorType === "agent" && effectiveMoveToTodoRequested && !hasUnresolvedFirstClassBlockers
               ? async (tx: Db, status: string) => {
-                  if (status !== issue.status) throw conflict("The task changed before the comment");
+                  if (status === "blocked" && !isBlocked) throw conflict("The task became blocked before the comment");
+                  // A lock retry must not publish effects from the rolled-back attempt.
+                  reopenPublications.length = reopenActions.length = 0;
+                  const patch: Parameters<typeof svc.update>[1] = { status: "todo", beforeLockedUpdate: async (conn, locked) => {
+                    if (locked.assigneeAgentId !== issue.assigneeAgentId) throw conflict("The task changed assignee before the comment");
+                    await assertNoRefusedTextForAgent(conn, locked, { ...locked, status: "todo" });
+                  } };
                   const updated = await withIssueReopenResumeEvidence({ issueId: id, reopenedFrom: status,
                     actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
-                    runId: actor.runId, agentApiKeyId: actor.agentApiKeyId }, () =>
-                    svc.update(id, { status: "todo", beforeLockedUpdate: async (conn, locked) => {
-                      if (locked.assigneeAgentId !== issue.assigneeAgentId) throw conflict("The task changed assignee before the comment");
-                      await assertNoRefusedTextForAgent(conn, locked, { ...locked, status: "todo" });
-                    } }, tx));
+                    runId: actor.runId, agentApiKeyId: actor.agentApiKeyId }, () => typeof svc.updateBase === "function"
+                      ? svc.updateBase(id, patch, { dbOrTx: tx, postCommitActivityPublications: reopenPublications, postCommitActions: reopenActions })
+                      : svc.update(id, patch, tx));
                   if (!updated) throw notFound("Issue not found");
                   currentIssue = updated;
                   reopened = true;
@@ -24158,6 +24180,8 @@ export function issueRoutes(
           }
           return saved;
         })) : await add();
+        for (const publication of reopenPublications) publishActivity(publication);
+        if (reopenActions.length) await flushIssuePostCommitActions(reopenActions);
       }
 
       const message = actor.actorType === "agent" ? await agentMessage(db, comment.id) : undefined;

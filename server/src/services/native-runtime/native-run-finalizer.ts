@@ -46,6 +46,7 @@ import { leavesOldReopenedAnswer } from "../chat-completion-delivery.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
+import { hasUnreadAgentMessage } from "../agent-message-finish.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
 import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
@@ -2236,6 +2237,7 @@ export async function finalizeNativeRun(input: {
       planWaitAuthorized: planWait !== null,
       planNotProduced: planReview?.kind === "no_plan" || planReview?.kind === "reviewed",
       hasPendingChildCompletion,
+      hasUnreadAgentMessage: await hasUnreadAgentMessage(input.db, { issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId }),
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerPolicyRefused: policyRefusal,

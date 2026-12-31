@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { markMessageBoundary } from "./agent-message-finish.js";
 import {
   activityLog,
   boardEvents,
@@ -1154,6 +1155,7 @@ export async function completeTaskClaim(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  runId?: string | null,
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.complete" });
   const input = TaskCompleteSchema.parse(rawInput ?? {});
@@ -1205,6 +1207,7 @@ export async function completeTaskClaim(
       });
     }
 
+    await markMessageBoundary(tx, { issueId, status: "done", agentId: actor.agentId, runId, person: !actor.agentId });
     await assertRequiredQualityReviewComplete(tx as unknown as Db, issue, true);
     if (actor.agentId) {
       const [pendingToolReview] = await tx

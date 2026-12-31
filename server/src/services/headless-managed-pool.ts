@@ -1,5 +1,6 @@
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { moveWaitingMessages } from "./agent-message-finish.js";
 import {
   agents,
   channelAccessMembers,
@@ -545,6 +546,7 @@ export async function dispatchManagedChannelPool(
           .where(eq(issues.id, row.id))
           .returning({ id: issues.id, identifier: issues.identifier, kvLabels: issues.kvLabels });
         if (!updated) continue;
+        await moveWaitingMessages(tx, updated.id, pool.agentId);
 
         const identifier = updated.identifier ?? updated.id;
         items.push({ id: updated.id, identifier });

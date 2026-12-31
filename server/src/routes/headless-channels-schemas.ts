@@ -51,6 +51,7 @@ import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { authorizationService } from "../services/authorization.js";
 import { agentMessage } from "../services/agent-messages.js";
+import { markMessageBoundary, moveWaitingMessages } from "../services/agent-message-finish.js";
 import { messageAnswer, startAgentMessage } from "../services/agent-message-delivery.js";
 import { assertNoRefusedTextForAgent } from "../services/native-runtime/refused-conversation.fork.js";
 import { withIssueReopenResumeEvidence } from "../services/issue-reopen-resume-evidence.js";
@@ -72,7 +73,7 @@ import {
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
-import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
+import { executeIssuePostCommitActions, issueService, listIssueDependencyReadinessMap, type IssuePostCommitAction } from "../services/issues.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
@@ -602,6 +603,8 @@ export function headlessChannelsSchemasRoutes(
           isUuidLike(b.clientRequestId.trim())) ||
         b.reopen !== undefined ||
         b.resume !== undefined ||
+        b.request !== undefined ||
+        b.note !== undefined ||
         b.interrupt !== undefined ||
         b.presentation !== undefined ||
         b.metadata !== undefined ||
@@ -739,13 +742,17 @@ export function headlessChannelsSchemasRoutes(
       // Keep it on the ordinary comment service's transaction and privacy fences.
       const peerAgentId = targetIssue.conversationAgentId && actor.agentId !== targetIssue.conversationAgentId
         ? actor.agentId : null;
-      if (peerAgentId && b.onBehalfOfUserId != null) throw forbidden("Comment attribution is server-owned");
-
       const agentInput = peerAgentId ?? (!targetIssue.conversationAgentId ? actor.agentId : null);
+      if (agentInput && b.onBehalfOfUserId != null) throw forbidden("Comment attribution is server-owned");
       const request = b.resume === true || b.request === true;
       if (request && b.note === true) throw badRequest("Choose a note or a request, not both");
-      if (agentInput && request && targetIssue.status === "done") {
-        await assertCanonicalIssueAccess(db, req, targetIssue, "issue:mutate");
+      let commentOnly = false;
+      if (agentInput && !peerAgentId && (request || !["done", "cancelled"].includes(targetIssue.status))) {
+        try { await assertCanonicalIssueAccess(db, req, targetIssue, "issue:mutate"); }
+        catch (err) {
+          if ((err as { status?: number })?.status !== 403) throw err;
+          commentOnly = true; // issue:comment already passed; never upgrade it to change authority
+        }
       }
       if (!agentInput && !clientRequestId && afterCursor === undefined) {
         const coalesced = await executeCoalescedHeadlessComment(
@@ -768,6 +775,7 @@ export function headlessChannelsSchemasRoutes(
 
       const activityRedactor = await createActivityDetailsRedactor(db);
       const publications: ActivityPublication[] = [];
+      const reopenActions: IssuePostCommitAction[] = [];
       let committedEvent: BoardEventView | null = null;
 
       const txResult = await db.transaction(async (tx) => {
@@ -843,7 +851,7 @@ export function headlessChannelsSchemasRoutes(
           }, {
             headlessPeerComment: { id: mintTimeOrderedUuid(now.getTime()), actorProfile: actor.actorProfile,
               noSync: Boolean(b.internal), task: !peerAgentId },
-            message: { note: b.note === true, request,
+            message: { note: b.note === true, request, commentOnly,
               reopen: request && targetIssue.status === "done" ? async (conn, status) => {
                 if (status !== "done") throw conflict("Task changed before the request");
                 const updated = await withIssueReopenResumeEvidence({ issueId: targetIssue.id, reopenedFrom: status,
@@ -852,7 +860,7 @@ export function headlessChannelsSchemasRoutes(
                     actorRunId: req.actor.runId, beforeLockedUpdate: async (tx, locked) => {
                       if (locked.assigneeAgentId !== targetIssue.assigneeAgentId) throw conflict("Task changed before the request");
                       await assertNoRefusedTextForAgent(tx, locked, { ...locked, status: "todo" });
-                    } }, conn));
+                    } }, conn, publications, reopenActions));
                 if (!updated) throw conflict("Task changed before the request");
               } : undefined },
             clientRequestId: clientRequestId ?? undefined, kvLabels: mergedKvLabels, schemaBlocks: validatedBlocks,
@@ -972,6 +980,7 @@ export function headlessChannelsSchemasRoutes(
         }
       }
 
+      if (reopenActions.length) await executeIssuePostCommitActions(db, reopenActions);
       const message = agentInput ? await agentMessage(db, txResult.comment.id) : undefined;
       const attempt = txResult.created && message ? startAgentMessage(db, heartbeat.wakeup, message) : undefined;
       res.status(txResult.created ? 201 : 200).json(await messageAnswer(db, txResult.comment, message, attempt));
@@ -1209,6 +1218,10 @@ export function headlessChannelsSchemasRoutes(
             });
           }
         }
+        if (statusChanging && (nextStatus === "done" || nextStatus === "cancelled")) {
+          await markMessageBoundary(tx, { issueId: locked.id, status: nextStatus, agentId: actor.agentId,
+            runId: req.actor.runId, person: !actor.agentId });
+        }
         if (nextStatus !== undefined) {
           updates.status = nextStatus;
           if (nextStatus === "in_progress" && !locked.startedAt) {
@@ -1270,6 +1283,7 @@ export function headlessChannelsSchemasRoutes(
           .where(eq(issues.id, locked.id))
           .returning();
 
+        if (assigneeChanging) await moveWaitingMessages(tx, locked.id, saved!.assigneeAgentId);
         // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
         // Fork: so is a replaced title.
         if ((locked.channelId && locked.visibility !== "private" && saved!.visibility === "private")

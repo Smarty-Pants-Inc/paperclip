@@ -284,6 +284,7 @@ export function arbitrateNativeStatus(input: {
   hasUnresolvedIssueBlockers?: boolean;
   /** A newer native child result still has an undelivered parent wake. */
   hasPendingChildCompletion?: boolean;
+  hasUnreadAgentMessage?: boolean;
   /** A governance interaction created by this run was accepted before the run settled. */
   governanceResolvedForRun?: boolean;
   externalChatResponseWaitAuthorization?:
@@ -732,12 +733,12 @@ export function arbitrateNativeStatus(input: {
     input.assessment.attentionRequests.length === 0 &&
     !input.assessment.hasBlockingRemainingWork;
   const complete = evidenceComplete || policyClaimComplete || stageApprovalComplete || reviewStageClaim;
-  if (complete && input.hasPendingChildCompletion) {
+  if (complete && (input.hasUnreadAgentMessage || input.hasPendingChildCompletion)) {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "in_progress",
       toStatus: "in_progress",
-      reasonCode: "native_child_completion_pending",
+      reasonCode: input.hasUnreadAgentMessage ? "unread_agent_request" : "native_child_completion_pending",
       unblockDescriptor: null,
       // The durable outbox/deferred wake already owns exactly one continuation.
       effects: [{ kind: "release_checkout" }],

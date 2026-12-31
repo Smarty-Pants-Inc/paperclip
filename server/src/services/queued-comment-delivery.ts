@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { agentDirectionCommentIds } from "./agent-direction.fork.js";
-import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
+import { activityLog, agentMessages, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -135,6 +135,11 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
   const rows = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
     inArray(issueComments.id, input.commentIds),
+    // The older tests below can consume a handed-off comment without another
+    // model step. A tracked request stays eligible for recovery until the
+    // finish boundary has proved a read. Keep the person's rules unchanged.
+    sql`(${issueComments.authorAgentId} is null or not exists (select 1 from ${agentMessages} pending
+      where pending.comment_id = ${issueComments.id} and pending.state = 'waiting'))`,
     sql`(exists (select 1 from ${heartbeatRuns} delivered_run
       where delivered_run.company_id = ${companyId} and delivered_run.agent_id = ${input.agentId}
         and delivered_run.status = 'succeeded'

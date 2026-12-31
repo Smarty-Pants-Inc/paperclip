@@ -3010,7 +3010,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   ? { kind: "claimed" as const, run: claimedRun }
                   : { kind: "stale" as const, run: null };
               }
+              // A person can finish, or an assignment can change, while this
+              // start is waiting for a slot. Keep other input in a mixed wake.
+              const retired = await tx.select({ id: agentMessages.commentId }).from(agentMessages).where(and(
+                inArray(agentMessages.commentId, authoritativeIds), eq(agentMessages.kind, "request"),
+                sql`(${agentMessages.state} <> 'waiting' or ${agentMessages.receiverAgentId} is distinct from ${run.agentId}::uuid)`));
               const liveIds = authoritativeIds.filter((commentId) => {
+                if (retired.some(row => row.id === commentId)) return false;
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt && (!closed || (closed.at && comment.createdAt > closed.at)));
               });
@@ -6528,7 +6534,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (opts.agentMessageId) {
             const [pending] = await tx.select({ id: agentMessages.commentId }).from(agentMessages).where(and(
               eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.issueId, issue.id),
-              eq(agentMessages.receiverAgentId, agentId), eq(agentMessages.state, "waiting")));
+              eq(agentMessages.receiverAgentId, agentId), eq(agentMessages.state, "waiting"), isNull(agentMessages.runId)));
             if (!pending || issue.assigneeAgentId !== agentId || ["done", "cancelled"].includes(issue.status)) {
               return skippedWake("message_target_changed");
             }
@@ -8034,6 +8040,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
 
             if (admission.kind === "coalesced") {
+              if (opts.agentMessageId) await tx.update(agentMessages).set({ runId: admission.run.id, reason: null })
+                .where(and(eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.state, "waiting")));
               return {
                 kind: "coalesced" as const,
                 run: admission.run as typeof heartbeatRuns.$inferSelect,
@@ -8591,6 +8599,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          if (opts.agentMessageId) await tx.update(agentMessages).set({ runId: newRun.id, reason: null })
+            .where(and(eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.state, "waiting")));
           if (runContext.preTurnRetrySession != null) {
             // The receiver ID exists now. No child may inherit this run's writer.
             await tx.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot},

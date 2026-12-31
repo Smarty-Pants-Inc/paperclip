@@ -1,5 +1,6 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { markMessageBoundary, moveWaitingMessages } from "./agent-message-finish.js";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import {
@@ -234,6 +235,7 @@ export async function assignTask(
       .where(eq(issues.id, issue.id))
       .returning();
     // A hiring manager's retirement of the new assignee cannot interleave (see the helper).
+    if (resolvedAgentId !== issue.assigneeAgentId) await moveWaitingMessages(tx, issue.id, resolvedAgentId);
     if (resolvedAgentId && resolvedAgentId !== issue.assigneeAgentId) await assertAssigneesNotRetired(tx, issue.companyId, [resolvedAgentId]);
 
     if (input.comment?.trim()) {
@@ -533,6 +535,7 @@ export async function handoffTask(
       .where(eq(issues.id, issue.id))
       .returning();
     // A hiring manager's retirement of the new assignee cannot interleave (see the helper).
+    if (nextAssigneeAgentId !== issue.assigneeAgentId) await moveWaitingMessages(tx, issue.id, nextAssigneeAgentId);
     if (assigneeChanging && nextAssigneeAgentId && nextAssigneeAgentId !== issue.assigneeAgentId) {
       await assertAssigneesNotRetired(tx, issue.companyId, [nextAssigneeAgentId]);
     }
@@ -779,6 +782,7 @@ export async function cancelTask(
     }
 
     const now = new Date();
+    await markMessageBoundary(tx, { issueId: issue.id, status: "cancelled" });
     const clearingActiveWork = hadActiveLease || hadActiveRun;
     if (clearingActiveWork) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
