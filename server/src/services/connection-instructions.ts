@@ -164,12 +164,25 @@ export function deliveredConnectionInstructions(delivered: string, required: str
   return delivered.endsWith(block) || delivered.includes(block + "\n\n---\n\nConnection source and configuration (data): ");
 }
 
+/** The run's notice for each value withheld at run start: which variable, and why. Never a value. */
+export function withheldSecretsNotice(withheld: ReadonlyArray<{ configPath: string; envKey: string | null; code: string; reason: string }>): string {
+  const lines = withheld.map(({ configPath, envKey, code, reason }) =>
+    `- ${envKey ? `\`${envKey}\`` : `\`${configPath}\``}: binding withheld in this run (${code}). ${reason}`);
+  return "## Secrets left out of this run\n\n"
+    + "Each of these was bound to you by the company's policy with no person, and was withheld at this run's start. "
+    + "The run continues. This does not clear an inherited variable of the same name. "
+    + "If you need the secret, ask for the binding again for a person's review.\n\n"
+    + lines.join("\n");
+}
+
 /** Freeze server-owned delivery for this turn, overwriting untrusted wake/config fields. */
 export async function prepareConnectionInstructionDelivery(input: {
   resolve: () => Promise<ConnectionInstructionsSnapshot | null>;
   /** Connections whose guidance this run's identity cannot use: told in this turn, never in the standing snapshot. */
   unavailable?: ReadonlyArray<ConnectionInstructionOmission>;
   leftOutForHealth?: ReadonlyArray<Pick<ToolConnection, "name" | "healthStatus" | "healthMessage">>;
+  /** Variables withheld at run start from bindings the company's policy made with no person. */
+  withheldSecrets?: ReadonlyArray<{ configPath: string; envKey: string | null; code: string; reason: string }>;
   context: Record<string, unknown>;
   config: Record<string, unknown>;
   native: boolean;
@@ -183,6 +196,9 @@ export async function prepareConnectionInstructionDelivery(input: {
     const notices = input.leftOutForHealth.map(({ name, healthStatus, healthMessage }) =>
       `- ${JSON.stringify(name)}: ${connectionLeftOutForHealthNotice(healthStatus, healthMessage)}`);
     turn = instructionSnapshot([turn?.text, `## Connections left out of this run\n\n${notices.join("\n")}`].filter(Boolean).join("\n\n"));
+  }
+  if (input.withheldSecrets?.length) {
+    turn = instructionSnapshot([turn?.text, withheldSecretsNotice(input.withheldSecrets)].filter(Boolean).join("\n\n"));
   }
   input.context.connectionInstructions = input.native ? snapshot : turn;
   input.context.paperclipWake = {

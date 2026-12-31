@@ -4,7 +4,7 @@ import { companyMemberships, companySecretBindings, companySecrets } from "@pape
 import { CLASS3_STATIC_LEASE_ALLOWLIST } from "@paperclipai/shared";
 import { inUuidArray } from "../../../database-id-filter.js";
 import { forbidden, unprocessable } from "../../../errors.js";
-import { loadAgentGrantedCompanySecretIds } from "../../agent-secret-bindings.js";
+import { companySecretIdsHeldByAgent } from "../../agent-held-secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import type { ActorInfo } from "../types.js";
 
@@ -153,12 +153,10 @@ export function createConnectionCredentialValidation(db: Db) {
       if (!callerAgentId) {
         throw forbidden("Agents cannot bind ungranted company secrets to a tool connection");
       }
-      const granted = await loadAgentGrantedCompanySecretIds(
-        queryDb,
-        companyId,
-        callerAgentId,
-        companySecretIds,
-      );
+      // Only the agent's binding rows count here, not the refs in its config.
+      const granted = await companySecretIdsHeldByAgent(queryDb, {
+        companyId, agentId: callerAgentId, runId: managementContext?.workContext.runId, secretIds: companySecretIds,
+      });
       if (companySecretIds.some((id) => !granted.has(id))) {
         throw forbidden("Agents cannot bind ungranted company secrets to a tool connection");
       }
