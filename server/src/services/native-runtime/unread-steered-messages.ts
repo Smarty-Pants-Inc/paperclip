@@ -50,7 +50,7 @@ export async function readUnreadSteeredMessages(
     .where(and(
       eq(issueComments.companyId, input.companyId),
       eq(issueComments.issueId, input.issueId),
-      inArray(issueComments.id, uuids),
+      inArray(issueComments.id, uuids), isNull(issueComments.deletedAt),
     ));
   for (const comment of comments) texts.set(comment.id, comment.body);
   const remaining = uuids.filter((id) => !texts.has(id));
