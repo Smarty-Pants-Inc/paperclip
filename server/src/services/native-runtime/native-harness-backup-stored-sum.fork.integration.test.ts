@@ -101,7 +101,7 @@ describeEmbeddedPostgres("a saved conversation and the store's own SHA-256 of it
       return f.storage.putFile(input);
     } };
     await expect(f.save(randomBytes(size), changing)).rejects.toThrow(size === LARGE ? "changed" : "BadDigest");
-    expect(await f.statuses()).toEqual(["current", "pending"]);
+    expect(await f.statuses()).toEqual(["current", "upload_failed"]);
     expect(f.store.sent()).not.toContain("GET");
     expect((await f.restored()).equals(kept)).toBe(true);
   }, 60_000);
@@ -111,7 +111,7 @@ describeEmbeddedPostgres("a saved conversation and the store's own SHA-256 of it
     await f.save(kept);
     f.store.damage = (body, part) => part === wrongPart ? flipped(body) : body;
     await expect(f.save(randomBytes(size))).rejects.toThrow("BadDigest");
-    expect(await f.statuses()).toEqual(["current", "pending"]);
+    expect(await f.statuses()).toEqual(["current", "upload_failed"]);
     expect(f.store.objects.size).toBe(1);
     expect((await f.restored()).equals(kept)).toBe(true);
   }, 60_000);
@@ -125,7 +125,7 @@ describeEmbeddedPostgres("a saved conversation and the store's own SHA-256 of it
     f.store.head = truth => ({ ...truth, ...wrong });
     await expect(f.save(randomBytes(200_000))).rejects.toThrow("native_harness_storage_store_check_mismatch");
     f.store.head = null;
-    expect(await f.statuses()).toEqual(["current", "pending"]);
+    expect(await f.statuses()).toEqual(["current", "upload_failed"]);
     expect((await f.restored()).equals(kept)).toBe(true);
   });
 
@@ -169,7 +169,7 @@ describeEmbeddedPostgres("a saved conversation and the store's own SHA-256 of it
     expect(read).toBeGreaterThan(kept.length);
     damage = true;
     await expect(f.save(randomBytes(200_000), storage)).rejects.toThrow("native_harness_storage_hash_mismatch");
-    expect(await f.statuses()).toEqual(["current", "pending"]);
+    expect(await f.statuses()).toEqual(["current", "upload_failed"]);
     expect((await f.restored(storage)).equals(kept)).toBe(true);
   });
 
