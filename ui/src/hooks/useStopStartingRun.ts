@@ -221,6 +221,9 @@ export function useStopStartingRun({
           ) {
             taskRead.waitingRetry = retry;
           }
+          // Fork: after a crash the server still owes the task a start of its own, and no run is live. Stop names the run that fell.
+          const fallen = task.interruption?.observedRunStartOwed ? task.interruption.observedRunId : null;
+          if (fallen && heldAtPress.includes(fallen)) taskRead.waitingRetry ??= fallen;
         },
         () => undefined,
       );

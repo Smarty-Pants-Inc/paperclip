@@ -72,7 +72,9 @@ suite("fresh-continuation fallback in the production shape", () => {
       ...(seed.runtime === "native" ? { nativePhase: "terminal_failure" }
         : { runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } }) });
     if (seed.runtime === "native") {
+      // The row is written when the run is claimed, not when it fails.
       await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure",
+        createdAt: new Date(finishedAt.getTime() - 10 * 60_000),
         recoveryState: seed.coordinatorState ?? "blocked", failureCode: seed.holdCause ?? "native_continuation_requires_reconciliation", leaseOwner: null });
     }
     let actionId: string | null = null;

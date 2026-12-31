@@ -4,6 +4,10 @@ type RestartMetadata = {
   handledProcessRestartKey?: string;
 };
 
+/** Fork: the provider's plain word that the sandbox's own disk is still being brought back. No word, or any other, says nothing. */
+export const diskRestoringNote = (metadata: Record<string, unknown> | null | undefined): { diskRestoring?: true } =>
+  (metadata?.boatHydration as { hydrated?: unknown } | null | undefined)?.hydrated === false ? { diskRestoring: true } : {};
+
 /** The allocation survived, but only processes started BEFORE this generation were lost.
  * Keep the handled generation durable: providers can repeat the same receipt forever. */
 export function sandboxRestartMetadata(

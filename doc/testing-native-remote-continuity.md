@@ -145,6 +145,17 @@ The caller owns the disposable container. Remove it after the run, including
 after failure; failed cases can retain remote processes and files for inspection.
 The test cleans up its database and host session directories.
 
+## Files in a continued conversation
+
+`server/src/services/native-runtime/stopped-message-picture.fork.integration.test.ts`
+stops a start before its turn and stops a turn in progress. The next message
+from the same person can carry an earlier message whose picture is not in the
+new wake. A kept conversation can also refer to a staged file that was cleaned
+up at the end of the stopped turn. The next turn must get a usable path in
+both cases. The test opens the file in the sandbox while the turn is running.
+Current files have priority. If an earlier file does not fit, the message still
+arrives with a notice. Run with `PAPERCLIP_CROSS_PROCESS_WORK` on and off.
+
 ## Replacing the main server
 
 Remote native runners admitted with durable controller persistence tolerate up

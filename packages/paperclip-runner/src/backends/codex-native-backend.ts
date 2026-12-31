@@ -72,6 +72,7 @@ function transportDriverIdentity(input: NativeExecutionInput): {
     | "pi_rpc"
     | "claude_managed_agents_api"
     | "aws_agentcore_harness_api"
+    | "azure_foundry_agent_api"
     | "acpx_runtime";
   displayName: string;
   version: string;
@@ -112,6 +113,12 @@ function transportDriverIdentity(input: NativeExecutionInput): {
         toolCatalog: agentCoreToolCatalog,
         displayName: "AWS AgentCore Harness",
         version: input.provider.agentCoreProfile.qualificationRevision,
+      };
+    case "azure_foundry":
+      return {
+        kind: "azure_foundry_agent_api",
+        displayName: "Microsoft Foundry Agent",
+        version: input.provider.azureFoundryProfile.agentVersion ?? "v1",
       };
     case "acpx":
       return {

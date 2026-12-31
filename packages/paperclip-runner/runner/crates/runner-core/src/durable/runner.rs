@@ -2539,7 +2539,11 @@ fn process_command_watching_for_stop<E: CommandExecutor>(
     command: &Command,
 ) -> Result<(StoredCommandResult, CommandLifecycle), DurableRunnerError> {
     #[cfg(unix)]
-    if cold && matches!(command.command_type.as_str(), "run.attach" | "session.open") {
+    if cold
+        && (matches!(command.command_type.as_str(), "run.attach" | "session.open")
+            || command.command_type == "runner.drain"
+                && command.payload.get("providerStartWaitMs").is_some())
+    {
         if let Ok((done, running)) = std::io::pipe() {
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             executor.watch_for_stop(stop.clone());

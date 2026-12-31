@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::durable::{open_private_regular_file, DurableRunnerError};
+use crate::durable::{private_regular_file, DurableRunnerError};
 
 static EXDEV_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -202,6 +202,133 @@ impl LastContents {
     }
 }
 
+/// Fork: a state folder in which no other Runner is saving. Without it a second Runner could save between a look at the file and
+/// the rename over it, and its work would be gone. The lock is on the folder itself: there is no file for it that the server or
+/// a copy of the folder would find. The look and the rename go through this same folder, whatever its path shows by then; when the
+/// path leads to another one after the rename, the save is an error, as if the path itself had been used, and
+/// [`save_on_a_returning_disk`] saves again if the disk was exchanged. The lock goes with its process. A disk that has no such lock,
+/// and an earlier Runner, are as before.
+struct Folder(#[cfg(unix)] fs::File, #[cfg(not(unix))] std::path::PathBuf);
+
+#[cfg(unix)]
+impl Folder {
+    fn alone(directory: &Path) -> io::Result<Self> {
+        use rustix::{fs::FlockOperation, io::Errno};
+        let started = Instant::now();
+        loop {
+            let folder = Self(fs::File::open(directory)?);
+            let lock = rustix::fs::flock(&folder.0, FlockOperation::NonBlockingLockExclusive);
+            if !matches!(lock, Err(Errno::WOULDBLOCK | Errno::INTR)) {
+                return Ok(folder);
+            }
+            if started.elapsed() >= EXDEV_RETRY_BUDGET {
+                return Err(io::Error::other(
+                    "another Runner is saving in this folder and does not end",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open(&self, name: &std::ffi::OsStr) -> io::Result<fs::File> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = rustix::fs::openat(&self.0, name, flags, Mode::empty())?;
+        private_regular_file(file.into())
+    }
+
+    fn rename(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> io::Result<()> {
+        Ok(rustix::fs::renameat(&self.0, from, &self.0, to)?)
+    }
+
+    fn disk(&self) -> Option<u64> {
+        self.0.metadata().ok().as_ref().and_then(disk_of)
+    }
+
+    /// Whether this path leads to the folder now.
+    fn is_at(&self, directory: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let (own, there) = (self.0.metadata()?, fs::metadata(directory)?);
+        Ok((own.dev(), own.ino()) == (there.dev(), there.ino()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // Not left to the close: a process that is just being started can hold a copy for a moment.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+#[cfg(not(unix))]
+impl Folder {
+    fn alone(directory: &Path) -> io::Result<Self> {
+        Ok(Self(directory.to_path_buf()))
+    }
+
+    fn open(&self, name: &std::ffi::OsStr) -> io::Result<fs::File> {
+        crate::durable::open_private_regular_file(&self.0.join(name))
+    }
+
+    fn rename(&self, from: &std::ffi::OsStr, to: &std::ffi::OsStr) -> io::Result<()> {
+        fs::rename(self.0.join(from), self.0.join(to))
+    }
+
+    fn disk(&self) -> Option<u64> {
+        None
+    }
+
+    fn is_at(&self, _directory: &Path) -> io::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// Fork: like [`rename_replace_retrying_exdev`], for a file that another Runner can replace too. Before every try `may` can ask for
+/// what is there, and nobody else saves between its answer and the rename. The folder is free while a rejected rename waits.
+/// `renamed` hears on which disk the file is now, also when this ends as an error because the path leads elsewhere.
+pub(crate) fn look_and_replace(
+    temporary: &Path,
+    target: &Path,
+    mut may: impl FnMut(&dyn Fn() -> io::Result<Option<StateDigest>>) -> io::Result<()>,
+    mut renamed: impl FnMut(Option<u64>),
+) -> io::Result<()> {
+    let started = Instant::now();
+    rename_replace_retrying_exdev_with(
+        temporary,
+        target,
+        EXDEV_RETRY_BUDGET,
+        |source, destination| {
+            let directory = destination.parent().unwrap_or(destination);
+            let folder = Folder::alone(directory)?;
+            let name = destination.file_name().unwrap_or_default();
+            may(&|| found(folder.open(name)))?;
+            folder.rename(source.file_name().unwrap_or_default(), name)?;
+            renamed(folder.disk());
+            if folder.is_at(directory)? {
+                Ok(())
+            } else {
+                Err(io::Error::other(
+                    "the folder of the saved state was replaced meanwhile",
+                ))
+            }
+        },
+        std::thread::sleep,
+        || started.elapsed(),
+    )
+}
+
+fn found(file: io::Result<fs::File>) -> io::Result<Option<StateDigest>> {
+    let mut bytes = Vec::new();
+    match file {
+        Ok(mut file) => file.read_to_end(&mut bytes)?,
+        // A disk that took the place of the other one for good has no file yet; that is nobody's.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(state_digest(&bytes)))
+}
+
 /// Fork: the only contents that a repeated save may replace: what this Runner read or wrote last, and what it is saving now, which
 /// its first try can have left there. No lock keeps another Runner out of the directory, and while a save waits for its disk
 /// another one can take the session over and save what it has done.
@@ -211,19 +338,8 @@ pub(crate) struct OwnContents {
 }
 
 impl OwnContents {
-    fn found(&self, file: &Path) -> io::Result<Option<StateDigest>> {
-        let mut bytes = Vec::new();
-        match open_private_regular_file(file) {
-            Ok(mut file) => file.read_to_end(&mut bytes)?,
-            // A disk that took the place of the other one for good has no file yet; that is nobody's.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        Ok(Some(state_digest(&bytes)))
-    }
-
-    fn may_replace(&self, file: &Path) -> io::Result<()> {
-        match self.found(file)? {
+    fn may_replace(&self, found: Option<StateDigest>) -> io::Result<()> {
+        match found {
             Some(found)
                 if found != self.saving
                     && !self.before.contents.contains(&found)
@@ -239,7 +355,7 @@ impl OwnContents {
     }
 
     fn is_saved(&self, file: &Path) -> bool {
-        self.found(file)
+        found(crate::durable::open_private_regular_file(file))
             .is_ok_and(|found| found == Some(self.saving))
     }
 
@@ -250,27 +366,29 @@ impl OwnContents {
         target: &Path,
         ask: bool,
     ) -> io::Result<()> {
+        self.rename_replace_with(temporary, target, ask, || ())
+    }
+
+    fn rename_replace_with(
+        &self,
+        temporary: &Path,
+        target: &Path,
+        ask: bool,
+        mut before_the_rename: impl FnMut(),
+    ) -> io::Result<()> {
         let mut ask = ask || self.before.met_another.load(Ordering::Relaxed);
-        let started = Instant::now();
-        rename_replace_retrying_exdev_with(
-            temporary,
-            target,
-            EXDEV_RETRY_BUDGET,
-            |source, destination| {
-                if std::mem::replace(&mut ask, true) {
-                    self.may_replace(destination)?;
-                }
-                // A rename never leaves the disk of its source.
-                let disk = fs::metadata(source).ok().as_ref().and_then(disk_of);
-                fs::rename(source, destination)?;
-                if let Some(disk) = disk {
-                    self.before.disks().insert(disk, self.saving);
-                }
-                Ok(())
-            },
-            std::thread::sleep,
-            || started.elapsed(),
-        )
+        let may = |found: &dyn Fn() -> io::Result<Option<StateDigest>>| {
+            if std::mem::replace(&mut ask, true) {
+                self.may_replace(found()?)?;
+            }
+            before_the_rename();
+            Ok(())
+        };
+        look_and_replace(temporary, target, may, |disk| {
+            if let Some(disk) = disk {
+                self.before.disks().insert(disk, self.saving);
+            }
+        })
     }
 }
 
@@ -503,7 +621,9 @@ mod tests {
         let other = fixture.directory.join("other");
         fs::write(&other, b"another writer's").unwrap();
         private(&other);
-        let refused = own.may_replace(&other).unwrap_err();
+        let refused = own
+            .may_replace(Some(state_digest(&fs::read(&other).unwrap())))
+            .unwrap_err();
         assert!(refused.to_string().contains("another writer"), "{refused}");
         fs::remove_file(&other).unwrap();
         private(&fixture.target);
@@ -511,6 +631,131 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&fixture.target).unwrap(), b"replacement bytes");
         fixture.assert_no_temporary();
+    }
+
+    /// Fork: a home that leads to a folder, on one of two disks. The folder can be exchanged between its opening and the rename.
+    #[cfg(unix)]
+    struct Home {
+        fixture: Fixture,
+        other_disk: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Home {
+        fn new() -> Self {
+            let fixture = Fixture::new();
+            let disk = device(&fixture.directory);
+            let other_disk = ["/dev/shm", "/tmp", "/var/tmp", env!("CARGO_MANIFEST_DIR")]
+                .map(Path::new)
+                .into_iter()
+                .find(|path| device(path).is_some_and(|other| Some(other) != disk))
+                .expect("this test needs two disks")
+                .join(format!(
+                    ".{}",
+                    fixture.directory.file_name().unwrap().to_str().unwrap()
+                ));
+            let home = Self {
+                fixture,
+                other_disk,
+            };
+            for place in [home.disk(), home.second_folder(), home.other_disk.clone()] {
+                fs::create_dir(place).unwrap();
+            }
+            home.show(&home.disk());
+            home
+        }
+
+        fn disk(&self) -> std::path::PathBuf {
+            self.fixture.directory.join("disk")
+        }
+
+        fn second_folder(&self) -> std::path::PathBuf {
+            self.fixture.directory.join("second")
+        }
+
+        fn state(&self) -> std::path::PathBuf {
+            self.fixture.directory.join("home/state.json")
+        }
+
+        fn show(&self, place: &Path) {
+            let next = self.fixture.directory.join("next");
+            std::os::unix::fs::symlink(place, &next).unwrap();
+            fs::rename(next, self.fixture.directory.join("home")).unwrap();
+        }
+
+        /// One save of a Runner that has `before`. The home leads to `then` right before the rename.
+        fn save(
+            &self,
+            before: &LastContents,
+            bytes: &[u8],
+            ask: bool,
+            then: &Path,
+        ) -> io::Result<()> {
+            let temporary = self.state().with_extension("tmp");
+            fs::write(&temporary, bytes).unwrap();
+            let own = OwnContents {
+                before: before.clone(),
+                saving: state_digest(bytes),
+            };
+            own.rename_replace_with(&temporary, &self.state(), ask, || self.show(then))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Home {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.other_disk).unwrap();
+        }
+    }
+
+    /// Fork: nothing is called saved that the path does not have, whether the other folder is on the same disk or on another one.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_whose_folder_is_replaced_before_the_rename_is_an_error() {
+        let home = Home::new();
+        for then in [home.second_folder(), home.other_disk.clone()] {
+            home.show(&home.disk());
+            let outcome = home.save(&LastContents::default(), b"new", false, &then);
+            assert!(!home.state().exists());
+            assert!(outcome.is_err(), "called saved, and {then:?} has no state");
+        }
+    }
+
+    /// Fork: a disk below shows while the new state is written, and the disk itself is back before the rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_is_covered_by_the_returning_disk_is_an_error() {
+        let home = Home::new();
+        fs::write(home.state(), b"old").unwrap();
+        home.show(&home.other_disk);
+        let outcome = home.save(&LastContents::default(), b"new", false, &home.disk());
+        assert_eq!(fs::read(home.state()).unwrap(), b"old");
+        assert!(
+            outcome.is_err(),
+            "called saved, and the path has the old state"
+        );
+    }
+
+    /// Fork: another disk shows just before the rename, which still reaches the first one. That one comes back after more saves on
+    /// the other than the list of the last contents holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_goes_just_before_the_rename_still_holds_this_runners_own_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Home::new();
+        let mut before = LastContents::default();
+        let _ = home.save(&before, b"first", false, &home.other_disk);
+        before.add(state_digest(b"first"));
+        for save in 0..65_u32 {
+            home.save(&before, &save.to_le_bytes(), false, &home.other_disk)
+                .unwrap();
+            before.add(state_digest(&save.to_le_bytes()));
+        }
+        home.show(&home.disk());
+        assert_eq!(fs::read(home.state()).unwrap(), b"first");
+        fs::set_permissions(home.state(), fs::Permissions::from_mode(0o600)).unwrap();
+        home.save(&before, b"next", true, &home.disk()).unwrap();
+        assert_eq!(fs::read(home.state()).unwrap(), b"next");
     }
 
     // Injected EXDEV and a fake clock exercise real temporary files and rename

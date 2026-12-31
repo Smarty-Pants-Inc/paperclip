@@ -210,7 +210,8 @@ export function buildNativeContinuationPrompt(input: {
       .filter((key) => !input.previousIssue || input.issue[key] !== input.previousIssue[key])
       .map((key) => [key, input.issue[key]]),
   );
-  const humanResponses = (continuation?.humanResponses ?? []).filter((answer) => answer.id === wake.interactionId);
+  // Stop-held answers arrive through the same dispatch seal as fresh and chat turns.
+  const humanResponses = (continuation?.humanResponses ?? []).filter(answer => answer.id === wake.interactionId);
   // Do not substitute an unverified interaction outcome for an authorized answer.
   if (wake.interactionId && humanResponses.length === 0) return null;
   // Compact resumes bypass the full wake renderer. The native wake carries
@@ -223,12 +224,15 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: the task's saved files were missing, so its folder is a new one. Said until a turn with it has succeeded.
   const savedFolderNotice = asString(rawWake.savedFolderNotice, "").trim();
   const finishedCalls = asString(rawWake.finishedCalls, "").trim();
+  const answersOnTheWay = asString(rawWake.answersOnTheWay, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(savedFolderNotice ? { savedFolderNotice } : {}),
     // Fork: what the refused turns before this one had finished (native-provider-failure-evidence.ts).
     ...(finishedCalls ? { finishedCalls } : {}),
+    // Fork: cards that a person has answered while this turn waited (answers-not-brought.fork.ts).
+    ...(answersOnTheWay ? { answersOnTheWay } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
@@ -262,6 +266,8 @@ export function buildNativeContinuationPrompt(input: {
     // Server-rendered "App context (untrusted)" from the task's MCP Apps widgets:
     // a resumed turn sees the current selection as well as the new comment.
     ...(typeof rawWake.mcpAppContext === "string" && rawWake.mcpAppContext.trim() ? { appContext: rawWake.mcpAppContext.trim() } : {}),
+    // Server-rendered and bounded: this review's first reads, read when the run started (untrusted provider data).
+    ...(typeof rawWake.githubReviewOpening === "string" && rawWake.githubReviewOpening.trim() ? { pullRequest: rawWake.githubReviewOpening.trim() } : {}),
   };
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);

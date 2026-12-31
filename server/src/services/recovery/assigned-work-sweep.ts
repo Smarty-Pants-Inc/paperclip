@@ -25,6 +25,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, PRIMARY_AGENT_LINK_ORIGIN_KIND, isUu
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
+import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -119,7 +120,7 @@ const PROVIDER_LIMIT_CAUSES = ["provider_quota", "native_provider_usage_limit"];
 
 type IssueRow = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "assigneeUserId" | "hiddenAt"
   | "blockedTransitionAt" | "updatedAt" | "unblockDescriptor" | "monitorNextCheckAt" | "conversationAgentId" | "conversationSessionGeneration" | "originKind"
-  | "projectId" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
+  | "projectId" | "workMode" | "statusVersion" | "executionState" | "identifier" | "createdAt" | "blockedOwnerNotifiedAt">;
 
 /** TS twin of `latestRunFailedBeforeProviderWork` for the loaded facts. */
 function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRow, "assigneeAgentId">, at: Date): boolean {
@@ -703,7 +704,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         latestRun: latest ? {
           id: latest.id, agentId: latest.agentId, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
           ...(workspace || (latest.workspaceWaiterId && latest.agentId === issue.assigneeAgentId) ? { workspaceWait: true } : {}),
-          boardResponseWaiting: waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
+          boardResponseWaiting: waitsForPersonsPlanChoice(issue, action, latest.id) || waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
             && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
               companyId, issueId: issue.id, runId: waitRunId, agentId: latest.agentId,
             }) || await hasCommittedNativeResponseWakeWait(database, {
@@ -753,7 +754,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     assigneeUserId: issues.assigneeUserId, hiddenAt: issues.hiddenAt, blockedTransitionAt: issues.blockedTransitionAt,
     updatedAt: issues.updatedAt, unblockDescriptor: issues.unblockDescriptor, monitorNextCheckAt: issues.monitorNextCheckAt,
     conversationAgentId: issues.conversationAgentId, conversationSessionGeneration: issues.conversationSessionGeneration,
-    originKind: issues.originKind, projectId: issues.projectId,
+    originKind: issues.originKind, projectId: issues.projectId, workMode: issues.workMode,
     statusVersion: issues.statusVersion, executionState: issues.executionState, identifier: issues.identifier,
     createdAt: issues.createdAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
   };
@@ -870,18 +871,18 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       // Fork: probe the run key with canonical evidence. Keep the exceptions
       // for saved work still owed and recent board escalations; the full
       // predicate checks the recovery deadline and the failed run's cause.
+      // Spell the person-owned cases once so the point query still fits the long prepared slot.
       sql`not exists (select 1 from issue_recovery_actions ra where ra.company_id = ${issues.companyId}
         and ra.source_issue_id = ${issues.id} and ra.status in ('active', 'escalated')
-        and (ra.cause in ('configuration_incomplete', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
-          and coalesce(ra.evidence#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence'))
+        and (ra.cause in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable')
+          or (${issues.status} = 'blocked'
+            and coalesce(ra.evidence#>>'{systemRecovery,state}', '') not in ('scheduled', 'running', 'awaiting_evidence')
+            and not ${latestRunRefusedAtDispatch(at)}))
         and not (ra.kind = ${STRANDED_KIND} and ra.owner_type = 'board' and exists (select 1 from heartbeat_runs sr
           where sr.company_id = ra.company_id and sr.id = ${textAsUuid(sql`ra.evidence->>'latestRunId'`)}
             and (sr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
               or (sr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
-                and ${setupFailureBeforeProviderWorkSql("sr")}))))
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
-          and ${latestRunRefusedAtDispatch(at)}))`,
+                and ${setupFailureBeforeProviderWorkSql("sr")})))))`,
       // An assignee that cannot take work (paused, being set up, held) is
       // its own wait; the predicate names it when anything else asks.
       sql`exists (select 1 from agents a where a.id = ${issues.assigneeAgentId} and a.company_id = ${issues.companyId}

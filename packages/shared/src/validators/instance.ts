@@ -70,6 +70,8 @@ export const instanceGeneralSettingsSchema = z.object({
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
   primaryAgentLinksStopped: z.boolean().optional(),
+  // A theme the served page offers (its paperclip-ui-themes meta tag); null is the build's own look.
+  uiTheme: z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/).nullable().default(null),
   // Fork: per company, the model and effort a task goes on with after a refused turn. Absent or empty = none.
   modelAfterRefusal: z.record(z.string().uuid(), modelAfterRefusalListSchema).optional(),
 }).strict();
@@ -113,6 +115,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableDreamdataConnector: z.boolean().default(false),
   enableGoogleWorkspaceSelfManagedConnector: z.boolean().default(true),
   enableAwsConnector: z.boolean().default(true),
+  enableAzureFoundry: z.boolean().default(false),
   enableAgentChat: z.boolean().default(true),
   enableCombinedInboxTasks: z.boolean().default(false),
   enableArtifactsV1: z.boolean().default(true),

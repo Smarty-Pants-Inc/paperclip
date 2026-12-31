@@ -2,6 +2,7 @@ import type { PaperclipQuestion, PaperclipQuestionResponse, PaperclipQuestionSet
 import type { TranscriptEntry, UIAdapterModule } from "../types";
 import { parseCodexStdoutLine, buildPaperclipRunnerConfig } from "@paperclipai/adapter-codex-local/ui";
 import { CodexLocalConfigFields } from "../codex-local/config-fields";
+import { heldTailMessage, markHeldTail, markTranscriptMessage } from "../transcript";
 import { isRunLogOnlyProviderEvent } from "@/components/transcript/run-log-only-events";
 import { createBridgeCallPairing, type BridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
 import { summarizeToolInput, summaryIsArguments, wrappedAppToolName } from "@/components/task-chat/transcript-adapter";
@@ -35,6 +36,8 @@ export {
 
 interface PaperclipRunnerParserState {
   assistantDeltaItemIds: Set<string>;
+  /** The provider messages (item and message id) with a row so far, so a message held whole still gets its place. */
+  assistantMessages: Set<string>;
   reasoningDeltaItemIds: Set<string>;
   resultSummaries: Set<string>;
   toolOutputItemIds: Set<string>;
@@ -279,10 +282,19 @@ function parseDeltaEvent(
   if (!id) return [];
   const channel = canonicalRunnerChannel(payload, state.itemChannels.get(id));
   state.itemChannels.set(id, channel);
+  const assistant = kind === "agentmessage" || kind === "assistantmessage";
+  const message = assistant ? assistantMessageKey(id, payload) : "";
+  // A message whose text so far is all held still has its place: an empty row, of no item (a completion never takes
+  // it), that the settled tail fills.
+  if (!value && assistant && !state.assistantMessages.has(message) && channel !== "final") {
+    state.assistantMessages.add(message);
+    return [{ kind: "assistant", ts, text: "", channel: channel === "progress" ? "progress" : "unknown" }];
+  }
   if (!value) return [];
-  if (kind === "agentmessage" || kind === "assistantmessage") {
+  if (assistant) {
     state.assistantDeltaItemIds.add(id);
     if (suppressStructuredFinalDelta(value, channel, id, state.structuredFinalItemIds)) return [];
+    state.assistantMessages.add(message);
     return [{ kind: "assistant", ts, text: value, delta: true, channel: channel === "final" ? "final" : channel === "progress" ? "progress" : "unknown", itemId: id }];
   }
   if (kind === "reasoning") {
@@ -760,6 +772,7 @@ function parsePrpEvent(
 function createParserState(): PaperclipRunnerParserState {
   return {
     assistantDeltaItemIds: new Set(),
+    assistantMessages: new Set(),
     reasoningDeltaItemIds: new Set(),
     resultSummaries: new Set(),
     toolOutputItemIds: new Set(),
@@ -771,6 +784,35 @@ function createParserState(): PaperclipRunnerParserState {
     paperclipExecutions: new Map(),
     firstSeenAtByItem: new Map(),
   };
+}
+
+/** An assistant item's provider message: one streamed item can carry several (named on the delta or its update). */
+function assistantMessageKey(id: string, payload: JsonRecord): string {
+  return `${id}\u0000${text(payload.providerItemId, text(record(payload.update).providerItemId))}`;
+}
+
+/**
+ * The output a terminal event (or the next message's delta) settles: text the server held back until it was safe to
+ * show. An assistant tail joins the last row of its own provider message (`markHeldTail`); any other tail is a delta
+ * of its item.
+ */
+function settledTailEntries(event: JsonRecord, ts: string, state: PaperclipRunnerParserState): TranscriptEntry[] {
+  const eventType = text(event.eventType);
+  const payload = record(event.payload);
+  if (!Array.isArray(payload.outputTails)
+    || !(/^(item|turn|session)\.(completed|failed|cancelled|interrupted|closed)$/.test(eventType) || eventType === "item.delta")) return [];
+  return payload.outputTails.flatMap((value): TranscriptEntry[] => {
+    const tail = record(value);
+    const tailPayload = record(tail.payload);
+    if (typeof tailPayload.text !== "string" || !tailPayload.text) return [];
+    const tailEvent = { ...event, eventType: "item.delta", itemId: text(tail.itemId, text(tailPayload.itemId)) || undefined, payload: tailPayload };
+    const kind = text(tailPayload.kind).replaceAll("_", "").toLowerCase();
+    const id = canonicalRunnerItemId(tailEvent, tailPayload);
+    if (!id || (kind !== "agentmessage" && kind !== "assistantmessage")) return parseDeltaEvent(tailEvent, tailPayload, ts, state);
+    const channel = canonicalRunnerChannel(tailPayload, state.itemChannels.get(id));
+    return [markHeldTail({ kind: "assistant", ts, text: tailPayload.text, delta: true,
+      channel: channel === "final" ? "final" : channel === "progress" ? "progress" : "unknown", itemId: id }, assistantMessageKey(id, tailPayload))];
+  });
 }
 
 function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunnerParserState): TranscriptEntry[] {
@@ -790,11 +832,21 @@ function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunn
   if (Object.keys(event).length > 0) {
     const id = canonicalRunnerItemId(event, record(event.payload));
     const authoredAt = text(event.emittedAt);
+    // A settled tail is its own item's text, with that item's first time.
+    const tails = settledTailEntries(event, ts, state).map(entry => {
+      const firstSeenAt = "itemId" in entry && entry.itemId ? state.firstSeenAtByItem.get(entry.itemId) : undefined;
+      return firstSeenAt ? markHeldTail({ ...entry, firstSeenAt }, heldTailMessage(entry)) : entry;
+    });
+    // The rows of an assistant delta end with its provider message, for that message's held tail to join.
+    const payload = record(event.payload);
+    const named = text(payload.providerItemId, text(record(payload.update).providerItemId));
+    const message = id && (text(event.eventType) === "item.delta" || (text(event.eventType) === "item.completed" && named))
+      ? assistantMessageKey(id, payload) : undefined;
     const entries = parsePrpEvent(event, ts, state);
     const contentVersion = canonicalRunnerContentVersion(event);
     // An empty assistant start has no painted row in either projection.
     if (entries.length && authoredAt && id && !state.firstSeenAtByItem.has(id)) state.firstSeenAtByItem.set(id, authoredAt);
-    return entries.map(entry => {
+    return [...tails, ...entries.map(entry => {
       const firstSeenAt = entry.kind === "assistant" || entry.kind === "thinking"
         ? (id ? state.firstSeenAtByItem.get(id) : authoredAt) : authoredAt;
       return { ...entry,
@@ -802,7 +854,7 @@ function parsePaperclipRunnerLine(line: string, ts: string, state: PaperclipRunn
         ...(contentVersion ? { contentVersion } : {}),
         ...(event.eventType === "item.completed" && authoredAt ? { completedAt: authoredAt } : {}),
         ...((entry.kind === "assistant" || entry.kind === "thinking") && !id ? { itemId: undefined } : {}) };
-    });
+    }).map(entry => message !== undefined && entry.kind === "assistant" ? markTranscriptMessage(entry, message) : entry)];
   }
   state.previousPiRuntimeFailure = null;
   return [];

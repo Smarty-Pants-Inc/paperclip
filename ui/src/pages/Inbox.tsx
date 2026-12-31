@@ -415,6 +415,7 @@ export function FailedRunInboxRow({
     : interruption?.retryWait ? interruption.retryWait.message
     : interruption?.state === "working" ? "Thinking"
     : interruption?.state === "retry_scheduled" ? "Trying again…"
+      : interruption?.savedFilesMissing ? `${interruption.savedFilesMissing.title}. ${interruption.savedFilesMissing.message}`
       : interruption?.setupWait ? `${interruption.setupWait.title}. ${interruption.setupWait.message}`
       : interruption?.state === "failed" ? "Couldn’t finish this attempt. Your message is saved."
         : interruption?.state === "waiting_for_user" ? ({

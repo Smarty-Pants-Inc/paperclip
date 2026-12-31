@@ -35,8 +35,6 @@ export function readRemoteConnectionFailure(error: unknown): Reason | null {
   return attempts ? attemptFailureReason(attempts) : failures.get(error) ?? null;
 }
 
-/** undici's code for a connection that did not open in time; our own client's socket gives it too. */
-export const CONNECT_TIMEOUT_CODE = "UND_ERR_CONNECT_TIMEOUT";
 const transportReasons: Readonly<Record<string, Reason>> = {
   ECONNREFUSED: "connection_refused",
   ENOTFOUND: "dns_failure",
@@ -48,7 +46,7 @@ const transportReasons: Readonly<Record<string, Reason>> = {
   EPIPE: "connection_reset",
   UND_ERR_SOCKET: "connection_reset",
   ETIMEDOUT: "connection_timeout",
-  [CONNECT_TIMEOUT_CODE]: "connection_timeout",
+  UND_ERR_CONNECT_TIMEOUT: "connection_timeout",
   UND_ERR_HEADERS_TIMEOUT: "connection_timeout",
   UND_ERR_BODY_TIMEOUT: "connection_timeout",
   CERT_HAS_EXPIRED: "tls_failure",

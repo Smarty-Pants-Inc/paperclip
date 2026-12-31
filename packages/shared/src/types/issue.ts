@@ -1272,8 +1272,8 @@ export interface IssueQueuedCommentQueue {
   /**
    * Ours: whether a text-only chat Send with Steer chosen now would be sent into the live reply; offer Steer only when
    * true. A Send with files is never steered (steering carries text only), so do not offer Steer while files are
-   * attached. Decided by the Send's own checks (delivery holds such as the daily limit, a carried several-message
-   * opening, the first reply the run owes, a queued /new, the live session's steering capability). Present on the
+   * attached. Decided by the Send's own checks (delivery holds such as the daily limit, a report run,
+   * the first reply the run owes, a queued /new, the live session's steering capability). Present on the
    * queue read (GET /issues/:id/queued-comments) of a chat.
    */
   sendWouldSteer?: boolean;

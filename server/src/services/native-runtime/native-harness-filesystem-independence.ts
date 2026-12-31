@@ -20,6 +20,7 @@ import { REPOSITORY_CONTENT_DIR, repositorySkillWrapper } from "../skill-reposit
 import { captureLegacyDurablePrpCheckpoint, inspectDurablePrpCheckpointHeader, parseNativeExecutionInput,
   type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
+import { workedAfter } from "./native-run-order.fork.js";
 import { readRuntimeSkillPreservation } from "./runtime-skill-preservation-reference.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { nativeControllerMigrationDescriptor, resolveNativeHarnessPersistenceProfile, scopedRunnerdStateRoot } from "./native-session-executor.js";
@@ -283,7 +284,8 @@ async function historyEpochBinding(db: Db, facts: Awaited<ReturnType<typeof data
   epoch: Omit<HistoryEpoch, "headerDigest"> & { headerDigest?: string | null }, lock: boolean, contents?: string): Promise<HistoryEpoch> {
   if (!/^epoch-[a-f0-9]{24}$/.test(epoch.name) || !/^[a-f0-9]{64}$/.test(epoch.identityDigest)) fail();
   const run = facts.runs.find(run => run.id === epoch.runId);
-  if (!run || run.id === facts.source.id || run.createdAt >= facts.source.createdAt
+  if (!run || run.id === facts.source.id
+    || !await workedAfter(db, { companyId: facts.anchor.companyId, runId: run.id, otherRunId: facts.source.id, archive: true })
     || basename(scopedRunnerdStateRoot(parseNativeExecutionInput(run.runnerProfileJson?.nativeExecutionInput)))
       !== basename(scopedRunnerdStateRoot(facts.execution))) fail();
   const execution = parseNativeExecutionInput(run.runnerProfileJson?.nativeExecutionInput), identity = epoch.identity;

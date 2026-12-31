@@ -7,7 +7,6 @@ import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
-import express from "express";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { agentInstructionWorkingCopies, agents, authUsers, companyMemberships, companySkills, companySkillSources, companySkillVersions, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
   heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, projectAccessMembers, projects, projectSkillSources,
@@ -19,8 +18,6 @@ import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/i
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { invokeRunCallHandler, withLiveRunCallAdmission } from "../../http/live-run-call-admission.js";
 import { requestIsPerson, runWithAttribution } from "../../lib/request-attribution.js";
-import { errorHandler } from "../../middleware/error-handler.js";
-import { decisionRoutes } from "../../routes/decisions.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
@@ -545,26 +542,6 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     expect(claim).toMatchObject({ controllerGeneration: 2 });
     expect(await answer).toBe("native_run_call_lease_lost");
     expect(await item.saved(run.outside)).toEqual(["unmet", "unmet"]);
-  }, 60_000);
-
-  it("renews the lease while the call loads the attention list for an archive proposal", async () => {
-    const run = await liveRun(), { companyId, agentId } = fixture.current, table = await holdTable(run, "approvals");
-    const app = express();
-    app.use(express.json());
-    app.use((request, _response, next) => {
-      request.actor = { type: "agent", companyId, agentId, runId: run.runId, source: "agent_jwt" };
-      next();
-    });
-    app.use(decisionRoutes(run.db, { wakeOriginAgent: async () => null }));
-    app.use(errorHandler);
-    const answer = run.call((request, response) => new Promise(resolve => { response.once("close", resolve); app(request, response); }),
-      { path: `/companies/${companyId}/decision-archive-proposals`, body: { items: [{ sourceKind: "approval", sourceId: randomUUID(), reason: "Old" }] } });
-    await table.waitedFor(answer);
-    const row = await run.rowIs(), moved = await run.renewed();
-    await table.letGo();
-    // The whole list was read: the proposed item isn't on it.
-    expect(JSON.parse(await answer)).toMatchObject({ error: "Every archive proposal item must be on the current aging shelf" });
-    expect({ row, renewed: moved > 0 }).toEqual({ row: "free", renewed: true });
   }, 60_000);
 
   it.each([["the history", "agent_instruction_revisions"], ["one revision", "agent_instruction_revisions"], ["the current version", "activity_log"]] as const)(

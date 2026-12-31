@@ -58,6 +58,8 @@ export interface NativeRunnerExecutionDriverInput {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   /** The run's owner was refused a Runner stop: this controller lost the run. */
   onRunnerStopRefused?: () => void;
+  /** The runner connection's state as the person should learn it: reconnecting, restored, or failed with its code. */
+  onTransportState?: (state: "authenticated" | "reconnecting" | "failed", failureCode?: string) => void;
   resolveAttachmentRegistrationContext?: (runId: string) => NativeRunnerAttachmentContext | undefined;
 }
 
@@ -173,6 +175,9 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
       acquireSshRunnerIngress: input.acquireSshRunnerIngress ?? acquireSshRunnerIngress, sshRunnerRemotePort }))
     .catch(error => { const failure = readEnvironmentRunnerIngressFailure(error); throw failure ? new NativeRunnerIngressAcquisitionError(failure) : error; });
   let prefetched: { runId: string; transport: Promise<PaperclipRunnerTransport> } | undefined;
+  // The newest control-plane registration of this driver. A warm attach registers the next run while the previous
+  // registration stays open until it is released; that retired connection closing is not this run's outage.
+  let latestRegistration = 0;
   let activeSshRemotePort: number | null = input.sshRunnerRemotePort ?? null;
   let activeSshRegistrations = 0;
   return {
@@ -201,6 +206,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
         }
       : undefined,
     controlPlaneRegistration: async (authority, attachmentIdentity) => {
+      const registrationGeneration = ++latestRegistration;
       const effectiveRunId = attachmentIdentity?.runId ?? input.binding.runId;
       const attachmentContext = input.resolveAttachmentRegistrationContext?.(effectiveRunId);
       if (input.resolveAttachmentRegistrationContext && effectiveRunId !== input.binding.runId && !attachmentContext) {
@@ -402,6 +408,11 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
           let outbound: ReturnType<typeof connectRunnerPrpIngress> | null =
             null;
           let activation: Promise<void> | null = null;
+          // Fork: the transport reads `failure` once, right after `activate`, but the connection is only opened when the process has
+          // started. So this promise is there from the beginning. A connection that never came about is `ready`'s to report.
+          let connectionLost!: (error: unknown) => void;
+          const failure = new Promise<never>((_resolve, reject) => { connectionLost = reject; });
+          void failure.catch(() => undefined);
           return {
             connection: {
               mode: "listen" as const,
@@ -418,6 +429,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     () => input.processStarted!,
                   );
                   if (released) throw new Error("runner_ingress_unavailable"); // released while waiting: never dial
+                  let registrationAuthenticated = false;
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: ingressTransport.ingress,
@@ -426,6 +438,12 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                         "stderr",
                         `[paperclip-runner] transport mode=${ingressTransport.mode} state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
                       );
+                      // A loss belongs to THIS connection only after it authenticated: a replacement registration's
+                      // startup retries never borrow an earlier connection's state.
+                      if (state === "authenticated") registrationAuthenticated = true;
+                      if (registrationGeneration !== latestRegistration) return; // retired by a newer registration
+                      if (state === "authenticated" || ((state === "reconnecting" || state === "failed") && registrationAuthenticated))
+                        input.onTransportState?.(state, failureCode);
                     },
                     // Fork: name a shut-out in the run log, so a slow start is not mistaken for a slow sandbox.
                     onDialRefused: ({ httpStatus, refusals, redialInMs }) => {
@@ -434,7 +452,14 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                         `[paperclip-runner] transport mode=${ingressTransport.mode} dial_refused http_status=${httpStatus ?? "none"} refusals=${refusals} redial_in_ms=${redialInMs ?? "none"}\n`,
                       );
                     },
+                    // The episode starts at the authenticated loss itself, before any redial.
+                    onConnectionLost: failureCode => {
+                      if (registrationGeneration === latestRegistration && registrationAuthenticated)
+                        input.onTransportState?.("reconnecting", failureCode);
+                    },
                   });
+                  const { ready, failure: lost } = outbound;
+                  void ready.then(() => Promise.resolve(lost).catch(connectionLost), () => undefined);
                 },
                 { parentName: "runner.session.startup" },
               );
@@ -457,9 +482,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                 { parentName: "runner.session.startup" },
               );
             },
-            get failure() {
-              return outbound?.failure;
-            },
+            failure,
             startupFailureCode: "runner_ingress_unavailable" as const,
             checkpoint: effectiveCheckpoint,
             quiesce: () => { outbound?.quiesce(); },

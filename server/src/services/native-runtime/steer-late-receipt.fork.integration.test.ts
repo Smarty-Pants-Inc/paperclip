@@ -23,14 +23,20 @@ type Wakeup = Awaited<ReturnType<typeof refusingSandboxTask>>["heartbeat"]["wake
 const WORDS = "And April, please.";
 
 describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>), leave: undefined | (() => Promise<void>), ben: string;
+  // Hooks run in list order: close the warm Runner before the database fixture closes its clients.
+  afterEach(async () => {
+    await t?.release("answer"); await t?.release("steer"); await leave?.(); leave = undefined; vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
+    await stopSignals?.(); await t?.close();
+  });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>), leave: undefined | (() => Promise<void>), ben: string;
   beforeEach(async () => {
     if (!boxSupported) return;
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
     t = await refusingSandboxTask(fixture);
+    t.provider.reopenRecordedFolder = true;
     const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; } });
     const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
     stopSignals = async () => { await signals.stop(); await coordinator.stop(); };
@@ -39,10 +45,6 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     await t.db.insert(authUsers).values({ id: ben, name: "Ben", email: `${ben}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: ben, principalType: "user", status: "active", membershipRole: "owner" });
     await untilPressed(true);
-  });
-  afterEach(async () => {
-    await t?.release("answer"); await t?.release("steer"); await leave?.(); leave = undefined; vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "");
-    await stopSignals?.(); await t?.close();
   });
 
   const nameOf = (id: string | null) => id === t.owner ? "Anna" : id === ben ? "Ben" : id ? "other" : "nobody";
@@ -118,13 +120,27 @@ describeEmbeddedPostgres("a message that a press of Steer has sent", () => {
     expect(await delivered()).toEqual({ steered: 1, opened: 0 });
   };
 
+  boxIt("records who pressed Steer even when someone else wrote the message and the receipt is late", async () => {
+    if (crossProcessWorkEnabled()) await on("servers that share the work");
+    const run = await annasTurn();
+    await t.hold("steer");
+    const comment = await writes(ben, WORDS);
+    expect(await (await pageOf(t.owner, run)).press()).toBe(crossProcessWorkEnabled() ? "native_steer_pending" : "steering_timeout");
+    await t.release("steer");
+    await expect.poll(waiting, { timeout: 20_000 }).toBe(0);
+    await heardOnce(run);
+    const activity = await t.db.select({ actor: activityLog.actorId, details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, t.companyId), eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.queued_comment_steered")));
+    expect(activity).toMatchObject([{ actor: t.owner, details: { commentId: comment.id, targetRunId: run.id, duplicate: false } }]);
+  }, 200_000);
+
   boxIt("waits no longer once the model has taken it, also when the press of Steer has given up", async () => {
     const run = await pressGivesUp();
     await t.release("steer");
     await expect.poll(waiting, { timeout: 15_000 }).toBe(0);
     expect(await steered()).toEqual([["Ben", "accepted"]]);
     expect(await t.db.select({ actor: activityLog.actorId, details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, t.companyId),
-      eq(activityLog.action, "issue.queued_comment_steered")))).toMatchObject([{ actor: ben, details: { targetRunId: run.id, duplicate: false } }]);
+      eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.queued_comment_steered")))).toMatchObject([{ actor: ben, details: { targetRunId: run.id, duplicate: false } }]);
     await heardOnce(run);
   }, 200_000);
 

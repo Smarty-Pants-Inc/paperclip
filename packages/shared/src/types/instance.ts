@@ -45,6 +45,8 @@ export interface InstanceGeneralSettings {
    * this server in both directions while it is set; absent or `false` means off.
    */
   primaryAgentLinksStopped?: boolean;
+  /** A theme the served page offers; null is the build's own look. */
+  uiTheme: string | null;
   /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only.
    * The task's whole conversation then goes to the listed model's provider, because the company listed it. The task's owner is not asked. */
   modelAfterRefusal?: Record<string, ModelAfterRefusalList>;
@@ -128,6 +130,8 @@ export interface InstanceExperimentalSettings {
   enableGoogleWorkspaceSelfManagedConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
+  /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
+  enableAzureFoundry: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;

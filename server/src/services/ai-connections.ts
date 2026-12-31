@@ -56,6 +56,9 @@ import { secretService } from "./secrets.js";
 import { accountUsageSupported, probeAiConnectionUsage, usageMetadata } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
+import { defaultEntraTokenCache } from "./microsoft-foundry/entra-token-cache.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js";
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -530,7 +533,7 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && metadata.data.method === "api_key" && metadata.data.routing?.kind !== "plugin"
+    const provider = metadata.success && metadata.data.method === "api_key" && metadata.data.routing?.kind !== "plugin" && metadata.data.routing?.kind !== "microsoft-foundry"
       ? metadata.data.provider
       : null;
     if (!provider) throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
@@ -570,12 +573,12 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && decisionProviderForConnection(metadata.data) === "openrouter" ? "openrouter" as const : null;
-    if (!provider) throw unprocessable("Connection does not support prompt injection checks", { code: "incompatible_connection" });
+    if (!metadata.success || !supportsPromptInjectionChecks(metadata.data))
+      throw unprocessable("Connection does not support prompt injection checks", { code: "incompatible_connection" });
     await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
-      method: metadata.data!.method,
-      provider: metadata.data!.provider,
-      routing: metadata.data!.routing,
+      method: metadata.data.method,
+      provider: metadata.data.provider,
+      routing: metadata.data.routing,
     }, { forRunAdmission: true });
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" || row.connection.healthStatus !== "ok")
       throw unprocessable("Reconnect or enable this connection", { code: "connection_unavailable" });
@@ -595,7 +598,7 @@ export function aiConnectionService(db: Db) {
       )).limit(1);
       if (!install) throw forbidden("Connection is not permitted for this agent");
     }
-    return { ...row, provider };
+    return { ...row, metadata: metadata.data };
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
@@ -743,10 +746,29 @@ export function aiConnectionService(db: Db) {
     const existingRouting = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).routing
       : undefined;
+    if (!reconnect && routing?.kind === "microsoft-foundry") {
+      const experimental = await instanceSettingsService(db).getExperimental();
+      if (experimental.enableAzureFoundry !== true) {
+        throw unprocessable(
+          "Azure Foundry is experimental and disabled on this instance.",
+          { code: "microsoft_foundry_disabled" },
+        );
+      }
+    }
+    const refreshCatalog =
+      routing?.kind === "plugin" ||
+      routing?.kind === "youcom-inference" ||
+      routing?.kind === "microsoft-foundry";
     const routingMatchesReconnect =
       existingRouting?.kind === "plugin" && routing?.kind === "plugin"
         ? existingRouting.pluginKey === routing.pluginKey && existingRouting.protocol === routing.protocol
-        : isDeepStrictEqual(existingRouting, routing);
+        : existingRouting?.kind === "youcom-inference" && routing?.kind === "youcom-inference"
+          // The new key can have a different catalog. Keep every other routing field fixed.
+          ? isDeepStrictEqual({ ...existingRouting, models: [] }, { ...routing, models: [] })
+          : existingRouting?.kind === "microsoft-foundry" && routing?.kind === "microsoft-foundry"
+            ? existingRouting.foundry?.projectEndpoint === routing.foundry?.projectEndpoint &&
+              existingRouting.foundry?.authMode === routing.foundry?.authMode
+            : isDeepStrictEqual(existingRouting, routing);
     if (reconnect && !routingMatchesReconnect)
       throw unprocessable("Reconnect must retain this connection’s routing. Create another connection to change its destination.");
     if (
@@ -973,11 +995,11 @@ export function aiConnectionService(db: Db) {
             healthMessage: null,
             config: {
               ...reconnect.connection.config,
-              ...(routing?.kind === "plugin" || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
+              ...(refreshCatalog || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
                 ? {
                     ai: {
                       ...(reconnect.connection.config.ai as AiConnectionMetadata),
-                      ...(routing?.kind === "plugin" ? { routing } : {}),
+                      ...(refreshCatalog ? { routing } : {}),
                       ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
                         ? { usePaidCredits: effectiveUsePaidCredits }
                         : {}),
@@ -1141,6 +1163,9 @@ export function aiConnectionService(db: Db) {
           firstForCompany: !earlierModel,
           ownerUserId: userId,
         });
+      }
+      if (routing?.kind === "microsoft-foundry") {
+        defaultEntraTokenCache.invalidate(companyId, id);
       }
       return { connectionId: id, grantId };
     }));

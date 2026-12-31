@@ -9,6 +9,7 @@ import { logActivity } from "../../activity-log.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { chatMessageSteers } from "../../agent-chat-delivery.js";
 import { assertDurableChatWakeupReceipt, createDurableChatWakeupRequest, type DurableChatWakeupRequest } from "../../durable-chat-wakeup.js";
+import { keepAdmittedReviewOpening } from "../../../lib/queued-comment-context.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../issue-queued-comment-queue.js";
 import { giveUpPlace, rejectOwnPlace } from "../../open-steering-acceptance.fork.js";
 import { acceptSteeredIdentity, keptPlace, rejectSteeredIdentity, reserveSteeredIdentity, storedSteeringAcknowledgement } from "../../run-identity.js";
@@ -106,6 +107,7 @@ async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWa
       if (run.contextSnapshot && key in run.contextSnapshot) context[key] = run.contextSnapshot[key];
       else delete context[key];
     }
+    keepAdmittedReviewOpening(context, run.contextSnapshot);
     const now = new Date(), result = run.resultJson ?? {};
     await tx.update(heartbeatRuns).set({
       contextSnapshot: context,

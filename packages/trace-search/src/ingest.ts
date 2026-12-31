@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { PutVectorsCommand } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
 import { fitsTextField, lineHash, metadataLogicalBytes, parsePassageLine, passageIdHash, storedRecord, type Passage } from "./passage.js";
@@ -121,6 +122,9 @@ async function ingestPass(lines: AsyncIterable<string> | Iterable<string>, optio
   const putTimes: number[] = [];
   const buffers = new Map<string, { items: Pending[]; bytes: number }>();
   const sizes: number[] = [];
+  // Each (index, key) of this input, with a digest of what it would store. Two different passages under one key
+  // would overwrite each other across a flush, so the second is refused; the same passage again is written once.
+  const stored = new Map<string, string>();
 
   const flush = async (indexName: string) => {
     const buffer = buffers.get(indexName);
@@ -179,6 +183,20 @@ async function ingestPass(lines: AsyncIterable<string> | Iterable<string>, optio
     if (tokens > EMBEDDING_MAX_TOKENS || !fitsTextField(text)) {
       report.overTokenLimit += 1;
       options.onRefused?.({ idHash, reason: tokens > EMBEDDING_MAX_TOKENS ? "over_token_limit" : "over_field_size", tokens });
+      return;
+    }
+    const slot = JSON.stringify([indexName, key]);
+    const digest = createHash("sha256").update(JSON.stringify([text, metadata])).digest("hex");
+    const earlier = stored.get(slot);
+    if (earlier !== undefined && earlier !== digest) {
+      report.invalid.key_conflict = (report.invalid.key_conflict ?? 0) + 1;
+      report.refusedInvalid += 1;
+      options.onRefused?.({ idHash, reason: "invalid:key_conflict" });
+      return;
+    }
+    stored.set(slot, digest);
+    if (earlier !== undefined) {
+      options.onWarning?.({ idHash, reason: "duplicate_identical" });
       return;
     }
     if (options.checkOnly) return;

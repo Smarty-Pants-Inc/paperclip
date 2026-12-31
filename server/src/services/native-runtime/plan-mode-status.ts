@@ -34,3 +34,12 @@ export function planNotProducedDecision(input: {
     }],
   };
 }
+
+/**
+ * The agent was reminded once and saved no plan again: the person decides. They write to the agent, or switch the task out of
+ * Plan mode. Until there is a newer run or another mode, no sweep of the server continues the task by itself.
+ */
+export function waitsForPersonsPlanChoice(issue: { workMode: string }, action: { cause: string; evidence: Record<string, unknown> | null } | null | undefined,
+  latestRunId: string | null | undefined): boolean {
+  return issue.workMode === "planning" && action?.cause === PLAN_NOT_PRODUCED_REASON && Boolean(latestRunId) && action.evidence?.runId === latestRunId;
+}

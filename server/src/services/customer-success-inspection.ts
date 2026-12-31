@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
-import { and, asc, count, desc, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, count, desc, eq, getTableColumns, type SQL } from "drizzle-orm";
 import { getTableConfig, type AnyPgTable, type AnyPgColumn } from "drizzle-orm/pg-core";
 import * as schema from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
@@ -20,9 +20,7 @@ import {
 import { deriveBundleState } from "./agent-instructions.js";
 import { readInstructionBytes } from "./agent-instruction-files.js";
 import { skillPackageStore } from "./skill-package-store.js";
-import { readArchivedRunLogExcerpts } from "./run-log-excerpts.js";
-import { getRunLogStore, isRunLogStoreType, type RunLogStore } from "./run-log-store.js";
-import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
+import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { createRemoteWorkspaceFiles } from "./remote-workspace-files.js";
 import { createSavedWorkspaceLoader } from "./remote-workspaces.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
@@ -187,74 +185,7 @@ function binary(
   };
 }
 
-type InspectionRun = typeof schema.heartbeatRuns.$inferSelect;
-type ArchivedExcerpts = NonNullable<Awaited<ReturnType<typeof readArchivedRunLogExcerpts>>>;
-const RUN_EXCERPT_PAGE_BYTES = 12 * 1024 * 1024;
-const RUN_EXCERPT_PAGE_MS = 6_000;
-
-async function hydrateInspectionRunExcerpts(db: Db, companyId: string, runs: InspectionRun[]) {
-  const deadline = performance.now() + RUN_EXCERPT_PAGE_MS;
-  let remainingBytes = RUN_EXCERPT_PAGE_BYTES;
-  let truncated = false;
-  const store: Pick<RunLogStore, "read"> = {
-    async read(handle, opts) {
-      const bytes = opts?.limitBytes;
-      const remainingMs = deadline - performance.now();
-      if (bytes === undefined || bytes > remainingBytes || remainingMs <= 0) {
-        throw new Error("Inspection run excerpt budget exceeded");
-      }
-      remainingBytes -= bytes;
-      const controller = new AbortController();
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        return await Promise.race([
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              controller.abort();
-              reject(new Error("Inspection run excerpt deadline exceeded"));
-            }, Math.ceil(remainingMs));
-            timer.unref();
-          }),
-          getRunLogStore().read(handle, { ...opts, signal: controller.signal }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-    },
-  };
-  const restored = new Map<string, ArchivedExcerpts>();
-  for (const run of runs) {
-    if (run.logExcerptRef == null || run.stdoutExcerpt != null || run.stderrExcerpt != null ||
-        run.resultJson?.[RUN_CONTENT_DELETED_MARKER] != null) continue;
-    try {
-      const excerpts = await readArchivedRunLogExcerpts(run, { store });
-      if (excerpts) {
-        if (performance.now() >= deadline) truncated = true;
-        else restored.set(run.id, excerpts);
-      }
-    } catch {
-      truncated = true;
-    }
-  }
-  const { heartbeatRuns } = schema;
-  const current = restored.size === 0 ? [] : await db
-    .select({ id: heartbeatRuns.id })
-    .from(heartbeatRuns)
-    .where(and(
-      eq(heartbeatRuns.companyId, companyId),
-      inArray(heartbeatRuns.id, [...restored.keys()]),
-      sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`,
-    ));
-  const retained = new Set(current.map((run) => run.id));
-  const rows = runs.map(({ logRef, logExcerptRef, ...row }) => {
-    if (row.resultJson?.[RUN_CONTENT_DELETED_MARKER] != null) {
-      return { ...row, stdoutExcerpt: null, stderrExcerpt: null };
-    }
-    return retained.has(row.id) ? { ...row, ...restored.get(row.id) } : row;
-  });
-  return { rows, truncated };
-}
-
+/** All SQL, including nested serializers, runs in one read-only transaction. */
 export async function readCustomerSuccessResource(
   db: Db,
   storage: StorageService,
@@ -266,7 +197,7 @@ export async function readCustomerSuccessResource(
   if (q.operation === "runs.search") {
     return searchCustomerSuccessRuns(db, q);
   }
-  const result = await db.transaction(
+  return db.transaction(
     async (rawTx) => {
       const tx = rawTx as unknown as Db;
       if (q.companyId) {
@@ -293,6 +224,7 @@ export async function readCustomerSuccessResource(
             .selectDistinct({ userId: schema.companyMemberships.principalId })
             .from(schema.companyMemberships)
             .where(and(...membershipPredicates));
+          const { inArray } = await import("drizzle-orm");
           if (!memberships.length) {
             if (q.operation === "get") throw notFound("Inspection resource not found");
             if (q.operation === "count") return { total: 0, byStatus: all.status ? {} : null };
@@ -350,13 +282,12 @@ export async function readCustomerSuccessResource(
         } else {
           orderBy = [idColumn ?? all.createdAt ?? all.companyId];
         }
-        const fullRuns = q.resource === "runs" && q.view !== "summary";
         const selected =
           q.view === "summary"
             ? Object.fromEntries(
                 RUN_SUMMARY_COLUMNS.filter((key) => columns[key]).map((key) => [key, columns[key]]),
               )
-            : fullRuns ? { ...columns, logRef: all.logRef, logExcerptRef: all.logExcerptRef } : columns;
+            : columns;
         let rows = await tx
           .select(selected)
           .from(reader.table)
@@ -364,21 +295,6 @@ export async function readCustomerSuccessResource(
           .orderBy(...orderBy)
           .limit(limit + (q.operation === "get" ? 0 : 1))
           .offset(q.offset ?? 0);
-        if (fullRuns) {
-          const isGet = q.operation === "get";
-          if (isGet && !rows.length) throw notFound("Inspection resource not found");
-          const page = rows.slice(0, limit) as InspectionRun[];
-          const nextOffset = rows.length > limit ? (q.offset ?? 0) + limit : null;
-          const companyId = q.companyId!;
-          const redact = await createRunSecretRedactionRegistry(tx)
-            .prepareRedactorForRuns(companyId, page.map((run) => run.id));
-          return async () => {
-            const hydrated = await hydrateInspectionRunExcerpts(db, companyId, page);
-            const items = redact(hydrated.rows);
-            const metadata = hydrated.truncated ? { truncated: true } : {};
-            return isGet ? { ...items[0], ...metadata } : { items, nextOffset, ...metadata };
-          };
-        }
         if (q.resource === "agents")
           rows = rows.map((r) => ({
             ...r,
@@ -622,7 +538,6 @@ export async function readCustomerSuccessResource(
     },
     { accessMode: "read only", isolationLevel: "repeatable read" },
   );
-  return typeof result === "function" ? result() : result;
 }
 
 function redactRevisionSnapshot(snapshot: unknown): Record<string, unknown> {

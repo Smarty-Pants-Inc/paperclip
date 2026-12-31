@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, authUsers, companyMemberships, agents, companies, completionContracts, createDb,
-  databaseStatementCount, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+  databaseStatementCount, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, runEventsDb } from "@paperclipai/db";
 import type { ControlPlanePort, NativeExecutionInputV1, PrpEvent, PrpStructuredRunResult } from "@paperclipai/paperclip-runner";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -71,6 +71,7 @@ async function driveToolCalls(task: RunningTask, toolCalls: number) {
     sourceKind: "runner", eventType, schemaVersion: 1, priority: 1, emittedAt: new Date().toISOString(), payload,
   } as PrpEvent);
   let statements = -1;
+  let eventWrites = 0;
   let governedWait: PrpStructuredRunResult | null = null;
   runner.execute.mockReset().mockImplementationOnce(async (options: { controlPlane: ControlPlanePort;
     resolveGovernedWait(input: { event: PrpEvent }): PrpStructuredRunResult | null }) => {
@@ -79,23 +80,34 @@ async function driveToolCalls(task: RunningTask, toolCalls: number) {
       backendKind: "mock", sourceInstanceId: native.runnerInstanceId });
     await port.appendEvent(event("session.started", { backend: "mock" }));
     await port.appendEvent(event("turn.started", {}));
+    // The statement counter now includes raw event appends. Observe the actual writes
+    // on the events pool; no other statement may come out of the read budget.
+    const driver = runEventsDb(db).$client.options as { debug?: unknown };
+    const previous = driver.debug;
+    driver.debug = (_connection: number, text: string, params: unknown[]) => {
+      if (params[0] === runId && /^\s*with snapshot_run as /.test(text) && text.includes("insert into heartbeat_run_events")) eventWrites++;
+    };
     const before = databaseStatementCount();
-    for (let call = 0; call < toolCalls; call += 1) {
-      const itemId = `command-${call}`;
-      await port.appendEvent(event("item.started", { itemId, kind: "commandExecution", command: "ls" }, itemId));
-      const completed = event("item.completed", { itemId, kind: "commandExecution", status: "completed", exitCode: 0 }, itemId);
-      await port.appendEvent(completed);
-      if (call === toolCalls - 1) {
-        statements = databaseStatementCount() - before;
-        governedWait = options.resolveGovernedWait({ event: completed });
+    try {
+      for (let call = 0; call < toolCalls; call += 1) {
+        const itemId = `command-${call}`;
+        await port.appendEvent(event("item.started", { itemId, kind: "commandExecution", command: "ls" }, itemId));
+        const completed = event("item.completed", { itemId, kind: "commandExecution", status: "completed", exitCode: 0 }, itemId);
+        await port.appendEvent(completed);
+        if (call === toolCalls - 1) {
+          statements = databaseStatementCount() - before - eventWrites;
+          governedWait = options.resolveGovernedWait({ event: completed });
+        }
       }
+    } finally {
+      driver.debug = previous;
     }
     throw new Error("runner_boundary_stop");
   });
   const unexpected = async () => { throw new Error("Unexpected real provider access"); };
   await expect(executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId,
     backend: { descriptor: unexpected, openSession: unexpected } })).rejects.toThrow();
-  return { statements, governedWait: governedWait as PrpStructuredRunResult | null };
+  return { statements, eventWrites, governedWait: governedWait as PrpStructuredRunResult | null };
 }
 
 describe("database statements at a live turn's tool boundary", () => {
@@ -111,7 +123,8 @@ describe("database statements at a live turn's tool boundary", () => {
   afterAll(async () => { await temporary?.cleanup(); home?.cleanup(); vi.unstubAllEnvs(); });
 
   it("reads at most two statements per completed tool call when nothing waits", async () => {
-    const { statements, governedWait } = await driveToolCalls(await runningTaskIn(), TOOL_CALLS);
+    const { statements, eventWrites, governedWait } = await driveToolCalls(await runningTaskIn(), TOOL_CALLS);
+    expect(eventWrites).toBe(2 * TOOL_CALLS);
     // The event rows themselves are one prebuilt driver statement each and are not counted here: these are the
     // reads every tool boundary of a live turn makes after its event is saved. With no handoff, card, tools
     // refresh, tool loop or queued message, each boundary needs one check that nothing waits.

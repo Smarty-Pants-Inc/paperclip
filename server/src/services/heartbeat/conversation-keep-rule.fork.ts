@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, ne, sql } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
-import { DEFAULT_TRUST_PRESET, LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { DEFAULT_TRUST_PRESET, isUuidLike, LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { GENERATED_RUNTIME_ENVIRONMENT_KEYS, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { AI_AUTH_ENV_KEYS } from "../ai-connection-runtime.js";
@@ -30,6 +30,8 @@ import { sameModelRoute } from "./model-route.fork.js";
  *    its last run acted for. For another person it ends, as before; where nothing differs it goes on, as before. A run that
  *    a timer or the server started acts for the person responsible for the task, or for the agent, so that person's next
  *    message goes on. Only a run for whom nobody at all could be found differs from every person.
+ *    An assignment is stricter, on every adapter: for another person it ends the conversation, whatever else is the same
+ *    (assignedToAnotherPerson below).
  * 3. Another AI account: another login, key, address or route.
  *    WHY: the provider keeps the thread for the account and the program that wrote it. Another model or effort on the same
  *    route and login continues it: Pi opens the saved file and switches before the turn starts.
@@ -39,7 +41,8 @@ import { sameModelRoute } from "./model-route.fork.js";
  *    rule in session-preparation.ts (a name Pi cannot switch to).
  * 4. Another working folder or another environment.
  *    WHY: the conversation speaks about files and processes that are not there.
- *    WHERE: the category `environment`; and the native check of the folder itself (sameWorkspaceScope and the remote root in
+ *    WHERE: the category `environment` (only a proved change of how the same sandbox is made can differ: sandbox-settings.fork.ts);
+ *    and the native check of the folder itself (sameWorkspaceScope and the remote root in
  *    native-session-resume.ts). The category `workspaceConfig` holds no folder, only settings: the mode, the project's policy
  *    and the task's own workspace settings. When one of them changes the folder is chosen as for a new conversation, and the
  *    saved one goes on only if it is the same folder, whatever project the task lies in now. The category `issueOverrides`,
@@ -55,7 +58,7 @@ import { sameModelRoute } from "./model-route.fork.js";
 const CATEGORIES_THAT_KEEP = ["instructions", "secrets", "envBindings", "runtimeSkills", "agentRuntimeConfig", "adapterConfig", "workspaceConfig"] as const;
 /** The rule before this one: an edit of the agent's instructions alone keeps the conversation. */
 const CATEGORIES_THAT_KEPT_BEFORE = ["instructions"] as const;
-export type KeptSettingsCategory = (typeof CATEGORIES_THAT_KEEP)[number];
+export type KeptSettingsCategory = (typeof CATEGORIES_THAT_KEEP)[number] | "environment";
 
 /** Read once, when the server starts. `off` gives back the rule before this one, with its exact-match replays. */
 export const CONVERSATION_KEEP_RULE_ENV = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE";
@@ -72,7 +75,7 @@ export const FOLDER_RESET_REASON = "the task now works in another folder";
 /** Why a new conversation had to begin, in one plain line for the person who reads it in the chat or task. */
 export function resetReasonForPerson(input: {
   wake: { forceFresh: boolean; byServer: boolean; reason: unknown; workspaceSelectionChanged: boolean }; contentDeleted: boolean; reset: boolean;
-  decision: Omit<ConversationKeepDecision, "lastRun">; modelChanged: boolean;
+  decision: Omit<ConversationKeepDecision, "lastRun">; modelChanged: boolean; assignedToAnother: boolean;
   credentialCompatible: boolean; changedCategories: readonly string[];
 }): string | null {
   const { wake, decision, changedCategories } = input;
@@ -80,10 +83,10 @@ export function resetReasonForPerson(input: {
   if (wake.workspaceSelectionChanged) return "the task workspace selection changed";
   if (input.contentDeleted) return "the previous run's content was deleted";
   if (decision.trustReset) return TRUST_RESET_REASON;
-  if (wake.reason === "issue_assigned") return "the task was assigned anew";
   if (wake.reason === "execution_approval_requested" || wake.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON) return "a review of this task began anew";
   // The server asks for one too: after a saved conversation that the provider or its program refused.
   if (wake.forceFresh) return wake.byServer ? SERVER_RESET_REASON : "a new session was asked for";
+  if (input.assignedToAnother) return PERSON_RESET_REASON;
   // Another person or managed account has a reason of its own (nameCredentialIdentityReset).
   if (!input.credentialCompatible) return null;
   if (!decision.samePerson) return PERSON_RESET_REASON;
@@ -179,7 +182,7 @@ export type LastRunRecord = {
   skills: NativeRuntimeContextSnapshot["skills"] | null; connectionInstructions: { text: string } | null; hasRuntimeContext: boolean;
 };
 
-async function readLastRun(db: Db, input: { companyId: string; agentId: string; runId: string }): Promise<LastRunRecord | null> {
+async function readLastRun(db: Pick<Db, "select">, input: { companyId: string; agentId: string; runId: string }): Promise<LastRunRecord | null> {
   const context = sql`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,runtimeContext}'`;
   const [row] = await db.select({
     person: heartbeatRuns.responsibleUserId,
@@ -203,6 +206,25 @@ async function readLastRun(db: Db, input: { companyId: string; agentId: string; 
   if (!row) return null;
   const { person, launchedFor, actedFor, ...record } = row;
   return { ...record, persons: [person, ...(launchedFor ? [launchedFor.responsibleUserId ?? null] : []), ...actedFor] };
+}
+
+/** Whether this run is an assignment for another person than the saved conversation's last run acted for. A run that repeats an
+ * unfinished assignment counts as one: a Retry, or the next try after a wait, has a wake reason of its own. For every adapter,
+ * whatever the switch above says. A last run that cannot be read is nobody's. */
+export async function assignedToAnotherPerson(db: Pick<Db, "select">, input: { companyId: string; agentId: string;
+  lastRunId: string | null; person: string | null; wakeReason: unknown; repeats: unknown }): Promise<boolean> {
+  const { companyId, agentId, lastRunId } = input;
+  let assigned = input.wakeReason === "issue_assigned";
+  for (let id = input.repeats, steps = 0; !assigned && typeof id === "string" && isUuidLike(id) && steps < 32; steps++) {
+    const [earlier] = await db.select({ reason: sql<unknown>`${heartbeatRuns.contextSnapshot} ->> 'wakeReason'`,
+      repeats: sql<unknown>`coalesce(${heartbeatRuns.retryOfRunId}::text, ${heartbeatRuns.contextSnapshot} ->> 'previousRunId')` }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, id), ne(heartbeatRuns.status, "succeeded")));
+    assigned = earlier?.reason === "issue_assigned";
+    id = earlier?.repeats;
+  }
+  if (!assigned) return false;
+  const lastRun = lastRunId ? await readLastRun(db, { companyId, agentId, runId: lastRunId }) : null;
+  return !lastRun?.persons.every(person => person === input.person);
 }
 
 /** The agent's own variables when the last run was admitted, if they can be proven: today's, or those of a saved revision, with
@@ -254,6 +276,8 @@ export async function decideConversationKeep(db: Db, input: {
   managed: boolean; env: unknown; manifest: readonly EffectiveRunConfigSecretManifestEntry[] | undefined; agentEnv: unknown;
   /** The server's own step to another connection after a refusal: the one exception of no. 3. */
   movedByServer?: boolean;
+  /** The last run's environment fingerprint was reproduced by changing only sandbox creation settings. */
+  sandboxChange?: boolean;
 }): Promise<ConversationKeepDecision> {
   if (!ruleIsOn) return { keptCategories: CATEGORIES_THAT_KEPT_BEFORE, lastRun: null, trustReset: false, providerReset: false, samePerson: true, lowTrust: false, sameAccount: true, sameProvider: true };
   const saved = readSavedIdentity(input.savedIdentity, input.lastRunId);
@@ -268,7 +292,7 @@ export async function decideConversationKeep(db: Db, input: {
   const samePerson = lastRun ? lastRun.persons.every(person => person === input.current.person) : saved?.person === input.current.person;
   const everyCategory = input.credentialCompatible && samePerson && savedTrust === "standard" && !lowTrust && sameAccount === true && sameProvider && input.sameModelRule;
   return {
-    keptCategories: everyCategory ? CATEGORIES_THAT_KEEP : CATEGORIES_THAT_KEPT_BEFORE,
+    keptCategories: !everyCategory ? CATEGORIES_THAT_KEPT_BEFORE : input.sandboxChange ? [...CATEGORIES_THAT_KEEP, "environment"] : CATEGORIES_THAT_KEEP,
     providerReset: !sameModelRoute(input.storedModel, input.configuredModel),
     trustReset: savedTrust !== null && savedTrust !== input.current.trust,
     lastRun, samePerson, lowTrust, sameAccount, sameProvider, savedReasoningLevel: saved?.reasoningLevel,

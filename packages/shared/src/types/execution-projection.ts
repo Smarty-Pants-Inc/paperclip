@@ -188,6 +188,12 @@ export interface TaskInterruptionPresentation {
     readerMessage?: string;
     /** Name the agent's environment as the place to look: a link for who may change it. */
     checkEnvironment?: true };
+  /**
+   * Fork: the store doesn't have the task's saved files, so nothing started and a person decides. Retry looks for them again and gives nothing up;
+   * a Retry with `withoutSavedFiles` goes on without them, and `lost` says what that costs. `lookedAgainAt`: this start looked for them
+   * after an earlier one of the task had, in vain as well. Plain-language copy only.
+   */
+  savedFilesMissing?: { title: string; message: string; lost: string; lookedAgainAt?: string };
   /** With `userAction: "choose_model"`: the configured model id the provider rejected. */
   rejectedModel?: string;
   /** This saved Agent Chat turn can be retried with a different model, not unchanged. */
@@ -216,6 +222,8 @@ export interface TaskInterruptionPresentation {
   observedRunStatus?: string;
   /** That exact attempt carries a person's Stop receipt: the person stopped it, so it is not a failure. */
   observedRunPersonStopped?: boolean;
+  /** That attempt fell and the server starts again by itself: a Stop of that attempt ends that start, although no run is live. */
+  observedRunStartOwed?: true;
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

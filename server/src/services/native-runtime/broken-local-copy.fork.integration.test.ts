@@ -6,16 +6,43 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { issueComments, nativeHarnessBackups } from "@paperclipai/db";
-import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { nativeStartsFixture } from "../../__tests__/helpers/native-starts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
-import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, idleWarmNativeSessionOwners } from "./native-session-executor.js";
 
 const WORDS = "Check April too.", MORE = "And May, please.";
 
 describeEmbeddedPostgres("a saved conversation whose copy on the server's disk is broken", () => {
-  const fixture = nativeRestartFixture();
-  objectStorage(fixture);
+  const fixture = nativeStartsFixture();
+  const storage = objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+
+  boxIt("does not fetch a replacement copy while the same Runner is warm", async () => {
+    const t = await refusingSandboxTask(fixture);
+    t.provider.reopenRecordedFolder = true;
+    try {
+      await t.say("Check March.");
+      const first = (await t.drain()).at(-1)!;
+      expect(first.status, first.error ?? "first turn").toBe("succeeded");
+      const saved = async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first.id)))
+        .find(row => row.status === "current");
+      await expect.poll(saved, { timeout: 60_000 }).toBeDefined();
+      const key = (await saved())!.reference.objectKey as string;
+      expect(key).toContain("/native-harness-backups/");
+      expect(idleWarmNativeSessionOwners().find(row => row.issueId === t.issueId)?.runId).toBe(first.id);
+      const [copy] = readdirSync(t.controller, { recursive: true }).map(String)
+        .filter(name => name.includes("failover-backups/current/") && name.endsWith("runner-state.json"));
+      writeFileSync(join(t.controller, copy!), "{}");
+      const before = storage().requests.length;
+      await t.say(WORDS);
+      const second = (await t.drain()).at(-1)!;
+      expect(second, second.error ?? "second turn").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+      expect(await t.opens()).toMatchObject([{ event: "start" }]);
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+      expect(storage().requests.slice(before).filter(r => r.method === "GET" && r.path.includes(key))).toHaveLength(0);
+    } finally { await t.close(); }
+  }, 240_000);
 
   boxIt.each(["overwritten", "missing"] as const)("goes on from the store when a file of it is %s", async how => {
     const t = await refusingSandboxTask(fixture);

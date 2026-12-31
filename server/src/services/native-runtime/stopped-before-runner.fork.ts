@@ -1,9 +1,9 @@
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNull, like, or } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "../acknowledged-native-stop.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
-import { PREDECESSOR_WAIT_ENDED } from "../native-local-process-stop.js";
+import { nativeRunOnlyWaitedForPredecessor, PREDECESSOR_WAIT_ENDED } from "../native-local-process-stop.js";
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 
@@ -34,7 +34,8 @@ export async function nativeRunAskedForNoRunner(db: Pick<Db, "select">, input: {
   const ofRun = { companyId: input.companyId, runId: input.runId };
   const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, ofRun.companyId), eq(heartbeatRunEvents.runId, ofRun.runId),
-    or(executionStartedEventPredicate(), eq(heartbeatRunEvents.eventType, PREDECESSOR_WAIT_ENDED)))).limit(1);
+    // A recorded turn is work, also when nothing else of its Runner is left in the events.
+    or(executionStartedEventPredicate(), like(heartbeatRunEvents.eventType, "turn.%"), eq(heartbeatRunEvents.eventType, PREDECESSOR_WAIT_ENDED)))).limit(1);
   if (started) return false;
   const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, ofRun.companyId), eq(nativeRunFinalizations.runId, ofRun.runId))).limit(1);
@@ -68,11 +69,14 @@ async function retriesUnderItsOwnClaim(db: Pick<Db, "select">, run: { id: string
  * it runs out, up to a minute. So the claim is given back once the run is closed as stopped, and only if it is still exactly the one
  * under which that executor ended and the run asked for no Runner.
  */
-export async function giveBackClaimOfStoppedStart(db: Db, run: { id: string; companyId: string }, claim: { leaseOwner: string; attempt: number }): Promise<boolean> {
+export async function giveBackClaimOfStoppedStart(db: Db, run: { id: string; companyId: string },
+  claim: { leaseOwner: string; attempt: number; waitedForSave?: true }): Promise<boolean> {
   const scope = { companyId: run.companyId, runId: run.id };
   const [closed] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-  if (closed?.status !== "cancelled" || !await nativeRunAskedForNoRunner(db, scope)) return false;
+  if (closed?.status !== "cancelled") return false;
+  const noLaunch = claim.waitedForSave ? nativeRunOnlyWaitedForPredecessor : nativeRunAskedForNoRunner;
+  if (!await noLaunch(db, scope)) return false;
   const given = await writeExecutionControl(db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
     phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
     leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null, updatedAt: new Date(),

@@ -27,6 +27,7 @@ import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
+import { answerCustody } from "./question-response-delivery.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { applyPiChatModelCorrection, isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt,
@@ -73,6 +74,8 @@ const taskRetryIntentSchema = z.object({
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
   restartWithoutSavedInput: z.literal(true).optional(),
+  /** Fork: the person goes on without the saved files that the source run didn't find. */
+  withoutSavedFiles: z.literal(true).optional(),
   wakeCommentIds: z.array(z.string().uuid()).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
@@ -268,6 +271,7 @@ type TaskRetryRequest = {
   idempotencyKey: string; observedRunId: string | null; actorSource?: string;
   retryAction?: "move_forward";
   modelCorrection?: TaskRetryModelCorrection;
+  withoutSavedFiles?: true;
   /** Paperclip requests the user's Retry itself: after a restart lost an
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
@@ -386,6 +390,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
       if ((input.modelCorrection || intent?.modelCorrection) && (intent?.sourceRunId !== input.observedRunId ||
           input.modelCorrection?.model !== intent?.modelCorrection?.model || input.modelCorrection?.effort !== intent?.modelCorrection?.effort))
         throw conflict("This Retry request already names a different model choice or run.");
+      if (intent && intent.withoutSavedFiles !== input.withoutSavedFiles)
+        throw conflict("This Retry request already says whether the task goes on without its saved files.");
       const [coalescedRun] = sameRequest.status === "coalesced" && sameRequest.runId
         ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sameRequest.runId)))
@@ -584,6 +590,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
+      ...(input.withoutSavedFiles ? { withoutSavedFiles: true } : {}),
       ...(input.initiatedBy === "restart_recovery" && !input.restartCommentIds?.length && !await restartHasSavedInput(db, issue.companyId, issue.id, key)
         ? { restartWithoutSavedInput: true } : {}),
       ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
@@ -645,6 +652,16 @@ function admitTaskRetry(input: TaskRetryRequest) {
       status: active || busy ? "coalesced" : "deferred_issue_execution",
       runId: active?.runId ?? (busy ? latest.id : null),
       payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
+    if (busy && !input.initiatedBy && (!active?.runId || active.runId === latest.id) && latest.agentId === issue.assigneeAgentId &&
+        latest.retryOfRunId && key !== `task-retry:budget-resume:${latest.id}`) {
+      const [open] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latest.id),
+        inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
+        sql`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput' is null and ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' is null
+          and ${heartbeatRuns.usageJson}#>>'{budgetDispatch,handedOffAt}' is null`)).for("update");
+      if (open) await answerCustody.reserve(tx, { companyId: issue.companyId, issueId: issue.id,
+        agentId: latest.agentId, runId: latest.id }, input.actorId, id);
+    }
     if (chat && !boardMessageOrigin && !intent.queuedChatRequestId && !active && !busy && !savedBoardTurn) {
       if (!input.prepareChatRetry && input.initiatedBy) throw conflict("Retry is unavailable for this connected conversation.");
       const prepareChatRetry = input.prepareChatRetry ?? (() => { throw conflict("Retry is unavailable for this connected conversation.",
