@@ -39,18 +39,21 @@ await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, can
   { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
 registerAssignedMcpGateway(db, createToolGatewayService(db));
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
+// Until it is told to rest: then it starts no run, and keeps the sessions it has.
+let takesWork = true;
 // Beside its work it carries out a Stop that another server wrote down for a run of its own.
-if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await shareWork(db, process.env.DATABASE_URL!, heartbeat, undefined, work => Promise.all([
+if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await shareWork(db, process.env.DATABASE_URL!, heartbeat, () => takesWork, work => Promise.all([
   registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready, registerBoardQueuedCommentSteering(db, work).ready]));
 
 process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }
-  | { ask: number; stopCompany: string; owner: string }) => {
+  | { ask: number; stopCompany: string; owner: string } | { ask: number; rest: true }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
     return;
   }
   void (async () => {
+    if ("rest" in message) { takesWork = false; return; }
     if ("stopCompany" in message) {
       const { emergencyButton } = await import("../helpers/emergency-stop-board.fork.js");
       return emergencyButton(db, message.stopCompany, message.owner)("emergency-stop");

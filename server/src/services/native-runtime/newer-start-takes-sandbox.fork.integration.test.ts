@@ -71,6 +71,7 @@ describeEmbeddedPostgres("a Retry on another server that takes the sandbox of a 
     }
     /** What the task's Retry does on the server that takes the request, as its route asks for it. */
     async function pressRetry(observedRunId: string) {
+      await other.rest();
       await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
       const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner, actorSource: "session",
         idempotencyKey: randomUUID(), observedRunId });
