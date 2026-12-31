@@ -231,7 +231,7 @@ async function oldAddresses(page: Page, prefix: string) {
     ["artifacts", /artifact/i],
     ["records", /Databases/i],
     ["search", /Search/],
-    ["settings", /General/],
+    ["settings", /Appearance/], // The short Settings opens on You.
     ["goals", /No goals yet/],
     ["approvals", /No pending approvals/],
     ["companies", /River Workshop/],
@@ -438,7 +438,7 @@ test("Ava's first start, her pages, menus and home", async ({ page, browser }) =
     await destination(page, otherHome, () => page.getByRole("menuitem").filter({ hasText: "River Workshop" }).click());
     await button(page, "Open account menu").click();
     await account(page).getByRole("link", { name: "Settings" }).click();
-    await expect(page).toHaveURL(/\/company\/settings$/);
+    await expect(page).toHaveURL(/\/company\/settings\/instance\/profile$/); // The short Settings opens on You.
     await destination(page, otherHome, () => page.getByRole("link", { name: "Back to app" }).click());
   });
 
