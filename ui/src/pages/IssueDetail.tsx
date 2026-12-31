@@ -290,7 +290,7 @@ import type {
   IssueChatComposerHandle,
   IssueChatRunFinalizationAction,
 } from "../components/IssueChatThread";
-import { TaskChatThread, type TaskChatThreadProps } from "../components/TaskChatThread";
+import { INITIAL_HISTORY_REVEAL_TIMEOUT_MS, TaskChatThread, type TaskChatThreadProps } from "../components/TaskChatThread";
 import { isConversationSessionStartComment } from "../components/task-chat/task-chat-adapter";
 import { isTerminalRunStatus } from "../components/task-chat/transcript-adapter";
 import { TaskChatStatusProvider, TaskStatusBoundary } from "../components/task-chat/TaskChatStatusContext";
@@ -2119,6 +2119,21 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       return !!runId && answeringRuns.has(runId) && hasVisibleRunAnswer([comment], runId, answeringRuns.get(runId)?.resultJson);
     });
   }, [comments, conversationMode, historyExpanded, requestCommentIds.length, resolvedLinkedRuns]);
+  // The same read can hand a stopped message back to the message box. An answered
+  // chat shows before it is in, so the box takes no text until then: a returned
+  // message must not join, and go out with, words typed in the meantime. Only the
+  // chat's first read holds the box, and no longer than the page holds a first reveal.
+  const [returnsReadFor, setReturnsReadFor] = useState<string | null>(null);
+  const composerAwaitsReturns = Boolean(conversationMode && issueId && returnsReadFor !== issueId &&
+    requestCommentIds.length > 0 && requestRuns.isPending);
+  const returnsKnown = !commentsInitialLoading && !initialHistoryPending && !composerAwaitsReturns;
+  useEffect(() => {
+    if (!issueId || returnsReadFor === issueId) return;
+    if (returnsKnown) return setReturnsReadFor(issueId);
+    if (!composerAwaitsReturns) return;
+    const timer = window.setTimeout(() => setReturnsReadFor(issueId), INITIAL_HISTORY_REVEAL_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [issueId, returnsReadFor, returnsKnown, composerAwaitsReturns]);
   useEffect(() => {
     recordIssueDetailReadiness({ activity: !activityPending, "linked-runs": !linkedRunsPending, runtime: runtimeSelectionKnown });
   }, [issueId, issueQueryRef, activityPending, linkedRunsPending, runtimeSelectionKnown]);
@@ -3438,6 +3453,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }}
             composerRef={composerRef}
             onRestoreStoppedMessages={restoreVisibleStoppedMessages}
+            composerAwaitsReturns={composerAwaitsReturns}
             composerAccessory={<><WorkspaceRetryControl />{composerAccessory}</>}
             threadHeader={
               !classicTaskInterfaceEnabled &&

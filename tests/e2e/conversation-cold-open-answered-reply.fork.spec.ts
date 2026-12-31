@@ -34,7 +34,7 @@ async function seedConversation(
   request: APIRequestContext,
   f: Fixture,
   turns: number,
-  options: { openLast?: boolean; repliedWhileRunning?: boolean; pendingQuestion?: boolean; followUpBeforeReply?: string } = {},
+  options: { openLast?: boolean; repliedWhileRunning?: boolean; pendingQuestion?: boolean; followUpBeforeReply?: string; returned?: string } = {},
 ) {
   const userId = await boardUserId(request);
   const chat = await createChat(request, f);
@@ -80,12 +80,24 @@ async function seedConversation(
       const reply = comments.at(-1)!;
       comments.push({ id: randomUUID(), runId: null, body: options.followUpBeforeReply, at: new Date(+reply.at - 500) });
     }
+    let returned: { id: string; runId: string } | null = null;
+    if (options.returned) {
+      // Two answered turns follow it, so only the read by request comments still finds its stopped turn.
+      const at = new Date(+runs.at(-3)!.at + 30_000);
+      returned = { id: randomUUID(), runId: randomUUID() };
+      comments.splice(comments.length - 4, 0, { id: returned.id, runId: null, body: options.returned, at });
+      runs.splice(runs.length - 2, 0, { id: returned.runId, status: "cancelled", startedAt: at, finishedAt: new Date(+at + 2_000), userCommentId: returned.id, at });
+    }
     for (const run of runs) {
       await sql`insert into heartbeat_runs (id, company_id, agent_id, issue_id, scope_kind, invocation_source, status,
         runtime_mode, context_snapshot, created_at, started_at, finished_at, log_bytes)
         values (${run.id}, ${f.company.id}, ${f.agent.id}, ${chat.id}, 'issue', 'on_demand', ${run.status},
         'native', ${sql.json({ issueId: chat.id, wakeCommentId: run.userCommentId })},
         ${run.at}, ${run.startedAt}, ${run.finishedAt}, 0)`;
+    }
+    if (returned) {
+      const personStop = { actorType: "user", userId, requestedAt: new Date().toISOString(), returned: [returned.id] };
+      await sql`update heartbeat_runs set result_json = ${sql.json({ personStop })} where id = ${returned.runId}`;
     }
     if (options.openLast) {
       const running = runs.at(-1)!;
@@ -138,16 +150,16 @@ async function seedConversation(
 
 // What native recovery does to a turn that fell: it fails, then goes on under the same run id. Written straight to
 // the tables, so the page hears no event, as when it has read its runs but isn't subscribed yet.
-async function setSeededRun(f: Fixture, chatId: string, runId: string, status: "failed" | "running") {
+async function setSeededRun(f: Fixture, chatId: string, runId: string, status: "failed" | "succeeded" | "running") {
   const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
   const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
   const sql = postgres(config.database.connectionString, { max: 1 });
-  const failed = status === "failed";
+  const failed = status === "failed", ended = status !== "running";
   try {
-    await sql`update heartbeat_runs set status = ${status}, finished_at = ${failed ? new Date() : null},
+    await sql`update heartbeat_runs set status = ${status}, finished_at = ${ended ? new Date() : null},
       error = ${failed ? "The connection to the provider was lost." : null}, updated_at = now() where id = ${runId}`;
-    await sql`update issues set conversation_state = ${failed ? "waiting" : "active"},
-      execution_run_id = ${failed ? null : runId}, updated_at = now() where id = ${chatId}`;
+    await sql`update issues set conversation_state = ${ended ? "waiting" : "active"},
+      execution_run_id = ${ended ? null : runId}, updated_at = now() where id = ${chatId}`;
   } finally {
     await sql.end();
   }
@@ -201,7 +213,7 @@ test("a chat whose newest person message has a visible reply reveals it before t
   }
 });
 
-test("the first reply frame has a usable composer and a stable position with a pending question", async ({ page, request }) => {
+test("the first reply frame has its message box and a stable position with a pending question", async ({ page, request }) => {
   const f = await setup(request);
   let releasePlugins = () => {};
   let releaseRuns = () => {};
@@ -221,15 +233,16 @@ test("the first reply frame has a usable composer and a stable position with a p
         return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight &&
           getComputedStyle(node).visibility !== "hidden";
       };
-      type Frame = { at: number; top: number; editable: boolean; question: boolean };
+      type Frame = { at: number; top: number; box: boolean; editable: boolean; question: boolean };
       const w = window as unknown as { firstReply?: Frame; laterReply?: Frame };
       const sample = () => {
         const reply = document.getElementById(`comment-${id}`);
         if (reply && visible(reply)) {
           const dock = document.querySelector('[data-testid="task-chat-composer-dock"]');
-          const editor = dock?.querySelector<HTMLElement>('[data-testid="task-chat-composer-input"] [contenteditable="true"]');
+          const editor = dock?.querySelector<HTMLElement>('[data-testid="task-chat-composer-input"] [contenteditable]');
           const frame = {
             at: performance.now(), top: reply.getBoundingClientRect().top,
+            box: !!editor && visible(editor),
             editable: !!editor && visible(editor) && editor.isContentEditable && !editor.closest('[inert],[aria-disabled="true"],[aria-hidden="true"]'),
             question: visible(dock?.querySelector('[data-testid="task-chat-composer-takeover"]') ?? null),
           };
@@ -251,13 +264,16 @@ test("the first reply frame has a usable composer and a stable position with a p
     releaseRuns();
     await page.waitForFunction(() => "laterReply" in window);
     const [first, later] = await page.evaluate(() => {
-      type Frame = { at: number; top: number; editable: boolean; question: boolean };
+      type Frame = { at: number; top: number; box: boolean; editable: boolean; question: boolean };
       const w = window as unknown as { firstReply: Frame; laterReply: Frame };
       return [w.firstReply, w.laterReply] as const;
     });
     console.log(`reply-before-availability=${early} first=${JSON.stringify(first)} later=${JSON.stringify(later)}`);
     expectReplyBeforeLimit(first.at);
-    expect(first.editable).toBe(true);
+    // The box stands there from the first frame, and takes text once the runs read is in.
+    expect(first.box).toBe(true);
+    expect(first.editable).toBe(false);
+    await expect(page.locator('[data-testid="task-chat-composer-input"] [contenteditable="true"]')).toBeVisible();
     expect(first.question).toBe(true);
     // Pinning the thread to its end can round the scroll offset by a fraction of a pixel. A jump a person sees is larger.
     expect(Math.abs(later.top - first.top), `the reply moved from ${first.top} to ${later.top}`).toBeLessThan(1);
@@ -459,14 +475,15 @@ test("an unanswered newest person message with a running run still holds the fir
   }
 });
 
-test("a failed turn that goes on under the same run before the live line opens shows its status row and Stop", async ({ page, request }) => {
+// A turn that failed can go on, and so can one that had already succeeded when its files could not be saved.
+for (const ended of ["failed", "succeeded"] as const) test(`a ${ended} turn that goes on under the same run before the live line opens shows its status row and Stop`, async ({ page, request }) => {
   const f = await setup(request);
   let release = () => {};
   let runId: string | null = null;
   try {
     const { chat, runs } = await seedConversation(request, f, 12, { openLast: true });
     runId = runs.at(-1)!.id;
-    await setSeededRun(f, chat.id, runId, "failed");
+    await setSeededRun(f, chat.id, runId, ended);
     const connected = new Promise<void>((resolve) => { release = resolve; });
     let socketHeld = false;
     await page.routeWebSocket(`**/api/companies/${f.company.id}/events/ws`, async (socket) => {
@@ -477,7 +494,7 @@ test("a failed turn that goes on under the same run before the live line opens s
     const coldRead = page.waitForResponse(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/);
     await page.goto(f.route);
     const cold: { runId: string; status: string }[] = await json(await coldRead);
-    expect(cold.find((run) => run.runId === runId)?.status).toBe("failed");
+    expect(cold.find((run) => run.runId === runId)?.status).toBe(ended);
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => socketHeld).toBe(true);
     const stop = page.getByRole("button", { name: "Stop", exact: true });
@@ -490,6 +507,44 @@ test("a failed turn that goes on under the same run before the live line opens s
   } finally {
     release();
     if (runId) await settleSeededRun(f, runId).catch(() => {});
+    await f.restore();
+  }
+});
+
+for (const [screen, viewport] of [["computer", { width: 1440, height: 900 }], ["phone", { width: 390, height: 844 }]] as const) test(`a stopped message comes back to the message box before the box takes other words, on a ${screen}`, async ({ page, request }) => {
+  await page.setViewportSize(viewport);
+  const f = await setup(request);
+  let release = () => {};
+  try {
+    const stopped = "Words the person stopped";
+    const { comments } = await seedConversation(request, f, 12, { returned: stopped });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let heldCount = 0;
+    await page.route(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/, async (route) => {
+      heldCount += 1;
+      await held;
+      await route.continue();
+    });
+    await page.goto(f.route);
+    await expect.poll(() => heldCount, { timeout: 30_000 }).toBeGreaterThan(0);
+    await expect(page.getByText(comments.at(-1)!.body, { exact: true })).toBeVisible({ timeout: 14_000 });
+    const box = page.locator('[data-testid="task-chat-composer-input"] [contenteditable]');
+    const send = page.getByTestId("task-chat-composer-send");
+    await expect(box).toBeVisible();
+    await box.click();
+    await page.keyboard.type("Typed too early");
+    await page.keyboard.press("Enter");
+    await expect(send).toBeDisabled();
+    await expect(box).not.toContainText("Typed too early");
+
+    release();
+    await expect(box).toHaveText(stopped, { timeout: 30_000 });
+    await expect(box).toHaveAttribute("contenteditable", "true");
+    await expect(send).toBeEnabled();
+    const saved = await json(await request.get(`/api/issues/${(await createChat(request, f)).id}/comments?order=asc`));
+    expect(saved.filter((comment: any) => String(comment.body).includes("Typed too early"))).toEqual([]);
+  } finally {
+    release();
     await f.restore();
   }
 });

@@ -706,7 +706,7 @@ function isRunnerResponseComment(params: {
 // off to (e.g. a stopped run with no tool activity). Normal completions hand off
 // well within this as soon as the settled turn/comment lands.
 const SETTLING_TAIL_MAX_MS = 15_000;
-const INITIAL_HISTORY_REVEAL_TIMEOUT_MS = 15_000;
+export const INITIAL_HISTORY_REVEAL_TIMEOUT_MS = 15_000;
 
 // A timeout can release a stalled history read, but it cannot confirm the
 // identity restored from disk. Keep the original deadline if verification is late.
@@ -885,6 +885,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRetryPlacementChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
   onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[]) => Promise<boolean>;
+  /** A stopped message may still come back to the message box: it takes no text yet. */
+  composerAwaitsReturns?: boolean;
   onInterruptQueued?: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
@@ -7813,6 +7815,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onWorkModeChange={onWorkModeChange}
                           disabled={Boolean(runtimeComposerDisabledReason)}
                           disabledReason={runtimeComposerDisabledReason}
+                          awaitsReturns={props.composerAwaitsReturns}
                           resendHeld={props.composerInactive}
                           onAttachImage={onAttachImage}
                           onImageUpload={imageUploadHandler}
