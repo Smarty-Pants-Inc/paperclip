@@ -1027,11 +1027,13 @@ export function IssueRecoveryActionCard({
       action.kind === "active_run_watchdog" &&
       action.ownerType === "board"
     ) {
+      // Fork: here the person has one thing to do, and the next action below says it.
+      if (action.cause === "native_checkpoint_resume_refused") return "Your agent couldn’t continue this conversation";
       return "This recovery needs a human decision. Review the recorded failure and choose the next step.";
     }
     if (lineage) return lineageHeadline(lineage);
     return KIND_HEADLINE[action.kind] ?? KIND_HEADLINE.missing_disposition;
-  }, [action.kind, action.outcome, action.ownerType, cardState, lineage]);
+  }, [action.kind, action.outcome, action.ownerType, action.cause, cardState, lineage]);
 
   // A lane with no path left must not keep advertising a retry that will never run — whether
   // the budget ran out or the scheduled attempt simply never fired.

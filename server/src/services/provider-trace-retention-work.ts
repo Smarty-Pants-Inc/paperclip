@@ -1,6 +1,6 @@
 import { heartbeatRuns, nativeRunFinalizations, providerTraceRecords, type Db } from "@paperclipai/db";
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
-import { REFUSED_WAITER_ENDED_AT_BOUND } from "./native-runtime/refused-waiter-end-receipt.js";
+import { and, eq, gt, isNull } from "drizzle-orm";
+import { waitEndedBeforeItBegan } from "./native-runtime/refused-waiter-end-receipt.js";
 import { providerTraceStore } from "./provider-trace-store.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerDeadlineWork } from "./deadline-work.js";
@@ -57,17 +57,10 @@ export function registerProviderTraceRetentionWork(
         agentId: heartbeatRuns.agentId, endedAt: heartbeatRuns.finishedAt, note: providerTraceRecords.reason, lookedAt: providerTraceRecords.updatedAt })
         .from(providerTraceRecords).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, providerTraceRecords.runId),
           eq(heartbeatRuns.companyId, providerTraceRecords.companyId)))
-        .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-          eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId)))
+        // Fork: a run that ended while it waited has no attempt left that could write or close its trace.
+        .innerJoin(nativeRunFinalizations, waitEndedBeforeItBegan())
         .where(and(eq(providerTraceRecords.status, "capturing"),
-          isNull(providerTraceRecords.deletedAt), gt(providerTraceRecords.expiresAt, new Date()),
-          eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.resultId),
-          eq(nativeRunFinalizations.failureCode, heartbeatRuns.errorCode),
-          // Fork: also a run that ended while it waited, with no attempt left that could write or close its trace.
-          sql`((${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'issue_dependencies_blocked'
-              and ${nativeRunFinalizations.failureDetail}->>'obsoleteStallWakeId' = ${heartbeatRuns.wakeupRequestId}::text)
-            or (${heartbeatRuns.status} = 'failed' and ${nativeRunFinalizations.leaseOwner} is null
-              and ${nativeRunFinalizations.failureDetail}->>${REFUSED_WAITER_ENDED_AT_BOUND}::text = 'true'))`));
+          isNull(providerTraceRecords.deletedAt), gt(providerTraceRecords.expiresAt, new Date())));
       nextLook = null;
       const failures: unknown[] = [];
       const lookAgain = (at: number) => { nextLook = Math.min(nextLook ?? at, at); };

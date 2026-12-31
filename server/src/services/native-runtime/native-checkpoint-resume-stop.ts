@@ -15,9 +15,9 @@ import { readProviderFailure } from "@paperclipai/shared";
  */
 export const NATIVE_CHECKPOINT_RESUME_REFUSED = "native_checkpoint_resume_refused";
 
-/** What the person sees on the stopped task. */
+/** What the person sees on the stopped task, for every reason below. The run keeps the technical one. */
 export const NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION =
-  "Paperclip stopped instead of starting a new conversation: the saved conversation could not be resumed exactly, because its checkpoint is older than (or missing beside) what was already saved. Nothing was re-sent and the conversation was not replaced. Repair the saved checkpoint before you retry: a Retry that cannot resume it may start a new conversation.";
+  "Your message is saved, so you don’t need to send it again. Press Retry to get an answer. Your agent may have to start fresh and no longer remember what’s above. If something in it still matters, remind it.";
 
 export type NativeCheckpointResumeRefusalReason =
   | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing" | "pi_crash_resume_refused" | "pre_turn_resume_refused";

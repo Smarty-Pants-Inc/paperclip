@@ -21,6 +21,7 @@ import {
   setResolvedOnboardingVariant,
 } from "../services/cloud-posthog-cohort.js";
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
+import { publishCacheInvalidation } from "../services/cache-invalidation-bus.js";
 
 async function loadCurrentUserProfile(db: Db, userId: string) {
   // A read-only lookup, so a dropped pooled connection can safely replay it.
@@ -97,8 +98,6 @@ export function authRoutes(db: Db) {
       sentryDsn: resolveSentryDsns().frontend,
       // Match the server SDK's runtime environment, including in reused images.
       sentryEnvironment: process.env.SENTRY_ENVIRONMENT || null,
-      browserTracing: null,
-      browserAnalytics: null,
       ...(onboardingVariant ? { onboardingVariant } : {}),
     });
     res.json({ ...session, ...(boardBootstrap ? { boardBootstrap } : {}) });
@@ -139,6 +138,8 @@ export function authRoutes(db: Db) {
     if (!updated) {
       throw unauthorized("Signed-in user not found");
     }
+
+    publishCacheInvalidation({ scope: "auth_users", userId: req.actor.userId });
 
     res.json(currentUserProfileSchema.parse({
       id: updated.id,

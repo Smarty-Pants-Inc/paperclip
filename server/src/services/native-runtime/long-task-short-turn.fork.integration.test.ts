@@ -882,6 +882,9 @@ child.on('exit', code => process.exit(code ?? 0));
     const mail = await t.say("Send the mail to the printer.");
     await t.wake(mail.id);
     await t.drain();
+    // The server's own worker starts the task's next turn; this play runs without it.
+    await t.heartbeat.dispatchPendingNativeStatusWakeups({ companyId: t.companyId });
+    await t.drain();
     await t.failTurns(false);
     expect((await t.runs()).at(-1)!.status).toBe("failed");
     const may = await t.say("And May.");

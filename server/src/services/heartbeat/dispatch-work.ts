@@ -21,14 +21,13 @@ type DispatchOwner = {
   localDispatch?: ReturnType<typeof processRunDispatch>;
 };
 
-export function registerRunDispatchWork(
+export function registerScheduledRetryDispatchWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  owner: DispatchOwner,
+  owner: Pick<DispatchOwner, "promoteDueScheduledRetries" | "nextScheduledRetryAt" | "schedulingSuppressed">,
   canRun: () => boolean,
-  earlyQueue?: ReturnType<typeof registerQueuedRunDispatchWork>,
 ) {
   let suppressed = false;
-  const retries = registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
+  return registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
     retryMs: 30_000,
     continuationMs: 1_000,
     notificationCoalesceMs: 1_000,
@@ -39,6 +38,15 @@ export function registerRunDispatchWork(
     },
     next: () => suppressed ? Promise.resolve(null) : owner.nextScheduledRetryAt(),
   });
+}
+
+export function registerRunDispatchWork(
+  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  owner: DispatchOwner,
+  canRun: () => boolean,
+  earlyQueue?: ReturnType<typeof registerQueuedRunDispatchWork>,
+) {
+  const retries = registerScheduledRetryDispatchWork(coordinator, owner, canRun);
   const queue = earlyQueue ?? registerQueuedRunDispatchWork(coordinator, owner, canRun);
   return {
     retries,
@@ -50,7 +58,7 @@ export function registerRunDispatchWork(
 
 export function registerQueuedRunDispatchWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  owner: DispatchOwner,
+  owner: Omit<DispatchOwner, "promoteDueScheduledRetries" | "nextScheduledRetryAt">,
   canRun: () => boolean,
 ) {
   const scoped = crossProcessWorkEnabled();

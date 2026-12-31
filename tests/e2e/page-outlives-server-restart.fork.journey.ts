@@ -240,18 +240,17 @@ test("two tabs that edit two waiting messages keep their own", async ({ page, co
   } finally { await door.close(); await f.restore(); }
 });
 
-test("a part of the app that was only fetched ahead while the server was away does not reload the page later", async ({ page, request, baseURL }) => {
+test("a part of the app that was pointed at but not opened while the server was away does not reload the page later", async ({ page, request, baseURL }) => {
   const f = await setup(request), door = await frontDoor(new URL(baseURL!));
   try {
     await page.goto(`${door.origin}${f.route}`);
     await expect(composer(page)).toBeVisible({ timeout: 30_000 });
-    const failed: string[] = [];
-    page.on("response", answer => { if (answer.status() === 502 && /\/assets\/NewIssueDialog-/.test(answer.url())) failed.push(answer.url()); });
     const pages = wholePages(page);
     door.leave();
     const newTask = page.getByRole("button", { name: /^New task$/i }).first();
+    // Upstream has the window's code in the page, so nothing is asked for ahead any more. Pointing at it changes nothing for the open page.
     await newTask.hover();
-    await expect.poll(() => failed.length, { message: "the window's code was asked for ahead" }).toBeGreaterThan(0);
+    await page.waitForTimeout(1_000);
     await composer(page).click();
     await page.keyboard.type("Typed after that");
     await page.waitForTimeout(4_000);

@@ -12,6 +12,7 @@ import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import * as heartbeatModule from "../heartbeat.js";
+import { savedAnswerWait } from "../question-response-delivery.js";
 import { CAP_START_REFUSED } from "./native-tool-call-limit.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
@@ -181,5 +182,17 @@ describeEmbeddedPostgres("between a turn that a limit ended and its continuation
     expect((await t.runs()).find(run => run.id === next.id)?.status).toBe("succeeded");
     expect(await turns(t)).toBe(before + 1);
     expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!.status).not.toBe("blocked");
+  }, 90_000);
+
+  realProcessIt.each(LIMITS)("an answer that a Stop holds does not take the continuation's place, and waits on: %s", async mode => {
+    const t = await open(undefined, true);
+    const next = await endsAtLimit(t, mode), before = await turns(t);
+    const [held] = await t.db.insert(agentWakeupRequests).values({ companyId: t.companyId, agentId: t.agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: t.owner,
+      payload: { issueId: t.issueId, mutation: "interaction", interactionId: randomUUID(), executionWait: savedAnswerWait } }).returning();
+    await due(t);
+    expect((await t.runs()).find(run => run.id === next.id)?.status).toBe("succeeded");
+    expect(await turns(t)).toBe(before + 1);
+    expect((await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, held!.id)))[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
   }, 90_000);
 });

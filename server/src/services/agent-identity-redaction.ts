@@ -1,8 +1,156 @@
-import { REDACTED_EVENT_VALUE } from "../redaction.js";
+import { COMMAND_SECRET_HINTS } from "@paperclipai/adapter-utils";
+import { ENV_SECRET_NAME_SOURCE, REDACTED_EVENT_VALUE, SECRET_FIELD_NAME_PATTERN, SECRET_FIELD_NAME_START,
+  redactSensitiveText } from "../redaction.js";
 import { redactRegisteredSecretValues } from "./run-secret-redaction.js";
 import { protocolEnumValues } from "../vendor/paperclip-runner/index.js";
 
 export const MIN_SECRET_OUTPUT_VALUE_LENGTH = 8;
+/** The longest trailing run of non-space characters a delta holds back for the pattern masker (a name=value assignment or a
+ * token). Longer runs (base64 blobs, long paths) are released at once. */
+export const SHAPE_HOLD_MAX_CHARS = 512;
+/** The longest line a sensitive start (a secret name's assignment, a token prefix) holds back to its end. */
+export const SHAPE_LINE_HOLD_MAX_CHARS = 16 * 1024;
+/** The maskers' hints (adapter-utils, shared with the server's masker), in lower case. */
+const SECRET_HINTS: readonly string[] = COMMAND_SECRET_HINTS.map(hint => hint.toLowerCase());
+/** The hints that begin a token ("sk-", "ghp_", "AKIA", "AIza"): the prefixes, and the four-letter cloud key prefixes. */
+const TOKEN_HINTS = SECRET_HINTS.filter(hint => /[-_]$/.test(hint) || /^(?:akia|asia|aiza)$/.test(hint));
+const escapeSource = (text: string) => text.replace(/[.*+?^\${}()|[\]\\-]/g, "\\$&");
+/**
+ * A sensitive name's assignment or header, by the masker's own name rules (redaction.ts): a field or header name that
+ * ends in a secret word (`password`, `api_key`, `client_secret`, `Authorization`), whole, then an optional closing
+ * quote and ":" or "="; or an upper-case environment name holding a secret word (`AWS_SECRET_ACCESS_KEY=`). A word
+ * that only contains a hint (`keyboard`, `tokenCount`, `Author`) is not a sensitive name.
+ */
+const SENSITIVE_FIELD_SOURCE = String.raw`${SECRET_FIELD_NAME_START}${SECRET_FIELD_NAME_PATTERN}(?![A-Za-z0-9_-])\\?["']?\s*[:=]`;
+const SENSITIVE_ENV_SOURCE = String.raw`(?<![A-Za-z0-9_])${ENV_SECRET_NAME_SOURCE}[ \t]*=`;
+const SENSITIVE_NAME_RES = [new RegExp(SENSITIVE_FIELD_SOURCE, "i"), new RegExp(SENSITIVE_ENV_SOURCE)];
+/**
+ * A sensitive assignment whose quoted value is cut off: no closing quote before the end. The maskers need the closing
+ * quote (`password="abc`, `{"api_key": "abc`), so a stopped stream's last line has its value masked here.
+ */
+const UNTERMINATED_SENSITIVE_VALUE_RES = [[SENSITIVE_FIELD_SOURCE, "i"], [SENSITIVE_ENV_SOURCE, ""]]
+  .map(([source, flags]) => new RegExp(String.raw`(${source}\s*\\?["'])((?:(?!\\?["'])[^\r\n])+)$`, flags));
+/** "Bearer" (one of the hints) and a credential still being written after it. */
+const SENSITIVE_BEARER_RE = new RegExp(String.raw`(?<![A-Za-z0-9_-])${escapeSource(SECRET_HINTS.find(hint => hint === "bearer")!)}[ \t]+\S*$`, "i");
+/**
+ * A token at a word boundary that runs to the end of the text, so it may still grow: a lower-case prefix ("sk-",
+ * "ghp_"), an upper-case cloud key prefix ("AKIA", "AIza"), or a JWT ("eyJ").
+ */
+const SENSITIVE_TOKEN_RE = new RegExp(String.raw`(?<![A-Za-z0-9_-])(?:${[
+  ...TOKEN_HINTS.filter(hint => /[-_]$/.test(hint)).map(escapeSource),
+  // "AKIA", "ASIA", "AIza": two upper-case letters, then either case.
+  ...TOKEN_HINTS.filter(hint => !/[-_]$/.test(hint))
+    .map(hint => hint.slice(0, 2).toUpperCase() + [...hint.slice(2)].map(letter => `[${letter}${letter.toUpperCase()}]`).join("")),
+  "eyJ",
+].join("|")})\S*$`);
+
+/**
+ * Where a not yet finished line starts to hold sensitive text that may still grow, and how far it runs: a sensitive
+ * name's assignment (its value can run to the line's end), or a token or bearer credential still being written (no
+ * space after it yet: it runs to the next whitespace).
+ */
+function sensitiveStart(line: string): { index: number; name: number; value: ValueDrop["phase"] } | null {
+  const name = SENSITIVE_NAME_RES.map(re => re.exec(line)).filter(match => match !== null)
+    .sort((left, right) => left.index - right.index)[0] ?? null;
+  const token = SENSITIVE_TOKEN_RE.exec(line);
+  const bearer = token ? null : SENSITIVE_BEARER_RE.exec(line);
+  const credential = token ?? bearer;
+  if (name && (!credential || name.index <= credential.index)) return { index: name.index, name: name[0].length, value: "gap" };
+  if (token) return { index: token.index, name: 0, value: "value" };
+  return bearer ? { index: bearer.index, name: 0, value: "scheme" } : null;
+}
+
+/**
+ * The value of a sensitive run that passed the hold's bound, dropped as it arrives (its marker is already out): after a
+ * name, the spaces, an optional scheme word ("Bearer"), then a quoted value to its closing quote or an unquoted one to
+ * the next space or delimiter. The text after the value is streamed as usual, so only the value is lost.
+ */
+type ValueDrop = {
+  phase: "gap" | "scheme" | "afterScheme" | "value" | "quoted"; word: string; quote: string; escapedQuote: boolean;
+  /** A backslash that ended the last delta: read again with the next delta, so an escape or an escaped closing quote
+   * split after its backslash is still found. */
+  carry: string;
+  /** The end of what was dropped, to find a known value the drop stopped inside. */
+  dropped: string;
+  /** The rest of a known value the drop may have stopped inside: text is held while it matches. */
+  knownRest: string;
+  /** The text held while it matched the known value's rest; streamed as usual if the text turns out to differ. */
+  tentative: string;
+};
+
+/**
+ * How far past `stop` the drop must go so that no known value it stopped inside is emitted in part: the known value's
+ * rest when it is there, or the part still to arrive.
+ */
+function knownStraddle(dropped: string, after: string, candidates: readonly string[]): { extra: number; rest: string } {
+  for (const value of candidates) {
+    for (let size = Math.min(value.length - 1, dropped.length); size >= 1; size--) {
+      if (!dropped.endsWith(value.slice(0, size))) continue;
+      const rest = value.slice(size);
+      if (after.startsWith(rest)) return { extra: rest.length, rest: "" };
+      if (rest.startsWith(after)) return { extra: after.length, rest: rest.slice(after.length) };
+    }
+  }
+  return { extra: 0, rest: "" };
+}
+const AUTH_SCHEMES = new Set(["bearer", "basic", "token", "digest"]);
+const VALUE_END_RE = /[\s,;)}\]"'<>]/;
+
+/** Drops the value from the start of `text`. Returns where the value ends in `text`, or -1 when it runs past it. */
+function dropValue(drop: ValueDrop, text: string): number {
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!;
+    if (char === "\r" || char === "\n") return index;
+    switch (drop.phase) {
+      case "gap":
+      case "afterScheme":
+        if (char === " " || char === "\t") continue;
+        if (char === "\"" || char === "'") { drop.phase = "quoted"; drop.quote = char; continue; }
+        if (char === "\\" && index + 1 === text.length) { drop.carry = char; return -1; }
+        if (char === "\\" && (text[index + 1] === "\"" || text[index + 1] === "'")) {
+          drop.phase = "quoted"; drop.quote = text[index + 1]!; drop.escapedQuote = true; index++; continue;
+        }
+        drop.phase = drop.phase === "gap" && /[A-Za-z]/.test(char) ? "scheme" : "value";
+        index--;
+        continue;
+      case "scheme":
+        if (/[A-Za-z]/.test(char)) { drop.word += char; continue; }
+        if ((char === " " || char === "\t") && AUTH_SCHEMES.has(drop.word.toLowerCase())) { drop.phase = "afterScheme"; continue; }
+        if (VALUE_END_RE.test(char)) return index;
+        drop.phase = "value";
+        continue;
+      case "value":
+        if (VALUE_END_RE.test(char)) return index;
+        continue;
+      case "quoted":
+        if (!drop.escapedQuote && char === drop.quote) return index;
+        if (char !== "\\") continue;
+        // The backslash's next character is in the next delta: read it there, with the backslash.
+        if (index + 1 === text.length) { drop.carry = char; return -1; }
+        if (drop.escapedQuote && text[index + 1] === drop.quote) return index;
+        index++;
+        continue;
+    }
+  }
+  return -1;
+}
+
+/**
+ * A trailing run worth holding back one more delta: one that could still grow into what the pattern masker matches only
+ * whole. An assignment or header (`=`, `:` or a quote), an identifier-like name (`_`, or an upper-case word such as
+ * `PASSW`), or a hint's start or prefix (`AI`, `sk-`, `ghp_1`), also after leading punctuation (a backtick, a bracket).
+ * Ordinary words are emitted at once.
+ */
+function holdsTrailingRun(run: string): boolean {
+  if (/[=:"'_`]/.test(run) || /^[A-Z0-9]{3,}\s*$/.test(run)) return true;
+  const word = run.replace(/^[^A-Za-z0-9]+/, "");
+  const lower = word.trimEnd().toLowerCase();
+  if (!lower) return false;
+  const open = word === word.trimEnd();
+  return [...SECRET_HINTS, "eyj"].some(hint => lower.startsWith(hint) || (open && hint.startsWith(lower)));
+}
+/** Emitted text kept per stream as context for rules that span a boundary ("Bearer <token>", a header line). */
+const SHAPE_CONTEXT_CHARS = 256;
 const MIN_RESUMED_SUFFIX_LENGTH = 4;
 
 const PROTOCOL_KEY = /^(?:id|ids|ref|refs|schema|type|kind|status|state|outcome|phase|stream|channel|role|level|color|transport|operation|namespace|provider|model|biller|disposition|priority|mode|method)$|(?:Id|Ids|Ref|Refs|Type|Kind|State|Status|Code|Disposition|Revision|Version|Mode|Schema|Digest|Sha256|At)$|_(?:id|ids|type|kind|state|status|code)$/;
@@ -162,9 +310,48 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
   const pending = new Map<string, string>();
   const seenStreams = new Set<string>();
   const maskedPending = new Map<string, number>();
-  const deltaStreams = new Map<string, {
-    scope: string; itemId?: string; payload: Record<string, unknown>; paths: string[];
-  }>();
+  // Streams whose held text ends with the start of a known value: where that start is in the held text. The text
+  // before it is a pattern-mask hold, released as text; only the known start follows the known-value rule.
+  const knownPending = new Map<string, number>();
+  // Streams whose sensitive value ran past the hold's bound: the rest of the value is dropped as it arrives (its marker
+  // is already out), so the bound fails closed; the text after it streams as usual.
+  const overflowing = new Map<string, ValueDrop>();
+  const knownForms = () => [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
+  // Pattern masking of streamed output: the emitted text before this delta, for rules that span a boundary.
+  const shapeContext = new Map<string, string>();
+  const shapeMask = (stream: string, text: string): string => {
+    const context = shapeContext.get(stream) ?? "";
+    shapeContext.set(stream, (context + text).slice(-SHAPE_CONTEXT_CHARS));
+    if (!text) return text;
+    const joined = redactSensitiveText(context + text);
+    const maskedContext = redactSensitiveText(context);
+    if (joined.startsWith(maskedContext)) return joined.slice(maskedContext.length);
+    // A match that began in the emitted context ("Bearer " then its token) replaced part of it: emit the joined text
+    // from where it first differs. The marker then stands in for the new text; nothing of it is emitted unmasked.
+    let common = 0;
+    while (common < maskedContext.length && joined[common] === maskedContext[common]) common++;
+    return joined.slice(common);
+  };
+  type DeltaStream = { scope: string; itemId?: string; messageId?: string; payload: Record<string, unknown>; paths: string[] };
+  const deltaStreams = new Map<string, DeltaStream>();
+  /** Releases a stream's held text, masked (finish), as an output tail of the stream's item and provider message. */
+  const settleStream = (stream: string, descriptor: DeltaStream) => {
+    const primary = descriptor.paths.find(path => path === `${stream}:.text`) ?? descriptor.paths[0];
+    let text = "";
+    for (const path of descriptor.paths) {
+      const tail = redactor.finish(path);
+      if (path === primary) text = tail;
+    }
+    deltaStreams.delete(stream);
+    return text ? { itemId: descriptor.itemId, payload: { ...descriptor.payload, text } } : null;
+  };
+  const pickStrings = (source: Record<string, unknown>, keys: readonly string[]) => Object.fromEntries(keys
+    .filter(key => typeof source[key] === "string").map(key => [key, redactor.redact(source[key], key)]));
+  const nestedStrings = (name: string, source: unknown, keys: readonly string[]) => {
+    if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+    const picked = pickStrings(source as Record<string, unknown>, keys);
+    return Object.keys(picked).length ? { [name]: picked } : {};
+  };
   const redactor = {
     values,
     secretSources,
@@ -192,9 +379,46 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
     },
     // Hold only a suffix that could begin a secret. Separate buffers prevent
     // interleaved stdout/stderr from defeating matching across output chunks.
-    chunk(stream: string, chunk: string): string {
-      const text = (pending.get(stream) ?? "") + chunk;
+    // `shapes`: also hold back a trailing run of non-space characters (a sensitive name, "=", a quote and a value, or a
+    // token) until the next chunk or finish, then pattern-mask the emitted text with its context. Matching needs the
+    // name and the value, or the whole token, in one text; a chunk boundary would otherwise split them.
+    chunk(stream: string, chunk: string, shapes = false): string {
+      let text = (pending.get(stream) ?? "") + chunk;
       const candidates = [...values, ...secretValues, ...protectedValues].sort((a, b) => b.length - a.length);
+      const overflow = shapes ? overflowing.get(stream) : undefined;
+      if (overflow) {
+        // The rest of a sensitive value that passed the bound: dropped (already marked) up to where it ends. A known
+        // value the drop stops inside is dropped to its end, so no part of it is emitted.
+        pending.delete(stream);
+        if (overflow.knownRest) {
+          // Held while it matches the known value's rest: dropped when the whole value has arrived; streamed as usual,
+          // with what was held, as soon as it differs (the drop had stopped at the value's end after all).
+          const taken = Math.min(overflow.knownRest.length, text.length);
+          if (text.slice(0, taken) !== overflow.knownRest.slice(0, taken)) {
+            overflowing.delete(stream);
+            text = overflow.tentative + text;
+          } else {
+            overflow.knownRest = overflow.knownRest.slice(taken);
+            overflow.tentative += text.slice(0, taken);
+            if (overflow.knownRest) return "";
+            overflowing.delete(stream);
+            text = text.slice(taken);
+          }
+        } else {
+          text = overflow.carry + text;
+          overflow.carry = "";
+          const stop = dropValue(overflow, text);
+          const longest = candidates[0]?.length ?? 0;
+          // A carried backslash is counted as dropped when it is read again.
+          const consumed = stop === -1 ? text.slice(0, text.length - overflow.carry.length) : text.slice(0, stop);
+          overflow.dropped = longest ? (overflow.dropped + consumed).slice(-longest) : "";
+          if (stop === -1) return "";
+          const straddle = knownStraddle(overflow.dropped, text.slice(stop), candidates);
+          if (straddle.rest) { overflow.knownRest = straddle.rest; overflow.tentative = text.slice(stop); return ""; }
+          overflowing.delete(stream);
+          text = text.slice(stop + straddle.extra);
+        }
+      }
       const resumes = options.maskResumedSuffixes === true && !seenStreams.has(stream);
       const resumed = Math.max(resumes ? resumedSuffixLength(text, candidates) : 0, maskedPending.get(stream) ?? 0);
       if (resumes && resumed === 0 && text.length > 0 && text.length < MIN_RESUMED_SUFFIX_LENGTH
@@ -218,8 +442,34 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
           index += matched;
         } else index++;
       }
-      if (end < text.length) pending.set(stream, text.slice(end));
+      const knownEnd = end;
+      let overflowFrom: { index: number; value: ValueDrop["phase"] } | undefined;
+      if (shapes && !(end < Math.min(resumed, text.length))) {
+        // Sensitive text (a secret name's assignment, a token) that may still grow is held from where it starts: an
+        // assignment to the line's end, a token to the next space. The masker then sees the name and the whole value
+        // however long it is (a key file's private_key line, a long JWT). Past the bound it fails closed: the text
+        // before it is released and the rest is masked as it arrives.
+        const lineStart = text.lastIndexOf("\n", end - 1) + 1;
+        const sensitive = sensitiveStart(text.slice(lineStart, end));
+        const run = /\S+\s*$/.exec(text.slice(0, end));
+        let holdFrom = end;
+        if (sensitive) {
+          holdFrom = lineStart + sensitive.index;
+          // Past the bound, the name is released and its value marked.
+          if (end - holdFrom > SHAPE_LINE_HOLD_MAX_CHARS) overflowFrom = { index: holdFrom + sensitive.name, value: sensitive.value };
+        }
+        if (run && end - run.index <= SHAPE_HOLD_MAX_CHARS && holdsTrailingRun(run[0])) holdFrom = Math.min(holdFrom, run.index);
+        // A hold never starts inside a known value (a name such as "AccountKey=" inside a registered connection
+        // string, a protected text's last word): it starts at the value, so the value is held whole and masked whole.
+        const outside = (index: number) => masked.find(([from, to]) => from < index && index < to)?.[0] ?? index;
+        holdFrom = outside(holdFrom);
+        if (overflowFrom) overflowFrom = { ...overflowFrom, index: outside(overflowFrom.index) };
+        end = overflowFrom ? overflowFrom.index : holdFrom;
+      }
+      if (end < text.length && !overflowFrom) pending.set(stream, text.slice(end));
       else pending.delete(stream);
+      if (knownEnd < text.length && !overflowFrom) knownPending.set(stream, knownEnd - end);
+      else knownPending.delete(stream);
       if (end < Math.min(resumed, text.length)) maskedPending.set(stream, Math.min(resumed, text.length) - end);
       else maskedPending.delete(stream);
       if (resumes && end > resumed) seenStreams.add(stream);
@@ -236,15 +486,42 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         output += text.slice(cursor, from) + REDACTED_EVENT_VALUE;
         cursor = Math.min(to, end);
       }
-      return output + text.slice(cursor, end);
+      output += text.slice(cursor, end);
+      if (!shapes) return output;
+      if (!overflowFrom) return shapeMask(stream, output);
+      // Past the bound: the name is released with the marker, its value is dropped, and the held text after the value
+      // is streamed as usual (held again if it starts sensitive text of its own).
+      maskedPending.delete(stream);
+      const released = shapeMask(stream, output) + REDACTED_EVENT_VALUE;
+      shapeContext.set(stream, ((shapeContext.get(stream) ?? "") + REDACTED_EVENT_VALUE).slice(-SHAPE_CONTEXT_CHARS));
+      overflowing.set(stream, { phase: overflowFrom.value, word: "", quote: "", escapedQuote: false, carry: "", dropped: "", knownRest: "",
+        tentative: "" });
+      return released + redactor.chunk(stream, text.slice(overflowFrom.index), true);
     },
     // An interrupted partial secret must not be flushed as plaintext.
     finish(stream: string): string {
       const held = pending.get(stream);
       const heldMasked = maskedPending.has(stream);
+      const knownAt = knownPending.get(stream);
+      const shaped = shapeContext.has(stream);
       pending.delete(stream);
       maskedPending.delete(stream);
+      knownPending.delete(stream);
+      overflowing.delete(stream);
       if (held && heldMasked) return REDACTED_EVENT_VALUE;
+      // A pattern-mask hold is ordinary text at the item's end: released, pattern-masked with its context. Known values
+      // in it (a registered value as its last word) are masked first, and a value cut off after a sensitive name's
+      // opening quote is masked. A known value's start at its end follows the known-value rule on its own.
+      if (held && shaped && knownAt !== 0) {
+        const text = knownAt === undefined ? held : held.slice(0, knownAt);
+        const start = knownAt === undefined ? "" : held.slice(knownAt);
+        const masked = UNTERMINATED_SENSITIVE_VALUE_RES.reduce((result, re) => result.replace(re, (_whole, head: string) =>
+          `${head}${REDACTED_EVENT_VALUE}`), replaceValues(text, knownForms()));
+        const released = shapeMask(stream, masked) + (start.length < 8 ? start : REDACTED_EVENT_VALUE);
+        shapeContext.delete(stream);
+        return released;
+      }
+      shapeContext.delete(stream);
       // Ed25519 PEM/PKCS#8 values begin with fixed structural bytes. Preserve
       // ordinary endings such as a dash; longer interrupted fragments stay hidden.
       return held ? (held.length < 8 ? held : REDACTED_EVENT_VALUE) : "";
@@ -254,13 +531,26 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       const scope = stream;
       const paths: string[] = [];
       const payload = value as Record<string, unknown>;
+      // One streamed item can carry several provider messages, named at the top level or in the update. Text is held
+      // per message, and a message's held text is released when the next message of the item starts, as its own tail:
+      // it stays in its own message, never joins the next one.
+      const update = payload.update && typeof payload.update === "object" && !Array.isArray(payload.update)
+        ? payload.update as Record<string, unknown> : {};
+      const messageId = typeof payload.providerItemId === "string" ? payload.providerItemId
+        : typeof update.providerItemId === "string" ? update.providerItemId : undefined;
       // Durable transports can share one envelope item ID across provider items.
-      stream = JSON.stringify([stream, payload.itemId, payload.providerItemId, payload.channel, payload.stream]);
+      stream = JSON.stringify([stream, payload.itemId, messageId, payload.channel, payload.stream]);
+      const released: Array<{ itemId?: string; payload: Record<string, unknown> }> = [];
+      if (messageId) for (const [other, descriptor] of deltaStreams) {
+        if (descriptor.scope !== scope || !descriptor.messageId || descriptor.messageId === messageId) continue;
+        const tail = settleStream(other, descriptor);
+        if (tail) released.push(tail);
+      }
       const visit = (entry: unknown, path: string, field: string): unknown => {
         if (typeof entry === "string") {
           if (!/^(text|delta|output|patch)$/.test(field)) return redactor.redact(entry, field || undefined);
           const key = `${stream}:${path}`;
-          const output = redactor.chunk(key, entry);
+          const output = redactor.chunk(key, entry, true);
           if (pending.has(key)) paths.push(key);
           return output;
         }
@@ -270,16 +560,54 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
         );
         return entry;
       };
-      const result = visit(value, "", "") as T;
+      let result = visit(value, "", "") as T;
       for (const previous of deltaStreams.get(stream)?.paths ?? []) {
         if (pending.has(previous) && !paths.includes(previous)) paths.push(previous);
       }
-      if (paths.length) deltaStreams.set(stream, { scope, itemId, paths,
-        payload: Object.fromEntries(["itemId", "providerItemId", "kind", "channel", "stream"]
-          .filter(key => typeof payload[key] === "string").map(key => [key, redactor.redact(payload[key], key)])),
+      if (paths.length) deltaStreams.set(stream, { scope, itemId, messageId, paths,
+        // The tail carries its message's identity as the deltas did: the channel may be named at the top level, on the
+        // item or on the update (a progress message), and a reader takes it from any of them.
+        payload: {
+          ...pickStrings(payload, ["itemId", "providerItemId", "kind", "channel", "stream"]),
+          ...(messageId ? { providerItemId: redactor.redact(messageId, "providerItemId") } : {}),
+          ...nestedStrings("item", payload.item, ["id", "kind", "type", "channel"]),
+          ...nestedStrings("update", payload.update, ["kind", "channel", "providerItemId"]),
+        },
       });
       else deltaStreams.delete(stream);
+      // The earlier message's held text goes before this delta's text, as a tail of its own message.
+      if (released.length) result = { ...(result as Record<string, unknown>), outputTails: [
+        ...released, ...(Array.isArray(payload.outputTails) ? payload.outputTails : []),
+      ] } as T;
       return result;
+    },
+    /**
+     * The text held back from the streams, and what settles it: the held text, the value a drop past the bound is
+     * still dropping, their pattern context, and each held message's identity. Null when nothing is held. It holds
+     * text not yet masked, so it is kept only encrypted; a new redactor restores it (`restoreHeldState`), so held text
+     * settles once after a restart.
+     */
+    heldState(): string | null {
+      const keys = new Set([...pending.keys(), ...overflowing.keys(), ...maskedPending.keys(), ...knownPending.keys()]);
+      if (keys.size === 0) return null;
+      const streams = [...keys].map(key => ({ key, pending: pending.get(key), masked: maskedPending.get(key), known: knownPending.get(key),
+        overflow: overflowing.get(key), context: shapeContext.get(key), seen: seenStreams.has(key) }));
+      const messages = [...deltaStreams].filter(([, descriptor]) => descriptor.paths.some(path => keys.has(path)));
+      return JSON.stringify({ version: 1, streams, messages });
+    },
+    restoreHeldState(state: string) {
+      const parsed = JSON.parse(state) as { version?: unknown; streams?: Array<{ key: string; pending?: string; masked?: number;
+        known?: number; overflow?: ValueDrop; context?: string; seen?: boolean }>; messages?: Array<[string, DeltaStream]> };
+      if (parsed.version !== 1) return;
+      for (const stream of parsed.streams ?? []) {
+        if (stream.pending !== undefined) pending.set(stream.key, stream.pending);
+        if (stream.masked !== undefined) maskedPending.set(stream.key, stream.masked);
+        if (stream.known !== undefined) knownPending.set(stream.key, stream.known);
+        if (stream.overflow !== undefined) overflowing.set(stream.key, stream.overflow);
+        if (stream.context !== undefined) shapeContext.set(stream.key, stream.context);
+        if (stream.seen) seenStreams.add(stream.key);
+      }
+      for (const [key, descriptor] of parsed.messages ?? []) deltaStreams.set(key, descriptor);
     },
     /** Settle output in the terminal event, preserving its source receipt identity. */
     settleDeltas(scope: string, payload: Record<string, unknown>, wholeTurn: boolean) {
@@ -287,18 +615,16 @@ export function createAgentIdentityRedactor(privateKeyPem?: string, secrets: rea
       for (const [stream, descriptor] of deltaStreams) {
         if (wholeTurn ? !descriptor.scope.startsWith(scope) : descriptor.scope !== scope) continue;
         if (!wholeTurn && payload.itemId && descriptor.payload.itemId && payload.itemId !== descriptor.payload.itemId) continue;
-        const primary = descriptor.paths.find(path => path === `${stream}:.text`) ?? descriptor.paths[0];
-        let text = "";
-        for (const path of descriptor.paths) {
-          const tail = redactor.finish(path);
-          if (path === primary) text = tail;
-        }
-        deltaStreams.delete(stream);
-        if (text) tails.push({ itemId: descriptor.itemId, payload: { ...descriptor.payload, text } });
+        const tail = settleStream(stream, descriptor);
+        if (tail) tails.push(tail);
       }
-      return tails.length ? { ...payload, outputTails: [
-        ...(Array.isArray(payload.outputTails) ? payload.outputTails : []), ...tails,
-      ] } : payload;
+      if (!tails.length) return payload;
+      // The server held its tail from text it received before the runner's own tail of the same item: it goes first.
+      const runnerTails = Array.isArray(payload.outputTails) ? payload.outputTails : [];
+      const itemOf = (tail: unknown) => (tail as { itemId?: unknown } | null)?.itemId;
+      const ordered: unknown[] = tails.filter(tail => !runnerTails.some(runner => itemOf(runner) === tail.itemId));
+      for (const runner of runnerTails) ordered.push(...tails.filter(tail => tail.itemId === itemOf(runner) && !ordered.includes(tail)), runner);
+      return { ...payload, outputTails: ordered };
     },
   };
   redactor.addSecretValues(secrets);
