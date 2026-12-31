@@ -11,7 +11,8 @@ import { defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
 
-// Fork. A picture joins a running chat reply by tool, but waits on a task for a turn that opens with the file already there.
+// Fork. A person writes to her agent while it works and adds a file: in a chat and on a task the message joins the running turn, and the agent
+// copies the file by tool. A file that is too large for the tool waits for a turn that opens with it already there.
 // The real server as its own process, its own PostgreSQL, the real Runner; messages go through the HTTP routes. Only the
 // model is a stand-in, in front of the repository's Codex protocol fixture. It does what an agent does with a line that names download_artifact:
 // it calls the tool, reads the file in its work folder and notes what it saw. Its turn stays open while the file HOLD lies there: an event, not a timer.
@@ -238,6 +239,8 @@ describe("a message with a file while the agent works, on the real server (fork)
   type File = { name: string; type: string; bytes: Buffer };
   const picture = (name = "wrong-total.png"): File => ({ name, type: "image/png",
     bytes: Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), randomBytes(3_000)]) });
+  /** One byte more than download_artifact takes. */
+  const tooLarge = (name = "large.png"): File => ({ name, type: "image/png", bytes: randomBytes(10 * 1024 * 1024 + 1) });
   const table = (name = "march.csv"): File => ({ name, type: "text/csv", bytes: Buffer.from(`march;${randomUUID()}\n`) });
 
   const secretAgent = async () => {
@@ -302,9 +305,8 @@ describe("a message with a file while the agent works, on the real server (fork)
   realProcessIt.each(["task", "chat"] as const)("the picture is opened once and the next message doesn't bring it again: %s", async where => {
     const t = await atWork(where), shot = picture();
     await t.began();
-    const id = await t.say(sam, "What is wrong here?", [shot]);
-    if (where === "task") await t.waiting(id);
-    else await until("the picture in the running turn", () => t.steers("What is wrong here?").length && t.opened(shot), 30_000);
+    await t.say(sam, "What is wrong here?", [shot]);
+    await until("the picture in the running turn", () => t.steers("What is wrong here?").length && t.opened(shot), 30_000);
     const joined = t.opened(shot) > 0;
     const first = await t.ends();
     const before = t.mine().length;
@@ -315,8 +317,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     const observed = { joined, runsOfFirst: first.length, steers: t.steers("What is wrong here?").length, opened: t.opened(shot),
       again: later.filter(entry => entry.text?.includes(shot.name) || entry.event === "opened").length };
     console.log("OBS", where, JSON.stringify(observed));
-    expect(observed).toEqual(where === "task" ? { joined: false, runsOfFirst: 2, steers: 0, opened: 1, again: 0 }
-      : { joined: true, runsOfFirst: 1, steers: 1, opened: 1, again: 0 });
+    expect(observed).toEqual({ joined: true, runsOfFirst: 1, steers: 1, opened: 1, again: 0 });
   }, 600_000);
 
   async function waitingTogether(t: Awaited<ReturnType<typeof atWork>>, ids: string[], text: string) {
@@ -329,8 +330,8 @@ describe("a message with a file while the agent works, on the real server (fork)
     return queue;
   }
 
-  realProcessIt("on a task the picture and the text after it open the next turn together", async () => {
-    const t = await atWork("task"), shot = picture(), caption = "Check this total.", text = "Use February too.";
+  realProcessIt("on a task a file that is too large and the text after it open the next turn together", async () => {
+    const t = await atWork("task"), shot = tooLarge(), caption = "Check this total.", text = "Use February too.";
     const run = await t.began();
     const id = await t.say(sam, caption, [shot]);
     const later = await t.say(sam, text);
@@ -352,8 +353,8 @@ describe("a message with a file while the agent works, on the real server (fork)
       where native_issue_id = ${t.taskId}::uuid and id <> ${run}::uuid`)).toEqual([{ requests: [id, later] }]);
   }, 600_000);
 
-  realProcessIt("taking the picture back lets the text join without another send", async () => {
-    const t = await atWork("task"), shot = picture(), text = "Use February instead.";
+  realProcessIt("taking the large file back lets the text join without another send", async () => {
+    const t = await atWork("task"), shot = tooLarge(), text = "Use February instead.";
     await t.began();
     const id = await t.say(sam, "Check the total.", [shot]);
     const later = await t.say(sam, text);
@@ -364,6 +365,28 @@ describe("a message with a file while the agent works, on the real server (fork)
     expect(t.steers(text)).toHaveLength(1);
     expect(t.opened(shot)).toBe(0);
   }, 600_000);
+
+  realProcessIt("on a task that her picture opened, a second picture and the two texts after it all join in order, and nothing comes again", async () => {
+    const t = await atWork("task"), first = picture("first.png"), second = picture("second.png");
+    await t.began();
+    await t.ends();
+    flag("HOLD", true);
+    await t.say(sam, "Start from this picture.", [first]);
+    await until("the turn her picture opened", () => t.turns("Start from this picture.").length && t.opened(first), 90_000);
+    const before = (await t.runs()).length, words = ["Rather this one.", "Second, a text.", "Third, a text."];
+    for (const [i, text] of words.entries()) await t.say(sam, text, i === 0 ? [second] : []);
+    await until("all three in the running turn", () => words.every(text => t.steers(text).length) && t.opened(second), 60_000);
+    expect(t.mine().filter(entry => entry.event === "steer").map(entry => words.findIndex(text => entry.text!.includes(text)))).toEqual([0, 1, 2]);
+    expect(await t.ends()).toHaveLength(before);
+    for (const text of ["Now something else.", "And one more thing."]) {
+      await t.say(sam, text);
+      await until("its own turn", () => t.turns(text).length, 90_000);
+      await t.ends();
+    }
+    expect([t.opened(first), t.opened(second)]).toEqual([1, 1]);
+    for (const text of words) expect(t.steers(text)).toHaveLength(1);
+    expect(await t.runs()).toHaveLength(before + 2);
+  }, 900_000);
 
   /** The Runner is lost with its model, as when its computer goes. */
   const parentOf = (pid: number) => Number(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[1]);
@@ -376,12 +399,9 @@ describe("a message with a file while the agent works, on the real server (fork)
       const t = await atWork(where), shot = picture(), words = "What is wrong here?", files = what === "picture" ? [shot] : [];
       await started(await t.began());
       flag("BLIND", true);
-      const id = await t.say(sam, words, files);
-      if (where === "task" && what === "picture") await t.waiting(id);
-      else {
-        await until("the message in the running turn", () => t.steers(words).length, 30_000);
-        await until("its receipt", async () => !(await t.queue()).entries.length, 30_000);
-      }
+      await t.say(sam, words, files);
+      await until("the message in the running turn", () => t.steers(words).length, 30_000);
+      await until("its receipt", async () => !(await t.queue()).entries.length, 30_000);
       const joined = t.steers(words).length > 0;
       lose(t.openingPid());
       flag("BLIND", false); flag("HOLD", false);
@@ -389,12 +409,12 @@ describe("a message with a file while the agent works, on the real server (fork)
       const runs = await t.ends(15_000);
       const observed = { joined, runs: runs.map(run => run.status), steers: t.steers(words).length, turns: t.mine().filter(entry => entry.event === "turn").length, named: t.turns(words).length, opened: t.opened(shot) };
       console.log("OBS lost", where, what, JSON.stringify(observed));
-      if (what === "picture") expect(observed).toMatchObject({ joined: where === "chat", opened: 1 });
+      if (what === "picture") expect(observed).toMatchObject({ joined: true, opened: 1 });
       else expect(joined).toBe(true);
     }, 600_000);
 
-  realProcessIt.each(["copied", "opened"] as const)("the Runner vanishes in chat just after the picture was %s", async step => {
-    const t = await atWork("chat"), shot = picture(), gate = path.join(model, "BEFORE_OPEN");
+  realProcessIt.each([["task", "copied"], ["task", "opened"], ["chat", "copied"], ["chat", "opened"]] as const)("the Runner vanishes on a %s just after the picture was %s", async (where, step) => {
+    const t = await atWork(where), shot = picture(), gate = path.join(model, "BEFORE_OPEN");
     await t.began();
     if (step === "copied") writeFileSync(gate, "");
     let id: string;
@@ -424,43 +444,29 @@ describe("a message with a file while the agent works, on the real server (fork)
 
   realProcessIt.each(["task", "chat"] as const)("a picture comes before both later texts: %s", async where => {
     const t = await atWork(where), shot = picture();
-    const run = await t.began();
+    await t.began();
     const words = ["First, the picture.", "Second, a text.", "Third, a text."];
-    const ids: string[] = [];
-    for (const [i, text] of words.entries()) ids.push(await t.say(sam, text, i === 0 ? [shot] : []));
-    if (where === "chat") {
-      await until("the last one in the running turn", () => t.steers(words[2]!).length, 60_000);
-      await until("the picture opened", () => t.opened(shot), 15_000);
-    } else {
-      await waitingTogether(t, ids, words[1]!);
-      expect(t.opened(shot)).toBe(0);
-    }
+    for (const [i, text] of words.entries()) await t.say(sam, text, i === 0 ? [shot] : []);
+    await until("the last one in the running turn", () => t.steers(words[2]!).length, 60_000);
+    await until("the picture opened", () => t.opened(shot), 15_000);
     await t.ends();
     const order = t.mine().filter(entry => entry.event === "steer").map(entry => entry.text!.split(",")[0]);
-    expect(order).toEqual(where === "chat" ? ["First", "Second", "Third"] : []);
-    if (where === "task") {
-      expect(await rows(sql`select context_snapshot->'wakeCommentIds' as requests from heartbeat_runs
-        where native_issue_id = ${t.taskId}::uuid and id <> ${run}::uuid`)).toEqual([{ requests: ids }]);
-      const turns = t.turns(words[0]!);
-      expect(turns).toHaveLength(1);
-      for (const text of words) expect(t.turns(text)).toEqual(turns);
-      expect(turns[0]!.text).toMatch(/First, the picture\.[\s\S]*Second, a text\.[\s\S]*Third, a text\./);
-    }
+    expect(order).toEqual(["First", "Second", "Third"]);
     expect(t.opened(shot)).toBe(1);
   }, 600_000);
 
   realProcessIt.each(["task", "chat"] as const)("a table, three files together and a large file each arrive once: %s", async where => {
-    const t = await atWork(where), files = [picture("a.png"), table("b.csv"), picture("c.png")], large = { ...picture("large.png"), bytes: randomBytes(10 * 1024 * 1024 + 1) };
+    const t = await atWork(where), files = [picture("a.png"), table("b.csv"), picture("c.png")], large = tooLarge();
     await t.began();
     await t.say(sam, "A table.", [files[1]!]);
-    if (where === "chat") await until("the table opened", () => t.opened(files[1]!), 30_000);
+    await until("the table opened", () => t.opened(files[1]!), 30_000);
     const three = [picture("d.png"), table("e.csv"), picture("f.png")];
     await t.say(sam, "Three of them.", three);
-    if (where === "chat") await until("the three opened", () => three.every(file => t.opened(file)), 30_000);
+    await until("the three opened", () => three.every(file => t.opened(file)), 30_000);
     await t.say(sam, "A large one.", [large]);
     await t.say(sam, "A text after it.");
     if (where === "chat") await until("the text after it", () => t.steers("A text after it.").length, 30_000);
-    const waiting = where === "chat" ? ["A large one."] : ["A table.", "Three of them.", "A large one.", "A text after it."];
+    const waiting = where === "chat" ? ["A large one."] : ["A large one.", "A text after it."];
     const queue = await until("the waiting messages", async () => {
       const current = await t.queue();
       if (where === "task" && t.steers("A text after it.").length) return current;
@@ -493,12 +499,9 @@ describe("a message with a file while the agent works, on the real server (fork)
       await t.began();
       flag("BLIND", true);
       const words = `Is ${SECRET} the key?`;
-      const id = await t.say(sam, words, files);
-      if (where === "task") await t.waiting(id);
-      else {
-        await until("the message in the running turn", () => t.steers("the key?").length, 30_000);
-        await until("it to wait no longer", async () => !(await t.queue()).entries.length, 30_000);
-      }
+      await t.say(sam, words, files);
+      await until("the message in the running turn", () => t.steers("the key?").length, 30_000);
+      await until("it to wait no longer", async () => !(await t.queue()).entries.length, 30_000);
       const first = t.mine().filter(entry => entry.event === "steer").map(entry => entry.text);
       const before = t.mine().length;
       await newServer(t.openingPid());
@@ -509,7 +512,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       // The message may be carried by the resumed turn or open its own run with staged files, never both.
       const handed = [...first, ...again.map(entry => entry.text!)];
       console.log("OBS secret", where, JSON.stringify({ runs: runs.map(run => run.status), handed: handed.length, opened: files.map(file => t.opened(file)) }));
-      expect(first).toHaveLength(where === "chat" ? 1 : 0);
+      expect(first).toHaveLength(1);
       expect(again).toHaveLength(1);
       expect.soft(handed.some(text => text!.includes(SECRET.slice(0, 14)))).toBe(false);
       expect(files.map(file => t.opened(file))).toEqual([1, 1]);
@@ -525,23 +528,22 @@ describe("a message with a file while the agent works, on the real server (fork)
     await new Promise(resolve => setTimeout(resolve, 15_000));
     const runs = await t.runs(), queue = await t.queue();
     const after = { runs: runs.map(row => row.status), steers: t.steers(words).length, turns: t.turns(words).length, opened: t.opened(shot), waits: queue.entries?.length, wait: queue.executionWait?.message };
-    if (where === "task" && what === "picture") expect(after).toMatchObject({ steers: 0, opened: 0 });
     await t.say(sam, "Go on.");
     await until("the next turn", () => t.turns("Go on.").length, 60_000).catch(() => undefined);
     const last = await t.ends().catch(() => t.runs());
     console.log("OBS stop", where, what, JSON.stringify({ after, runs: last.map(row => row.status), steers: t.steers(words).length, turns: t.turns(words).length, opened: t.opened(shot) }));
   }, 600_000);
 
-  realProcessIt("a second person's text joins the task but her picture waits", async () => {
+  realProcessIt("a second person's file on the same task joins as her text does", async () => {
     const t = await atWork("task"), shot = picture();
     await t.began();
     await t.say(pat, "Pat's text.");
     await until("her text", () => t.steers("Pat's text.").length, 30_000);
-    await t.waiting(await t.say(pat, "Pat's picture.", [shot]));
-    expect(t.opened(shot)).toBe(0);
+    await t.say(pat, "Pat's picture.", [shot]);
+    await until("her picture opened", () => t.opened(shot), 30_000);
     const runs = await t.ends();
     console.log("OBS second", JSON.stringify([runs.map(run => run.status), t.steers("Pat's picture.").length, t.opened(shot)]));
-    expect([t.steers("Pat's picture.").length, t.turns("Pat's picture.").length, t.opened(shot)]).toEqual([0, 1, 1]);
+    expect([t.steers("Pat's picture.").length, t.turns("Pat's picture.").length, t.opened(shot)]).toEqual([1, 0, 1]);
   }, 600_000);
 
   (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" ? realProcessIt : realProcessIt.skip).each(["task", "chat"] as const)("reaches the server that has the run when another one takes the message: %s", async where => {
@@ -550,29 +552,28 @@ describe("a message with a file while the agent works, on the real server (fork)
     const other = await startServer();
     try {
       base = other.url;
-      const id = await t.say(sam, "What is wrong here?", [shot]);
-      if (where === "task") await t.waiting(id);
-      else await until("the picture opened", () => t.opened(shot), 60_000);
+      await t.say(sam, "What is wrong here?", [shot]);
+      await until("the picture opened", () => t.opened(shot), 60_000);
       const runs = await t.ends();
       console.log("OBS two", where, JSON.stringify([runs.map(run => run.status), t.steers("What is wrong here?").length, t.opened(shot)]));
-      expect([t.steers("What is wrong here?").length, t.opened(shot)]).toEqual([where === "chat" ? 1 : 0, 1]);
+      expect([t.steers("What is wrong here?").length, t.opened(shot)]).toEqual([1, 1]);
     } finally { base = first; }
   }, 600_000);
 
-  realProcessIt.each(["task", "chat"] as const)("a picture sent during startup joins only a chat reply: %s", async where => {
+  realProcessIt.each(["task", "chat"] as const)("a picture sent during startup joins the turn that is starting: %s", async where => {
     const t = await atWork(where, {}, true), shot = picture(), words = "What is wrong here?";
     await until("the start to be held", () => t.mine().some(entry => entry.event === "starting"), 60_000);
-    const id = await t.say(sam, words, [shot]);
+    await t.say(sam, words, [shot]);
     flag("STARTING", false);
     await started(await t.began());
-    if (where === "chat") await until("the picture opened", () => t.opened(shot), 60_000);
-    else await t.waiting(id);
-    expect(t.turns(words)).toHaveLength(0);
+    await until("the picture opened", () => t.opened(shot), 60_000);
     const runs = await t.ends();
-    expect([runs.length, t.steers(words).length, t.opened(shot)]).toEqual(where === "chat" ? [1, 1, 1] : [2, 0, 1]);
+    console.log("OBS starting", where, JSON.stringify([runs.map(run => run.status), t.steers(words).length, t.turns(words).length, t.opened(shot)]));
+    // It goes in with the turn's opening or right behind it, never both.
+    expect([runs.length, t.steers(words).length + t.turns(words).length, t.opened(shot)]).toEqual([1, 1, 1]);
   }, 600_000);
 
-  realProcessIt.each([["chat", "picture"], ["task", "text"], ["chat", "text"]] as const)("a Stop after it has joined, before the agent took it in: %s, %s", async (where, what) => {
+  realProcessIt.each([["task", "picture"], ["chat", "picture"], ["task", "text"], ["chat", "text"]] as const)("a Stop after it has joined, before the agent took it in: %s, %s", async (where, what) => {
     const t = await atWork(where), shot = picture(), words = "What is wrong here?";
     const run = await t.began();
     flag("BLIND", true);
@@ -589,18 +590,16 @@ describe("a message with a file while the agent works, on the real server (fork)
     if (what === "picture") expect([t.turns(words).length > 0, t.opened(shot)]).toEqual([true, 1]);
   }, 600_000);
 
-  realProcessIt.each(["task", "chat"] as const)("Steer is offered for a picture only in chat, never for a file that is too large: %s", async where => {
+  realProcessIt.each(["task", "chat"] as const)("Steer is offered for a picture, never for a file that is too large: %s", async where => {
     await sam.req("PATCH", "/api/instance/settings/experimental", { enableQueuedMessageSteerCountdown: true });
     try {
-      const t = await atWork(where), shot = picture(), large = { ...picture("large.png"), bytes: randomBytes(10 * 1024 * 1024 + 1) };
+      const t = await atWork(where), shot = picture(), large = tooLarge();
       await t.began();
       const id = await t.say(sam, "What is wrong here?", [shot]);
       const queue = await until("it to wait", async () => { const queue = await t.queue(); return queue.steeringDisposition === "available" && queue.entries.length && queue; }, 30_000);
-      if (where === "chat") {
-        expect(queue.entries[0].automaticHold).toBeUndefined();
-        await sam.req("POST", `/api/issues/${t.taskId}/queued-comments/${id}/steer`, { queueId: queue.queueId, revision: queue.revision, targetRunId: queue.targetRunId });
-        await until("the picture opened", () => t.opened(shot), 30_000);
-      } else expect(queue.entries[0].automaticHold).toBe("behind_held");
+      expect(queue.entries[0].automaticHold).toBeUndefined();
+      await sam.req("POST", `/api/issues/${t.taskId}/queued-comments/${id}/steer`, { queueId: queue.queueId, revision: queue.revision, targetRunId: queue.targetRunId });
+      await until("the picture opened", () => t.opened(shot), 30_000);
       const bigId = await t.say(sam, "A large one.", [large]);
       const held = await until("the large one to wait", async () => (await t.queue()).entries.find((entry: any) => entry.comment.id === bigId), 30_000);
       expect(held.automaticHold).toBe("behind_held");
@@ -621,23 +620,6 @@ describe("a message with a file while the agent works, on the real server (fork)
     const db: Db = createDb(postgres!.connectionString);
     try { return [...await db.execute(query)] as T[]; } finally { await (db as any).$client?.end?.(); }
   };
-  // The old server had already acknowledged the task message and cancelled its wake before it died.
-  // Recreate those two writes together while the turn is held. The new server must recover the actual upload.
-  async function oldTaskReceipt(t: Awaited<ReturnType<typeof atWork>>, run: string, id: string) {
-    const { queueId } = await t.waiting(id);
-    await started(run);
-    expect(await rows(sql`with taken as (
-      update agent_wakeup_requests set status = 'cancelled', finished_at = now()
-      where id = ${queueId}::uuid and status = 'deferred_issue_execution' returning id
-    ), turn as (
-      select seq, payload#>>'{prpEvent,turnId}' as id from heartbeat_run_events
-      where run_id = ${run}::uuid and event_type = 'turn.started' and payload#>>'{prpEvent,turnId}' is not null order by seq desc limit 1
-    ) update heartbeat_runs r set result_json = coalesce(r.result_json, '{}'::jsonb) || jsonb_build_object(
-      'queuedSteeringAcknowledgements', coalesce(r.result_json->'queuedSteeringAcknowledgements', '{}'::jsonb) ||
-        jsonb_build_object(${id}::text, jsonb_build_object('status', 'acknowledged', 'queueId', taken.id,
-          'turnId', turn.id, 'afterEventSeq', turn.seq, 'acknowledgedAt', now())))
-      from taken, turn where r.id = ${run}::uuid and r.status = 'running' and turn.id is not null returning r.id`)).toHaveLength(1);
-  }
   /** The next server won't be let take this run over: the budget held for it names another project than the task's. */
   async function refuseTakeover(run: string) {
     const project = await sam.req("POST", `/api/companies/${companyId}/projects`, { name: "Elsewhere" });
@@ -655,8 +637,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       const run = await t.began();
       flag("BLIND", true);
       const id = await t.say(sam, words, files);
-      if (where === "task") await oldTaskReceipt(t, run, id);
-      else await until("the message in the running turn", () => t.steers(words).length, 30_000);
+      await until("the message in the running turn", () => t.steers(words).length, 30_000);
       await t.say(sam, later);
       await until("the later text in the running turn", () => t.steers(later).length, 30_000);
       await until("both receipts", async () => !(await t.queue()).entries.length, 30_000);
@@ -693,8 +674,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     const t = await atWork(where), files = [picture(), table()], words = "What is wrong here?", run = await t.began();
     flag("BLIND", true);
     const id = await t.say(sam, words, files);
-    if (where === "task") await oldTaskReceipt(t, run, id);
-    else await until("the message in the running turn", () => t.steers(words).length, 30_000);
+    await until("the message in the running turn", () => t.steers(words).length, 30_000);
     await until("its receipt", async () => !(await t.queue()).entries.length, 30_000);
     await refuseTakeover(run);
     await newServer(t.openingPid());
@@ -718,9 +698,9 @@ describe("a message with a file while the agent works, on the real server (fork)
   }, 900_000);
 
   // DEAF: the turn ended before he took the message in. SKIPS: he answers it as if he had seen the picture, and never copied it.
-  realProcessIt.each(["DEAF", "SKIPS"] as const)(
-    "a chat turn that ends without copying the files is not taken for one that saw them: %s", async how => {
-      const t = await atWork("chat"), files = [picture(), table()], words = "What is wrong here?";
+  realProcessIt.each([["task", "DEAF"], ["task", "SKIPS"], ["chat", "DEAF"], ["chat", "SKIPS"]] as const)(
+    "a turn that ends without copying the files is not taken for one that saw them: %s, %s", async (where, how) => {
+      const t = await atWork(where), files = [picture(), table()], words = "What is wrong here?";
       await t.began();
       flag("BLIND", true);
       const id = await t.say(sam, words, files);
@@ -731,7 +711,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       await t.say(sam, "Go on.");
       await until("the next turn", () => t.turns("Go on.").length + t.steers("Go on.").length, 90_000);
       const runs = await t.ends(10_000), last = await became(t, id, files);
-      console.log("OBS uncopied", how, JSON.stringify({ last, runs: runs.map(row => row.status) }));
+      console.log("OBS uncopied", where, how, JSON.stringify({ last, runs: runs.map(row => row.status) }));
       expect(last.verdict).toBe(how === "DEAF" ? "once" : "told");
     }, 900_000);
 
@@ -739,14 +719,13 @@ describe("a message with a file while the agent works, on the real server (fork)
   const started = async (run: string) => until("the turn's start", async () =>
     (await sam.req<any[]>("GET", `/api/heartbeat-runs/${run}/events`)).some(event => event.eventType === "turn.started"), 30_000);
 
-  realProcessIt("a picture waiting at task startup survives the loss of the first turn", async () => {
+  realProcessIt("a picture sent at task startup survives the loss of the first turn", async () => {
     const t = await atWork("task", {}, true), shot = picture(), words = "What is wrong here?";
     await until("the start to be held", () => t.mine().some(entry => entry.event === "starting"), 60_000);
-    const id = await t.say(sam, words, [shot]);
+    await t.say(sam, words, [shot]);
     flag("BLIND", true); flag("STARTING", false);
     await started(await t.began());
-    await t.waiting(id);
-    expect([t.turns(words).length, t.steers(words).length, t.opened(shot)]).toEqual([0, 0, 0]);
+    expect(t.opened(shot)).toBe(0);
     lose(t.openingPid());
     flag("BLIND", false); flag("HOLD", false);
     await until("the picture opened", () => t.opened(shot), 90_000);

@@ -274,9 +274,9 @@ export async function queuedMessageFiles(executor: Pick<Db, "select">, input: { 
   const saved = sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'`;
   const [run] = await executor.select({ provider: sql<string | null>`coalesce(${saved}#>>'{provider,kind}', ${agents.adapterConfig}->>'provider')`,
     startedIn: sql<string>`coalesce(${saved}#>>'{task,workMode}', ${issues.workMode})`, workMode: issues.workMode,
-    // A review has its own few tools, and a plug-in's own task may have no way to take a file. Outside a chat, and in a chat's
-    // own report on a finished task, nothing yet shows that the file was opened: there it waits for a turn of its own.
-    otherTools: sql<boolean>`(${issues.conversationAgentId} is null or ${heartbeatRuns.contextSnapshot}->>'wakeReason' is not distinct from 'chat_task_completed'
+    // A review has its own few tools, and a plug-in's own task may have no way to take a file. In a chat's own report
+    // on a finished task nothing yet shows that the file was opened: there it waits for a turn of its own.
+    otherTools: sql<boolean>`(${heartbeatRuns.contextSnapshot}->>'wakeReason' is not distinct from 'chat_task_completed'
       or ${heartbeatRuns.contextSnapshot}->>'nativeReviewInteractionId' is not null or exists (select 1 from ${environmentLeases}
       where ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id} and ${environmentLeases.metadata}->>'runnerTaskLease' = 'true'))`,
   }).from(heartbeatRuns).innerJoin(agents, eq(agents.id, heartbeatRuns.agentId)).innerJoin(issues, eq(issues.id, rows[0]!.issueId))

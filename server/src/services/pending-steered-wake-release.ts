@@ -2,25 +2,40 @@ import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { and, eq, gte, sql } from "drizzle-orm";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 
-// Neither the worker nor admission reads old results to find a note. They look only at chat turns that
-// ended lately, by the index on (company, finish), and open the results of those few.
+// Neither the worker nor admission reads old results to find a note. They look only at turns that ended
+// lately, by the index on (company, finish), and open the results of those few: a chat's, and those of a
+// task with a message that has files.
 const pending = sql`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`;
 const chat = sql`${heartbeatRuns.contextSnapshot}->>'issueId'`;
+const joined = sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`;
+/** On a task a text that joined counts as read. A message with files is still owed until its files were copied
+ * (steered-wake-release.ts, owedForItsFiles), whether it joined the turn at work or went in as the turn began. */
+const tookFilesOnTask = sql`(${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is null
+  and exists (select 1 from issue_attachments file where file.company_id = ${heartbeatRuns.companyId}
+    and file.issue_id = coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) and file.issue_comment_id is not null
+    and (${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements' ? file.issue_comment_id::text
+      or (${heartbeatRuns.contextSnapshot}#>>'{firstTurnQueuedInput,runId}' = ${heartbeatRuns.id}::text
+        and ${heartbeatRuns.contextSnapshot}#>'{firstTurnQueuedInput,commentIds}' ? file.issue_comment_id::text))))`;
 const ended = sql`${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.status} in ('succeeded','failed','cancelled','interrupted','timed_out')`;
 
 type Turn = { companyId: string; runId: string };
 function needsNote(input: Turn) {
   return and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), ended,
-    sql`${chat} is not null and ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
-    sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements' and not (${pending})`);
+    sql`${chat} is not null and ((${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null and ${joined}) or ${tookFilesOnTask})`,
+    sql`not coalesce(${pending}, false)`);
 }
+
+/** Whether the turn may owe a hand-back at its end: asked of the row just written, so that most ends make no query. */
+export const mayOweSteeredRelease = (run: { resultJson?: unknown; contextSnapshot?: unknown }) =>
+  Boolean((run.resultJson as Record<string, unknown> | null)?.queuedSteeringAcknowledgements
+    || (run.contextSnapshot as Record<string, unknown> | null)?.firstTurnQueuedInput);
 
 /** Commit with the terminal status. A cancelled wake is invisible to deferred receipt recovery,
  * even when it is the only message. */
 export async function noteSteeredWakeRelease(tx: Pick<Db, "update">, input: Turn) {
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, steeredRunId: input.runId });
   await tx.update(heartbeatRuns).set({
-    resultJson: sql`${heartbeatRuns.resultJson} || '{"steeredWakeReleasePending":true}'::jsonb`,
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"steeredWakeReleasePending":true}'::jsonb`,
   }).where(needsNote(input));
 }
 
@@ -31,7 +46,7 @@ export async function ensureSteeredWakeRelease(db: Db, input: Turn) {
 }
 
 /** Called under the issue lock, both for new input and for promotion. A broken release must not
- * close a chat forever. Allow five minutes beyond the ten-minute save guard, measured from the
+ * close a chat or a task forever. Allow five minutes beyond the ten-minute save guard, measured from the
  * original finish, never from the last attempt. Expiry lets work pass; it does NOT erase the debt.
  * `settledRunId`: the caller has just handed this turn's messages back. A second pass may have written its note again since, but owes nothing more. */
 export async function steeredReleaseHoldsChat(tx: Pick<Db, "select">, companyId: string, issueId: string, settledRunId?: string) {
@@ -53,7 +68,8 @@ export function pendingSteeredWakeReleases(db: Db, scope?: { companyId?: string;
         select lately.id from (select r.id, r.result_json from companies c
           join heartbeat_runs r on r.company_id = c.id and r.finished_at is not null
             and r.finished_at > now() - ${scope?.companyId ? "1 hour" : "6 hours"}::interval
-          join issues chat on chat.id = coalesce(r.native_issue_id, r.issue_id) and chat.conversation_agent_id is not null
+          join issues chat on chat.id = coalesce(r.native_issue_id, r.issue_id) and (chat.conversation_agent_id is not null
+            or exists (select 1 from issue_attachments file where file.company_id = c.id and file.issue_id = chat.id and file.issue_comment_id is not null))
           where ${scope?.companyId ? sql`c.id = ${scope.companyId}::uuid` : sql`true`}
             ${scope?.requestId ? sql`and chat.id::text = (select w.payload->>'issueId' from agent_wakeup_requests w
               where w.id = ${scope.requestId}::uuid and w.company_id = c.id)` : sql``} offset 0) lately
