@@ -63,6 +63,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     staleTime: 30_000,
     enabled: updatesFollowSettings && generalQuery.data?.automaticUpdates !== undefined,
   });
+  const accessView = useQueryView(access);
   const isWaitingForSettings =
     generalQuery.isLoading ||
     !isQueryViewSettled(generalView.kind) ||
@@ -109,7 +110,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const { automaticUpdates, updateChannel } = generalQuery.data ?? {};
   const showAutomaticUpdates = updatesFollowSettings && automaticUpdates !== undefined && !hiddenSettings.has("instance.general.automaticUpdates");
   const showUpdateChannel = updatesFollowSettings && updateChannel !== undefined && !hiddenSettings.has("instance.general.updateChannel");
-  const canUpdate = access.data?.source === "local_implicit" || access.data?.isInstanceAdmin === true;
+  const canUpdate = accessView.kind !== "error" &&
+    (accessView.data?.source === "local_implicit" || accessView.data?.isInstanceAdmin === true);
   const updatesDisabled = !canUpdate || updateGeneralMutation.isPending || signOutMutation.isPending;
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
@@ -227,9 +229,15 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
             />
           </div>
         )}
-        {(showAutomaticUpdates || showUpdateChannel) && (access.isError ? (
-          <p role="alert" className="text-sm text-destructive">Could not check your permissions. Reload to try again.</p>
-        ) : access.isSuccess && !canUpdate ? (
+        {(showAutomaticUpdates || showUpdateChannel) && (accessView.kind === "error" ? (
+          <QueryErrorState
+            size="inline"
+            error={accessView.error}
+            action="check your permissions"
+            onRetry={accessView.retry}
+            retrying={accessView.isFetching}
+          />
+        ) : accessView.data && !canUpdate ? (
           <p className="text-sm text-muted-foreground">Only an instance admin can change these settings.</p>
         ) : null)}
       </section>
