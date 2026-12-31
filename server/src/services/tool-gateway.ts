@@ -669,7 +669,11 @@ type RunCatalogCandidate = { id: string; connectionId: string; toolName: string 
 type UnkeptResult = { value: unknown; expiresAt: number };
 
 type ExecuteGatewayToolInput = (
-  | { runTarget: RunToolBinding & { ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
+  | { runTarget: RunToolBinding & {
+      ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void;
+      /** A background read cannot initiate an approval on the person's behalf. */
+      allowOnly?: true;
+    }; tool?: string }
   | { runTarget?: never; tool: string }
 ) & {
   signal?: AbortSignal;
@@ -15722,7 +15726,8 @@ export function createToolGatewayService(
       const previous = readKey ? await policyService.findInvocationByKey(session.companyId, readKey) : null;
       const completedRead = previous?.status === "succeeded" && matchesRequest(previous) ? previous : null;
       if (!input.approvedActionRequestId) {
-        const replay = await replayMatchingAgentAction({
+        // Prior approval of an agent call is not permission for an automatic read.
+        const replay = input.runTarget?.allowOnly ? null : await replayMatchingAgentAction({
           runDigest,
           idempotencyKey: input.idempotencyKey,
           session,
@@ -16174,6 +16179,12 @@ export function createToolGatewayService(
             reasonCode: "github_repo_outside_app_installations",
             explanation: unreachableGitHubTarget.message,
           };
+        }
+        // Discovery includes ask-first tools. Use the actual invocation decision, before recording
+        // an awaiting-approval invocation or creating the question, even if policy just changed.
+        if (input.runTarget?.allowOnly && accessDecision.decision === "require_approval") {
+          await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
+          throw new ToolGatewayHttpError(403, accessDecision.explanation, accessDecision.reasonCode);
         }
         if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, effectiveParameters);
         const recorded = savedRead ? { invocation: savedRead, replayed: true, actionRequest: null } : await recordToolInvocation(
