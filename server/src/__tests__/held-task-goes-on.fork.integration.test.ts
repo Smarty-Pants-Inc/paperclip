@@ -112,11 +112,21 @@ describe("a task on hold after a failed setup", () => {
       expect(response.status, JSON.stringify(response.body)).toBe(200);
     };
     /** The agent writes to the held task from a run of its own that has no task. */
-    const patchAsAgent = async (body: Record<string, unknown>) => {
+    const patchAsAgent = (body: Record<string, unknown>) => asAgent(runId => patch(body, runId));
+    const asAgent = async (act: (runId: string) => Promise<void>) => {
       const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date(),
         responsibleUserId: userId }).returning();
-      await patch(body, run!.id);
+      await act(run!.id);
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+    };
+
+    /** The held task's recovery action is closed as blocked, as the command line does it: the status stays. */
+    const closeHoldAsBlocked = async (runId?: string) => {
+      const response = await request(app(runId)).post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send({ outcome: "blocked", sourceIssueStatus: "blocked", resolutionNote: "Leave it blocked." });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.status, "active")))).toEqual([]);
     };
 
     /** A run of the task that reports it done, or blocked for a reason, through the real control-plane port and finalizer. */
@@ -246,7 +256,7 @@ describe("a task on hold after a failed setup", () => {
       await heartbeat.drainActiveRunExecutions();
     };
     return { shown, retry, companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
-      failSetup, sweep, age, later, blockedRecords };
+      failSetup, sweep, age, later, blockedRecords, asAgent, closeHoldAsBlocked };
   }
   const HOLD = "system:issue.updated", REPEAT = "system:issue.status_decision_recorded";
 
@@ -292,8 +302,12 @@ describe("a task on hold after a failed setup", () => {
       await f.patch({ status: "in_progress" });
       await f.patch({ status: "blocked", unblockDescriptor: { owner: { userId }, action: "Choose the price list." } });
     } },
+    { who: "the agent closes the hold as blocked", minutes: 5, act: (f: Held) => f.asAgent(runId => f.closeHoldAsBlocked(runId)) },
     { who: "the agent blocks it with a comment", act: (f: Held) => f.patchAsAgent({ status: "blocked", comment: "Waiting for the new price list." }) },
     { who: "the agent blocks it with a comment minutes later", minutes: 5, act: (f: Held) => f.patchAsAgent({ status: "blocked", comment: "Waiting for the new price list." }) },
+    { who: "a person closes the hold as blocked", act: (f: Held) => f.closeHoldAsBlocked() },
+    { who: "a person closes the hold as blocked minutes later", minutes: 5, act: (f: Held) => f.closeHoldAsBlocked() },
+    { who: "a person closes the hold as blocked, and no earlier run finished", earlier: false, act: (f: Held) => f.closeHoldAsBlocked() },
     { who: "another run of the agent reports a reason", act: (f: Held) => f.finishedRun("blocked") },
     { who: "a person parks it", act: (f: Held) => f.patch({ status: "backlog" }) },
     { who: "a person closes it", act: (f: Held) => f.patch({ status: "cancelled" }) },

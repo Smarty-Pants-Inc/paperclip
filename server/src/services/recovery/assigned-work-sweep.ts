@@ -46,7 +46,7 @@ import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.j
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
-import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockDecisionSql } from "../interruption-block-release.js";
+import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockDecisionSql, blockedStatusDetailsSql } from "../interruption-block-release.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
@@ -1354,7 +1354,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         // move. Put the task back where the block found it.
         const [blocking] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
           eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
-          blockDecisionSql(activityLog), // Fork: a repeat of the status does not name the status before the block.
+          // Fork: a repeat of the status does not name the status before the block, nor does closing a hold as blocked.
+          blockDecisionSql(activityLog), blockedStatusDetailsSql(activityLog.details),
         )).orderBy(desc(activityLog.createdAt)).limit(1);
         restoredTo = recordedPreviousStatus(blocking?.details);
         const hold = fresh.activeRecoveryAction;
