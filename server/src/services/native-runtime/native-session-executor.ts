@@ -17084,7 +17084,8 @@ async function executePaperclipNativeSessionAttempt(
       // A conversation that is new since then clears it as well.
       if (restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox" && restartedTarget.runner
         && input.execution.provider.kind === "pi_rpc" && !warmNativeSessions.has(restartedOwnerScope)) {
-        await clearSaveUploads(input.db, input.execution.binding, { sandbox: sandboxProviderLeaseId(restartedTarget), runner: restartedTarget.runner });
+        await clearSaveUploads(input.db, input.execution.binding, { sandbox: sandboxProviderLeaseId(restartedTarget),
+          session: nativeSessionKey(input.execution), runner: restartedTarget.runner });
       }
       await timeController("warm_restore", () => lookingForRunnerState({ db: input.db, run: input.execution.binding,
         signal: nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal }, () => restoreWarmRunnerdController(

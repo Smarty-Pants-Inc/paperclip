@@ -347,10 +347,11 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
   // The last step is two moves: the Runner's folder aside, the save into its place. The sandbox can end the command in between, and one that was
   // paused there goes on when it is woken. The next start can also find a sandbox that doesn't answer yet.
   boxIt.each([["never goes on", 2], ["goes on just before the next start undoes it", 2], ["goes on while the next start is at work", 2],
-    ["the sandbox leaves the next start's first command without an answer", 2], ["the sandbox answers nothing of it in the whole next start", 3]] as const)(
+    ["the sandbox leaves the next start's first command without an answer", 2], ["the sandbox answers nothing of it in the whole next start", 3],
+    ["the sandbox never answers it", 4]] as const)(
     "goes on in the same conversation when the last step is cut between its two moves: %s", async (then, starts) => {
     const first = await leftBehind();
-    let cut: string[] | undefined, late: { stdout: string } | undefined, silent = then.includes("whole next start") ? 3 : then.includes("without an answer") ? 1 : 0;
+    let cut: string[] | undefined, late: { stdout: string } | undefined, silent = then.includes("never answers") ? Infinity : then.includes("whole next start") ? 3 : then.includes("without an answer") ? 1 : 0;
     const rest = async () => { late ??= await inBox({ command: "sh", args: ["-c", 'mv -T -- "$2" "$1" 2>&1 || mv -T -- "$3" "$1" 2>&1 || true', "test", ...cut!.slice(3)] }); };
     t.provider.around = async (args, run) => {
       if (args[2] === "paperclip-runner-save-in-place" && !cut) {
@@ -368,10 +369,16 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     await t.say(WORDS);
     const later = await untilHeard();
     expect(cut, "the last step was cut").toBeDefined();
+    expect(await t.heard(WORDS)).toBe(1);
+    if (then.includes("never answers")) {
+      // Nobody waits for such a sandbox for ever: a new conversation answers, and its agent reads why it is new.
+      expect(later.map(run => run.status), story(later)).toEqual(["failed", "failed", "failed", "succeeded"]);
+      expect(later.at(-1)!.nativeSessionId).not.toBe(first.nativeSessionId);
+      return;
+    }
     if (then.includes("at work")) expect(late?.stdout, "its second move came too late").toContain("No such file");
     expect(later.map(run => [run.status, run.nativeSessionId]), story(later)).toEqual([...Array.from({ length: starts - 1 }, () => ["failed", first.nativeSessionId]), ["succeeded", first.nativeSessionId]]);
     expect((await t.turns()).map(turn => turn.before), story(later)).toEqual([0, 1]);
-    expect(await t.heard(WORDS)).toBe(1);
     expect((await lying()).filter(path => path.includes("save-for")), "what came of the first upload").toEqual([]);
     expect((await lying()).filter(path => path.split(".crashed-before-").length > 2 || /\/[0-9a-f]{64}\/.*crashed-before/.test(path)), "one folder inside the other").toEqual([]);
   }, 300_000);

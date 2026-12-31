@@ -156,7 +156,7 @@ const SAVE_UPLOADS_KEY = "saveUploads";
 /** So many starts of a conversation may fall while they put the same save into the sandbox. */
 export const SAVE_UPLOAD_TRIES = 2;
 type SaveUpload = { folder: string; /** Its provider's name. */ sandbox: string | null; /** The save, by its manifest. Null once it is in place. */ save: string | null;
-  /** What came of it can still lie in the sandbox. */ lies: boolean };
+  /** What came of it can still lie in the sandbox. */ lies: boolean; /** A start has already ended because the sandbox didn't answer about it. */ silent?: true };
 type Start = { companyId: string; agentId: string; issueId?: string | null; runId: string };
 
 /** Fork: a start that goes on from the save writes its upload down in its own run, where every server finds it. */
@@ -200,16 +200,18 @@ export async function removeSaveUploads(runner: CommandManagedRuntimeRunner, fol
   return removed?.exitCode === 0 && !removed.timedOut;
 }
 
-/** This start ends before its first attempt, and has only asked the sandbox. Without that word nobody knows, and the next start would give the conversation up. */
+/** This start ends before its first attempt, and has only asked the sandbox. Without that word nobody knows, and the next start would give the conversation up.
+ * Written once for an upload: when the sandbox stays silent, the start after the next one answers in a new conversation, and no task stands still. */
 async function noteNothingTakenOver(db: Pick<Db, "update">, { companyId, runId }: Pick<Start, "companyId" | "runId">): Promise<void> {
   await db.update(nativeRunFinalizations).set({ failureDetail: { beforeFirstTurn: true, providerEventsExist: false }, updatedAt: new Date() }).where(and(
     eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "observed"),
     eq(nativeRunFinalizations.attempt, 0), sql`${nativeRunFinalizations.resultId} is null`));
 }
 
-/** What earlier starts uploaded into this sandbox and left there. One that can still be at work keeps its own. Throws while nobody knows whether the session's
- * folder is in its place: a start that went on would take the Runner's files for lost. */
-export async function clearSaveUploads(db: Pick<Db, "select" | "update">, start: Start, { sandbox, runner }: { sandbox: string | null; runner: CommandManagedRuntimeRunner }): Promise<void> {
+/** What earlier starts uploaded into this sandbox and left there. One that can still be at work keeps its own. Throws while nobody knows whether the folder of
+ * this start's own session is in its place: a start that went on would take the Runner's files for lost. A new conversation doesn't wait for the old one's. */
+export async function clearSaveUploads(db: Pick<Db, "select" | "update">, start: Start,
+  { sandbox, session, runner }: { sandbox: string | null; session: string; runner: CommandManagedRuntimeRunner }): Promise<void> {
   const left = (await saveUploads(db, start)).filter(upload => upload.lies && upload.sandbox === sandbox && (upload.runId === start.runId || !["queued", "running"].includes(upload.status)));
   if (!left.length) return;
   const folders = left.map(({ folder }) => folder);
@@ -218,7 +220,12 @@ export async function clearSaveUploads(db: Pick<Db, "select" | "update">, start:
       bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
     if (undone?.exitCode === 0 && !undone.timedOut) break;
     if (tries === 3) {
-      await noteNothingTakenOver(db, start);
+      const own = `/${createHash("sha256").update(session).digest("hex")}.save-for-`;
+      if (!folders.some(folder => folder.includes(own))) return logger.warn({ runId: start.runId, folders: left.length }, "could not ask the sandbox about an upload of a save for an earlier conversation; the next start tries again");
+      if (!left.some(upload => upload.silent)) {
+        await noteNothingTakenOver(db, start);
+        for (const { runId, status: _status, ...upload } of left) await noteSaveUpload(db, { companyId: start.companyId, runId }, { ...upload, silent: true });
+      }
       throw new Error(`runner_remote_state_unavailable: exit=${undone?.exitCode ?? null} timedOut=${undone?.timedOut ?? true} step=undo_cut_save`);
     }
     await delay(tries * 1_000);
