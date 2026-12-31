@@ -20,7 +20,7 @@ class Helper {
   call = (name: string, args: object = {}) => this.it.send('POST', '/mcp/paperclip', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, this.key.access_token);
   renew = () => this.it.send('POST', '/mcp/oauth/token', { grant_type: 'refresh_token', client_id: this.client, refresh_token: this.key.refresh_token, resource: address });
 }
-const FROM_IT = 'Fold the leaflets';
+const FROM_IT = 'Fold the leaflets', mayWrite = 'paperclip:write';
 // It works with exactly what it was given: it reads this company, and writes a task there only with the right to write.
 const worksWith = async (x: X, helper: Helper, may: 'read' | 'write') => {
   const written = async () => (await x.stored(`/api/companies/${x.company.id}/issues`)).filter((t: any) => t.title === FROM_IT).length;
@@ -29,6 +29,8 @@ const worksWith = async (x: X, helper: Helper, may: 'read' | 'write') => {
   const wrote = (await helper.call('paperclip_create_task', { companyId: x.company.id, requestId: randomUUID(), title: FROM_IT, description: 'In three.' })).body.result;
   expect([wrote.isError ?? false, await written()]).toEqual(may === 'write' ? [false, 1] : [true, 0]);
   if (may === 'read') expect(JSON.stringify(wrote)).toContain('paperclip:write permission is required');
+  // and it was told so: an assistant goes by the scope in the answer
+  expect(helper.key.scope.split(' ').includes(mayWrite)).toBe(may === 'write');
 };
 // It asks for access; `uses` is what it does with the answer.
 async function asks(redirect = `${ASSISTANT}/callback`) {
@@ -56,7 +58,6 @@ const connections = async (x: X) => (await x.mine('/api/mcp/connections')).filte
 const heading = (x: X) => expect(x.screen.getByRole('heading', { name: NAME.heading })).toBeVisible();
 const company = (x: X) => x.screen.getByRole('radio', { name: x.company.name, exact: true });
 const writes = (x: X) => x.screen.getByRole('checkbox', { name: NAME.write });
-const mayWrite = 'paperclip:write';
 
 // ---- the assistant leads the person to Paperclip
 const connect: Steps = async (x) => {
