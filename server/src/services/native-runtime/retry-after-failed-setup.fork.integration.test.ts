@@ -8,7 +8,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
@@ -309,6 +309,20 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(next?.status, next?.error ?? "the server's own next run").toBe("succeeded");
     expect(await newSessionNotes(next!)).toEqual([LOST]);
     await answeredOnce(second, next!);
+  }, 240_000);
+
+  boxIt.each(["its own stop is not proven", "a later start woke it again"])("keeps the pinned conversation when the unsaved turn's own sandbox may still run: %s", async why => {
+    const { second, working } = await unsavedFolder("button");
+    working();
+    const own = eq(environmentLeases.heartbeatRunId, second.id);
+    const [box] = await t.db.select().from(environmentLeases).where(own);
+    const { remoteExecutionTermination, ...metadata } = box!.metadata!;
+    expect(remoteExecutionTermination, "the stop that was proven").toBeTruthy();
+    if (why === "a later start woke it again") await t.db.insert(environmentLeases).values({ ...box!, id: randomUUID(), heartbeatRunId: null, metadata,
+      status: "active", createdAt: new Date(), updatedAt: new Date() });
+    else await t.db.update(environmentLeases).set({ metadata }).where(own);
+    expect(await press(t.owner)).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+    expect(await t.heard(WORDS)).toBe(0);
   }, 240_000);
 
   boxIt.each(["the person", "another person"])("answers the first press of %s in a new conversation when the unsaved folder stays behind", async who => {
