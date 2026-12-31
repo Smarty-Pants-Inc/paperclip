@@ -8,8 +8,9 @@ import { UnreadCheckpoint } from "../src/services/native-runtime/checkpoint-file
 import { bounded, readMovedRun } from "../src/services/native-runtime/checkpoint-restore.fork.js";
 
 const [command, company, extra] = process.argv.slice(2);
-if (!command || !["restore", "check", "tidy"].includes(command) || extra || (company && !isUuidLike(company))) {
-  throw new Error("Usage: checkpoint-files.ts check|restore|tidy [company-uuid]");
+const manual = command === "dry" || command === "move";
+if (!manual && (!command || !["restore", "check", "tidy"].includes(command) || extra || (company && !isUuidLike(company)))) {
+  throw new Error("Usage: checkpoint-files.ts check|restore|tidy [company-uuid] | dry company | move company --archive-check file [--apply]");
 }
 const config = loadConfig();
 if (!config.databaseUrl) throw new Error("A PostgreSQL database is required");
@@ -77,9 +78,15 @@ async function tidy() {
 }
 
 try {
-  if (command === "tidy") await tidy(); else await visit();
-} catch { console.error("Checkpoint inspection interrupted"); failed++; }
-finally { await db.$client.end(); }
+  if (manual) {
+    const { checkpointMove } = await import("./checkpoint-move.js");
+    await checkpointMove(db, command, process.argv.slice(3));
+  } else if (command === "tidy") await tidy();
+  else await visit();
+} catch (error) {
+  console.error(manual ? "Checkpoint command refused: check arguments, manifest and configured store" : "Checkpoint inspection interrupted");
+  failed++;
+} finally { await db.$client.end(); }
 if (failed) process.exitCode = 1;
-console.log(command, process.exitCode ? "failed" : "complete", { inspected, failed,
+if (!manual) console.log(command, process.exitCode ? "failed" : "complete", { inspected, failed,
   ...(command === "tidy" ? { reportOnly: true, unreferenced } : {}) });

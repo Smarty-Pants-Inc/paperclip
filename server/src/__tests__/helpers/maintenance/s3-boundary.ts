@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void | number>; versioned?: boolean }) {
+export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void | number>; beforePutReply?: (key: string) => Promise<void>; versioned?: boolean }) {
   const versioned = options?.versioned === true;
   const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string; versionId: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
@@ -61,7 +61,9 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         const total = [...objects.values()].reduce((sum, object) => sum + object.bytes.length, 0) - (previous?.bytes.length ?? 0) + bytes.length;
         if (bytes.length > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 || objects.size >= 2048) throw new Error('S3 fixture storage bound exceeded');
         const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream'), versionId: randomUUID() };
-        objects.set(key, object); res.setHeader('ETag', object.etag); if (versioned) res.setHeader('x-amz-version-id', object.versionId); reply(200); return;
+        objects.set(key, object);
+        await options?.beforePutReply?.(key);
+        res.setHeader('ETag', object.etag); if (versioned) res.setHeader('x-amz-version-id', object.versionId); reply(200); return;
       }
       if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');

@@ -49,38 +49,54 @@ function validate(row: SavedRecord) {
     || JSON.parse(row.material)?.scheme !== "local_encrypted_v1") throw new UnreadCheckpoint();
 }
 
-// Format encoder only. It has no database or store access. Each line carries
-// the original jsonb text, not a decoded or re-encrypted journal record.
-export function encodeCheckpoint(run: SavedRun, records: Iterable<SavedRecord>) {
-  const key = newFileKey(), id = randomUUID(), seen = new Set<string>();
-  const pieces: Piece[] = [], files = new Map<string, Buffer>();
-  let lines: string[] = [], size = 0;
-  function flush() {
-    if (!lines.length) return;
-    const name = objectPrefix(run) + id + "-" + pieces.length;
-    const { cipher, header } = startSeal(key, aad(run, name));
-    const body = cipher.update(gzipSync(lines.join("\n"), { level: 1 }));
-    const end = cipher.final();
-    const bytes = Buffer.concat([header(), body, end]);
-    files.set(name, bytes);
-    pieces.push({ name, bytes: bytes.length, rows: lines.length, sha256: digest(bytes) });
-    lines = []; size = 0;
+export function checkpointListing(run: SavedRun, id: string, pieces: Piece[]) {
+  return listing(run, { schema, id, pieces });
+}
+
+export function wrapCheckpointKey(run: SavedRun, index: Listing, key: Buffer) {
+  return wrapFileKey(key, binding(run, index), "read");
+}
+
+export function sealPiece(run: SavedRun, id: string, n: number, key: Buffer, rows: SavedRecord[]) {
+  const lines = rows.map(row => {
+    validate(row);
+    return JSON.stringify([row.part, row.at, row.material]);
+  }).join("\n");
+  if (!rows.length || Buffer.byteLength(lines) > pieceLimit) throw new UnreadCheckpoint();
+  const name = objectPrefix(run) + id + "-" + n;
+  const { cipher, header } = startSeal(key, aad(run, name));
+  const body = cipher.update(gzipSync(lines, { level: 1 }));
+  const end = cipher.final();
+  const bytes = Buffer.concat([header(), body, end]);
+  return { bytes, piece: { name, bytes: bytes.length, rows: rows.length, sha256: digest(bytes) } };
+}
+
+export function* pieceGroups(records: Iterable<SavedRecord>) {
+  const seen = new Set<string>();
+  let group: SavedRecord[] = [], size = 0;
+  for (const row of records) {
+    if (seen.has(row.part)) throw new UnreadCheckpoint();
+    seen.add(row.part);
+    const length = Buffer.byteLength(JSON.stringify([row.part, row.at, row.material])) + 1;
+    if (group.length && size + length > 2 * MiB) { yield group; group = []; size = 0; }
+    size += length; group.push(row);
   }
+  if (group.length) yield group;
+}
+
+// In-memory encoder for synthetic fixtures. The command instead seals a
+// single group at a time and does not wrap its key until the final swap.
+export function encodeCheckpoint(run: SavedRun, records: Iterable<SavedRecord>) {
+  const key = newFileKey(), id = randomUUID();
+  const pieces: Piece[] = [], files = new Map<string, Buffer>();
   try {
-    for (const row of records) {
-      validate(row);
-      if (seen.has(row.part)) throw new UnreadCheckpoint();
-      seen.add(row.part);
-      const line = JSON.stringify([row.part, row.at, row.material]);
-      const length = Buffer.byteLength(line) + 1;
-      if (size + length > 2 * MiB) flush();
-      if (length > pieceLimit) throw new UnreadCheckpoint();
-      size += length; lines.push(line);
+    for (const group of pieceGroups(records)) {
+      const { bytes, piece } = sealPiece(run, id, pieces.length, key, group);
+      files.set(piece.name, bytes);
+      pieces.push(piece);
     }
-    flush();
-    const index = listing(run, { schema, id, pieces });
-    const wrapped = wrapFileKey(key, binding(run, index), "read");
-    return { files, marker: { ...index, key: wrapped, removed: [] as string[] } };
+    const index = checkpointListing(run, id, pieces);
+    return { files, marker: { ...index, key: wrapCheckpointKey(run, index, key), removed: [] as string[] } };
   } finally { key.fill(0); }
 }
 
