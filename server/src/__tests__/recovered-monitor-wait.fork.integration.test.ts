@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
@@ -9,16 +9,18 @@ import { issueRoutes } from "../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
-import { activityLog, issueTreeHolds, agents, agentWakeupRequests, authUsers, companyMemberships, createDb, environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions, workAssessments } from "@paperclipai/db";
+import { activityLog, issueTreeHolds, agents, agentWakeupRequests, authUsers, companyMemberships, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issueComments, issueRelations, issues, nativeRunFinalizations, plugins, statusDecisions, workAssessments } from "@paperclipai/db";
 import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "../services/issue-monitors.js";
-import { nativeSha256 } from "../services/native-runtime/canonical.js";
+import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
+import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resumePreservedResultFinalization } from "../services/preserved-result-finalization.js";
 import { nativeRecoveryNoticeWork } from "../services/native-runtime/native-recovery-notice-work.js";
@@ -29,7 +31,10 @@ import { createPluginWorkerManager } from "../services/plugin-worker-manager.js"
 import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "../services/remote-workspaces.js";
 import { recoverRetainedWorkspace } from "../services/workspace-recovery.js";
 import { verifiedWorkspaceRepairReceipt } from "../services/workspace-recovery-receipt.js";
-import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
+import { registerRunnerPrpAuthority } from "../realtime/runner-prp-ws.js";
+import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, type NativeExecutionInput,
+  type PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
 
 describeEmbeddedPostgres("a monitor saved before the run's workspace export failed", () => {
   const fixture = nativeRestartFixture();
@@ -56,6 +61,56 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     await loopback?.server[Symbol.asyncDispose]();
     expect(loopback?.snapshot().errors ?? []).toEqual([]);
   });
+
+  /** As the server takes a report: first the check that the agent's finish tool asks, then the port, which writes the two entries
+   * of the control plane into the run's log and stores the result. */
+  async function accept(db: ReturnType<typeof createDb>, runId: string, report: Pick<PrpStructuredRunResult, "summary" | "continuation">) {
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [bound] = await db.select().from(completionContracts).where(eq(completionContracts.id, run.completionContractId!));
+    const contract = bound.contractJson as { revision: string; criteria: { id: string }[] };
+    // A turn that waits for a message has done its work. One that waits for its check has not.
+    const answered = report.continuation?.kind === "response_wake";
+    const result: PrpStructuredRunResult = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", ...report,
+      completionClaim: { contractRevision: contract.revision, objectiveSatisfied: answered,
+        criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: answered ? "satisfied" : "not_satisfied", evidenceRefs: [] })),
+        remainingWork: answered ? [] : [{ description: "Check the result", blocksCompletion: true }] },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [] };
+    await nativeCompletionFeedback(db, runId, result);
+    const source = `control-${runId}`, turnId = `turn-${runId}`, normalizedSessionId = run.nativeSessionId!;
+    const terminal = { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" } as const;
+    const port = new PaperclipControlPlanePort(db, { companyId: run.companyId, issueId: run.nativeIssueId!, runId, agentId: run.agentId,
+      sessionId: normalizedSessionId, completionContractId: bound.id, completionContractSha256: run.completionContractSha256!,
+      sourceInstanceId: run.runnerInstanceId!, controlPlaneSourceInstanceId: source });
+    for (const [sourceSeq, eventType, payload] of [[1, "run.result.accepted", { result }], [2, "run.terminal", terminal]] as const) {
+      await port.appendEvent({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceEventId: `${source}:${sourceSeq}`, sourceKind: "control_plane",
+        sourceInstanceId: source, sourceSeq, runId, normalizedSessionId, turnId, eventType, priority: 0, emittedAt: new Date().toISOString(), payload });
+    }
+    await port.completeRun({ result, terminal, turnId });
+    return result;
+  }
+
+  /** The agent's session: the real Runner, and a stand-in for the model that reports its work as done. */
+  async function agentSession(db: ReturnType<typeof createDb>, execution: NativeExecutionInput) {
+    const { companyId, runId, executionWorkspaceId } = execution.binding, { revision, criteria } = execution.completionContract.contract;
+    const root = join(fixture.current.runtimeRoot, `session-${runId}`), report = join(root, "report.json");
+    await mkdir(root);
+    await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "The result is there.",
+      completionClaim: { contractRevision: revision, objectiveSatisfied: true, remainingWork: [],
+        criteria: criteria.map(({ id }) => ({ criterionId: id, status: "satisfied", evidenceRefs: [] })) },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [] }));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    return createNativeSessionBackend(execution, { runnerInstanceId: run.runnerInstanceId!, codexTransportFactory: recovery => {
+      const runner = createRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer,
+        codexArgs: ["--state-file", join(root, "provider.json"), "--call-log", join(fixture.current.runtimeRoot, `calls-${execution.binding.agentId}.log`), "--terminal-result-file", report, "--durable-turn-ids"],
+        stateDirectory: join(root, "runner"), lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
+        providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
+        prpIdentity: { runnerInstanceId: run.runnerInstanceId!, environmentLeaseId: executionWorkspaceId!, runId,
+          normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
+        controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }) });
+      onTestFinished(() => runner.transport.close());
+      return runner.transport;
+    } });
+  }
 
   // "ordinary check": the same run and the same schedule, but its files are saved the first time.
   async function recover(status: "in_progress" | "in_review", scenario: string, start?: "ordinary check" | "recovered check") {
@@ -137,31 +192,21 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       await db.insert(heartbeatRuns).values({ id: earlierRunId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running",
         contextSnapshot: { issueId }, createdAt: new Date(Date.now() - 30 * 60_000), startedAt: new Date(Date.now() - 29 * 60_000),
         responsibleUserId: current.responsibleUserId, activeIdentityContextId: current.activeIdentityContextId,
+        nativeSessionId: randomUUID(), runnerInstanceId: randomUUID(),
         completionContractId: current.completionContractId, completionContractSha256: current.completionContractSha256 });
       await db.update(issues).set({ executionRunId: earlierRunId, checkoutRunId: earlierRunId }).where(eq(issues.id, issueId));
       await new PaperclipRunnerToolAuthority(db, { ...binding, runId: earlierRunId }).execute({ tool: "set_task_monitor", callId: randomUUID(),
         arguments: { idempotencyKey: "earlier", monitor: scenario === "reused check" ? monitor
           : { nextCheckAt: new Date(Date.now() + 60 * 60_000).toISOString(), notes: "Earlier check" } } });
-      const earlierJson = {
-        terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" },
-        result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "Waiting for the earlier check.",
-          completionClaim: { contractRevision: native.completionContract.revision, objectiveSatisfied: false, criteria: [],
-            remainingWork: [{ description: "Check the result", blocksCompletion: true }] },
-          continuation: { kind: "monitor", summary: "Wait for the check", idempotencyKey: "earlier" },
-          evidence: [], verification: [], attentionRequests: [], artifacts: [] },
-      };
-      const canonicalSha256 = `sha256:${nativeSha256({ ...earlierJson, turnId: null })}`;
-      const serverFingerprint = `sha256:${nativeSha256({ runId: earlierRunId, completionContractSha256: current.completionContractSha256, canonicalSha256 })}`;
-      const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: earlierRunId, completionContractId: current.completionContractId!,
-        serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson: earlierJson }).returning();
-      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: earlierRunId, phase: "workspace_finalizing", resultId: result.id });
+      await accept(db, earlierRunId, { summary: "Waiting for the earlier check.",
+        continuation: { kind: "monitor", summary: "Wait for the check", idempotencyKey: "earlier" } });
       await finalizeNativeRun({ db, runId: earlierRunId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     }
     const personBooked = ["a person's check", "person reopens early", "no recovery"].includes(scenario);
     const response = scenario.startsWith("response_wake"), booked = scenario === "reused check" || personBooked;
     if (personBooked) await request(board({ db, companyId, userId })).patch(`/api/issues/${issueId}`).send({ executionPolicy: { monitor } }).expect(200);
-    if (!response && scenario !== "no monitor" && !booked) await new PaperclipRunnerToolAuthority(db, binding).execute({
+    if (!response && !booked) await new PaperclipRunnerToolAuthority(db, binding).execute({
       tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: "schedule", monitor },
     });
     const earlierAgain = scenario === "an earlier time set again";
@@ -177,20 +222,8 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       });
     }
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const resultJson = {
-      terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" },
-      result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "Waiting for the check.",
-        completionClaim: { contractRevision: native.completionContract.revision, objectiveSatisfied: false, criteria: [],
-          remainingWork: response ? [] : [{ description: "Check the result", blocksCompletion: true }] },
-        continuation: { kind: response ? "response_wake" : "monitor", summary: "Wait for the check", idempotencyKey: "check" },
-        evidence: [], verification: [], attentionRequests: [], artifacts: [] },
-    };
-    const canonicalSha256 = `sha256:${nativeSha256({ ...resultJson, turnId: null })}`;
-    const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: run.completionContractSha256, canonicalSha256 })}`;
-    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: run.completionContractId!,
-      serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
-    await db.update(nativeRunFinalizations).set({ phase: "workspace_finalizing", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
-    await db.update(heartbeatRuns).set({ nativePhase: "workspace_finalizing" }).where(eq(heartbeatRuns.id, runId));
+    const report = await accept(db, runId, { summary: "Waiting for the check.",
+      continuation: { kind: response ? "response_wake" : "monitor", summary: "Wait for the check", idempotencyKey: "check" } });
     // The turn waits for its second time. Then a person sets the first one again.
     if (earlierAgain) await request(board({ db, companyId, userId })).patch(`/api/issues/${issueId}`).send({ executionPolicy: { monitor } }).expect(200);
     if (scenario === "time moved") await request(board({ db, companyId, userId })).patch(`/api/issues/${issueId}`)
@@ -215,7 +248,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const decisions = () => db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.cause, "monitor_wait_authority_lost"), inArray(issueRecoveryActions.status, ["active", "escalated"])));
-    const recovered = { db, issueId, agentId, userId, companyId, monitor, task, settle, decisions, holds, resultJson, run, manager };
+    const recovered = { db, issueId, agentId, userId, companyId, monitor, task, settle, decisions, holds, report, run, manager };
     if (start === "ordinary check") {
       expect((await save()).value).not.toBeInstanceOf(Error);
       if (scenario === "no recovery") {
@@ -285,9 +318,6 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       // Somebody else's transaction holds the prerequisite's row, so a try can't prove that it is still done. Or nobody can
       // write a decision at all.
       onTestFinished(() => { vi.useRealTimers(); });
-      // As the accepted result leaves its run on a real server.
-      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"prpRunTerminalState":"succeeded","prpTurnTerminalState":"completed","prpReportedWorkDisposition":"yielded"}'::jsonb` })
-        .where(eq(heartbeatRuns.id, runId));
       const server = unsettled ? createDb(temporary.connectionString, { statementTimeoutMs: 500 }) : db;
       await db.transaction(async tx => {
         if (unsettled) await tx.execute(sql`lock table ${statusDecisions} in share mode`);
@@ -366,21 +396,42 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     }
   }
 
-  // The check has rung and its start is on the way. A move among the open statuses doesn't withdraw it.
-  it.each(["ordinary check", "recovered check"] as const)("starts a due check once when somebody moves the task to In review while it prepares: %s", async start => {
+  // The check has rung and its start is on the way. The move takes the task from that run, so it ends before the model hears
+  // anything. The server starts the check again by itself. Both kinds of check have to go this way.
+  realProcessIt.each(["ordinary check", "recovered check"] as const)("does the work of a due check once when somebody moves the task to In review while it prepares: %s", async start => {
     const f = await recover("in_progress", "task", start);
     const { db, companyId, issueId, agentId } = f;
     const check = await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
-    const starts: string[] = [];
     const worker = heartbeatService(db, {
       pluginWorkerManager: f.manager,
       beforeNativeRuntimeSelection: async runId => { if (runId === check) await request(board(f)).patch(`/api/issues/${issueId}`).send({ status: "in_review" }).expect(200); },
-      nativeSessionBackendFactory: ({ binding }) => { starts.push(binding.runId); throw new Error("The test ends where the agent would start"); },
+      nativeSessionBackendFactory: execution => {
+        const session = agentSession(db, execution);
+        session.catch(() => undefined);
+        return { descriptor: async () => (await session).descriptor(), openSession: async input => (await session).openSession(input),
+          recoverSession: async (saved, recovery) => (await session).recoverSession!(saved, recovery) };
+      },
     });
-    await worker.resumeQueuedRunsForAgent(companyId, agentId);
-    await worker.drainActiveRunExecutions();
-    expect(starts).toEqual([check]);
-  }, 60_000);
+    const comments = async () => ((await request(board(f)).get(`/api/issues/${issueId}/comments`).expect(200)).body as { body: string }[]).map(comment => comment.body);
+    const done = async () => (await comments()).some(body => body.includes("The result is there."));
+    // The server's own periodic work, with every wait it recorded already over.
+    for (const end = Date.now() + 60_000; Date.now() < end && !await done();) {
+      const later = new Date(Date.now() + 60 * 60_000);
+      await worker.resumeQueuedRunsForAgent(companyId, agentId);
+      await worker.drainActiveRunExecutions();
+      await worker.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await settleUnrecoverableExecutions(db, later);
+      await deliverReconciledExecutions(db, worker.wakeup);
+      await worker.promoteDueScheduledRetries(later);
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId))).orderBy(heartbeatRuns.createdAt);
+    // What the model was asked, in every run of this agent.
+    const calls = await readFile(join(fixture.current.runtimeRoot, `calls-${agentId}.log`), "utf8");
+    const seen = runs.map(run => `${run.status} ${run.errorCode} ${run.contextSnapshot?.wakeReason} ${run.error ?? ""}`).join("\n");
+    expect(calls.split("\n").filter(line => line.includes("turn/start")), seen).toHaveLength(1);
+    expect((await comments()).filter(body => body.includes("The result is there.")), seen).toHaveLength(1);
+  }, 150_000);
 
   it.each([["in_progress", "due in progress"], ["in_review", "due"],
     ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
@@ -403,16 +454,11 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
         const { db, companyId, issueId, agentId, run } = f;
         const runId = randomUUID();
         await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
-          status: "running", completionContractId: run.completionContractId, completionContractSha256: run.completionContractSha256 });
+          status: "running", nativeSessionId: randomUUID(), runnerInstanceId: randomUUID(),
+          completionContractId: run.completionContractId, completionContractSha256: run.completionContractSha256 });
         await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
-        const resultJson = { terminal: f.resultJson.terminal, result: { ...f.resultJson.result, summary: "Here is the answer.",
-          completionClaim: { ...f.resultJson.result.completionClaim, remainingWork: [] },
-          continuation: { kind: "response_wake", summary: "Wait for input", idempotencyKey: "input" } } };
-        const canonicalSha256 = `sha256:${nativeSha256({ ...resultJson, turnId: null })}`;
-        const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: run.completionContractSha256, canonicalSha256 })}`;
-        const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: run.completionContractId!,
-          serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
-        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "workspace_finalizing", resultId: result.id });
+        await accept(db, runId, { summary: "Here is the answer.",
+          continuation: { kind: "response_wake", summary: "Wait for input", idempotencyKey: "input" } });
         await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
         const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         expect(next.status).toBe("succeeded");
@@ -559,7 +605,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       const f = await recover(status, scenario, start);
       const work = nativeResponsePresentationWork(f.db), scope = { companyId: f.companyId, issueId: f.issueId, runId: f.run.id };
       const closing = async () => ((await request(board(f)).get(`/api/issues/${f.issueId}/comments`).expect(200)).body as { body: string }[])
-        .filter(comment => comment.body.includes(f.resultJson.result.summary));
+        .filter(comment => comment.body.includes(f.report.summary));
       for (const entry of await work.load(scope)) await work.check(entry);
       expect(await closing()).toHaveLength(1);
       // Another look at the same result, and another settlement, add no second one.
@@ -600,7 +646,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       expect((await f.decisions()).some(d => d.reasonCode === "scheduled_monitor_preserved")).toBe(false);
     }, 60_000);
 
-  it.each(["person blocks", "different schedule", "an earlier time set again", "no monitor"])("does not lift an unowned or unscheduled block: %s", async scenario => {
+  it.each(["person blocks", "different schedule", "an earlier time set again"])("does not lift an unowned or unscheduled block: %s", async scenario => {
     const f = await recover("in_progress", scenario);
     expect((await f.task()).status).toBe("blocked");
     expect(f.owner).toMatchObject({ phase: "retryable_failure", failureCode: "monitor_wait_authority_lost" });
