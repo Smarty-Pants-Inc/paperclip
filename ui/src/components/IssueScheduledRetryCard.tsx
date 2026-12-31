@@ -33,6 +33,8 @@ const ON_SCHEDULE_QUIET_SYSTEM_WAIT_REASONS = new Set([
   "agent_directory_wait",
   "interrupted_preparation",
   "server_restart",
+  // The turn goes on by itself within seconds.
+  TOOL_CALL_LIMIT,
 ]);
 
 export function IssueScheduledRetryCard({

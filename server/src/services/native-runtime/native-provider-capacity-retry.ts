@@ -13,7 +13,7 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_HINT, NATIV
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_CONTINUATION_DELAY_MS, NATIVE_AGENT_BLOCKER_HINT,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS, NATIVE_AGENT_BLOCKER_MESSAGE } from "./native-agent-blocker.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_CALL_LIMIT_HINT,
-  NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS, NATIVE_TOOL_CALL_LIMIT_MESSAGE } from "./native-tool-call-limit.js";
+  NATIVE_TOOL_CALL_LIMIT_MESSAGE } from "./native-tool-call-limit.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { NATIVE_RESUME_REFUSAL_REASONS, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS,
@@ -77,7 +77,8 @@ export async function materializeNativeToolReceiptLimitContinuation(input: Nativ
 export async function materializeNativeToolCallLimitContinuation(input: NativeRetryTarget) {
   return materializeNativeFreshSessionRetry(input, {
     reason: NATIVE_TOOL_CALL_LIMIT_CODE,
-    maxRetries: NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS,
+    // The decision to continue counts them (status-arbiter.ts); some have no end.
+    maxRetries: Number.MAX_SAFE_INTEGER,
     delayMs: () => NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS,
     message: NATIVE_TOOL_CALL_LIMIT_MESSAGE,
     idempotencyPrefix: "native-tool-call-limit",

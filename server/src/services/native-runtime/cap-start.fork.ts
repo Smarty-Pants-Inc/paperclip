@@ -118,7 +118,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   if (run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
       nativeRunHasStopRequest(run.resultJson)) return "stopping";
   const [prior] = await tx.select({ status: heartbeatRuns.status, executionState: issues.executionState,
-    executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+    executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId, conversationAgentId: issues.conversationAgentId,
     decisionId: statusDecisions.id, assessmentId: workAssessments.id, appliedAt: statusDecisions.appliedAt,
     externalBlock: sql<boolean>`${workAssessments.assessmentJson}->'blocker' @> '{"ownerKind":"external","scope":"task_wide"}'::jsonb`,
     action: sql<string | null>`${workAssessments.assessmentJson}#>>'{blocker,unblockAction}'` })
@@ -166,6 +166,16 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   if (!ownsTask) return "superseded";
   // The waiting or arriving input's own run is the continuation (stoppedTurnNote). The task stays in progress for it.
   if (waiting === "input" || (waiting === null && cause === "input")) return "handed_over";
+  if (prior.conversationAgentId) {
+    // Something holds the chat, a question or an approval say. It waits for the person, as after any other turn, and is never blocked.
+    const { notifyStatusCardIssueChange } = await import("../status-card-notifications.js");
+    await notifyStatusCardIssueChange(tx, run.companyId);
+    await tx.update(issues).set({ status: "in_review", conversationState: "waiting", statusVersion: sql`${issues.statusVersion} + 1`, updatedAt: new Date() })
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
+    await logActivityAfterCommit(tx, { companyId: run.companyId, actorType: "system", actorId: "conversation", action: "issue.updated",
+      entityType: "issue", entityId: issueId, issueId, runId: source, details: { status: "in_review", conversationState: "waiting" } });
+    return "restored";
+  }
   const reported = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
   // Say why it ends here. What the run itself had asked of somebody outside still stands beside it.
   const action = cause !== "check" || waiting !== null || run.status === "running" ? reported
@@ -181,7 +191,6 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
     expectedExecutionLock: { executionRunId: prior.executionRunId, checkoutRunId: prior.checkoutRunId,
       keepUntilSettlement: run.status === "running" || !sourceSettled } }, tx, publications);
   if (!restored) return "superseded";
-  const { logActivityAfterCommit } = await import("../activity-log.js");
   await logActivityAfterCommit(tx, {
     companyId: run.companyId, actorType: "system", actorId: "native-status-committer", action: "issue.updated",
     entityType: "issue", entityId: issueId, issueId, runId: source,

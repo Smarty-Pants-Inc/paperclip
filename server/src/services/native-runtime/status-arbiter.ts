@@ -321,6 +321,8 @@ export function arbitrateNativeStatus(input: {
   externalWaitRefusedAfterCap?: boolean;
   /** Fork: consecutive tool-call-limit continuations this run already is (0 for a first run). */
   toolCallLimitContinuationCount?: number;
+  /** Fork: a person's chat, or the own agent of a person. It goes on however often it reaches the cap: the person can stop it. */
+  toolCallLimitUnbounded?: boolean;
   /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
   toolCallLimitBlockerNeedsPerson?: boolean;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
@@ -499,7 +501,11 @@ export function arbitrateNativeStatus(input: {
     && input.assessment.criterionAssessments.length > 0
     && input.assessment.criterionAssessments.every(criterion => criterion.evidenceRefs.length > 0
       && criterion.evidenceRefs.every(evidence => /^provider:[a-z0-9_]+:agent-message$/u.test(evidence.ref)));
-  const toolCallLimitUnfinished = runnerFallbackDone || (input.assessment.reportedDisposition === "blocked"
+  // A chat's turn that ends with a plain reply waits for the person's next message. The cap's notice says that it had
+  // still asked for a call, so it goes on by itself, too.
+  const chatReply = input.isConversation === true && input.assessment.reportedDisposition === "yielded"
+    && input.assessment.continuation?.idempotencyKey?.startsWith("conversation-reply:") === true;
+  const toolCallLimitUnfinished = runnerFallbackDone || chatReply || (input.assessment.reportedDisposition === "blocked"
     ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId && !input.toolCallLimitBlockerNeedsPerson
       && !(toolCallLimitBlocker!.ownerAgentId && toolCallLimitBlocker!.ownerAgentId !== input.agentId)
       && (["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
@@ -510,7 +516,7 @@ export function arbitrateNativeStatus(input: {
   // A report that asks a person for an actionable review keeps that request: the review card is made below, never a retry.
   if (input.toolCallLimitStopped && toolCallLimitUnfinished && input.assessment.attentionRequests.length === 0
     && !input.nativeReviewOutcome && !input.governanceGate &&
-      !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
+      !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold &&
       input.priorIssueStatus === "in_progress") {
     if (input.hasQueuedChatRequest || input.hasPendingChildCompletion) {
       // The incoming request or child report owns its own delivery. Do not put a retry ahead of it.
@@ -521,7 +527,7 @@ export function arbitrateNativeStatus(input: {
         unblockDescriptor: null, effects: [{ kind: "release_checkout" }],
       };
     }
-    if ((input.toolCallLimitContinuationCount ?? 0) < NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS) {
+    if (input.toolCallLimitUnbounded || (input.toolCallLimitContinuationCount ?? 0) < NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS) {
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
         statusAction: "preserve", toStatus: input.priorIssueStatus,
