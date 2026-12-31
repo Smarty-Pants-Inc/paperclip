@@ -1,0 +1,270 @@
+// Smarts, the living documents: a small program beside Paperclip's server, which
+// starts it, stops it, and passes the live connections on to it (../supervisor.ts).
+//
+//   GET /documents/<id>/history    versions, from the log of edits
+//   GET /documents/<id>/at/<seq>   the document as it was
+//   GET /metrics                   counters
+//   WS  /documents/<id>/live       the live connection
+//
+// It listens on 127.0.0.1 only and answers nobody but the server that started it
+// (SECRET_HEADER). For the first three, that server has asked about the person.
+// For a live connection this program asks Paperclip itself, as the person: at the
+// opening, while it is open, and for each edit (access.ts).
+import { timingSafeEqual } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+
+import { WebSocketServer } from "ws";
+
+import { type FromService, SECRET_HEADER, type ToService } from "../messages.ts";
+import { Access } from "./access.ts";
+import { Door, type SignIn } from "./door.ts";
+import { History } from "./history.ts";
+import { kindOf } from "./kind-of.ts";
+import * as memory from "./memory.ts";
+import { metrics } from "./metrics.ts";
+import * as own from "./own.ts";
+import { type Conn, newConn, Room } from "./room.ts";
+import { SmartStore, STORAGE_VERSION } from "./store.ts";
+import { CLOSE, type May } from "./words.ts";
+
+/** The Yjs document that holds the page; the other one in a Smart holds its comments. */
+const PAGE = "page";
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const LIVE = new RegExp(`^/documents/(${UUID})/live$`);
+const READ = new RegExp(`^/documents/(${UUID})/(history|at)(?:/(\\d{1,18}))?$`);
+/** Everything has to be saved and closed this long after a stop. The server waits 5 seconds. */
+const STOP_MS = 4_500;
+/** Of that, how long a page may take to end its side of the connection. */
+const FAREWELL_MS = 1_500;
+/** Whoever opens a document waits this long for the right to write: longer than it lasts after a crash. */
+const RIGHT_MS = 20_000;
+/** With nobody there, the right to write is given back after this. */
+const LINGER_MS = 2_000;
+
+// If memory runs out, the system ends this process and not Paperclip's server.
+if (process.platform === "linux")
+  try {
+    writeFileSync("/proc/self/oom_score_adj", "1000");
+  } catch (err) {
+    console.error("[smarts] can't ask to be ended first when memory runs out:", kindOf(err));
+  }
+
+const tell = (msg: FromService) => void process.send?.(msg);
+const fail = (why: string, code = 1): never => {
+  console.error(`[smarts] ${why}`);
+  process.exit(code);
+};
+
+// Without this, Node would print the whole error, with the row or the text it is about.
+process.on("uncaughtException", (err) => fail(`ended by an error: ${kindOf(err)}`));
+
+let stop: ((close: { code: number; say: string }) => Promise<void>) | null = null;
+process.on("message", (msg: ToService) => {
+  if (msg.t === "start") void start(msg).catch((err) => {
+    const why = kindOf(err);
+    tell({ t: "failed", why });
+    fail(`could not start: ${why}`);
+  });
+  if (msg.t === "stop") void stop?.(CLOSE.restarting);
+  if (msg.t === "switched-off") void stop?.(CLOSE.switchedOff);
+});
+// The server is gone, however that came about: nobody is left to pass anything on.
+process.on("disconnect", () => (stop ? void stop(CLOSE.restarting) : process.exit(0)));
+process.on("SIGTERM", () => (stop ? void stop(CLOSE.restarting) : process.exit(0)));
+
+async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, { t: "start" }>) {
+  const store = new SmartStore(databaseUrl);
+  const door = new Door(paperclipUrl);
+  const access = new Access(async (documentId, signIn) => {
+    const answer = await door.ask(documentId, signIn);
+    if (answer.is !== "no" || answer.why !== "no-access") return answer;
+    // Paperclip says the same of a document that is gone. Whoever had it open may know the difference.
+    const there = await store.pool.query("select 1 from smart_documents where document_id = $1", [documentId]).catch(() => null);
+    return there?.rowCount === 0 ? { is: "no", why: "deleted" } : answer;
+  });
+  const history = new History(store);
+  const rooms = new Map<string, Room>();
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  let stopping = false;
+  let opening = 0;
+  let lingering: NodeJS.Timeout | null = null;
+
+  // What is in memory here may be older than what another process has saved by now: begin anew.
+  store.right.onLost = (why) => fail(`starting again: ${why}`, 75);
+  memory.start(() => wss.clients.size);
+  own.start();
+  watchMemory(() => wss.clients.size);
+
+  const letGoOfRight = () => {
+    if (lingering) clearTimeout(lingering);
+    lingering = setTimeout(() => {
+      if (rooms.size === 0 && opening === 0 && !stopping) void store.right.giveBack().catch((err) => console.error("[smarts] the right to write wasn't given back:", kindOf(err)));
+    }, LINGER_MS);
+  };
+  /** It may come only when whoever waited for it has been turned away: then it's given back like any other. */
+  const takeRight = async () => {
+    await store.right.take();
+    if (rooms.size === 0) letGoOfRight();
+    return true;
+  };
+  const roomFor = (documentId: string) => {
+    let room = rooms.get(documentId);
+    if (!room) {
+      room = new Room(documentId, store, (r) => {
+        if (rooms.get(r.id) !== r || r.conns.size > 0) return;
+        rooms.delete(r.id);
+        letGoOfRight();
+      });
+      rooms.set(documentId, room);
+    }
+    return room;
+  };
+
+  const expected = Buffer.from(secret);
+  const isServer = (req: http.IncomingMessage) => {
+    const given = Buffer.from(String(req.headers[SECRET_HEADER] ?? ""));
+    return given.length === expected.length && timingSafeEqual(given, expected);
+  };
+
+  const server = http.createServer((req, res) => {
+    const json = (status: number, body: unknown) => {
+      res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    void (async () => {
+      if (!isServer(req) || req.method !== "GET") return json(403, { code: "refused", error: "This address is for Paperclip's server only." });
+      if (req.url === "/metrics") return json(200, { ...metrics.snapshot(), access: access.counters, memory: await memory.report() });
+      const [, documentId, what, seq] = req.url?.match(READ) ?? [];
+      if (what === "history" && !seq) return json(200, { versions: await history.list(documentId, PAGE) });
+      const state = what === "at" && seq ? await history.at(documentId, PAGE, seq) : null;
+      if (!state) return json(404, { code: "no-version", error: "This version doesn't exist." });
+      res.writeHead(200, { "content-type": "application/octet-stream", "cache-control": "no-store" });
+      res.end(state);
+    })().catch((err) => {
+      console.error("[smarts] a request failed:", kindOf(err));
+      if (res.headersSent) res.destroy();
+      else if (err instanceof own.NoRoom) json(413, { code: "too-large", error: "This document is too large to show an earlier version." });
+      else json(503, { code: "failed", error: "Smarts aren't working right now." });
+    });
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => socket.destroy());
+    opening += 1;
+    void open(req, socket, head)
+      .catch((err) => {
+        console.error("[smarts] a document didn't open:", kindOf(err));
+        socket.destroy();
+      })
+      .finally(() => {
+        opening -= 1;
+        if (rooms.size === 0) letGoOfRight();
+      });
+  });
+
+  async function open(req: http.IncomingMessage, socket: Duplex, head: Buffer) {
+    /** `why`: for the log, if it isn't about the person. */
+    const refuse = (status: number, why?: string) => {
+      metrics.doorRefusals += 1;
+      if (why) console.error(`[smarts] a document didn't open: ${why}`);
+      socket.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
+    };
+    const documentId = req.url?.match(LIVE)?.[1];
+    if (!isServer(req)) return refuse(403);
+    if (!documentId) return refuse(404);
+    if (stopping) return refuse(503, "the service is stopping");
+    const signIn: SignIn = req.headers.cookie ? { cookie: req.headers.cookie } : {};
+    const first = await door.ask(documentId, signIn);
+    if (first.is === "unknown") return refuse(503, "Paperclip didn't say who may open it");
+    if (first.is === "no") return refuse(first.why === "signed-out" ? 401 : first.why === "off" ? 409 : 404);
+    // After a crash the right to write runs out within 15 seconds. What was asked before that is asked again.
+    if (!store.right.held && !(await Promise.race([takeRight(), new Promise<false>((go) => setTimeout(() => go(false), RIGHT_MS))]))) {
+      return refuse(503, "another process has the right to write");
+    }
+    const known = await store.pool.query<{ version: number }>("select storage_version as version from smart_documents where document_id = $1", [documentId]);
+    if (known.rows[0]?.version !== STORAGE_VERSION) return refuse(known.rows[0] ? 503 : 404, known.rows[0] && `it is stored in version ${known.rows[0].version}, which isn't known here`);
+    const askedAt = Date.now();
+    const answer = await door.ask(documentId, signIn);
+    if (answer.is !== "yes") return refuse(503, "Paperclip's answer changed while it opened"); // the page asks why, and comes again
+    if (!socket.destroyed && !stopping) enter(req, socket, head, documentId, signIn, answer.you, answer.may, askedAt);
+  }
+
+  function enter(req: http.IncomingMessage, socket: Duplex, head: Buffer, documentId: string, signIn: SignIn, you: { id: string; name: string }, may: May, askedAt: number) {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      metrics.connectionsOpened += 1;
+      alive.add(ws);
+      ws.on("pong", () => alive.add(ws));
+      const room = roomFor(documentId);
+      const conn: Conn = newConn(ws, you);
+      conn.send({ t: "welcome", connection: conn.id, user: conn.user, wall: { id: documentId }, may });
+      room.join(conn);
+      access.watch(room, conn, signIn, may, askedAt);
+      ws.on("message", (raw, isBinary) => {
+        let msg: Record<string, unknown> | null = null;
+        try {
+          if (!isBinary) msg = JSON.parse(raw.toString()) as Record<string, unknown> | null;
+        } catch {
+          // told below
+        }
+        if (!msg || typeof msg !== "object") return conn.send({ t: "error", error: "bad json" });
+        room.handle(conn, msg);
+      });
+      ws.on("close", () => room.leave(conn));
+      ws.on("error", () => ws.terminate());
+    });
+  }
+
+  const alive = new WeakSet<object>();
+  setInterval(() => {
+    for (const c of wss.clients) {
+      if (!alive.has(c)) c.terminate();
+      else {
+        alive.delete(c);
+        c.ping();
+      }
+    }
+  }, 20_000).unref();
+
+  stop = async (close) => {
+    if (stopping) return;
+    stopping = true;
+    setTimeout(() => fail("stopped before everything was closed; what wasn't confirmed stays in the browser", 0), STOP_MS).unref();
+    server.close();
+    // What has arrived is saved and confirmed first. Then everyone is sent away, and may come back to the next one.
+    await Promise.all([...rooms.values()].map((r) => r.settled()));
+    const gone = Promise.all([...wss.clients].map((c) => new Promise((go) => c.once("close", go))));
+    for (const c of wss.clients) c.close(close.code, close.say);
+    // What was on its way comes before their end of the connection. It is saved too, though nobody is left to confirm it to.
+    await Promise.race([gone, new Promise((go) => setTimeout(go, FAREWELL_MS))]);
+    await Promise.all([...rooms.values()].map((r) => r.settled()));
+    await store.right.end();
+    await store.close();
+    process.exit(0);
+  };
+
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  tell({ t: "listening", port: (server.address() as AddressInfo).port });
+  // "Ready" says that it can write, and read what is there: tried now, not when the first person comes.
+  opening += 1;
+  await store.right.take();
+  const newest = await store.pool.query<{ id: string }>("select document_id as id from smart_updates order by seq desc limit 1");
+  if (newest.rows[0]) await store.load(newest.rows[0].id, PAGE);
+  opening -= 1;
+  if (rooms.size === 0) letGoOfRight();
+  tell({ t: "ready" });
+}
+
+/** The ceiling is kept by counting (memory.ts). If the process grows past it all the same, it ends, and the server starts it again. */
+function watchMemory(people: () => number) {
+  if (process.platform !== "linux") return;
+  let over = 0;
+  setInterval(() => {
+    if (people() === 0) return void (over = 0);
+    const mb = Number(readFileSync("/proc/self/status", "utf8").match(/^VmRSS:\s+(\d+) kB/m)?.[1] ?? 0) / 1024;
+    over = mb > memory.CEILING_MB ? over + 1 : 0;
+    if (over === 3) fail(`${Math.round(mb)} MB in use, more than the ${memory.CEILING_MB} it may have`, 76);
+  }, 1_000).unref();
+}

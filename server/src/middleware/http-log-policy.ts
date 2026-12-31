@@ -11,6 +11,8 @@ const SILENCED_SUCCESS_API_PATHS = [
   /^\/api\/companies\/[^/]+\/live-runs(?:\/|$)/,
   /^\/api\/companies\/[^/]+\/sidebar-badges(?:\/|$)/,
   /^\/api\/heartbeat-runs\/[^/]+\/log(?:\/|$)/,
+  // Asked about once a second for everybody who has a Smart open, and for their edits.
+  /^\/api\/smarts\/[^/]+\/may$/,
 ];
 
 const SILENCED_SUCCESS_STATIC_PREFIXES = [

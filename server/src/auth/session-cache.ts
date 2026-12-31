@@ -6,6 +6,7 @@ import {
   installDrizzleTableSettlementHooks,
   publishCacheInvalidation,
 } from "../services/cache-invalidation-bus.js";
+import { noteSignInUnread, readsPermissionsUncached } from "../services/membership-read-cache.js";
 
 export type BetterAuthSessionUser = {
   id: string;
@@ -388,8 +389,14 @@ export async function resolveCachedBetterAuthSessionFromHeaders(
   const store = getSessionCacheStore(auth);
   const allowedCookieNames = resolveAllowedSessionCookieNames(store, options.fallbackCookieNames);
   const sessionCookiePairs = extractSessionTokenCookies(headers.get("cookie"), allowedCookieNames);
-  if (sessionCookiePairs.length === 0) {
-    const sessionValue = await getSession({ headers });
+  if (sessionCookiePairs.length === 0 || readsPermissionsUncached()) {
+    let sessionValue: unknown;
+    try {
+      sessionValue = await getSession({ headers });
+    } catch (error) {
+      noteSignInUnread();
+      throw error;
+    }
     const normalized = normalizeBetterAuthSessionValue(sessionValue);
     return normalized ? cloneSessionResult(normalized.result) : null;
   }
