@@ -148,7 +148,7 @@ test("a refused task that goes on with Claude does not start for an agent that c
 test("a task that both models refused does not start for another agent, and its page asks for another model", async ({ page, request }) => {
   await withList(page, request, "DECLINED-TEXT, DECLINED-BY-BOTH: write the report about the store room.", async ({ prefix, asked, handsTo }) => {
     const ends = "Choose another model for this task, then write again to go on.";
-    await expect(page.getByRole("status").filter({ hasText: ends })).toHaveText(`gpt-6.1-sol refused the task's text ("${WORDS}"), and Claude Opus 5.5 refused it too ("${WORDS}"). It went on once on a Claude model. ${ends}`, { timeout: 120_000 });
+    await expect(page.getByRole("status").filter({ hasText: ends })).toHaveText(`gpt-6.1-sol refused the task's text ("${WORDS}"), and Claude Opus 5.5 refused it too ("${WORDS}"). It went on once on Claude Opus 5.5. ${ends}`, { timeout: 120_000 });
     const refused = [["gateway/gpt-6.1-sol", true], ["gateway/claude-opus-5-5", true]];
     expect(asked()).toEqual(refused);
 
