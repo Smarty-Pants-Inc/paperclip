@@ -1638,7 +1638,7 @@ async function keepPublishedTurn(scope: string, root: string, execution: NativeE
   // The provider can map file modes on download. Compare the bytes, names and links, not the mapped modes.
   const saved = await localTreeChecksum(resolve(current, "runner"), ["--mode=0700", ...TURN_END_ONLY]);
   if (!saved || saved !== await sandboxTreeChecksum(runner, stateDirectory,
-    ["--mode=0700", ...archiveExcludeArgs(directory.excludeEntries), RUNNER_JOURNAL_EXCLUDE])) return false;
+    ["--mode=0700", ...archiveExcludeArgs(remoteHarnessBackupExcludeEntries(directory)), RUNNER_JOURNAL_EXCLUDE])) return false;
   const whole = stored.versionId && stored.versionId !== "null" && stored.etag
     ? await storeStillHolds(storage, stored)
     : await verifyDurableNativeHarnessBackup({ db: entry.sandboxLeaseDb, storage, ...stored, backupId: stored.id,
@@ -27789,7 +27789,7 @@ async function createRunnerdBackendWithinSessionClaim(
         if (typeof journal === "string") return `journal_${journal}`;
         const [directory] = persistenceProfile.directories, comparedAt = new Date();
         const folder = await sandboxTreeChecksum(activeRemoteRunner, remotePersistencePath(directory!)!,
-          [...archiveExcludeArgs(directory!.excludeEntries), RUNNER_JOURNAL_EXCLUDE]);
+          [...archiveExcludeArgs(remoteHarnessBackupExcludeEntries(directory!)), RUNNER_JOURNAL_EXCLUDE]);
         if (folder !== backup.folderSha256) return folder ? "folder_changed" : "folder_unread";
         const { normalizedSessionId, runnerInstanceId, completedAt } = JSON.parse(manifestBytes.toString("utf8")) as NativeHarnessBackupManifest;
         const keep = { db: input.db, backup, leaseId, since: keepSince, currentRunId: input.execution.binding.runId,
