@@ -1,9 +1,10 @@
 import { assertConfiguredTokenBrokerEndpointsAllowed } from "./token-broker/endpoint-policy.js";
 import { remoteEndpoint } from "./connection-methods.js";
-import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
+import { isGoogleWorkspaceConnectionConfig, type DeploymentExposure, type DeploymentMode } from "@paperclipai/shared";
 import { badRequest, HttpError } from "../../errors.js";
 import { assertPublicRemoteHttpEndpoint, parseRemoteHttpEndpoint, type RemoteHttpEndpointLookup } from "../remote-http-endpoint-guard.js";
 import { guardedRemoteHttpFetch, type GuardedRemoteHttpFetchOptions } from "../remote-http-fetch.js";
+import { httpAdapterPrivateEndpointAllowlist } from "../../adapters/http/remote-fetch.js";
 
 const REMOTE_HTTP_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -18,6 +19,18 @@ type RemoteHttpOptions = {
   remoteHttpRequest?: (url: string, init: RequestInit) => Promise<Response>;
 };
 
+/**
+ * Whether the operator of this server opened exactly this origin for MCP
+ * connections, although it is private: a service that runs beside the server,
+ * such as the organization's own memory. Only the server's environment can say
+ * so, never a connection. The value reads like the HTTP adapter's: exact
+ * origins, separated by commas. Link-local addresses stay denied.
+ */
+export function mcpPrivateEndpointAllowed(endpoint: string | URL): boolean {
+  const opened = httpAdapterPrivateEndpointAllowlist(process.env.PAPERCLIP_MCP_PRIVATE_ENDPOINT_ALLOWLIST ?? "");
+  return opened.size > 0 && opened.has(new URL(endpoint).origin.toLowerCase());
+}
+
 export function createToolRemoteHttp(options: RemoteHttpOptions) {
   function allowPrivateRemoteEndpoints() {
     return (
@@ -26,14 +39,14 @@ export function createToolRemoteHttp(options: RemoteHttpOptions) {
     );
   }
 
-  async function assertRemoteHttpUrlAllowed(value: string): Promise<string> {
+  async function assertRemoteHttpUrlAllowed(value: string, ownAddress = false): Promise<string> {
     const endpoint = parseRemoteHttpEndpoint(value, (message, code) =>
       badRequest(message, { code }),
     );
     await assertPublicRemoteHttpEndpoint(
       endpoint,
       {
-        allowPrivateNetwork: allowPrivateRemoteEndpoints(),
+        allowPrivateNetwork: allowPrivateRemoteEndpoints() || (ownAddress && mcpPrivateEndpointAllowed(endpoint)),
         lookup: options.remoteHttpEndpointLookup,
       },
       (message, code) => badRequest(message, { code }),
@@ -41,24 +54,30 @@ export function createToolRemoteHttp(options: RemoteHttpOptions) {
     return endpoint.toString();
   }
 
-  function remoteHttpFetchOptions(): GuardedRemoteHttpFetchOptions {
+  function remoteHttpFetchOptions(opened: boolean): GuardedRemoteHttpFetchOptions {
     return {
-      allowPrivateNetwork: allowPrivateRemoteEndpoints(),
+      allowPrivateNetwork: allowPrivateRemoteEndpoints() || opened,
       lookup: options.remoteHttpEndpointLookup,
       error: (message, code) => badRequest(message, { code }),
     };
   }
 
+  /**
+   * `ownAddress` says that `endpoint` is the connection's own MCP address. Only
+   * such a request may use the operator's list of private origins. Addresses
+   * that a server names, like sign-in metadata or a redirect, never do.
+   */
   async function requestRemoteHttpEndpoint(
     endpoint: URL,
     init: RequestInit,
+    { ownAddress = false }: { ownAddress?: boolean } = {},
   ): Promise<Response> {
     return options.remoteHttpRequest
       ? options.remoteHttpRequest(endpoint.toString(), {
           ...init,
           redirect: "manual",
         })
-      : guardedRemoteHttpFetch(endpoint, init, remoteHttpFetchOptions());
+      : guardedRemoteHttpFetch(endpoint, init, remoteHttpFetchOptions(ownAddress && mcpPrivateEndpointAllowed(endpoint)));
   }
 
   /**
@@ -125,7 +144,7 @@ async function fetchRemoteHttpUrl(
   async function assertRemoteEndpointAllowed(
     config: Record<string, unknown>,
   ): Promise<string> {
-    return assertRemoteHttpUrlAllowed(remoteEndpoint(config));
+    return assertRemoteHttpUrlAllowed(remoteEndpoint(config), !isGoogleWorkspaceConnectionConfig(config));
   }
 
   async function assertRemoteConnectionEndpointsAllowed(
