@@ -533,12 +533,16 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
             eq(heartbeatRuns.agentId, run.agentId),
             sql`${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,runId}' = ${run.id}`,
             sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}' = ${bound.id}`,
-            sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,snapshotId}' = ${authority.snapshotId}`)).limit(1);
+            // A program's extra save deliberately does not move its turn's receipt.
+            or(sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,snapshotId}' = ${authority.snapshotId}`,
+              sql`exists (select 1 from execution_workspace_snapshots s where s.company_id = ${run.companyId}
+                and s.execution_workspace_id = ${bound.id} and s.id = ${authority.snapshotId} and s.status = 'committed'
+                and s.source_run_id = ${heartbeatRuns.id})`))).limit(1);
         for (const writer of recovered) {
           const remote = remoteWorkspaceRunReferenceSchema.safeParse(writer.runnerProfileJson?.remoteWorkspace);
           if (!remote.success || remote.data.state !== "saved" || remote.data.workspaceId !== bound.id
-            || remote.data.epoch !== authority.epoch || remote.data.snapshotId !== authority.snapshotId) continue;
-          const receipt = await verifiedWorkspaceRepairReceipt(db, writer);
+            || remote.data.epoch !== authority.epoch || !remote.data.snapshotId) continue;
+          const receipt = await verifiedWorkspaceRepairReceipt(db, writer, authority.snapshotId);
           if (receipt) return { mode: "resume_preserved_workspace", preservationReceiptId: receipt };
         }
       }
