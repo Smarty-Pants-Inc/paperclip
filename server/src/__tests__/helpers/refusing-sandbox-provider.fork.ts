@@ -102,6 +102,7 @@ const waiting = [];
 const unless = (name, go) => existsSync(shared + "/" + name) ? void waiting.push({ name, go }) : go();
 /** A call the model makes in its running turn, when a file names one. */
 let calls = 0, turnId;
+const goalCalls = new Set();
 setInterval(() => {
   if (!turnId || !existsSync(shared + "/call.json")) return;
   renameSync(shared + "/call.json", shared + "/called.json");
@@ -112,8 +113,12 @@ setInterval(() => {
 setInterval(() => { for (const entry of waiting.splice(0)) unless(entry.name, entry.go); }, 25).unref();
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  // The program begins a turn for a new goal, also while one is running. Codex doesn't.
+  if (frame.method === "turn/started" && frame.params.turn.id === "provider-goal-turn-1") return;
   if (frame.method === "turn/started") turnId = frame.params.turn.id;
-  if (frame.method === "item/tool/call" || waiting.some(entry => entry.name === "hold-answer")) return unless("hold-answer", () => told(line));
+  // A session goal is controlled beside the running turn: its frames don't wait for that turn's answer.
+  const ofGoal = frame.method?.startsWith("thread/goal/") || goalCalls.delete(frame.id);
+  if (!ofGoal && (frame.method === "item/tool/call" || waiting.some(entry => entry.name === "hold-answer"))) return unless("hold-answer", () => told(line));
   told(line);
 });
 function told(line) {
@@ -195,6 +200,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (method === "thread/start" || method === "thread/resume") cwd = params.cwd ?? cwd;
   if (method === "turn/start") stopping = undefined;
+  if (method?.startsWith("thread/goal/")) goalCalls.add(id);
   if (method === "thread/start" || method === "thread/resume") tools = (params.dynamicTools ?? []).map(tool => tool.name);
   if (method === "thread/start") {
     thread = "talk-" + randomUUID();

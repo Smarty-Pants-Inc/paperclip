@@ -17,6 +17,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyMergeConfirmationWork } from "./merged-pr-confirmation-notifications.js";
+import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyNativeHarnessBackupExpiration } from "./native-harness-backup-expiration-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
@@ -12165,10 +12166,12 @@ export function issueService(db: Db) {
 
       if (blockParentUntilDone) {
         await childDb.transaction(async tx => {
-          await tx.select({ id: issues.id }).from(issues).where(and(
+          const [locked] = await tx.select().from(issues).where(and(
             eq(issues.companyId, parent.companyId), eq(issues.id, parent.id))).for("update");
           await assertAgentInteraction(tx, { companyId: parent.companyId, actorAgentId: actorAgentId ?? issueData.createdByAgentId,
             operation: "edit", issueId: parent.id, lock: true });
+          // Fork: a refusal here undoes the child as well.
+          if (locked && actorAgentId) await assertNoPersonMessageWaits(tx as unknown as Db, locked, { blockedByIssueIds: [child.id] }, issueData.actorRunId ?? null);
           const existingBlockers = await tx
             .select({ blockerIssueId: issueRelations.issueId })
             .from(issueRelations)
@@ -14485,6 +14488,9 @@ export function issueService(db: Db) {
           });
           assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
         }
+        // Fork: this answer counts, because the task is locked here. An agent that has no run names the company. The end of a native turn names neither,
+        // and can't be refused.
+        if (actorAgentId && (actorRunId || (companyGuard && !actorUserId))) await assertNoPersonMessageWaits(tx as Db, receiptExisting, { ...patch, blockedByIssueIds }, actorRunId ?? null);
         if (blockedByIssueIds !== undefined) {
           await assertOnboardingFirstTaskDependenciesAllowed(tx as Db, {
             companyId: receiptExisting.companyId,
@@ -15270,10 +15276,13 @@ export function issueService(db: Db) {
       return cleared;
     },
 
-    remove: (id: string, actorAgentId?: string | null) =>
+    remove: (id: string, actorAgentId?: string | null, actorRunId?: string | null) =>
       db.transaction(async (tx) => {
-        const [task] = await tx.select({ companyId: issues.companyId, parentId: issues.parentId,
-          executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
+        const [task] = await tx.select({ companyId: issues.companyId, parentId: issues.parentId, executionWorkspaceId: issues.executionWorkspaceId,
+          id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId, executionRunId: issues.executionRunId,
+        }).from(issues).where(eq(issues.id, id)).for("update");
+        // Fork: the task is locked here. A person's waiting message would go with it, as with a cancelled task.
+        if (task && actorAgentId) await assertNoPersonMessageWaits(tx as unknown as Db, task, { status: "cancelled" }, actorRunId ?? null);
         if (task) await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
           operation: "edit", issueId: id, lock: true });
         if (task && actorAgentId) await assertAgentDeletesNoTaskRecord(tx, { id, companyId: task.companyId });
@@ -16008,6 +16017,8 @@ export function issueService(db: Db) {
         // Terminal assignment records who owned the work, not a live execution
         // claim. Cleanup must preserve it; unfinished release still relinquishes it.
         const isTerminal = existing.status === "done" || existing.status === "cancelled";
+        // Fork: the task is locked here. Released, it has no agent any more that her message could reach.
+        if (actorAgentId && !isTerminal) await assertNoPersonMessageWaits(tx as unknown as Db, existing, { givenBack: true }, actorRunId ?? null);
         const releaseStatus =
           existing.status === "in_progress" ? "todo" : existing.status;
         await notifyTerminalWorkspaceWork(tx, `issue:${id}`);

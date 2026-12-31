@@ -24,6 +24,7 @@ import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
+import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
 import {
   ensureChannel,
   resolveAssigneeAgent,
@@ -716,7 +717,11 @@ export async function cancelTask(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
-  opts?: { heartbeat?: ReturnType<typeof heartbeatService> },
+  opts?: {
+    heartbeat?: ReturnType<typeof heartbeatService>;
+    /** Fork: the agent's run that asks. */
+    actorRunId?: string | null;
+  },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.cancel" });
   const parsed = TaskCancelSchema.safeParse(rawInput ?? {});
@@ -783,6 +788,10 @@ export async function cancelTask(
         });
       }
     }
+
+    // Fork: the task is locked here. "force" overrules another run, not a person who waits. Whoever has claimed the task is at work on it.
+    const holdsClaim = hadActiveLease && epochMatches && verifyClaimToken(issue.claimTokenHash, token);
+    if (actor.principalType === "agent" && !holdsClaim) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: "cancelled" }, opts?.actorRunId ?? null);
 
     const now = new Date();
     const clearingActiveWork = hadActiveLease || hadActiveRun;
@@ -871,7 +880,11 @@ export async function reopenTask(
   issueId: string,
   actor: HeadlessActorContext,
   rawInput: unknown,
-  opts?: { heartbeat?: ReturnType<typeof heartbeatService> },
+  opts?: {
+    heartbeat?: ReturnType<typeof heartbeatService>;
+    /** Fork: the agent's run that asks. */
+    actorRunId?: string | null;
+  },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.reopen" });
   const parsed = TaskReopenSchema.safeParse(rawInput ?? {});
@@ -938,6 +951,9 @@ export async function reopenTask(
         rootIssueId: activePauseHold.rootIssueId,
       });
     }
+
+    // Fork: the task is locked here. This way isn't for closed tasks alone: it sets an open one back too.
+    if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: targetStatus }, opts?.actorRunId ?? null);
 
     const blockerRows = await tx.execute<{ cnt: number }>(sql`
       SELECT count(*)::int AS cnt
