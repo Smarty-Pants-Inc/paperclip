@@ -1,17 +1,18 @@
-import { agents, agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRuns, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { getAgentWorkEligibility } from "@paperclipai/shared";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { parseObject } from "../../adapters/utils.js";
 import { HttpError } from "../../errors.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
-import { canTransferQueuedInput } from "../agent-interaction-delivery.js";
+import { agentInteractionDeliveryDenial, canTransferQueuedInput } from "../agent-interaction-delivery.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { describeAssignmentRefusal } from "../assignee-trust-boundary.js";
+import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { authorizationService } from "../authorization.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
 import { askedByPersonSql } from "./queued-run-line.js";
-import { modelMakerSql } from "./run-model.js";
+import { modelMakerSql, runModelMakerSql } from "./run-model.js";
 import { memberOwnAgentSql, runTaskSql } from "./run-slot-admission.js";
 import { hasModelRoom, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
@@ -157,6 +158,40 @@ async function moveWaitingRun(db: Db, run: Waiting, target: Coder) {
   if (typeof result === "string") return result;
   publishActivity(result.publication);
   return "moved";
+}
+
+export const CODING_PROVIDER_HANDOFF = "coding_provider_handoff";
+
+/** Only the native finalizer calls this, for a typed turn refusal, under the status decision's task lock.
+ * A provider slot isn't needed yet: the committed wake will take its usual place in the queue. */
+export async function codingRefusalHandoff(tx: Db, runId: string, issue: typeof i.$inferSelect) {
+  const { companyId, assigneeAgentId: agentId } = issue;
+  if (!codingProviderChoice() || !agentId || issue.status !== "in_progress" || issue.executionRunId !== runId ||
+      (issue.checkoutRunId && issue.checkoutRunId !== runId)) return null;
+  const [refused] = await tx.select({ id: r.id }).from(r).innerJoin(a, eq(a.id, r.agentId)).innerJoin(i, runTaskSql())
+    .where(and(eq(r.id, runId), eq(r.companyId, companyId), eq(r.agentId, agentId), eq(i.id, issue.id),
+      eq(r.runtimeMode, "native"), eq(r.driverKind, "pi_rpc"), isNotNull(r.startedAt), movableTask(),
+      sql`${r.runnerProfileJson} #>> '{nativeExecutionInput,provider,model}' is not null and ${runModelMakerSql()} = 'gpt'
+        and not (${askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`)})
+        and not exists (select 1 from ${statusDecisions} where ${statusDecisions.companyId} = ${companyId}
+          and ${statusDecisions.issueId} = ${issue.id} and ${statusDecisions.reasonCode} = ${CODING_PROVIDER_HANDOFF}
+          and ${statusDecisions.applicationState} = 'applied')`));
+  if (!refused) return null;
+  const coders = await readCoders(tx, [companyId]), source = coders.get(agentId);
+  if (!source || source.maker !== "gpt") return null;
+  const candidates = [...coders.values()].filter(coder => coder.group === source.group && coder.maker === "claude" && coder.room > 0)
+    .sort((a, b) => a.load - b.load || a.id.localeCompare(b.id));
+  for (const coder of candidates) {
+    const [target] = await tx.select({ config: a.adapterConfig, runtimeConfig: a.runtimeConfig }).from(a)
+      .where(and(eq(a.id, coder.id), eq(a.companyId, companyId), eq(group, source.group), eq(maker, "claude"), ready,
+        sql`${maxConcurrentRunsSql()} > (select count(*) from heartbeat_runs busy
+          where busy.agent_id = ${a.id} and busy.status = 'running')`)).for("share", { skipLocked: true });
+    if (!target || !isHeartbeatWakeOnDemandEnabled(target) || !await canTakeTask(tx, coder, issue) || await agentInteractionDeliveryDenial(tx, {
+      companyId, actorAgentId: agentId, targetAgentId: coder.id, operation: "assign", issueId: issue.id, delivery: true,
+    })) continue;
+    return { assigneeAgentId: coder.id, assigneeAdapterOverrides: overrides(issue, target.config) };
+  }
+  return null;
 }
 
 export async function chooseCodingProvider(db: Db, run: Waiting, coders: Map<string, Coder>, used: ModelSlots,

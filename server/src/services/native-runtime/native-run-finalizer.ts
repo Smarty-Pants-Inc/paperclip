@@ -2515,6 +2515,9 @@ export async function finalizeNativeRun(input: {
         priorStatusVersion: Number(authoritativeIssue.statusVersion),
         priorDecisionId: authoritativeIssue.lastStatusDecisionId,
         decision,
+        // piRefusal comes only from isPiPolicyRefusal on the bound turn's persisted failure.
+        codingTurnRefused: piRefusal && ownsProviderFailureDecision && !stopRequested && !reviewContext &&
+          !governanceGate && !pauseHold && terminalState === "failed" && input.workspaceFinalizeStatus === "succeeded",
         requirePreservedResultFinalization: preservedResultFinalization ?? undefined,
         companyStoppedResultId: input.workspaceFinalizeStatus === "succeeded" && terminalState === "succeeded"
           && stoppedByCompanyOnly(run) ? resultRow.id : undefined,
