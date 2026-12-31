@@ -2418,7 +2418,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     async function lockIssueExecutionClaim(tx: Db) {
       const [owner] = issueId ? await tx.select({
         assigneeAgentId: issues.assigneeAgentId,
-        conversationAgentId: issues.conversationAgentId,
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
@@ -2433,7 +2432,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return { ownsIssue, blocked: true };
       };
       // A retry or an older controller can have queued this run outside fresh admission.
-      if (issueId && owner?.conversationAgentId && await steeredReleaseHoldsChat(tx, run.companyId, issueId)) {
+      if (issueId && owner && await steeredReleaseHoldsChat(tx, run.companyId, issueId)) {
         return declined("steered_release_pending");
       }
       if (issueId && savedDecision(run) && !await savedRunCurrent(tx, run, "claim")) {
@@ -7824,7 +7823,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           // A swept execution lock does not settle the last turn's cancelled wakes. Save this
           // request instead of admitting it or recursively resuming the apparent head ahead of them.
-          if (isConversation(issue) && await steeredReleaseHoldsChat(tx, issue.companyId, issue.id)) {
+          if (await steeredReleaseHoldsChat(tx, issue.companyId, issue.id)) {
             const report = reason === CHAT_COMPLETION_WAKE_REASON && opts.requestedByActorType === "system" && opts.requestedByActorId === "chat_completion_delivery";
             continuationWait = { reason: report ? "steered_report_wait" : "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
             return deferBlockedExecution(continuationHold());

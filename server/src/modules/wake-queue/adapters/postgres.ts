@@ -2343,7 +2343,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // A stale-lock sweep or another server may have moved the issue on to a different run.
         // Releasing this lock is safe, but no drain may pass the unfinished handback. This pass's own is finished: a note
         // the worker wrote again for this run meanwhile must not stop the only drain that may start what waits.
-        if (issueRow?.conversationAgentId && await steeredReleaseHoldsChat(tx, input.companyId, issueRow.id, input.steeredWakesReleased ? run.id : undefined)) {
+        if (issueRow && await steeredReleaseHoldsChat(tx, input.companyId, issueRow.id, input.steeredWakesReleased ? run.id : undefined)) {
           if (!input.resumeStrandedQueue) await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: issueRow.id });
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }

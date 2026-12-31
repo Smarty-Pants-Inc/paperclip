@@ -14,14 +14,15 @@ import { issueService } from "../services/issues.js";
 import { claimFirstTurnQueuedInput, type FirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { ensureSteeredWakeRelease, pendingSteeredWakeReleases } from "../services/pending-steered-wake-release.js";
 import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-// An older server could take a picture into a task's first turn or steer it into the running turn.
-// A new server can still find either receipt when it closes the run, even though it won't issue one now.
+// A picture on a task goes into the first turn or joins the running one. When the run is closed, a picture that nobody
+// copied gets its request back, and a hand-back that fails is tried again before anything else begins on the task.
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a message with a file in a first turn that was lost (fork)", () => {
   let db: ReturnType<typeof createDb>;
@@ -41,7 +42,7 @@ const support = await getEmbeddedPostgresTestSupport();
   } as never).releaseIssueExecution({ ...input, now: new Date(), suppressImmediateRecovery: true });
 
   async function lost(input: { owner?: string; beside?: "text" | "picture"; file?: boolean; running?: boolean; stopped?: boolean;
-    answered?: boolean; steered?: boolean; sealed?: boolean } = {}) {
+    answered?: boolean; steered?: boolean; sealed?: boolean; tooLarge?: boolean } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), taskId = randomUUID(), openingId = randomUUID(), messageId = randomUUID();
     const at = (seconds: number) => new Date(Date.now() - 600_000 + seconds * 1000);
     await db.insert(companies).values({ id: companyId, name: "Made-up", issuePrefix: companyId.slice(0, 8) });
@@ -49,7 +50,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(issues).values({ id: taskId, companyId, title: "Check March", status: "in_progress", workMode: "standard", assigneeAgentId: agentId, responsibleUserId: input.owner });
     const messageIds = [messageId];
     const attach = async (id: string, name: string) => {
-      const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: id, originalFilename: name, contentType: "image/png", byteSize: 3, sha256: "0".repeat(64) }).returning();
+      const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: id, originalFilename: name, contentType: "image/png", byteSize: input.tooLarge ? 10 * 1024 * 1024 + 1 : 3, sha256: "0".repeat(64) }).returning();
       await db.insert(issueAttachments).values({ companyId, issueId: taskId, assetId: asset!.id, issueCommentId: id });
     };
     await db.insert(issueComments).values([openingId, messageId].map((id, i) => ({ id, companyId, issueId: taskId, authorType: "user" as const,
@@ -114,7 +115,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   async function pictureAndTexts() {
-    const f = await lost({ owner: "sam", beside: "text", running: true, steered: true });
+    const f = await lost({ owner: "sam", beside: "text", running: true, steered: true, tooLarge: true });
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
     const before = f.messageIds[0]!, later = randomUUID(), last = randomUUID(), other = randomUUID();
     const ids = [...f.messageIds, later, last, other];
@@ -273,9 +274,9 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(comments.filter(row => row.authorType === "system" && row.body.includes("send the files again"))).toHaveLength(1);
   });
 
-  async function installed(f: Awaited<ReturnType<typeof lost>>) {
+  async function installed(f: Awaited<ReturnType<typeof lost>>, runId = f.first) {
     const [asset] = await db.select().from(assets).where(eq(assets.companyId, f.companyId));
-    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, runId: f.first,
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, runId,
       action: "runner.artifact_install", entityType: "issue", entityId: f.taskId, details: { artifactId: asset!.id,
         destination: `message-file-${asset!.id}.png`, byteSize: asset!.byteSize, sha256: asset!.sha256, outcome: "completed" } });
   }
@@ -304,13 +305,12 @@ const support = await getEmbeddedPostgresTestSupport();
       wakeCommentId: f.openingId, wakeCommentIds: [f.openingId], executionContinuation: { messages: [{ id: f.messageId, body: "What is wrong here?" }] } } });
   }
 
-  it("returns the picture when a retry starts with only the words in history and fails", async () => {
+  it("a retry with only the words in history takes the picture in, and returns it when it fails, too", async () => {
     const f = await lost(), retry = await retryWithHistory(f);
     expect(await f.delivered()).toBe(true);
-    expect(await f.claim(retry)).toBeNull();
-    await f.event(retry, 1, "turn.started");
     // The claim must have settled the old receipt already, without a second close to rescue it.
-    expect(await f.delivered()).toBe(false);
+    expect(await f.claim(retry)).toContain("download_artifact");
+    await f.event(retry, 1, "turn.started");
     expect(await f.owners()).toEqual({ runs: 0, waiting: 1 });
     await f.close(f.first);
     await f.ends(retry, "failed");
@@ -340,22 +340,21 @@ const support = await getEmbeddedPostgresTestSupport();
       .toHaveLength(outcome === "installed" ? 1 : 0);
   });
 
-  it("restores the cancelled wake when a retry finds an old steer of a picture", async () => {
+  it("restores the cancelled wake when a retry finds a lost steer of a picture, and takes the picture in", async () => {
     const f = await lostSteer("unread"), retry = await retryWithHistory(f);
-    expect(await f.claim(retry)).toBeNull();
+    expect(await f.claim(retry)).toContain("download_artifact");
     const [returned] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
     expect(returned).toMatchObject({ status: "deferred_issue_execution", payload: { steeredWakeReleasedFromRun: f.first } });
     expect(queuedCommentIdsFromWakePayload(returned!.payload)).toEqual([f.messageId]);
   });
 
-  it("does not silently strip the picture on replay of an old task seal, even before a switch to planning", async () => {
+  it("does not silently strip the picture on replay of a task's seal after a switch to planning", async () => {
     const f = await lost({ running: true, sealed: true });
     for (const workMode of ["standard", "planning"]) {
       await db.update(issues).set({ workMode }).where(eq(issues.id, f.taskId));
       const repeat = await f.claim(f.first);
       expect(repeat).toContain("What is wrong here?");
-      expect(repeat).not.toContain("download_artifact");
-      expect(repeat).toContain("files that are no longer available to this turn");
+      expect(repeat).toContain(workMode === "standard" ? "download_artifact" : "files that are no longer available to this turn");
     }
   });
 
@@ -384,6 +383,46 @@ const support = await getEmbeddedPostgresTestSupport();
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.taskId));
     expect(comments.filter(row => row.authorType === "system" && row.body.includes(`#comment-${f.messageId}`)))
       .toHaveLength(which === "named" ? 1 : 0);
+  });
+
+  // The answer is there, but the step that gives the uncopied picture its request back can't take its lock.
+  it.each(["steered", "first turn"])("a hand-back that fails on a task is made up for, and nothing passes it meanwhile: %s", async mode => {
+    const steered = mode === "steered", f = await lost({ running: true, steered });
+    const now = new Date(), turnId = `turn-of-${f.first}`;
+    if (steered) await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, f.wakeId));
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.first, agentId: f.agentId, seq: 3, eventType: "item.completed", sourceEventId: randomUUID(),
+      payload: { prpEvent: { turnId, itemId: `${turnId}:final`, payload: { kind: "agentMessage", channel: "final", text: "March checked.", answers: [f.openingId] } } } });
+    await f.event(f.first, 4, "turn.completed");
+    await f.ends(f.first, "succeeded", steered ? { queuedSteeringAcknowledgements: { [f.messageId]: {
+      status: "acknowledged", queueId: f.wakeId, turnId, afterEventSeq: 1, acknowledgedAt: now.toISOString() } } } : {});
+    const laterId = randomUUID();
+    await db.insert(issueComments).values({ id: laterId, companyId: f.companyId, issueId: f.taskId, authorType: "user", authorUserId: "sam", body: "And April." });
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "sam", payload: { issueId: f.taskId, commentId: laterId, _paperclipWakeContext: {
+        issueId: f.taskId, taskId: f.taskId, source: "issue.comment", wakeReason: "issue_commented", commentId: laterId, wakeCommentId: laterId, wakeCommentIds: [laterId] } } });
+    const others = () => db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), ne(heartbeatRuns.id, f.first)));
+    const other = createDb(temporary.connectionString, { maxConnections: 1 });
+    try {
+      await other.transaction(async tx => {
+        await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)).for("update");
+        await f.close(f.first);
+        expect(await others(), "the later text doesn't pass it").toEqual([]);
+        expect((await pendingSteeredWakeReleases(db, { companyId: f.companyId })).map(run => run.id), "the worker finds it").toEqual([f.first]);
+      });
+    } finally { await other.$client.end({ timeout: 0 }); }
+    await f.close(f.first);
+    expect(await pendingSteeredWakeReleases(db, { companyId: f.companyId })).toEqual([]);
+    const opened = (await others()).flatMap(row => row.context?.wakeCommentIds as string[]);
+    expect(opened.filter(id => id === f.messageId), "once").toHaveLength(1);
+    expect(opened[0]).toBe(f.messageId);
+  }, 60_000);
+
+  it("leaves no note for a task whose turn took in texts only", async () => {
+    const f = await lost({ running: true, steered: true, file: false });
+    await f.ends(f.first, "succeeded", { queuedSteeringAcknowledgements: { [f.messageId]: {
+      status: "acknowledged", queueId: f.wakeId, turnId: `turn-of-${f.first}`, afterEventSeq: 1, acknowledgedAt: new Date().toISOString() } } });
+    await ensureSteeredWakeRelease(db, { companyId: f.companyId, runId: f.first });
+    expect(await pendingSteeredWakeReleases(db, { companyId: f.companyId })).toEqual([]);
   });
 
   async function handover(f: Awaited<ReturnType<typeof lost>>) {
@@ -563,15 +602,21 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.owners()).toEqual({ runs: 0, waiting: 0 });
   });
 
-  it("gets its own run once when a new retry begins before the lost run is closed", async () => {
+  it("goes into a new retry that begins before the lost run is closed, and gets no run of its own beside it", async () => {
     const f = await lost(), retry = await f.run(300, { retryOfRunId: f.first });
-    expect(await f.claim(retry)).toBeNull();
+    expect(await f.claim(retry)).toContain("download_artifact");
     await f.event(retry, 1, "turn.started");
     await f.close(f.first);
-    await f.event(retry, 2, "turn.completed");
+    expect(await f.owners()).toEqual({ runs: 0, waiting: 1 });
+    await installed(f, retry);
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: retry, agentId: f.agentId, seq: 2, eventType: "item.completed", sourceEventId: randomUUID(),
+      payload: { prpEvent: { turnId: `turn-of-${retry}`, itemId: "answer:final", payload: { kind: "agentMessage", channel: "final", text: "The total is off by one.", answers: [] } } } });
+    await f.event(retry, 3, "turn.completed");
     await f.ends(retry, "succeeded");
     await f.close(retry);
-    expect(await f.owners()).toEqual({ runs: 1, waiting: 0 });
+    expect(await f.owners()).toEqual({ runs: 0, waiting: 0 });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.taskId));
+    expect(comments.filter(row => row.authorType === "system")).toHaveLength(0);
   });
 
   it.each([["after a person's Stop", { stopped: true }], ["without a file", { file: false }], ["when its turn ended", { answered: true }]] as const)(
