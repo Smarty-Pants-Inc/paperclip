@@ -1385,7 +1385,8 @@ export function createAutomaticQueuedCommentSteering(db: Db, options: { automati
       if (refused && !adapter.isDeliveryUncertain(error, true)) await release.withLockedTarget(input, async (_locked, tx, wake) => {
         const run = await lockRun(tx);
         // Fork: the place can have ended already, or be the next owner's. This send has failed all the same, and stops holding the message.
-        const placeIsOurs = !refused.identity || !placedByCaller(refused.identity) || await isStillCallersPlace(tx, refused.identity);
+        // Until that is written nobody else sends it: a place that is as this send made it is its own, also when the run has another owner by now.
+        const placeIsOurs = !refused.identity || !placedByCaller(refused.identity) || await isStillCallersPlace(tx, refused.identity, true);
         const result = parseObject(run?.result);
         const [written] = await tx.update(heartbeatRuns).set({ resultJson: { ...result,
           automaticSteeringSends: automaticSteeringSends(result).map(saved =>

@@ -192,11 +192,15 @@ async function giveBack(db: Db, open: OpenAcceptance, attempt: Attempt) {
 /**
  * Settles what the journal decides. True: only the Runner can say it, or nobody, or the message has a sender that can still send it.
  */
-async function settleFromJournal(db: Db, open: OpenAcceptance): Promise<boolean> {
+async function settleFromJournal(db: Db, open: OpenAcceptance, beforeStart = false): Promise<boolean> {
   const attempt = await attemptOf(db, open);
   const steer = await journaledSteer(db, open);
   if (steer.state === "waiting" || steer.state === "unknown" || steer.state === "gone") return true;
-  if (steer.state === "not_sent" && (attempt.routed || !attempt.gone)) return true;
+  if (steer.state === "not_sent" && (attempt.routed || !attempt.gone)) {
+    // A routed Steer keeps its place, and this server's worker sends it again once the run is attached. It takes only answers that are held.
+    if (beforeStart && attempt.routed) await settle(db, open, tx => answerCustody.refuseSteer(tx, open.binding, open.binding.runId, open.messageId));
+    return true;
+  }
   const settled = steer.state === "accepted" ? await confirm(db, open, steer.turnId)
     : steer.state === "not_sent" ? await giveBack(db, open, attempt)
       // The record of the send stays: this turn is not asked twice, and the message is delivered after this run.
@@ -272,7 +276,7 @@ export async function sentBeforeAndForgotten(db: Db, context: RunIdentityContext
  */
 export async function settleAcceptanceLeftOpen(db: Db, runId: string): Promise<LeftOpen | null> {
   const open = await openAcceptance(db, runId);
-  return open && await settleFromJournal(db, open) ? open.mark : null;
+  return open && await settleFromJournal(db, open, true) ? open.mark : null;
 }
 
 /**
