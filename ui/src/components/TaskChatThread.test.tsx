@@ -21,6 +21,7 @@ import {
   TaskChatThread,
 } from "./TaskChatThread";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
+import { TaskChatRunnerTurn } from "./task-chat/TaskChatRunnerTurn";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { IssueChatThread } from "./IssueChatThread";
 import { TaskChatAgentIdentity, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
@@ -5975,6 +5976,88 @@ describe("TaskChatThread Paperclip Runner queue", () => {
   function occurrenceCount(text: string) {
     return container.textContent?.split(text).length! - 1;
   }
+
+  const continuation = "The agent goes on by itself as soon as there is a free place.";
+  const previous = { ...nativeRunningRun(), runId: "run-1", status: "succeeded", finishedAt: "2026-08-25T18:01:00.000Z" };
+  const next = { ...nativeRunningRun(), runId: "next", retryOfRunId: previous.runId, status: "scheduled_retry",
+    startedAt: null, createdAt: previous.finishedAt };
+  const execution = {
+    phase: "retry_scheduled" as const, label: "Retry scheduled", cause: "pi_tool_call_limit_reached",
+    lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+    nextAction: null, permittedActions: [], predecessorRunId: previous.runId, successorRunId: null,
+  };
+
+  const interruption = { intentId: null, responsibility: "system" as const, state: "retry_scheduled" as const,
+    observedRunId: next.runId, sourceRunIds: [next.runId], nextRetryAt: null, canRetry: false, userAction: null };
+
+  it("does not repeat a standalone turn's wait in its header and footer", () => {
+    const retry = { ...execution, cause: "transient_failure" };
+    render(<TaskChatRunnerTurn items={[]} status="scheduled_retry" execution={retry} startedAtMs={null} />);
+    expect(occurrenceCount("Retry scheduled")).toBe(1);
+    render(<TaskChatRunnerTurn items={[]} status="running" execution={retry} pendingWaitLabel="Retry scheduled" startedAtMs={null} />);
+    expect(occurrenceCount("Retry scheduled")).toBe(0);
+  });
+
+  it("says once that work continues after the tool limit and drops stale retry words at start and reload", async () => {
+    const props = { comments: [], onAdd: async () => {}, issueStatus: "in_progress" as const };
+    const waiting = { ...next, scheduledRetryReason: execution.cause, execution };
+    renderThread({ ...props, linkedRuns: [previous, waiting] });
+    await settleThreadLayout();
+    expect(occurrenceCount(continuation)).toBe(1);
+    expect(container.textContent).not.toContain("Retry scheduled");
+    expect(container.textContent).not.toContain("is in.");
+
+    const running = { ...waiting, id: next.runId, status: "running", startedAt: next.createdAt };
+    // The live read wins before history refreshes. A fresh mount has no remembered transition.
+    renderThread({ ...props, linkedRuns: [previous, waiting], activeRun: running, interruption });
+    expect(container.textContent).not.toContain(continuation);
+    expect(container.textContent).not.toContain("Retry scheduled");
+    render(<TaskChatThread key="reload" {...props} linkedRuns={[previous, running]} interruption={interruption} />);
+    await settleThreadLayout();
+    expect(container.textContent).not.toContain(continuation);
+    expect(container.textContent).not.toContain("Retry scheduled");
+  });
+
+  it("uses the exact predecessor even when both server projections say retry", async () => {
+    const waiting = { ...next, retryOfRunId: null, execution: { ...execution, cause: null } };
+    renderThread({ comments: [], onAdd: async () => {}, linkedRuns: [previous, waiting], interruption });
+    await settleThreadLayout();
+    expect(occurrenceCount(continuation)).toBe(1);
+    expect(container.textContent).not.toContain("Retry scheduled");
+  });
+
+  it.each([
+    ["answer", "user-1", "Your answer is in. "],
+    ["message", "user-1", "Your message is in. "],
+    ["answer", "another-user", ""],
+  ])("names only the viewer's waiting %s (viewer: %s) without an execution projection", async (kind, viewer, prefix) => {
+    const createdAt = new Date("2026-08-25T18:00:55.000Z");
+    const comment = { ...queuedComment, createdAt, updatedAt: createdAt };
+    const source = kind === "answer" ? { kind: "interaction" as const, interactionKind: "ask_user_questions", interactionId: comment.id } : undefined;
+    renderThread({ comments: [comment], currentUserId: viewer, onAdd: async () => {},
+      queuedCommentQueue: { ...queue, entries: [{ ...queue.entries[0]!, comment, source }] },
+      linkedRuns: [previous, { ...next, status: "queued" }],
+    });
+    await settleThreadLayout();
+    expect(occurrenceCount(continuation)).toBe(1);
+    expect(container.textContent).toContain(prefix + continuation);
+    if (!prefix) expect(container.textContent).not.toMatch(/Your (answer|message) is in\./);
+    expect(container.textContent).not.toContain("Retry scheduled");
+  });
+
+  it.each([
+    ["failed", "transient_failure", "Retry scheduled"],
+    ["failed", "", "Retry scheduled"],
+    ["succeeded", "provider_limit_wait", "Waiting for provider usage"],
+    ["succeeded", "storage_unavailable_wait", "Waiting for storage"],
+  ])("keeps the scheduled wait for %s / %s", async (status, cause, label) => {
+    renderThread({ comments: [], onAdd: async () => {}, linkedRuns: [
+      { ...previous, status }, { ...next, execution: { ...execution, cause, label } },
+    ] });
+    await settleThreadLayout();
+    expect(occurrenceCount(label)).toBe(1);
+    expect(container.textContent).not.toContain(continuation);
+  });
 
   it("keeps a chat follow-up in the conversation while its previous turn finishes", async () => {
     const props = {

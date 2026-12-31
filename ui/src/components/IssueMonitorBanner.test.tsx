@@ -333,7 +333,13 @@ it("hides IssueScheduledRetryCard for quiet infrastructure waits and tucks raw e
     expect(overdueCard.textContent).toContain("Retry now");
   }
 
+  const toolLimit = renderCard("pi_tool_call_limit_reached", "internal limit notice");
+  expect(toolLimit.textContent).toContain("The agent goes on by itself as soon as there is a free place.");
+  expect(toolLimit.textContent).not.toMatch(/retry|internal limit notice/i);
+  expect(findButton(toolLimit, "Continue now")).toBeDefined();
+
   const transientCard = renderCard("transient_failure", "ECONNRESET 10.0.0.12:5432 socket hang up");
+  expect(transientCard.textContent).toContain("Retry scheduled");
   expect(transientCard.textContent).toContain("Paperclip will retry automatically.");
   expect(transientCard.textContent).not.toContain("ECONNRESET 10.0.0.12:5432");
 
