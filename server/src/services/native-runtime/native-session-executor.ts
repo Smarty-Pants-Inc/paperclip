@@ -26851,7 +26851,13 @@ async function createRunnerdBackendWithinSessionClaim(
       throw new Error("runner_harness_state_mismatch: restored_provider_identity_changed");
     }
     if (conversationsGoBack()) await (await import("./history-step-back.fork.js")).continueHistoryAfterSave(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
-      normalizedSessionId: nativeSessionKey(input.execution), backupRoot: backup.root }); // Fork
+      normalizedSessionId: nativeSessionKey(input.execution), backupRoot: backup.root,
+      restored: input.execution.provider.kind === "pi_rpc" && remoteTarget.transport === "sandbox" && remoteTarget.leaseId
+        && remoteStateDirectory && input.execution.binding.issueId && input.toolCatalogStartup && input.recoveryPurpose === "execution" ? {
+        owner: input.toolCatalogStartup.claim, leaseId: remoteTarget.leaseId,
+        agentId: input.execution.binding.agentId, issueId: input.execution.binding.issueId, savedRunId: restored.runnerState.runId,
+        providerSessionId: restored.providerSessionIdentity.providerSessionId, runner: remoteCommandRunner, stateDirectory: remoteStateDirectory,
+      } : undefined }); // Fork
     return backup;
   };
 
