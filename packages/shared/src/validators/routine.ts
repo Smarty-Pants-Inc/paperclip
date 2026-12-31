@@ -156,8 +156,11 @@ export const createRoutineTriggerSchema = z.discriminatedUnion("kind", [
   }),
   baseTriggerSchema.extend({
     kind: z.literal("webhook"),
+    // No default: a webhook that an agent adds stays off unless the call turns it on.
+    enabled: z.boolean().optional(),
     setupPending: z.boolean().optional(),
-    signingMode: z.enum(ROUTINE_TRIGGER_SIGNING_MODES).optional().default("bearer"),
+    // The only mode that writes the event's contents into the routine's task.
+    signingMode: z.enum(ROUTINE_TRIGGER_SIGNING_MODES).optional().default("app_webhook"),
     replayWindowSec: z.number().int().min(30).max(86_400).optional().default(300),
   }),
   baseTriggerSchema.extend({

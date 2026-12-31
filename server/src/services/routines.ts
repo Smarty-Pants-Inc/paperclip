@@ -192,7 +192,7 @@ export type RoutineActor = Actor & {
 };
 
 export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
-  "Agents can only create authenticated webhook triggers. Use signingMode \"bearer\" (the default) or a signed mode such as \"hmac_sha256\".";
+  "Agents can only create authenticated webhook triggers. When you add or change one, use `signingMode: app_webhook`: that mode writes the event's contents into the task that the routine's agent gets. The sender then sends `Authorization: Bearer <key>` or signs the body with the key in `X-Hub-Signature-256`.";
 
 function assertAgentWebhookAuthenticated(actor: Actor, signingMode: string | null | undefined) {
   if (actor.agentId && signingMode === "none") throw forbidden(AGENT_UNAUTHENTICATED_WEBHOOK_ERROR);
@@ -3310,7 +3310,8 @@ export function routineService(
             routineId: routine.id,
             kind: input.kind,
             label: input.label ?? null,
-            enabled: input.enabled ?? true,
+            // An agent turns its webhook on by saying so; otherwise a person does.
+            enabled: input.enabled ?? !(input.kind === "webhook" && actor.agentId),
             setupPending: input.kind === "webhook" && input.setupPending === true,
             cronExpression: input.kind === "schedule" ? input.cronExpression : null,
             timezone: input.kind === "schedule" ? (input.timezone || "UTC") : null,
@@ -3910,15 +3911,17 @@ export function routineService(
             && triggerSnapshot.cronExpression && triggerSnapshot.timezone
             ? nextCronTickInTimeZone(triggerSnapshot.cronExpression, triggerSnapshot.timezone, now)
             : null;
+          // An agent's restore turns no webhook on: one that is off, removed, in a test or made anew here stays that way.
+          const keepsWebhookOff = Boolean(actor.agentId) && triggerSnapshot.kind === "webhook";
           const baseValues = {
             companyId: locked.companyId,
             routineId: locked.id,
             kind: triggerSnapshot.kind,
             label: triggerSnapshot.label,
-            enabled: triggerSnapshot.enabled,
+            enabled: triggerSnapshot.enabled && (!keepsWebhookOff || (current?.enabled === true && !current.archived)),
             cronExpression: triggerSnapshot.kind === "schedule" ? triggerSnapshot.cronExpression : null,
             timezone: triggerSnapshot.kind === "schedule" ? triggerSnapshot.timezone : null,
-            setupPending: triggerSnapshot.setupPending ?? current?.setupPending ?? false,
+            setupPending: (keepsWebhookOff && current?.setupPending) || (triggerSnapshot.setupPending ?? current?.setupPending ?? false),
             archived: false,
             publicId: triggerSnapshot.kind === "webhook" ? (current?.publicId ?? webhookSecret?.publicId ?? triggerSnapshot.publicId) : null,
             secretId: triggerSnapshot.kind === "webhook" ? (current?.secretId ?? webhookSecret?.secretId ?? null) : null,

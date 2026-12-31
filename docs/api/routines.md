@@ -141,6 +141,8 @@ POST /api/routines/{routineId}/revisions/{revisionId}/restore
 
 Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger. Optionally pass `{ "expectedLatestRevisionId": "{latestRevisionId}" }` in the JSON body to guard against restoring over newer concurrent edits (`409 Conflict` when stale).
 
+When an agent restores a revision, no webhook is switched on by it: one that is off, removed, or in a test stays off or in its test, and one that has to be recreated starts off. When a person restores a revision, each webhook is as it was in that revision. Schedules are always as they were in that revision.
+
 ## Add Trigger
 
 ```
@@ -169,7 +171,12 @@ Three trigger kinds:
 }
 ```
 
-Signing modes: `bearer` (default), `app_webhook`, `hmac_sha256`, `github_hmac`, and `none`.
+Signing modes: `app_webhook` (default), `bearer`, `hmac_sha256`, `github_hmac`,
+`fireflies_hmac`, and `none`. `app_webhook` also writes the event's contents
+into the task of each run.
+A webhook that an agent adds is off unless the call sends `enabled: true`. One
+that a person adds is on unless the call sends `enabled: false`. While a webhook
+is off, every event gets `409`.
 The replay window applies to `hmac_sha256` only: 30–86400 seconds (default 300).
 Creating a webhook returns `trigger` and one-time `secretMaterial` containing
 `webhookUrl` and `webhookSecret`. Save the secret before closing the dialog.
@@ -239,12 +246,13 @@ request using its own secret; an agent or user API key is not a substitute.
 
 | Mode | Headers and signature |
 |------|-----------------------|
+| `app_webhook` | `Authorization: Bearer <webhookSecret>`, or `X-Hub-Signature-256: sha256=<hex>`; HMAC-SHA256 over the exact body bytes, without a timestamp. A request that carries a signature must have a valid one, even if it also sends the secret. |
 | `bearer` | `Authorization: Bearer <webhookSecret>` |
 | `hmac_sha256` | `X-Paperclip-Timestamp` (Unix seconds or milliseconds) and `X-Paperclip-Signature: sha256=<hex>`; HMAC-SHA256 over the timestamp string, a dot, and the exact body bytes |
 | `github_hmac` | `X-Hub-Signature-256: sha256=<hex>`; HMAC-SHA256 over the exact body bytes, without a timestamp. `X-Paperclip-Signature` is also accepted. Configure GitHub to send JSON. |
 | `none` | No signature. Anyone with the generated URL can fire the trigger; keep it private. |
 
-For a bearer trigger:
+For an `app_webhook` or `bearer` trigger:
 
 ```sh
 curl --fail-with-body "$WEBHOOK_URL" \
@@ -286,7 +294,7 @@ routine history; authentication and creation provenance do not certify the
 payload's privacy. See the [Sentry tutorial](../guides/board-operator/sentry-run-failure-repairs.md)
 for source-side scrubbing and setup checks.
 
-For bearer, GitHub HMAC, and unsigned triggers, send a stable `Idempotency-Key`
+For app, bearer, GitHub HMAC, and unsigned triggers, send a stable `Idempotency-Key`
 when retrying a delivery to receive the original run without creating another
 task. Timestamped HMAC rejects an identical signed delivery with `409`, even
 inside the replay window; stale timestamps and invalid secrets/signatures return
@@ -374,13 +382,13 @@ The routine detail page keeps **Runs** and **Activity** in the routine sidebar. 
 
 ## Webhook setup and connection checks
 
-Create a webhook trigger with `setupPending: true` to configure it. While setup is pending, authenticated deliveries return `202` with `{ "status": "test_received", "test": true, "routineStarted": false, "linkedIssueId": null }`. They never create a routine run, task, or agent wakeup. This state survives refreshes and server restarts, and connection checks also work while the routine is paused. Invalid authentication still returns `401`. When a person closes the webhook's window in the app, setup ends, and the webhook is live unless it is switched off.
+Create a webhook trigger with `setupPending: true` to configure it. An agent also sends `enabled: true`, because a webhook that is off refuses test events too (`409`). While setup is pending, authenticated deliveries return `202` with `{ "status": "test_received", "test": true, "routineStarted": false, "linkedIssueId": null }`. They never create a routine run, task, or agent wakeup. This state survives refreshes and server restarts, and connection checks also work while the routine is paused. Invalid authentication still returns `401`. When a person closes the webhook's window in the app, setup ends, and the webhook is live unless it is switched off.
 
 Routine detail exposes `setupPending` and `lastWebhookDelivery` (`status`, `receivedAt`, and `test`) so the wizard can show live connection feedback. The secret is only returned at creation or rotation; it is never stored in browser draft storage or included in routine detail.
 
-Finish setup with `PATCH /api/routine-triggers/{id}` and `{ "setupPending": false }`. Future deliveries use normal routine dispatch and still respect the routine's enabled state. Test events are not dispatched on activation. Retries with the same `Idempotency-Key`, GitHub `X-GitHub-Delivery`, or timestamp-HMAC replay key remain test receipts after activation. Send a unique delivery ID per event so a sender's retries can be recognized. Requests without a delivery ID are new events after activation.
+Finish setup with `PATCH /api/routine-triggers/{id}` and `{ "setupPending": false }`. Future deliveries use normal routine dispatch and still respect the routine's enabled state. Test events are not dispatched on activation. Retries with the same `Idempotency-Key`, GitHub `X-GitHub-Delivery`, or timestamp-HMAC replay key remain test receipts after activation. Send a unique delivery ID per event so a sender's retries can be recognized. Requests without a delivery ID are new events after activation, except signed `app_webhook` deliveries: without an ID, one with the same body as an earlier delivery counts as its repeat, also after a test.
 
-For compatibility, API-created triggers without `setupPending: true` are immediately live.
+For compatibility, a trigger created through the API without `setupPending: true` is immediately live, except a webhook that an agent creates: that one is live only when the call also sends `enabled: true`.
 
 To test a live webhook again, send `PATCH /api/routine-triggers/{id}` with `{ "setupPending": true }`. Only enabled, non-removed webhook triggers on a routine that is not archived can enter test mode: other trigger kinds return `422`, and a disabled or removed webhook or an archived routine returns `409`. While testing, every authenticated delivery, including real events from the sender, is recorded as a test and never starts the routine. Each test delivery's `lastWebhookDelivery.previous` holds the last real delivery from before testing (or `null`). Sending `{ "setupPending": false }` returns the webhook to live and restores that last real delivery as `lastWebhookDelivery`. Events received while testing are not replayed, and retries of them with the same delivery ID stay test receipts.
 
