@@ -553,7 +553,7 @@ function chooseHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
-  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  /** Server-verified response to a direct Board comment, independent of who owns a pending card. */
   boardResponseTurnFinished?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
@@ -761,6 +761,45 @@ function chooseHeartbeatRunResponse(input: {
   }
 
   const existingText = readCommentText(input.existingComment?.body);
+  // A card owns the action, not the written answer. Only explicit final prose can
+  // accompany a new card; never turn a synthetic parking notice into a reply.
+  const explicitFinal = explicitProviderFinal && finalAgentText && !isStructuredSemanticResultText(finalAgentText);
+  if (input.boardResponseTurnFinished && input.interactionOwnsResponse && !explicitFinal) {
+    return { text: null, decision: decision("none", { commentAction: "none", reasonCodes: ["interaction_owns_response"] }) };
+  }
+  const native = record(resultJson.nativeResult);
+  const wait = record(native.continuation);
+  const responseWait = input.nativeFinalAnswer && explicitFinal &&
+    ((input.boardResponseTurnFinished && resultJson.finalizationReasonCode !== "board_response_waiting") ||
+     (input.nativeConversationFinalResponse && input.conversationTurnFinished &&
+      resultJson.finalizationReasonCode === "governed_response_waiting")) &&
+    native.schema === "paperclip.run_result.v1" && native.reportedWorkDisposition === "yielded" &&
+    wait.kind === "response_wake" && Array.isArray(native.attentionRequests) && native.attentionRequests.length === 0;
+  if (responseWait && finalAgentText) {
+    // A turn parked by the server can have a real final message, but its
+    // generated "Waiting for ..." summary is not part of that message.
+    const closing = String(wait.idempotencyKey).startsWith("interaction-response:")
+      ? null : readCommentText(native.summary)?.trim();
+    // Progress can already show the answer even though it is not a completion
+    // comment. Check both pieces independently, including notes before the last.
+    const posted = replyComments(input.runComments ?? (input.existingComment ? [input.existingComment] : []),
+      resultJson, { includeProgress: true });
+    const answer = posted.find(row => holdsWholeLines(row.body ?? "", finalAgentText));
+    // A closing question can end the same paragraph. Keep token boundaries:
+    // "Order 142" doesn't already say "42".
+    const phrase = (text: string) => ` ${text.trim().replace(/\s+/g, " ")} `;
+    const needsClosing = closing && !phrase(finalAgentText).includes(phrase(closing)) &&
+      !posted.some(row => holdsWholeLines(row.body ?? "", closing));
+    const reuse = answer && !needsClosing;
+    const missing = [answer ? null : finalAgentText, needsClosing ? closing : null].filter(Boolean);
+    return {
+      text: reuse ? answer.body! : missing.join("\n\n"),
+      decision: decision("final_agent_message", {
+        sourceEventId: input.finalAgentMessage?.sourceEventId, commentAction: reuse ? "reuse" : "create",
+        commentId: reuse ? answer.id : null, reasonCodes: ["final_agent_message_with_closing_summary"],
+      }),
+    };
+  }
   if (input.nativeConversationFinalResponse) {
     // With chatProseBesideCard the model's final prose is the reply, even beside a pending card or a yielded unfinished turn; a run with no such prose (a card-only answer) leaves the
     // card to present it. Without the flag, and for a task, the upstream rule holds.
@@ -881,11 +920,17 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     const exact = comments.find(comment => comment.clientRequestId === replyKey || comment.clientRequestId?.startsWith(`${replyKey}:`));
     if (exact) return exact;
   }
+  return replyComments(comments, resultJson, { includeProgress: false })[0] ?? null;
+}
+
+function replyComments<T extends { id: string; presentation?: unknown }>(
+  comments: readonly T[],
+  resultJson: Record<string, unknown> | null | undefined,
+  options: { includeProgress: boolean },
+): T[] {
   const completionComments = comments.filter(comment => record(comment.presentation).kind !== "system_notice");
   const receipts = resultJson?.semanticToolReceipts;
-  if (!receipts || typeof receipts !== "object" || Array.isArray(receipts)) {
-    return completionComments[0] ?? null;
-  }
+  if (!receipts || typeof receipts !== "object" || Array.isArray(receipts)) return completionComments;
 
   const generatedCommentIds = new Set<string>();
   for (const receipt of Object.values(receipts)) {
@@ -896,7 +941,7 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     if (!result || typeof result !== "object" || Array.isArray(result))
       continue;
     const receiptResult = result as Record<string, unknown>;
-    if (receiptRecord.operationId === "report_progress") {
+    if (!options.includeProgress && receiptRecord.operationId === "report_progress") {
       const commentId = receiptResult.commentId;
       if (typeof commentId === "string" && commentId.length > 0) {
         generatedCommentIds.add(commentId);
@@ -918,7 +963,5 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
     }
   }
 
-  return (
-    completionComments.find((comment) => !generatedCommentIds.has(comment.id)) ?? null
-  );
+  return completionComments.filter(comment => !generatedCommentIds.has(comment.id));
 }

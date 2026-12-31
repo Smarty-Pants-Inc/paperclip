@@ -103,7 +103,9 @@ export async function readSteeredChatReplies(tx: Db, input: {
     if (!final?.replyKey || !final.sourceEventId) continue;
     if (final.bounded || final.stopMarker || seen.has(final.replyKey)) return null;
     seen.add(final.replyKey);
-    const resolved = resolveHeartbeatRunResponse({ ...input.responseInput, existingComment: null, finalAgentMessage: final });
+    // A closing summary belongs to the last reply, not to every steered message.
+    const resolved = resolveHeartbeatRunResponse({ ...input.responseInput, existingComment: null, runComments: null, finalAgentMessage: final,
+      nativeFinalAnswer: final.sourceEventId === input.terminalSourceEventId && input.responseInput.nativeFinalAnswer });
     if (!resolved.text || resolved.decision.chosenSource !== "final_agent_message" ||
       resolved.decision.sourceEventId !== final.sourceEventId) continue;
     const answers = event.payload.answers;

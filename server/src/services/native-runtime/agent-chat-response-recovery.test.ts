@@ -109,8 +109,8 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 170, eventType: "item.completed", payload: { prpEvent } });
     const disposition = options.disposition ?? "done";
     await options.beforeFinalize?.({ companyId, issueId, runId, agentId });
-    await port.completeRun({ result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: disposition,
-      summary: "A completed hire, with its final message preserved separately.",
+    const summary = "A completed hire, with its final message preserved separately.";
+    await port.completeRun({ result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: disposition, summary,
       ...(disposition === "yielded" ? { continuation: { kind: "response_wake" as const, summary: "Wait for the next human message", idempotencyKey: "conversation-next-message" } } : {}),
       completionClaim: { contractRevision: "test",
         objectiveSatisfied: true, criteria: [], remainingWork: [] }, evidence: [], verification: [],
@@ -120,7 +120,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0].phase).toBe("committed");
     if (options.succeed !== false) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date("2020-01-01T00:02:00Z") }).where(eq(heartbeatRuns.id, runId));
     const input = { companyId, issueId, runId };
-    return { ...input, input, agentId, userId, wakeId, prpEvent, reply };
+    return { ...input, input, agentId, userId, wakeId, prpEvent, reply, summary };
   }
   it("settles the exact claimed wake when recovery projects a committed native run", async () => {
     // The provider and result are already committed. Recovery owns terminal
@@ -1108,7 +1108,9 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
       const work = nativeResponsePresentationWork(db), entries = await work.load(f.input);
       expect(entries).toEqual([expect.objectContaining({ id: f.runId })]);
       await expect(work.check(entries[0])).resolves.toBeNull();
-      expect(await comments(f.runId)).toEqual([expect.objectContaining({ body: f.reply, authorAgentId: f.agentId, createdByRunId: f.runId })]);
+      // A response wait carries the closing text below the message; a done turn still uses the final alone.
+      const body = disposition === "yielded" ? `${f.reply}\n\n${f.summary}` : f.reply;
+      expect(await comments(f.runId)).toEqual([expect.objectContaining({ body, authorAgentId: f.agentId, createdByRunId: f.runId })]);
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].resultJson).toMatchObject({
         presentationDecision: { chosenSource: "final_agent_message", commentAction: "create", commentId: expect.any(String) } });
       expect(await issue(f.issueId)).toMatchObject({ conversationState: "waiting" });
