@@ -10,13 +10,14 @@ export interface ProjectAccessNoticeProps {
   ready: boolean;
   canManage: boolean;
   canRetry: boolean;
+  warning?: string;
   onManage: () => void;
   onRetry: () => void;
   error?: Error | null;
   className?: string;
 }
 
-export function ProjectAccessNotice({ agentName = "This agent", projectName, ready, canManage, canRetry, onManage, onRetry, error, className }: ProjectAccessNoticeProps) {
+export function ProjectAccessNotice({ agentName = "This agent", projectName, ready, canManage, canRetry, warning, onManage, onRetry, error, className }: ProjectAccessNoticeProps) {
   const title = ready ? "Project access is ready" : `${agentName} can’t access this project`;
   const message = ready ? retryInstructionText("The agent can now access the required project. Retry to continue with your saved message.", canRetry)
     : `This task needs ${projectName ?? "a project"} outside the agent’s allowed projects. The agent hasn’t started. Your message is saved.`;
@@ -26,6 +27,7 @@ export function ProjectAccessNotice({ agentName = "This agent", projectName, rea
       <div className="min-w-0 space-y-2">
         <h3 className="text-sm font-semibold">{title}</h3>
         <p className="text-sm text-foreground">{message}</p>
+        {ready && canRetry && warning && <p className="text-sm" data-testid="retry-conversation">{warning}</p>}
         {!ready && !canManage && <p className="text-sm text-muted-foreground">A person with agent-management permission can add this project in the agent’s Permissions / Trust settings.</p>}
       </div>
     </div>

@@ -11803,7 +11803,7 @@ export function issueRoutes(
       ),
     );
     const interruptionPromise = revalidatePromise.then(() =>
-      taskInterruptionPresentation(db, issue),
+      taskInterruptionPresentation(db, issue, req.actor.userId),
     );
 
     const edgeIssueIdSet = new Set<string>();
@@ -12313,7 +12313,7 @@ export function issueRoutes(
       if (timer) clearTimeout(timer);
       if (answeredInTime) admissionSettled = requestId;
     }
-    const presentation = await taskInterruptionPresentation(db, issue);
+    const presentation = await taskInterruptionPresentation(db, issue, req.actor.userId);
     if (admissionSettled) refused = await Promise.resolve()
       .then(() => taskRetryRefusal(db, issue.companyId, admissionSettled!, presentation)).catch(err => {
         logger.warn({ err, issueId: issue.id }, "Task Retry admission state could not be read");
@@ -12384,7 +12384,7 @@ export function issueRoutes(
       await heartbeat.resumeTaskRetry(issue.companyId, wake.id).catch(err =>
         logger.warn({ err, issueId: issue.id, requestId: wake.id }, "Task Retry remains queued after the stop was confirmed"));
     }
-    res.json({ ...receipt, presentation: await taskInterruptionPresentation(db, issue) });
+    res.json({ ...receipt, presentation: await taskInterruptionPresentation(db, issue, req.actor.userId) });
   });
 
   router.post("/issues/:id/recovery-actions/confirm-controller-stopped", validate(confirmNativeControllerStoppedSchema), async (req, res) => {

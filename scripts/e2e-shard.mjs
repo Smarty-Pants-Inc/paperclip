@@ -33,6 +33,7 @@ export const SERIAL_SPECS = [
   "agent-configuration.spec.ts",
   "ai-personal-connection-recovery.spec.ts",
   "classic-workspace.spec.ts",
+  "retry-new-conversation.fork.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "decisions-tab-strip-overflow.fork.spec.ts",

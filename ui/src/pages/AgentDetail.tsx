@@ -110,6 +110,7 @@ import { SourceResolvedFoldCallout } from "../components/SourceResolvedFoldCallo
 import { SourceResolvedFoldBadge } from "../components/SourceResolvedFoldBadge";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
 import { indexRecoveredRetryRuns } from "../lib/recovered-retry-runs";
+import { retryRunThroughTask } from "../lib/retry-conversation.fork";
 import { RecoveredAttemptNotice, RecoveredRetryDisclosure } from "../components/RecoveredRetryDisclosure";
 import { formatCents, formatDate, relativeTime, formatTokens, visibleRunCostUsd, visibleRunTokenTotal, hasUnavailableProviderAccounting, supportsRawProviderTrace } from "../lib/utils";
 import { cn } from "../lib/utils";
@@ -3818,10 +3819,9 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
     return payload;
   }, [run.contextSnapshot]);
   const retryRun = useMutation({
-    mutationFn: async () => {
-      return agentsApi.retryFailedRun(run.agentId, run.id, run.companyId);
-    },
+    mutationFn: () => retryRunThroughTask(run.agentId, run.id, run.companyId, asNonEmptyString(retryPayload.issueId)),
     onSuccess: (newRun) => {
+      if (!newRun) return;
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(run.companyId, run.agentId) });
       if (newRun.runId)
         navigate(`/agents/${agentRouteId}/runs/${newRun.runId}`);
