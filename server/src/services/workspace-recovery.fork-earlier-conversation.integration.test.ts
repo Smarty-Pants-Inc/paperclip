@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
@@ -221,6 +222,18 @@ describe("a fresh conversation after retained workspace recovery", () => {
       if (file.isFile()) expect((await readFile(join(file.parentPath, file.name))).includes("sent receipt violet")).toBe(false);
     }
     expect(archive.includes("sent receipt violet")).toBe(false);
+  });
+
+  it.each(["file", "link"] as const)("a %s at the place of the temporary directory doesn't stop a start, and is left alone", async kind => {
+    const { clearEarlierConversations } = await import("./native-runtime/earlier-conversation-files.fork.js");
+    const root = await realpath(await mkdtemp(join(tmpdir(), "foreign-earlier-"))), place = join(root, "paperclip-earlier");
+    try {
+      await mkdir(join(root, "work"));
+      if (kind === "file") await writeFile(place, "theirs"); else await symlink(join(root, "work"), place);
+      expect(execFileSync(process.execPath, ["-e", clearEarlierConversations, "--", join(root, "work")], { env: { TMPDIR: root }, encoding: "utf8" })).toBe("");
+      expect((await lstat(place)).isSymbolicLink()).toBe(kind === "link");
+      if (kind === "file") expect(await readFile(place, "utf8")).toBe("theirs");
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it.each(["answered", "cut"])("checks the opener as well as the last accepted steering on the %s turn", async kind => {

@@ -337,6 +337,10 @@ function providerRenewsLeaseForRun(metadata: Record<string, unknown> | null | un
     && typeof renewal.until === "number" && Number.isFinite(renewal.until) && renewal.until > Date.now();
 }
 
+/** This is a start's first command. A sandbox that just woke up can answer it late, so it has the bridge's own limit for one
+ * control command, as the GitHub launchers have. */
+const CLEAR_CONVERSATIONS_TIMEOUT_MS = 30_000;
+
 export function environmentRunOrchestrator(
   db: Db,
   options: {
@@ -934,7 +938,7 @@ export function environmentRunOrchestrator(
       await input.assertOwned?.();
       const cwd = typeof lease.metadata.remoteCwd === "string" ? lease.metadata.remoteCwd : "";
       const cleared = await environmentRuntime.execute({ environment, lease, command: "node",
-        args: ["-e", clearEarlierConversations, "--", cwd], cwd: "/", bypassSession: true, timeoutMs: 4_000 });
+        args: ["-e", clearEarlierConversations, "--", cwd], cwd: "/", bypassSession: true, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS });
       if (cleared.timedOut || cleared.exitCode !== 0) {
         throw new EnvironmentRunError("workspace_realization_failed", "Could not clear temporary conversations in the sandbox");
       }
