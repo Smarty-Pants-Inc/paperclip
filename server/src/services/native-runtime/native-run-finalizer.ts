@@ -2263,6 +2263,8 @@ export async function finalizeNativeRun(input: {
       toolCallLimitStopped: capSequence !== null,
       externalWaitRefusedAfterCap,
       toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
+      toolCallLimitUnbounded: capSequence !== null && (isConversation(authoritativeIssue)
+        || (await (await import("../authorization.js")).primaryAgentOwners(input.db, run.companyId, run.agentId)).length > 0),
       // A reason only a person can resolve (credential, permission, policy, budget) is never continued: the same
       // rule as the environment-blocker lane, read from the Runner's own list.
       toolCallLimitBlockerNeedsPerson: typeof (result.blocker as { reasonCode?: unknown } | null | undefined)?.reasonCode === "string"
@@ -2337,7 +2339,7 @@ export async function finalizeNativeRun(input: {
     if (ownQuestion) {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
-    } else if (capReport) {
+    } else if (capReport && !isConversation(authoritativeIssue)) {
       // A dismissal before the status commit cannot have released an applied
       // question wait. Do not manufacture that wait or continue past it.
       const [dismissed] = await input.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(

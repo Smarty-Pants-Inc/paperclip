@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns, issueRelations,
-  agentTaskSessions, issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
+  agentTaskSessions, issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
 import { createFreshIssueRunAdmission } from "../modules/wake-queue/application/fresh-issue-run.js";
 import { createFreshIssueRunStore } from "../modules/wake-queue/adapters/postgres.js";
 import { deliverReconciledExecutions, markExecutionReconciliation, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
@@ -46,6 +46,8 @@ import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-
 import { NativePredecessorRetirementUnprovenError } from "../services/native-runtime/predecessor-retirement.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
+import { settleConversationTurnForRun } from "../services/agent-conversations.js";
+import { stoppedTurnNote } from "../services/native-runtime/cap-start.fork.js";
 import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 
@@ -109,12 +111,15 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     /** The blocked report also asks a person for a review (an actionable attention request). */
     reviewRequest?: boolean;
     /** The run failed before reporting (a provider failure), with no cap notice of its own. */
-    failed?: boolean; }, workerId = agentId, companyId: string = sharedCompany.id) {
+    failed?: boolean;
+    /** The task is a person's chat with the agent, and the turn ended with a plain reply. */
+    chat?: boolean; }, workerId = agentId, companyId: string = sharedCompany.id) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), contractId = randomUUID();
     const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
     const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
     await db.insert(issues).values({ id: issueId, companyId, title: "Ship the release notes", status: "in_progress", workMode: "standard",
-      assigneeAgentId: workerId, createdByUserId: userId, responsibleUserId: userId });
+      assigneeAgentId: workerId, createdByUserId: userId, responsibleUserId: userId,
+      ...(options.chat ? { conversationAgentId: workerId, conversationUserId: userId, conversationState: "active" as const } : {}) });
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
       schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "tool-call-cap",
       risk: options.claimPolicy ? "low" : "standard", completionAuthority: options.claimPolicy ? "agent_claim_policy" : "server_arbiter",
@@ -124,7 +129,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const prior = options.priorContinuations ?? 0;
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, status: "running", runtimeMode: "native", driverKind: "pi_rpc",
       nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId, completionContractId: contractId, completionContractSha256: contractSha256,
-      contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: prior > 0 ? CAP : "issue_assigned" },
+      contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: prior > 0 ? CAP : "issue_assigned",
+        ...(options.chat ? { conversationMode: true, conversationSessionGeneration: 0 } : {}) },
       ...(prior > 0 ? { scheduledRetryReason: CAP, scheduledRetryAttempt: prior } : {}),
       ...(options.capContinuationsBeforeWait !== undefined ? { scheduledRetryReason: "workspace_busy", scheduledRetryAttempt: 1 } : {}) });
     if (options.capContinuationsBeforeWait !== undefined) await db.update(heartbeatRuns).set({ contextSnapshot: {
@@ -165,6 +171,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
             criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["provider:pi_rpc:agent-message"] }], remainingWork: [] },
           evidence: [{ ref: "provider:pi_rpc:agent-message" }], verification: [], attentionRequests: [] } as PrpStructuredRunResult
         : { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: revision } };
+    // What the server makes of a chat turn's final message (native-session-executor.ts).
+    if (options.chat) Object.assign(result, { reportedWorkDisposition: "yielded", summary: "Here is what I found so far.",
+      completionClaim: { contractRevision: revision, objectiveSatisfied: false,
+        criteria: [{ criterionId: "objective", status: "unknown", evidenceRefs: [`run-event:${runId}`] }], remainingWork: [] },
+      evidence: [{ ref: `run-event:${runId}` }], verification: [], attentionRequests: [], artifacts: [],
+      continuation: { kind: "response_wake", summary: "Wait for the next user message in this conversation.", idempotencyKey: `conversation-reply:${runId}` } });
     await options.beforeFinish?.(issueId, runId);
     if (options.refusedFinishes) for (const n of [1, 2]) {
       const report: PrpStructuredRunResult = { ...result, reportedWorkDisposition: "yielded",
@@ -186,7 +198,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         remainingWork: [{ description: "Finish the release notes", blocksCompletion: true }] }, evidence: [], verification: [], attentionRequests: [] });
     const terminal: PrpTerminalState = options.failed
       ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed", runTerminalState: "failed", reportedWorkDisposition: "needs_review" }
-      : { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: blocked ? "blocked" : "done" };
+      : { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: options.chat ? "yielded" : blocked ? "blocked" : "done" };
     await port.completeRun({ result, terminal, turnId, callerResultId: `${runId}:result` });
     if (!options.projectLater) await db.update(heartbeatRuns).set({ status: options.failed ? "failed" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await options.beforeFinalize?.(issueId, runId);
@@ -311,6 +323,93 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(decision.reasonCode).not.toBe(CAP);
     expect(issue.status).toBe("blocked");
     expect(retries).toHaveLength(0);
+  }, 120_000);
+
+  async function ownWorker(name: string) {
+    const id = randomUUID();
+    await db.insert(agents).values({ id, companyId, name, status: "active", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model: "test-model" } });
+    return id;
+  }
+
+  it.each([0, 3])("goes on by itself in a person's chat after its reply, with %i continuations behind it", async priorContinuations => {
+    const worker = await ownWorker(`Chat ${priorContinuations}`);
+    const { decision, retries, issueId, runId } = await capRun({ chat: true, priorContinuations }, worker);
+    expect(decision).toMatchObject({ reasonCode: CAP, toStatus: "in_progress" });
+    expect(retries).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: CAP, scheduledRetryAttempt: priorContinuations + 1 }]);
+    expect(retries[0]!.contextSnapshot).toMatchObject({ conversationSessionGeneration: 0 });
+    expect(retries[0]!.contextSnapshot).not.toHaveProperty("forceFreshSession");
+    // The reply is posted, and the turn is settled: the chat doesn't wait for the person.
+    await db.insert(issueComments).values({ companyId, issueId, body: "Here is what I found so far.", authorType: "agent",
+      authorAgentId: worker, createdByRunId: runId });
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    expect(await settleConversationTurnForRun(db, companyId, runId)).toBe(true);
+    const [chat] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(chat).toMatchObject({ status: "in_progress", conversationState: "active" });
+    expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: retries[0]!.id,
+      now: retries[0]!.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
+    // The one after it ends without reaching the cap: now the chat waits.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, retries[0]!.id));
+    await db.insert(issueComments).values({ companyId, issueId, body: "Done.", authorType: "agent", authorAgentId: worker, createdByRunId: retries[0]!.id });
+    expect(await settleConversationTurnForRun(db, companyId, retries[0]!.id)).toBe(true);
+    const [waiting] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(waiting).toMatchObject({ status: "in_review", conversationState: "waiting" });
+  }, 120_000);
+
+  it("leaves a chat's reply alone when the turn didn't reach the cap", async () => {
+    const { decision, retries } = await capRun({ chat: true, notice: "none" }, await ownWorker("Chat without a cap"));
+    expect(decision.reasonCode).toBe("conversation_turn_finished");
+    expect(retries).toEqual([]);
+  }, 120_000);
+
+  it("lets the person's next message carry a capped chat on, and tells its turn so", async () => {
+    const worker = await ownWorker("Chat with a message");
+    const { decision, retries, issueId, runId } = await capRun({ chat: true, beforeFinalize: async task => {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId: worker, source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId,
+        payload: { issueId: task, commentId: randomUUID() } });
+    } }, worker);
+    expect(decision.reasonCode).toBe(CAP);
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: retries[0]!.id, now: retries[0]!.scheduledRetryAt! });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retries[0]!.id)))[0]).toMatchObject({ status: "cancelled",
+      errorCode: "pi_tool_call_limit_start_refused" });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "in_progress", conversationState: "active", unblockDescriptor: null });
+    const [turn] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({ resultJson: { ...turn!.resultJson, firstTurnDispatchCommitted: true } }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(agentTaskSessions).values({ companyId, agentId: worker, adapterType: "paperclip_runner", taskKey: issueId,
+      sessionParamsJson: { sessionId: turn!.nativeSessionId } });
+    expect(await stoppedTurnNote(db, { companyId, issueId, agentId: worker, runId: randomUUID() })).toMatchObject({ reason: CAP });
+  }, 120_000);
+
+  it("waits for the person's answer when a capped chat turn has asked a question", async () => {
+    const worker = await ownWorker("Chat with a question");
+    const ask = (issueId: string, runId: string) => db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "pending",
+      createdByAgentId: worker, sourceRunId: runId, payload: { version: 1, questions: [{ id: "q", prompt: "Which month?", selectionMode: "single",
+        options: [{ id: "a", label: "April" }] }] } } as typeof issueThreadInteractions.$inferInsert);
+    const { decision, retries } = await capRun({ chat: true, beforeFinalize: async (issueId, runId) => { await ask(issueId, runId); } }, worker);
+    expect(decision).toMatchObject({ reasonCode: "governed_response_waiting", toStatus: "in_review" });
+    expect(retries).toEqual([]);
+    // Asked only after the decision: the start stands back, and the chat waits. It is never blocked.
+    const other = await ownWorker("Chat with a late question");
+    const late = await capRun({ chat: true }, other);
+    await ask(late.issueId, late.runId);
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, late.issueId));
+    await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: late.retries[0]!.id, now: late.retries[0]!.scheduledRetryAt! });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, late.retries[0]!.id)))[0]!.status).toBe("cancelled");
+    expect((await db.select().from(issues).where(eq(issues.id, late.issueId)))[0]).toMatchObject({ status: "in_review", conversationState: "waiting", unblockDescriptor: null });
+  }, 120_000);
+
+  it("never tells a person's own agent that its continuations are used up", async () => {
+    const worker = await ownWorker("Own agent");
+    await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: worker });
+    try {
+      const { decision, retries } = await capRun({ blocker: capBlocker, priorContinuations: 3 }, worker);
+      expect(decision).toMatchObject({ reasonCode: CAP, toStatus: "in_progress" });
+      expect(retries).toMatchObject([{ status: "scheduled_retry", scheduledRetryAttempt: 4 }]);
+    } finally {
+      await db.delete(userCompanyPreferences).where(eq(userCompanyPreferences.primaryAgentId, worker));
+    }
   }, 120_000);
 
   it("keeps the cap's continuation count across a resource wait", async () => {
