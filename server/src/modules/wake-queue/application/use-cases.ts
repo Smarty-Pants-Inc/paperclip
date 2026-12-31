@@ -477,7 +477,7 @@ async function promoteDeferredWake(
     // still-queued comments with their own agent request carry resume intent.
     const feedbackIds = workingCandidate.requestedByActorType === "agent" ? freshQueuedCommentIds
       : freshQueuedCommentIds.filter(id => selfAuthorship.agentResumeIds?.includes(id));
-    const superseded = workingCandidate.payload.agentResumeSuperseded === true;
+    const superseded = workingCandidate.payload.agentResumeSuperseded === true || selfAuthorship.agentMessagesSettled;
     const agentFeedbackAfterCompletion =
       !superseded &&
       workingCandidate.agentId === currentIssue.assigneeAgentId &&
@@ -488,15 +488,7 @@ async function promoteDeferredWake(
       (workingCandidate.requestedByActorType === "user" ||
         selfAuthorship.includesPersonComment ||
         (!superseded && workingCandidate.wakeReason === "issue_reopened_via_comment") ||
-        // The agent watching the task posted it while the run that closed the
-        // task was active. That agent receives the completed result and can
-        // follow up from it; reopening would only repeat finished work. A
-        // person's message (handled above) always reopens.
-        (agentFeedbackAfterCompletion && run.agentId === currentIssue.assigneeAgentId &&
-          !await ports.transaction.isWatcherCommentDuringFinishingRun({
-            companyId: run.companyId, issueId: currentIssue.id, finishingRunId: run.id,
-            commentIds: feedbackIds,
-          })));
+        (agentFeedbackAfterCompletion && run.agentId === currentIssue.assigneeAgentId));
   }
 
   // A person's answer saved while the task was still open is owed input. The

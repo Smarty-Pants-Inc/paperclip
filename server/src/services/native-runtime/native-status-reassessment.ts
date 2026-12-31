@@ -12,6 +12,7 @@ import { hasPendingNativeChildCompletion } from "./native-child-completion-deliv
 import { resolveNativeReconciliationStatus, type NativeReconciliationFacts } from "./native-reconciliation-status.js";
 import { pendingNativeGovernance, resolveNativeFinalizerStatus } from "./native-run-finalizer.js";
 import { gateDoneOnConfiguredReview, NATIVE_STATUS_ARBITER_POLICY_VERSION, supersedeStaleOwnerCompletion, type NativeAuthoritativeIssueStatus, type NativeStatusDecision } from "./status-arbiter.js";
+import { hasUnreadAgentMessage } from "../agent-message-finish.js";
 import { commitNativeStatusDecision, NativeStatusRaceError } from "./status-decision-committer.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import { readPreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
@@ -252,6 +253,7 @@ export async function reassessNativeStatusFromSource(
       sourceIntentId: typeof row.nativeStatusWakeIntentId === "string" ? row.nativeStatusWakeIntentId : null,
     };
     const hasPendingChildCompletion = await hasPendingNativeChildCompletion(db, childCompletionRecipient);
+    const unread = await hasUnreadAgentMessage(db, row);
     const reassessmentRow = await recordNativeWorkAssessment({
       db,
       companyId: row.companyId,
@@ -279,7 +281,7 @@ export async function reassessNativeStatusFromSource(
       ? completionReviewStageEntry(currentIssue, row.agentId) : { kind: "none" as const };
     let decision = retiredAutomaticReview && currentIssue
       ? resolveNativeFinalizerStatus({
-          hasPendingChildCompletion,
+          hasPendingChildCompletion, hasUnreadAgentMessage: unread,
           executionReviewStageStarts: reviewStage.kind === "starts",
           requiredQualityReviewSatisfied: qualityReview?.satisfied,
           assessment: reassessment, terminalState: "succeeded", workspaceFinalizeStatus: "succeeded",
@@ -290,7 +292,7 @@ export async function reassessNativeStatusFromSource(
           priorIssueStatus: row.issueStatus as NativeAuthoritativeIssueStatus, agentId: row.agentId,
         })
       : resolveNativeReconciliationStatus({
-          facts: { ...facts, hasPendingChildCompletion },
+          facts: { ...facts, hasPendingChildCompletion, hasUnreadAgentMessage: unread },
           priorIssueStatus: row.issueStatus as NativeAuthoritativeIssueStatus, agentId: row.agentId,
         });
     if (decision.statusAction === "done" && qualityReview?.satisfied === false) {

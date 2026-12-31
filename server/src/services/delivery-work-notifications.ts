@@ -24,6 +24,7 @@ export const DELIVERY_QUEUES = {
   strandedAgentStatus: "stranded-agent-status",
   activeRunSilence: "active-run-silence",
   deferredExecutionReceipts: "deferred-execution-receipts",
+  agentMessages: "agent-messages",
   nativeProviderTurnWaits: "native-provider-turn-waits",
   taskRetryReceiptSettlement: "task-retry-receipt-settlement",
   nativeStatusWakeIntents: "native-status-wake-intents",

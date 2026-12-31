@@ -12,6 +12,7 @@ import { notifyDeferredExecutionEligibility } from "./deferred-execution-notific
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { markMessageBoundary, moveWaitingMessages } from "./agent-message-finish.js";
 import { rememberAgentMessage, type MessageIntent, type MessageTarget } from "./agent-messages.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -13570,6 +13571,8 @@ export function issueService(db: Db) {
         actorAgentId?: string | null;
         actorRunId?: string | null;
         actorRunStopId?: string | null;
+        /** Native status authority, not a live API credential. */
+        finishingRunId?: string;
         actorUserId?: string | null;
         workflowControlledAssignment?: boolean;
         expectedPersonalProjectResponsibleUserId?: string;
@@ -13691,6 +13694,7 @@ export function issueService(db: Db) {
         actorAgentId,
         actorRunId,
         actorRunStopId,
+        finishingRunId,
         actorUserId,
         workflowControlledAssignment,
         expectedPersonalProjectResponsibleUserId,
@@ -14441,6 +14445,10 @@ export function issueService(db: Db) {
           await notifyNativeWorkspaceFinalization(tx, { companyId: receiptExisting.companyId, issueId: id });
           await notifyNativeStatusReassessment(tx, { companyId: receiptExisting.companyId, issueId: id });
         }
+        if (patch.status && patch.status !== receiptExisting.status && ["done", "cancelled"].includes(patch.status)) {
+          await markMessageBoundary(tx, { issueId: id, status: patch.status, agentId: actorAgentId,
+            runId: finishingRunId ?? actorRunId, person: !!actorUserId && !actorAgentId });
+        }
         if (patch.originKind !== undefined || patch.originRunId !== undefined || patch.originId !== undefined) {
           await notifyRoutineExecutionStatus(tx, id);
         }
@@ -14451,6 +14459,9 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (updated.assigneeAgentId !== receiptExisting.assigneeAgentId || updated.assigneeUserId !== receiptExisting.assigneeUserId) {
+          await moveWaitingMessages(tx, id, updated.assigneeAgentId);
+        }
         // The old path may become private after detachment. The new task alone cannot prove who may still read it.
         // Fork: a replaced title is withdrawn too.
         if (replacedTitleIsWithdrawn(receiptExisting, updated.title) || receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
@@ -16329,7 +16340,8 @@ export function issueService(db: Db) {
           projectId: issues.projectId,
           executionPolicy: issues.executionPolicy,
           conversationAgentId: issues.conversationAgentId,
-          status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+          status: issues.status, statusVersion: issues.statusVersion, parentId: issues.parentId,
+          assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
           executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
           executionState: issues.executionState, completedAt: issues.completedAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
         })

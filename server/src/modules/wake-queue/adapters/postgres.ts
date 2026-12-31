@@ -1,3 +1,4 @@
+import { settleAgentMessageRun } from "../../../services/agent-message-finish.js";
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
 import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
 import { canRetryStoppedRun } from "../../../services/cancelled-native-startup.js";
@@ -66,6 +67,7 @@ import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNA
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
+  agentMessages,
   agents,
   chatActions,
   chatConversations,
@@ -581,18 +583,20 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .map((commentId) => commentId.trim())
         .filter((commentId) => isUuidLike(commentId));
       const rows = queryableCommentIds.length === 0 ? [] : await tx
-        .select({ id: issueComments.id, deletedAt: issueComments.deletedAt, createdByRunId: issueComments.createdByRunId })
-        .from(issueComments)
+        .select({ id: issueComments.id, deletedAt: issueComments.deletedAt, createdByRunId: issueComments.createdByRunId,
+          state: agentMessages.state, receiver: agentMessages.receiverAgentId })
+        .from(issueComments).leftJoin(agentMessages, eq(agentMessages.commentId, issueComments.id))
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, queryableCommentIds), currentConversationCommentCondition()));
       const targetsFinishingRunAgent = wakeAgentId === finishingRunAgentId;
       const liveAndUnauthored = queryableCommentIds.filter((commentId) => {
         const row = rows.find((candidate) => candidate.id === commentId);
-        return Boolean(row && !row.deletedAt && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId));
+        return Boolean(row && !row.deletedAt && (!targetsFinishingRunAgent || row.createdByRunId !== finishingRunId) &&
+          (!row.state || (row.state === "waiting" && row.receiver === wakeAgentId)));
       });
       // Promoting a saved wake whose comments a completed run already
       // received would deliver them twice and can reopen finished work.
       const delivered = await deliveredQueuedCommentIds(tx, { companyId, issueId, agentId: wakeAgentId,
-        commentIds: liveAndUnauthored });
+        commentIds: liveAndUnauthored.filter(id => !rows.find(row => row.id === id)?.state) });
       const liveNonSelfCommentIds = retainDeliveredCommentBindings
         ? liveAndUnauthored
         : liveAndUnauthored.filter(commentId => !delivered.has(commentId));
@@ -783,6 +787,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const rows = await tx
         .select({
           id: issueComments.id,
+          messageState: agentMessages.state,
           agentResume: systemWakeId ? sql<boolean>`exists (select 1 from ${agentWakeupRequests} receipt
             where receipt.company_id = ${companyId} and receipt.agent_id = ${run.agentId}
               and receipt.status = 'coalesced' and receipt.requested_by_actor_type = 'agent'
@@ -795,42 +800,16 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId,
           derivedAuthorAgentId: issueComments.derivedAuthorAgentId, deletedAt: issueComments.deletedAt,
         })
-        .from(issueComments)
+        .from(issueComments).leftJoin(agentMessages, eq(agentMessages.commentId, issueComments.id))
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, commentIds)));
       return {
+        agentMessagesSettled: rows.length > 0 && rows.every(row => row.messageState && row.messageState !== "waiting"),
         ...(systemWakeId ? { agentResumeIds: rows.filter(row => row.agentResume && !row.deletedAt &&
           row.authorAgentId !== run.agentId && row.createdByRunId !== finishingRunId).map(row => row.id) } : {}),
         allSelfAuthored: rows.length > 0 && rows.every((row) => row.createdByRunId === finishingRunId),
         includesPersonComment: rows.some((row) => !row.deletedAt && row.authorUserId !== null && row.createdByRunId === null &&
           row.authorAgentId === null && row.derivedAuthorAgentId === null && (row.authorType === "user" || row.authorType === null)),
       };
-    },
-
-    async isWatcherCommentDuringFinishingRun({ companyId, issueId, finishingRunId, commentIds }) {
-      if (run.companyId !== companyId || run.id !== finishingRunId || !run.startedAt) return false;
-      const uniqueCommentIds = [...new Set(commentIds)];
-      if (uniqueCommentIds.length === 0) return false;
-      const [task] = await tx.select({ createdByAgentId: issues.createdByAgentId, parentId: issues.parentId })
-        .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-      if (!task) return false;
-      const watchers = new Set<string>(task.createdByAgentId ? [task.createdByAgentId] : []);
-      if (task.parentId) {
-        const [parent] = await tx.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
-          .where(and(eq(issues.companyId, companyId), eq(issues.id, task.parentId)));
-        if (parent?.assigneeAgentId) watchers.add(parent.assigneeAgentId);
-      }
-      watchers.delete(run.agentId);
-      if (watchers.size === 0) return false;
-      const comments = await tx.select({ authorType: issueComments.authorType, authorAgentId: issueComments.authorAgentId,
-        authorUserId: issueComments.authorUserId, createdAt: issueComments.createdAt })
-        .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-          inArray(issueComments.id, uniqueCommentIds), isNull(issueComments.deletedAt)));
-      const startedAt = run.startedAt.getTime();
-      return comments.length === uniqueCommentIds.length && comments.every((comment) =>
-        // Older rows carry no author type; an agent author and no person is the same fact.
-        (comment.authorType === "agent" || comment.authorType === null) &&
-        comment.authorUserId === null && comment.authorAgentId !== null &&
-        watchers.has(comment.authorAgentId) && comment.createdAt.getTime() >= startedAt);
     },
 
     async isCompletedDelegationMention({ companyId, issueId, finishingRunId, wakeAgentId, commentIds }) {
@@ -997,6 +976,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .returning()
         .then((rows) => rows[0]);
 
+      const carried = extractWakeCommentIds(input.contextSnapshot).filter(id => isUuidLike(id));
+      if (carried.length) await tx.update(agentMessages).set({ runId: newRun.id, reason: null }).where(and(
+        inArray(agentMessages.commentId, carried), eq(agentMessages.issueId, input.issue.id),
+        eq(agentMessages.receiverAgentId, newRun.agentId), eq(agentMessages.state, "waiting")));
       if (run.status === "failed" && !input.issue.conversationAgentId) await carrySavedStarts(tx, newRun, input.issue.id);
 
       // `claimDeferredWakeForPromotion` already moved this row off
@@ -2304,6 +2287,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (issueRow?.conversationAgentId && await steeredReleaseHoldsChat(tx, input.companyId, issueRow.id, input.steeredWakesReleased ? run.id : undefined)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
+
+        // A pending chat handback can still exclude input from this turn's read receipt.
+        if (issueRow) await settleAgentMessageRun(tx, { issueId: issueRow.id, agentId: run.agentId,
+          runId: run.id, status: run.status });
 
         // A queue interrupt authorizes only its original pending queue. Replays
         // after dispatch or deleting the final message cannot launch other work.

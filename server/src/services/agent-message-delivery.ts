@@ -13,7 +13,7 @@ const receipt = (reason: string, message: string, woken = false): Delivery => ({
 
 export function startReceipt(status: string | null, deferred: boolean, reason?: string | null, until?: Date): Delivery {
   if (status === "running") return receipt("started", "Started.", true);
-  if (status === "succeeded") return receipt("read", "The turn finished.", true);
+  if (status === "succeeded") return receipt("started", "Started. The turn finished.", true);
   if (status === "queued" || status === "scheduled_retry") return receipt("queued", "In line.");
   if (reason === "issue_rewake_throttled") return receipt(reason,
     `Not delivered: quiet turns. Try again ${until ? `after ${until.toISOString()}` : "when the cooldown ends"}.`);
@@ -44,14 +44,15 @@ export async function startAgentMessage(db: Db, wake: MessageWake, row: AgentMes
     return null;
   });
   const waiting = and(eq(agentMessages.commentId, row.commentId), eq(agentMessages.state, "waiting"),
-    eq(agentMessages.receiverAgentId, row.receiverAgentId));
+    eq(agentMessages.tries, row.tries), eq(agentMessages.receiverAgentId, row.receiverAgentId));
   if (run) {
     await db.update(agentMessages).set({ runId: run.id, reason: null }).where(waiting);
     const [now] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
-    return startReceipt(now?.status ?? run.status, false);
+    const status = now?.status ?? run.status;
+    return ["failed", "timed_out", "cancelled", "interrupted"].includes(status) ? undefined : startReceipt(status, false);
   }
   if (reason === "issue_rewake_throttled") return startReceipt(null, false, reason, until);
-  if (reason === "agent.not_invokable" && row.reason === "paused") reason = "paused";
+  if (row.reason === "paused" && (!reason || reason === "agent.not_invokable")) reason = "paused";
   if (reason && ["agent.not_invokable", "heartbeat.disabled", "heartbeat.wakeOnDemand.disabled",
     "issue_execution_issue_not_found"].includes(reason)) {
     await returnAgentMessage(db, row.commentId, "agent_unavailable");
@@ -66,8 +67,10 @@ export async function startAgentMessage(db: Db, wake: MessageWake, row: AgentMes
       return receipt("joined", "With him now.", true);
     }
   }
-  if (reason || deferred) {
+  if (deferred || (reason && ["paused", "company.inactive", "budget.blocked", "issue_tree_hold_active",
+    "issue_dependencies_blocked", "message_target_changed", "conversation_waiting", "issue_continuation_pending"].includes(reason))) {
     await db.update(agentMessages).set({ reason: reason ?? "deferred" }).where(waiting);
+    if (reason === "message_target_changed") return;
     return startReceipt(null, true, reason);
   }
   await failAgentMessageStart(db, row.commentId, null);
@@ -88,7 +91,7 @@ async function describe(db: Db, row: AgentMessage, attempt?: Promise<Delivery | 
   if (row.reason === "comment_only") return receipt(row.reason, "Saved as a note. You may only comment here. Ask the task owner to request work.");
   if (row.kind === "note") return receipt("note", "Saved as a note; nobody was woken by this message.");
   if (row.state === "returned") return startReceipt(null, false, row.reason);
-  if (row.state === "read") return startReceipt("succeeded", false);
+  if (row.state === "read") return receipt("read", "The turn that received it finished.", true);
   const result = await attempt;
   const answer = result ?? (row.reason === "paused" ? startReceipt(null, false, "paused") : startReceipt("queued", false));
   return row.previous?.status === "done" ? { ...answer, message: `It was finished, it's open again. ${answer.message}` } : answer;
@@ -99,7 +102,8 @@ async function describe(db: Db, row: AgentMessage, attempt?: Promise<Delivery | 
 export async function messageAnswer<T>(db: Db, response: T, row?: AgentMessage, attempt?: Promise<Delivery | undefined>) {
   if (!row) return response;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const fallback = row.state === "waiting" ? startReceipt("queued", false)
+  const fallback = row.state === "waiting" ? receipt("queued", row.previous?.status === "done"
+    ? "It was finished, it's open again. In line." : "In line.")
     : receipt(row.reason ?? "saved", "Message saved. No start confirmed.");
   try {
     const delivery = await Promise.race([describe(db, row, attempt), new Promise<Delivery>(resolve => {

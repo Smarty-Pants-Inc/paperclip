@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { markMessageBoundary, moveWaitingMessages } from "./agent-message-finish.js";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import {
@@ -238,6 +239,7 @@ export async function assignTask(
     // Fork: this route writes the task itself, so it also passes on what a person wrote before the former agent's turn began.
     if (resolvedAgentId !== issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
       fromAgentId: issue.assigneeAgentId, toAgentId: nextStatus === "done" || nextStatus === "cancelled" ? null : resolvedAgentId });
+    if (resolvedAgentId !== issue.assigneeAgentId) await moveWaitingMessages(tx, issue.id, resolvedAgentId);
 
     if (input.comment?.trim()) {
       await tx.insert(issueComments).values({
@@ -720,6 +722,7 @@ export async function cancelTask(
     }
 
     const now = new Date();
+    await markMessageBoundary(tx, { issueId: issue.id, status: "cancelled" });
     const clearingActiveWork = hadActiveLease || hadActiveRun;
     if (clearingActiveWork) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);

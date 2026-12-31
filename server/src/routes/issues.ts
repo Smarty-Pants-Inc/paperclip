@@ -7961,7 +7961,11 @@ export function issueRoutes(
       issue.companyId,
       issue.id,
     );
-    if (activePauseHold) {
+    // A message on an open task needs no state transition. The queue still
+    // checks the hold, and the sender gets the waiting receipt, not a lost write.
+    const waitingMessage = req.actor.type === "agent" && options.resumeIntent === true &&
+      (issue.status === "todo" || issue.status === "in_progress");
+    if (activePauseHold && !waitingMessage) {
       res.status(409).json({
         error: "Issue follow-up blocked by active subtree pause hold",
         details: {
@@ -18166,8 +18170,18 @@ export function issueRoutes(
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
                 beforeCommentUpdate = lockedIssue;
-                if (actor.actorType === "agent" && commentBody && lockedIssue.status === "cancelled" &&
-                    lockedPatch.status && lockedPatch.status !== "cancelled") throw conflict("The task was cancelled before this change");
+                if (actor.actorType === "agent" && commentBody) {
+                  if (lockedIssue.status === "cancelled" && lockedPatch.status && !isClosedIssueStatus(lockedPatch.status)) {
+                    throw conflict("The task was cancelled before this change");
+                  }
+                  if (resumeRequested && lockedIssue.assigneeAgentId !== existing.assigneeAgentId) {
+                    throw conflict("The task changed assignee before this request");
+                  }
+                  if (resumeRequested && effectiveMoveToTodoRequested && lockedIssue.status === "done" && !lockedPatch.status) {
+                    lockedPatch.status = "todo";
+                    lockedPatch.completedAt = null;
+                  }
+                }
                 if (!needsLockedIssueHook) return;
                 const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
@@ -18446,6 +18460,7 @@ export function issueRoutes(
                   ...(isClosed && agentCommentUpdate ? { onRunCommentReused: () => { commentReused = true; } } : {}),
                   message: { before: beforeCommentUpdate, note: noteOnly, request: rawResume || reopenRequested,
                     closing: isClosedIssueStatus(req.body.status), held: commentWakeBlocked,
+                    commentOnly: issueMutationAuthorizationReason === "allow_direct_parent_report",
                     handingOver: beforeCommentUpdate?.assigneeAgentId !== updated.assigneeAgentId ||
                       beforeCommentUpdate?.assigneeUserId !== updated.assigneeUserId },
                 },
@@ -19740,9 +19755,9 @@ export function issueRoutes(
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
       const [noteStatus, cancellation] = (await note) ?? [null, undefined] as const;
+      const canResume = issueMutationAuthorizationReason !== "allow_direct_parent_report" && Boolean(issue.assigneeAgentId);
       const answer = <T,>(response: T) => messageAnswer(db, withClosedTaskNoteReceipt(response, noteStatus, canResume, cancellation),
         message, updateWakes.then(() => delivery));
-      const canResume = issueMutationAuthorizationReason !== "allow_direct_parent_report" && Boolean(issue.assigneeAgentId);
       if (prefersMinimalIssueUpdateResponse(req)) {
         res.setHeader("Preference-Applied", "return=minimal");
         res.json(await answer({

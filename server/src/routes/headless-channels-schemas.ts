@@ -741,8 +741,13 @@ export function headlessChannelsSchemasRoutes(
       const agentInput = peerAgentId ?? (!targetIssue.conversationAgentId ? actor.agentId : null);
       const request = b.resume === true || b.request === true;
       if (request && b.note === true) throw badRequest("Choose a note or a request, not both");
+      let commentOnly = false;
       if (agentInput && request && targetIssue.status === "done") {
-        await assertCanonicalIssueAccess(db, req, targetIssue, "issue:mutate");
+        try { await assertCanonicalIssueAccess(db, req, targetIssue, "issue:mutate"); }
+        catch (err) {
+          if ((err as { status?: number })?.status !== 403) throw err;
+          commentOnly = true; // issue:comment already passed; never upgrade it to change authority
+        }
       }
       if (!agentInput && !clientRequestId && afterCursor === undefined) {
         const coalesced = await executeCoalescedHeadlessComment(
@@ -840,7 +845,7 @@ export function headlessChannelsSchemasRoutes(
           }, {
             headlessPeerComment: { id: mintTimeOrderedUuid(now.getTime()), actorProfile: actor.actorProfile,
               noSync: Boolean(b.internal), task: !peerAgentId },
-            message: { note: b.note === true, request,
+            message: { note: b.note === true, request, commentOnly,
               reopen: request && targetIssue.status === "done" ? async (conn, status) => {
                 if (status !== "done") throw conflict("Task changed before the request");
                 await issueService(db).update(targetIssue.id, { status: "todo", actorAgentId: agentInput,

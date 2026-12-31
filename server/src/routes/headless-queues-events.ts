@@ -361,6 +361,7 @@ export function headlessQueuesEventsRoutes(
       actor,
       req.body,
       req.header("x-paperclip-claim-token") ?? undefined,
+      req.actor.runId,
     );
     await dispatchManagedChannelPoolsForCompletedIssueBestEffort(
       db,

@@ -49,6 +49,7 @@ import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
 import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
+import { hasUnreadAgentMessage } from "../agent-message-finish.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -2327,6 +2328,9 @@ export async function commitNativeStatusDecision(input: {
       ));
       if (!pending) throw new NativeStatusRaceError();
     }
+    if (input.decision.statusAction === "done" && await hasUnreadAgentMessage(tx, {
+      issueId: issue.id, runId: input.runId, agentId: originRun?.agentId,
+    })) throw new NativeStatusRaceError();
     // Recheck under the parent status lock: a child can finish between the
     // finalizer's read and this commit. Re-arbitrate instead of discarding its wake.
     if (input.requireNoPendingChildCompletion && await hasPendingNativeChildCompletion(
@@ -2861,6 +2865,7 @@ export async function commitNativeStatusDecision(input: {
             ? { ...input.decision.unblockDescriptor, action: redactNativeResultText(input.decision.unblockDescriptor.action) }
             : input.decision.unblockDescriptor,
           actorAgentId: originRun?.agentId ?? null,
+          finishingRunId: input.runId,
           actorUserId: null,
         },
         tx,

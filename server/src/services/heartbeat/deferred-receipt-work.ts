@@ -20,6 +20,7 @@ export function registerDeferredReceiptWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   owner: {
     resume(scope: DeferredReceiptRecoveryOptions): Promise<unknown>;
+    checkMessages?(signal: AbortSignal): Promise<void>;
     settleTaskChat(scope: DeferredExecutionScope): Promise<unknown>;
     createNativeBatch(): (scope: NativeIntentOptions) => Promise<unknown>;
     schedulingSuppressed(): Promise<boolean>;
@@ -197,9 +198,18 @@ export function registerDeferredReceiptWork(
   }
   const workers = [register("deferred"), register("task_chat"), register("native")];
   unsubscribeRefresh = owner.subscribeRefresh?.(() => { for (const worker of workers) worker.refresh(); });
-  return { ready: Promise.all(workers.map(worker => worker.ready)),
-    wake() { for (const worker of workers) worker.invalidate(); },
-    async stop() { await Promise.all(workers.map(worker => worker.stop())); } };
+  // This pass also runs when a crash left no queue receipt to notify us.
+  const messages = owner.checkMessages && coordinator.register(DELIVERY_QUEUES.agentMessages, {
+    retryMs: 10_000, pausePassiveMaintenance: true,
+    nextRunAt: () => Date.now() + 10_000,
+    hasPending: async () => false,
+    run: async signal => {
+      if (canRun() && !(await owner.schedulingSuppressed())) await owner.checkMessages?.(signal);
+    },
+  });
+  return { ready: Promise.all([...workers.map(worker => worker.ready), messages?.ready]),
+    wake() { for (const worker of workers) worker.invalidate(); messages?.wake(); },
+    async stop() { await Promise.all([...workers.map(worker => worker.stop()), messages?.stop()]); } };
 }
 
 /** A wait whose hold was settled for a person's input is due at once, for the
