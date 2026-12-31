@@ -14,6 +14,7 @@ import type {
   ResponsibilityWorkSignalTone,
   RoutineStatus,
 } from "../constants.js";
+import type { IssueSignFields } from "./issue.js";
 
 /**
  * A broad area on the acting person's dashboard ("Fundraising").
@@ -226,7 +227,7 @@ export interface ResponsibilityProjectProgress {
 /** How a task or routine is under a responsibility: linked itself, or through a linked project. */
 export type ResponsibilityTaskMembership = "direct" | "project";
 
-export interface ResponsibilityTaskSummary {
+export interface ResponsibilityTaskSummary extends IssueSignFields {
   id: string;
   identifier: string | null;
   title: string;

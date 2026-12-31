@@ -1294,6 +1294,7 @@ export type {
   IssueBlockedInboxAttention,
   IssueUnblockDescriptor,
   IssueActionRequired,
+  IssueSignFields,
   IssueUnblockOwner,
   IssueBlockedInboxIssueRef,
   IssueBlockedInboxOwner,
@@ -3316,6 +3317,7 @@ export * from "./unrecovered-files-notice.js";
 export {
   TASK_IDENTITY_CHANGED_FIELD,
   issueActivityChangesTaskIdentity,
+  issueUpdateChangesTaskWait,
 } from "./issue-activity-identity.js";
 export { LINK_PREVIEW_BATCH_LIMIT, type LinkPreviewBatchResult, recognizeLinkPreview, type LinkPreviewTarget, type LinkPreviewState, type LinkPreview, type LinkPreviewResult } from "./link-preview.js";
 export * from "./mcp-apps.js";

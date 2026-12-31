@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { expect, test, type APIRequestContext, type Locator, type Page, type TestInfo } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Locator, type Page, type TestInfo, type WebSocket } from "@playwright/test";
 import { json } from "./agent-chat.shared";
 
 // A blocked sign is red only when somebody must act, and the server says who, once. Each case below is one task;
@@ -238,9 +238,12 @@ async function openRecents(page: Page, phone: boolean) {
 /** Opens a page and waits for its live connection: an event sent before that is never replayed. */
 async function openLive(page: Page, url: string) {
   const subscribed = page.waitForEvent("websocket", { predicate: (socket) => socket.url().endsWith("/events/ws"), timeout: 60_000 })
-    .then((socket) => socket.waitForEvent("framereceived", { predicate: (frame) => String(frame.payload).includes("live.subscribed"), timeout: 60_000 }));
+    .then(async (socket) => {
+      await socket.waitForEvent("framereceived", { predicate: (frame) => String(frame.payload).includes("live.subscribed"), timeout: 60_000 });
+      return socket;
+    });
   await page.goto(url);
-  await subscribed;
+  return subscribed;
 }
 
 async function picture(page: Page, info: TestInfo, name: string) {
@@ -806,3 +809,1233 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     await picture(page, info, `${device}-comment-decisions`);
   });
 }
+
+// The lists, panels and pages that ask for less than a whole task, or merge one read into another, draw the same sign
+// as the task's own page, and lose it without a reload when the person has answered.
+
+const ASKS = {
+  "Pick the day": RED_ANSWER,
+  "Send the offer": `red · Person: ${SEND}`,
+  "Pay the deposit": RED_APPROVAL,
+  "Check the draft": RED_APPROVAL,
+  "Print the menus": BLUE,
+} as const;
+type Ask = keyof typeof ASKS;
+type Asked = Record<Ask, Task & { title: any }>;
+
+// A task's sign is a glyph, or a status chip with the words in it.
+const ANY_SIGN = `${SIGN}, span.status-chip`;
+
+async function signs(scope: Locator, tasks: Asked): Promise<Record<string, string>> {
+  const read: Record<string, string> = {};
+  for (const [name, task] of Object.entries(tasks)) {
+    const link = scope.locator(`a[href$="/issues/${task.identifier}"], a[href*="/issues/${task.identifier}?"]`).first();
+    const glyph = link.locator(`xpath=ancestor-or-self::*[.//*[(local-name()="svg" and @role="img" and contains(@style, "--status-task-icon-")) or contains(concat(" ", @class, " "), " status-chip ")]][1]`)
+      .locator(ANY_SIGN).first();
+    read[name] = await glyph.evaluate((node) => {
+      if (!node.classList.contains("status-chip")) {
+        return {
+          colour: /--status-task-icon-([a-z_]+)/.exec(node.getAttribute("style") ?? "")?.[1] ?? "",
+          label: node.getAttribute("aria-label") ?? "",
+        };
+      }
+      // A chip: the hue of the text as painted, whatever its words say.
+      const canvas = document.createElement("canvas").getContext("2d")!;
+      canvas.fillStyle = getComputedStyle(node).color;
+      canvas.fillRect(0, 0, 1, 1);
+      const [r, g, b] = [...canvas.getImageData(0, 0, 1, 1).data].map((value) => value / 255) as [number, number, number];
+      const max = Math.max(r, g, b), spread = max - Math.min(r, g, b);
+      const hue = spread === 0 ? -1 : (60 * (max === r ? (g - b) / spread : max === g ? 2 + (b - r) / spread : 4 + (r - g) / spread) + 360) % 360;
+      const colour = hue >= 345 || (hue >= 0 && hue < 15) ? "red" : hue >= 200 && hue < 250 ? "blue" : `hue ${Math.round(hue)}`;
+      return { colour, label: node.textContent ?? "" };
+    }, undefined, { timeout: 4_000 }).then(words).catch(() => "no sign");
+  }
+  return read;
+}
+
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`red follows the task into every list, panel and page, and leaves with the answer (${device})`, async ({ browser, request, baseURL, storageState }, info) => {
+    test.setTimeout(900_000);
+    const phone = device === "phone";
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableResponsibilities: true, enableStatusCards: true, enableRecords: false });
+
+    const company = await json(await request.post("/api/companies", { data: { name: `Lists ${Date.now()}` } }));
+    const prefix = company.issuePrefix;
+    const post = async (url: string, data: object) => json(await request.post(url, { data }));
+    const get = async (url: string) => json(await request.get(url));
+    const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+    const project = await post(`/api/companies/${company.id}/projects`, { name: "Autumn fair" });
+    const worker = await post(`/api/companies/${company.id}/agents`, {
+      name: "Worker", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    const create = (data: object) => post(`/api/companies/${company.id}/issues`, { status: "todo", projectId: project.id, ...data });
+
+    const tasks = {} as Asked;
+    for (const title of Object.keys(ASKS) as Ask[]) tasks[title] = await create({ title });
+    const all = Object.values(tasks);
+    const worked = await create({ title: "Book the tent" });
+    await patch(worked, { assigneeAgentId: worker.id });
+    await expect.poll(async () => (await get(`/api/issues/${worked.id}/live-runs`)).map((run: { status: string }) => run.status),
+      { timeout: 60_000 }).toContain("running");
+
+    const question = await post(`/api/issues/${tasks["Pick the day"].id}/interactions`, QUESTION);
+    await patch(tasks["Pick the day"], { status: "blocked" });
+    await patch(tasks["Send the offer"], { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    const approval = await post(`/api/companies/${company.id}/approvals`,
+      { type: "request_board_approval", payload: { title: "Pay the deposit" }, issueIds: [tasks["Pay the deposit"].id] });
+    await patch(tasks["Pay the deposit"], { status: "blocked" });
+    await patch(tasks["Check the draft"], { assigneeUserId: "local-board", status: "in_review" });
+    await patch(tasks["Print the menus"], { status: "blocked", blockedByIssueIds: [worked.id] });
+
+    // A task that names the five (related work).
+    const hub = await create({ title: "Run the fair", description: all.map((task) => task.identifier).join(" and ") });
+
+    const responsibility = await post(`/api/companies/${company.id}/responsibilities`, { title: "The fair" });
+    const emptyOne = await post(`/api/companies/${company.id}/responsibilities`, { title: "The venue" });
+    const card = { id: randomUUID() };
+    const stalls = await post(`/api/companies/${company.id}/record-databases`, { path: "fair/stalls", name: "Stalls" });
+    const record = await post(`/api/companies/${company.id}/record-databases/${stalls.id}/records`, { title: "Cake stall" });
+    for (const task of all) await post(`/api/companies/${company.id}/records/${record.id}/issues`, { issueId: task.id });
+    const requirement = await post(`/api/companies/${company.id}/requirements`, { key: "stall-ready", title: "The stall is ready", kind: "quality", reviewConfig: { reviewerKind: "human" } });
+    const attached = await json(await request.put(`/api/companies/${company.id}/records/${record.id}/requirements`,
+      { data: { items: [{ requirementId: requirement.requirement.id }] } }));
+    expect(attached, "the requirement is on the record").toBeTruthy();
+    const routine = await post(`/api/companies/${company.id}/routines`, { title: "Check the stalls", assigneeAgentId: worker.id, projectId: project.id });
+    await post(`/api/responsibilities/${responsibility.id}/links`, { routineId: routine.id });
+
+    // Rows that no request of a person writes: the card's watched tasks, the requirement's tasks and the routine's runs.
+    const sql = await database();
+    try {
+      // A card's summary is written by the company's summarizer agent; this one has its watched tasks already.
+      await sql`insert into status_cards (id, company_id, created_by_user_id, title, interest_prompt, refresh_policy, state, mentioned_issue_ids)
+        values (${card.id}, ${company.id}, 'local-board', 'The fair', 'The fair', ${sql.json({ mode: "manual", triggers: {
+          statusTransitions: false, membershipChanges: false, humanComments: false, assigneeChanges: false, anyUpdate: false } })},
+          'active', ${sql.json(all.map((task) => task.id))})`;
+      const [attachedRow] = await sql`select id from record_requirements where record_id = ${record.id}`;
+      for (const task of all) {
+        await sql`insert into issue_requirement_links (company_id, issue_id, record_requirement_id, role)
+          values (${company.id}, ${task.id}, ${attachedRow!.id}, 'fulfills')`;
+        await sql`insert into routine_runs (company_id, routine_id, source, status, linked_issue_id)
+          values (${company.id}, ${routine.id}, 'manual', 'completed', ${task.id})`;
+      }
+    } finally {
+      await sql.end();
+    }
+
+    const context = () => browser.newContext({ baseURL, storageState, viewport });
+    const seen: Record<string, Record<string, string>> = {};
+    const expected: Record<string, string> = ASKS;
+    const open: { name: string; page: Page; read: () => Promise<Record<string, string>> }[] = [];
+    const main_ = (page: Page) => page.locator("#main-content");
+
+    /** Opens a view on a page of its own, live, and reads its signs. It stays open for the answers. */
+    const view = async (name: string, url: string, arrange: (page: Page) => Promise<Locator>, keep = true) => {
+      const page = await (await context()).newPage();
+      await openLive(page, url);
+      const scope = await arrange(page).catch(async (error) => { await picture(page, info, `${device}-failed-${name}`); throw error; });
+      await expect.soft(scope.locator(`a[href*="/issues/${tasks["Print the menus"].identifier}"]`).first(), name).toBeAttached({ timeout: 30_000 });
+      const read = () => signs(scope, tasks);
+      seen[name] = await read();
+      await page.evaluate(() => { (window as any).__notReloaded = true; });
+      await picture(page, info, `${device}-${name}-asked`);
+      expect.soft(seen[name], `${name}, ${device}`).toEqual(expected);
+      if (keep) open.push({ name, page, read });
+      else await page.context().close();
+    };
+    const within = (locator: (page: Page) => Locator) => async (page: Page) => {
+      const scope = locator(page);
+      await expect(scope.first()).toBeVisible({ timeout: 60_000 });
+      return scope;
+    };
+
+    /** What each request says for the five: every request that names one sends the server's answer with it. */
+    const feeds: Record<string, Record<string, unknown>> = {};
+    const note = (feed: string, rows: any[], id = (row: any) => row.id) => {
+      for (const [title, task] of Object.entries(tasks)) {
+        const row = rows.find((candidate) => id(candidate) === task.id);
+        (feeds[title] ??= {})[feed] = !row ? "no row" : !("actionRequired" in row) ? "field left out" : row.actionRequired?.action ?? "null";
+      }
+    };
+    // Before the tasks are filed under a responsibility, they are its loose work. Filing takes them off this list,
+    // so it is read here and watched in the case on live changes below.
+    await view("loose-work", `/${prefix}/responsibilities?view=full`, async (page) => {
+      const section = page.locator('section[aria-labelledby="loose-work-heading"]');
+      await section.getByRole("button", { name: /^show all/i }).last().click({ timeout: 60_000 });
+      return section;
+    }, false);
+    note("loose work", (await get(`/api/companies/${company.id}/responsibilities`)).loose.tasks);
+    for (const task of all) await post(`/api/responsibilities/${responsibility.id}/links`, { issueId: task.id });
+    await view("responsibility", `/${prefix}/responsibilities/${responsibility.id}`, within(main_));
+    // The profile lists the tasks that changed last.
+    for (const task of all) await patch(task, { priority: "high" });
+    await view("profile", `/${prefix}/u/local-board`, async (page) => {
+      await expect(main_(page).getByText(/recent/i).first()).toBeVisible({ timeout: 60_000 });
+      return main_(page);
+    });
+    // The sidebar merges each task's own read into its lists: a project's tasks, and Recents.
+    await view("sidebar-project", `/${prefix}/projects/${project.urlKey}/issues`, async (page) => {
+      if (phone) await page.getByRole("button", { name: /open sidebar/i }).first().click();
+      const toggle = page.locator("button.design-sidebar-project-toggle").filter({ hasText: "Autumn fair" }).first();
+      if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+      return page.locator(`[id="${await toggle.getAttribute("aria-controls")}"]`);
+    });
+    for (const task of all) await post(`/api/companies/${company.id}/recent-tasks/me`, { issueId: task.id });
+    await view("recents", `/${prefix}/dashboard`, async (page) => {
+      await openRecents(page, phone);
+      return recents(page);
+    });
+    await view("status-card", `/${prefix}/status/${card.id}`, async (page) => {
+      await page.getByRole("tab", { name: /watched/i }).click({ timeout: 60_000 });
+      return page.getByRole("tabpanel");
+    });
+    await view("dashboard", `/${prefix}/dashboard`, within((page) => page.locator("div")
+      .filter({ has: page.locator('h3:text-is("Recent Tasks")') }).last()));
+    await view("project-list", `/${prefix}/projects/${project.urlKey}/issues`, async (page) => {
+      await page.getByRole("button", { name: "List view" }).first().click();
+      return main_(page);
+    });
+    await view("inbox", `/${prefix}/inbox/all`, within(main_));
+
+    // Records on: the record, its requirement, the responsibility's work and its routine.
+    await flags({ enableRecords: true });
+    await view("record-tasks", `/${prefix}/records/item/${record.id}`, within((page) => main_(page).locator("ul").filter({ has: page.locator(`a[href*="/issues/${tasks["Print the menus"].identifier}"]`) }).first()));
+    await view("record-requirement", `/${prefix}/records/item/${record.id}`, async (page) => {
+      const item = main_(page).locator("li, div").filter({ has: page.getByRole("button", { name: "The stall is ready" }) })
+        .filter({ has: page.locator(`a[href*="/issues/${tasks["Print the menus"].identifier}"]`) }).last();
+      await expect(item).toBeVisible({ timeout: 60_000 });
+      return item;
+    });
+    await view("work", `/${prefix}/responsibilities/${responsibility.id}`, within((page) => page.locator('section[aria-label="Work"]')));
+    await view("routine", `/${prefix}/responsibilities/${responsibility.id}`, async (page) => {
+      await main_(page).getByText("Check the stalls").first().click({ timeout: 60_000 });
+      const drawer = page.getByRole("dialog");
+      await expect(drawer.getByText("Recent tasks")).toBeVisible({ timeout: 30_000 });
+      return drawer;
+    });
+
+    const follower = await create({ title: "Open the gates", blockedByIssueIds: all.map((task) => task.id) });
+    note("blockers in a list", (await get(`/api/companies/${company.id}/issues?includeBlockedBy=true&q=gates`))
+      .find((row: any) => row.id === follower.id).blockedBy);
+    note("related work", (await get(`/api/issues/${hub.id}`)).relatedWork.outbound.map((item: any) => item.issue));
+    note("responsibility", (await get(`/api/responsibilities/${responsibility.id}`)).tasks);
+    note("profile", (await get(`/api/companies/${company.id}/users/local-board/profile`)).recentIssues);
+    note("status card", (await get(`/api/status-cards/${card.id}/dry-run`)).mentionedIssues);
+    note("record", (await get(`/api/companies/${company.id}/records/${record.id}`)).linkedIssues, (row) => row.issueId);
+    note("record requirement", (await get(`/api/companies/${company.id}/records/${record.id}/requirements`)).requirements.flatMap((item: any) => item.linkedTasks));
+    const overview = await get(`/api/responsibilities/${responsibility.id}/coordination`);
+    note("work", overview.tasks);
+    note("routine", overview.routines.flatMap((item: any) => item.recentTasks));
+    fs.writeFileSync(info.outputPath(`${device}-lists.json`), JSON.stringify({ seen, feeds }, null, 2));
+    for (const [title, words_] of Object.entries(ASKS)) {
+      const server = words_.startsWith("red · Person: ") ? words_.slice("red · Person: ".length) : "null";
+      // "recent" lists are cut to a few rows; a feed that does not hold a task says nothing about it.
+      const got = Object.fromEntries(Object.entries(feeds[title]!).filter(([, value]) => value !== "no row"));
+      expect.soft(got, `feeds of ${title}`).toEqual(Object.fromEntries(Object.keys(got).map((feed) => [feed, server])));
+    }
+
+    // First the approval, alone: nothing else changes, so only its own event can reach the open views.
+    const stillOpen = { ...ASKS, "Pay the deposit": BLUE };
+    await post(`/api/approvals/${approval.id}/approve`, {});
+    for (const { name, page, read } of open) {
+      await page.bringToFront();
+      await expect.soft.poll(read, { message: `${name}: after the approval alone`, timeout: 30_000 }).toEqual(stillOpen);
+      await picture(page, info, `${device}-${name}-approved`);
+    }
+
+    // Then the other three answers. The draft goes back to the list of things to do, so that it stays in every view.
+    await post(`/api/issues/${tasks["Pick the day"].id}/interactions/${question.id}/respond`, { answers: [{ questionId: "day", optionIds: ["mon"] }] });
+    await patch(tasks["Send the offer"], { status: "todo", unblockDescriptor: null });
+    await patch(tasks["Check the draft"], { assigneeUserId: null, status: "todo" });
+    // The profile and the dashboard list the tasks that changed last: the two that did not change now do.
+    for (const title of ["Pay the deposit", "Print the menus"] as const) await patch(tasks[title], { priority: "medium" });
+    const answered: Record<string, Record<string, string>> = {};
+    for (const { name, page, read } of open) {
+      await page.bringToFront();
+      // Every row is there, none is red, and the running work is still blue.
+      const wrong = async () => Object.entries(await read())
+        .filter(([title, value]) => value === "no sign" || value.startsWith("red") || (title === "Print the menus" && value !== BLUE))
+        .map(([title, value]) => `${title}: ${value}`);
+      await expect.soft.poll(wrong, { message: `${name}: after the answers`, timeout: 30_000 }).toEqual([]);
+      answered[name] = await read();
+      expect.soft(await page.evaluate(() => (window as any).__notReloaded), `${name} was not reloaded`).toBe(true);
+      await picture(page, info, `${device}-${name.replace(/[^a-z-]+/gi, "-")}-answered`);
+      await page.context().close();
+    }
+    fs.writeFileSync(info.outputPath(`${device}-lists-answered.json`), JSON.stringify(answered, null, 2));
+
+    await patch(worked, { status: "cancelled" });
+    await flags({ enableRecords: false, enableStatusCards: false, enableResponsibilities: false });
+  });
+}
+
+// Related work is listed in the classic task interface only.
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`related work draws the same sign, and loses the red with the answer (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(300_000);
+    await page.setViewportSize(viewport);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableClassicTaskInterface: true });
+    const company = await json(await request.post("/api/companies", { data: { name: `Related ${Date.now()}` } }));
+    const classic = (on: boolean) => request.put(`/api/companies/${company.id}/workspace-preferences/me`,
+      { data: { coordinatorWorkspaceEnabled: !on } }).then(json);
+    await classic(true);
+    const create = async (data: object) => json(await request.post(`/api/companies/${company.id}/issues`, { data: { status: "todo", ...data } }));
+    const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+    const tasks = {} as Asked;
+    for (const title of ["Pick the day", "Send the offer"] as const) tasks[title] = await create({ title });
+    const question = await json(await request.post(`/api/issues/${tasks["Pick the day"].id}/interactions`, { data: QUESTION }));
+    await patch(tasks["Pick the day"], { status: "blocked" });
+    await patch(tasks["Send the offer"], { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    const hub = await create({ title: "Run the fair", description: Object.values(tasks).map((task) => task.identifier).join(" and ") });
+
+    await openLive(page, `/${company.issuePrefix}/issues/${hub.identifier}`);
+    await page.getByRole("tab", { name: "Related work" }).click({ timeout: 60_000 });
+    const read = () => signs(page.getByRole("tabpanel"), tasks);
+    await expect.soft.poll(read, { message: "related work, asked", timeout: 30_000 })
+      .toEqual({ "Pick the day": RED_ANSWER, "Send the offer": `red · Person: ${SEND}` });
+    await page.evaluate(() => { (window as any).__notReloaded = true; });
+    await picture(page, info, `${device}-related-work-asked`);
+    await json(await request.post(`/api/issues/${tasks["Pick the day"].id}/interactions/${question.id}/respond`,
+      { data: { answers: [{ questionId: "day", optionIds: ["mon"] }] } }));
+    await patch(tasks["Send the offer"], { status: "todo", unblockDescriptor: null });
+    await expect.soft.poll(async () => Object.values(await read()).filter((value) => value.startsWith("red") || value === "no sign"),
+      { message: "related work, answered", timeout: 30_000 }).toEqual([]);
+    expect.soft(await page.evaluate(() => (window as any).__notReloaded), "not reloaded").toBe(true);
+    await picture(page, info, `${device}-related-work-answered`);
+    await flags({ enableClassicTaskInterface: false });
+    await classic(false);
+  });
+}
+
+// A child's reader who may not open the parent learns nothing about who must act on it.
+test("an agent that can open only the child is not told who must act on the parent", async ({ playwright, request, baseURL }) => {
+  const post = async (url: string, data: object) => json(await request.post(url, { data }));
+  const company = await post("/api/companies", { name: `Closed ${Date.now()}` });
+  const create = (data: object) => post(`/api/companies/${company.id}/issues`, { status: "todo", ...data });
+  const action = "Sign the private letter";
+  const parent = await create({ title: "A private matter", visibility: "private" });
+  await json(await request.fetch(`/api/issues/${parent.id}`, {
+    method: "PATCH", data: { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action } },
+  }));
+  const child = await create({ title: "One step of it", parentId: parent.id });
+  const agent = (name: string) => post(`/api/companies/${company.id}/agents`, { name, adapterType: "process", adapterConfig: { command: process.execPath } });
+  await agent("Worker one");
+  const helper = await agent("Helper");
+  await post(`/api/issues/${child.id}/access-grants`, { subjectType: "agent", subjectId: helper.id });
+  const key = await post(`/api/agents/${helper.id}/keys`, { name: "probe" });
+  const reader = await playwright.request.newContext({ baseURL, extraHTTPHeaders: { authorization: `Bearer ${key.token}` } });
+  expect((await reader.get(`/api/issues/${parent.id}`)).status(), "the parent stays closed").toBe(404);
+  const read = await json(await reader.get(`/api/issues/${child.id}`));
+  expect(read.ancestors.map((ancestor: { id: string }) => ancestor.id)).toEqual([parent.id]);
+  expect.soft("actionRequired" in read.ancestors[0], "the ancestor says who must act").toBe(false);
+  expect.soft(JSON.stringify(read), "the child's read holds the action's words").not.toContain(action);
+  await reader.dispose();
+});
+
+// The reads that draw the five views' signs.
+const COUNTED = /^\/api\/(companies\/[^/]+\/(records\/|record-databases|users\/[^/]+\/profile|responsibilities)|responsibilities\/|status-cards\/|heartbeat-runs\/[^/]+\/issues)/;
+type Five = { name: string; url: string; page: Page; scope: () => Promise<Locator>; reads: string[]; socket?: WebSocket; at: number };
+
+/** A record, a profile, a responsibility, a status card and a finished run that all hold the same tasks. */
+async function holdEverywhere(request: APIRequestContext, company: { id: string; issuePrefix: string }, agentId: string, held: { id: string }[]) {
+  const post = async (url: string, data: object) => json(await request.post(url, { data }));
+  const responsibility = await post(`/api/companies/${company.id}/responsibilities`, { title: "The fair" });
+  const stalls = await post(`/api/companies/${company.id}/record-databases`, { path: "fair/stalls", name: "Stalls" });
+  const record = await post(`/api/companies/${company.id}/record-databases/${stalls.id}/records`, { title: "Cake stall" });
+  for (const task of held) {
+    await post(`/api/companies/${company.id}/records/${record.id}/issues`, { issueId: task.id });
+    await post(`/api/responsibilities/${responsibility.id}/links`, { issueId: task.id });
+  }
+  const card = randomUUID();
+  const run = randomUUID();
+  const sql = await database();
+  try {
+    await sql`insert into status_cards (id, company_id, created_by_user_id, title, interest_prompt, refresh_policy, state, mentioned_issue_ids)
+      values (${card}, ${company.id}, 'local-board', 'The fair', 'The fair', ${sql.json({ mode: "manual", triggers: {
+        statusTransitions: false, membershipChanges: false, humanComments: false, assigneeChanges: false, anyUpdate: false } })},
+        'active', ${sql.json(held.map((task) => task.id))})`;
+    await sql`insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, context_snapshot, started_at, finished_at)
+      values (${run}, ${company.id}, ${agentId}, 'issue', ${held[0]!.id}, 'succeeded', ${sql.json({ issueId: held[0]!.id })},
+        now() - interval '2 minutes', now() - interval '1 minute')`;
+    for (const task of held) {
+      await sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id)
+        values (${company.id}, 'agent', ${agentId}, 'issue.updated', 'issue', ${task.id}, ${agentId}, ${run})`;
+    }
+  } finally {
+    await sql.end();
+  }
+  const prefix = company.issuePrefix;
+  return { responsibility, record, card, run, urls: [
+    ["record", `/${prefix}/records/item/${record.id}`],
+    ["profile", `/${prefix}/u/local-board`],
+    ["responsibility", `/${prefix}/responsibilities/${responsibility.id}`],
+    ["status card", `/${prefix}/status/${card}`],
+    ["tasks touched", `/${prefix}/agents/${agentId}/runs/${run}`],
+  ] as const };
+}
+
+/** The part of each view that lists the tasks. */
+async function listOf(name: string, page: Page): Promise<Locator> {
+  if (name === "record") return page.locator("#main-content");
+  if (name === "profile") return page.locator("section").filter({ has: page.locator('h2:text-is("Recent tasks")') });
+  if (name === "responsibility") return page.locator('section[aria-label="Work"]');
+  if (name === "status card") {
+    await page.getByRole("tab", { name: /watched/i }).click({ timeout: 60_000 });
+    return page.getByRole("tabpanel");
+  }
+  await expect(page.getByText(/^Tasks Touched/).first()).toBeVisible({ timeout: 60_000 });
+  return page.locator("div.space-y-2").filter({ has: page.getByText(/^Tasks Touched/) }).last();
+}
+
+async function openFive(fresh: () => Promise<Page>, urls: readonly (readonly [string, string])[]): Promise<Five[]> {
+  const views: Five[] = [];
+  for (const [name, url] of urls) {
+    const page = await fresh();
+    const view: Five = { name, url, page, scope: () => listOf(name, page), reads: [], at: 0 };
+    page.on("request", (sent) => {
+      const { pathname } = new URL(sent.url());
+      if (sent.method() === "GET" && COUNTED.test(pathname)) { view.reads.push(pathname); view.at = Date.now(); }
+    });
+    views.push(view);
+  }
+  return views;
+}
+
+/** Waits until no page has read any of these for three seconds. */
+async function settle(views: Five[]) {
+  await expect.poll(() => Date.now() - Math.max(...views.map((view) => view.at)), { timeout: 60_000 }).toBeGreaterThan(3_000);
+}
+
+/** Makes a change, waits until every page has heard of that task, and then until the reads stop. */
+async function changeHeardByAll(views: Five[], taskId: string, change: () => Promise<unknown>) {
+  for (const view of views) view.reads.length = 0;
+  const heard = views.map((view) => view.socket!.waitForEvent("framereceived",
+    { predicate: (frame) => String(frame.payload).includes(taskId), timeout: 60_000 }));
+  await change();
+  await Promise.all(heard);
+  for (const view of views) view.at = Date.now();
+  await settle(views);
+}
+
+// A sign can change because of something that happens to another task, a comment, a run or a recovery.
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`open views follow a wait that ends or begins, a comment, a cancelled tree, a run and a recovery (${device})`, async ({ browser, request, baseURL, storageState }, info) => {
+    test.setTimeout(900_000);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableResponsibilities: true, enableStatusCards: true, enableRecords: true });
+    const post = async (url: string, data: object) => json(await request.post(url, { data }));
+    const get = async (url: string) => json(await request.get(url));
+    const company = await post("/api/companies", { name: `Waits ${Date.now()}` });
+    const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+    const create = (data: object) => post(`/api/companies/${company.id}/issues`, { status: "todo", ...data });
+    const gate = info.outputPath("the-run-may-end");
+    const agent = (name: string, script: string) => post(`/api/companies/${company.id}/agents`, {
+      name, adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", script], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    // One agent works until it is told to stop; the other fails at once.
+    const worker = await agent("Worker", `setInterval(() => { if (require("fs").existsSync(${JSON.stringify(gate)})) process.exit(0); }, 100)`);
+    const failing = await agent("Failing one", "process.exit(1)");
+
+    const boardWaits = (action: string, more: object = {}) =>
+      ({ status: "blocked", unblockDescriptor: { owner: "board", action }, ...more });
+    const tasks = {
+      cleaner: await create({ title: "Clean the hall" }),
+      order: await create({ title: "Order the chairs" }),
+      day: await create({ title: "Pick the day" }),
+      lights: await create({ title: "Rent the lights" }),
+      venue: await create({ title: "Pick the venue" }),
+      food: await create({ title: "Order the food" }),
+    };
+    const mop = await create({ title: "Find a mop", parentId: tasks.cleaner.id });
+    await patch(tasks.cleaner, boardWaits("Book the cleaner"));
+    const count = await create({ title: "Count the guests" });
+    await patch(tasks.order, boardWaits("Sign the order", { blockedByIssueIds: [count.id] }));
+    await post(`/api/issues/${tasks.day.id}/interactions`, QUESTION);
+    await patch(tasks.day, { status: "blocked" });
+    const stage = await create({ title: "Set up the stage" });
+    await patch(tasks.lights, { parentId: stage.id });
+    await patch(tasks.lights, { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    await patch(tasks.venue, { assigneeAgentId: worker.id });
+    await expect.poll(async () => (await get(`/api/issues/${tasks.venue.id}/live-runs`)).map((run: { status: string }) => run.status),
+      { timeout: 60_000 }).toContain("running");
+    await patch(tasks.venue, boardWaits("Pick the venue"));
+    const { urls } = await holdEverywhere(request, company, worker.id, Object.values(tasks));
+
+    const context = () => browser.newContext({ baseURL, storageState, viewport });
+    const views = await openFive(async () => (await context()).newPage(), urls);
+    const row = async (scope: Locator, task: Task) => (await signs(scope, { row: task } as unknown as Asked) as Record<string, string>).row!;
+    const red = (action: string) => new RegExp(`^red · Person: ${action}$`);
+    const blue = /^blue · waiting$/;
+    const todo = /· Todo$/;
+    const cancelled = /· Cancelled$/;
+    const gone = /^no sign$/;
+    type Expected = RegExp | ((view: string) => RegExp);
+    const on = (expected: Expected, view: string) => typeof expected === "function" ? expected(view) : expected;
+
+    let touched = 0;
+    let comment = { id: "" };
+    let sibling = { id: "" };
+    /** Loads the five pages afresh, makes one change away from the pages, and reads them without a reload. */
+    const step = async (name: string, task: Task, before: Expected, change: () => Promise<unknown>, after: Expected) => {
+      // The profile lists the tasks that changed last.
+      await patch(task, { priority: ["low", "high"][touched++ % 2] });
+      const scopes = await Promise.all(views.map(async (view) => {
+        view.socket = await openLive(view.page, view.url);
+        const scope = await view.scope();
+        await expect.soft.poll(() => row(scope, task), { message: `${view.name}, before ${name}`, timeout: 30_000 }).toMatch(on(before, view.name));
+        await view.page.evaluate(() => { (window as any).__notReloaded = true; });
+        return scope;
+      }));
+      await change();
+      await Promise.all(views.map(async (view, index) => {
+        await expect.soft.poll(() => row(scopes[index]!, task), { message: `${view.name}, after ${name}`, timeout: 20_000 }).toMatch(on(after, view.name));
+        expect.soft(await view.page.evaluate(() => (window as any).__notReloaded), `${view.name} was not reloaded`).toBe(true);
+        await picture(view.page, info, `${device}-${name.replace(/[^a-z]+/gi, "-")}-${view.name.replace(/ /g, "-")}`);
+      }));
+    };
+
+    await step("the last sub-task closes", tasks.cleaner, blue, () => patch(mop, { status: "done" }), red("Book the cleaner"));
+    await step("a new sub-task starts the wait again", tasks.cleaner, red("Book the cleaner"),
+      async () => { sibling = await create({ title: "Find a broom", parentId: tasks.cleaner.id }); }, blue);
+    await step("that sub-task is deleted", tasks.cleaner, blue,
+      async () => json(await request.delete(`/api/issues/${sibling.id}`)), red("Book the cleaner"));
+    await step("the last blocker closes", tasks.order, blue, () => patch(count, { status: "done" }), red("Sign the order"));
+    await step("a person answers in a comment", tasks.day, red("Answer question"),
+      async () => { comment = await post(`/api/issues/${tasks.day.id}/comments`, { body: "Monday, please." }); }, blue);
+    await step("that comment is deleted", tasks.day, blue,
+      async () => json(await request.delete(`/api/issues/${tasks.day.id}/comments/${comment.id}`)), red("Answer question"));
+    // A responsibility's Work list holds only unfinished tasks, so a cancelled one leaves it.
+    const whenCancelled = (view: string) => view === "responsibility" ? gone : cancelled;
+    await step("the parent is cancelled with its sub-tasks", tasks.lights, red(SEND),
+      () => post(`/api/issues/${stage.id}/tree-holds`, { mode: "cancel" }), whenCancelled);
+    // Cancelling cleared who had to unblock it, and restoring does not bring that back: the server says nobody.
+    await step("the parent is restored", tasks.lights, whenCancelled,
+      () => post(`/api/issues/${stage.id}/tree-holds`, { mode: "restore" }), blue);
+    await step("the run ends", tasks.venue, blue, async () => { fs.writeFileSync(gate, "now"); }, red("Pick the venue"));
+    await step("a recovery is opened for a person", tasks.food, todo,
+      () => patch(tasks.food, { assigneeAgentId: failing.id }), red("Resolve recovery"));
+
+    for (const view of views) await view.page.context().close();
+    await flags({ enableRecords: false, enableStatusCards: false, enableResponsibilities: false });
+  });
+}
+
+// Where no blocked task is shown, nothing that happens to another task can change a sign.
+test("views that show no blocked task read nothing again when another task changes", async ({ browser, request, baseURL, storageState }, info) => {
+  test.setTimeout(300_000);
+  const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+  await flags({ enableResponsibilities: true, enableStatusCards: true, enableRecords: true });
+  const post = async (url: string, data: object) => json(await request.post(url, { data }));
+  const company = await post("/api/companies", { name: `Calm ${Date.now()}` });
+  const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+  const create = (data: object) => post(`/api/companies/${company.id}/issues`, { status: "todo", ...data });
+  const agent = await post(`/api/companies/${company.id}/agents`, { name: "Worker", adapterType: "process", adapterConfig: { command: process.execPath } });
+  // Older than the profile's newest eight, and in none of the views.
+  const elsewhere = await create({ title: "Water the plants" });
+  const tree = await create({ title: "Sweep the yard" });
+  await create({ title: "Sweep the path", parentId: tree.id });
+  for (let n = 1; n <= 8; n++) await create({ title: `Fold the chairs ${n}` });
+  const held = [await create({ title: "Pick the day" }), await create({ title: "Order the chairs" })];
+  const { urls } = await holdEverywhere(request, company, agent.id, held);
+  const context = () => browser.newContext({ baseURL, storageState, viewport: { width: 1440, height: 1500 } });
+  const views = await openFive(async () => (await context()).newPage(), urls);
+  for (const view of views) {
+    view.socket = await openLive(view.page, view.url);
+    const scope = await view.scope();
+    await expect.soft.poll(async () => (await signs(scope, { row: held[0]! } as unknown as Asked) as Record<string, string>).row, { message: `${view.name}, loaded` }).toMatch(/· Todo$/);
+  }
+  for (const [what, change] of [
+    ["renamed", () => patch(elsewhere, { title: "Water the plants twice" })],
+    ["commented on", () => post(`/api/issues/${elsewhere.id}/comments`, { body: "Done by noon." })],
+    ["finished", () => patch(elsewhere, { status: "done" })],
+  ] as const) {
+    await settle(views);
+    await changeHeardByAll(views, elsewhere.id, change);
+    for (const view of views) expect.soft(view.reads, `${view.name}: read again when another task was ${what}`).toEqual([]);
+  }
+  // A cancelled tree names only its root, so a page cannot tell which of its tasks went with it. Written down, not judged.
+  await settle(views);
+  await changeHeardByAll(views, tree.id, () => post(`/api/issues/${tree.id}/tree-holds`, { mode: "cancel" }));
+  fs.writeFileSync(info.outputPath("reads-after-another-tree-was-cancelled.json"),
+    JSON.stringify(Object.fromEntries(views.map((view) => [view.name, view.reads])), null, 2));
+  for (const view of views) await view.page.context().close();
+  await flags({ enableRecords: false, enableStatusCards: false, enableResponsibilities: false });
+});
+// What changes away from a task reaches the views that show it, and what changes elsewhere leaves them alone.
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`open views follow a linked approval and an answer, and ignore other tasks (${device})`, async ({ browser, request, baseURL, storageState }, info) => {
+    test.setTimeout(600_000);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableResponsibilities: true, enableStatusCards: true, enableRecords: true });
+    const post = async (url: string, data: object) => json(await request.post(url, { data }));
+    const company = await post("/api/companies", { name: `Live ${Date.now()}` });
+    const prefix = company.issuePrefix;
+    const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+    const create = (data: object) => post(`/api/companies/${company.id}/issues`, { status: "todo", ...data });
+    const agent = await post(`/api/companies/${company.id}/agents`, {
+      name: "Worker", adapterType: "process", adapterConfig: { command: process.execPath },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    // The unrelated task is older than the profile's newest eight, and no view here lists it.
+    const elsewhere = await create({ title: "Water the plants" });
+    for (let n = 1; n <= 8; n++) await create({ title: `Fold the chairs ${n}` });
+    const tasks = {} as Asked;
+    for (const title of ["Pick the day", "Send the offer", "Pay the deposit"] as const) tasks[title] = await create({ title });
+    const question = await post(`/api/issues/${tasks["Pick the day"].id}/interactions`, QUESTION);
+    await patch(tasks["Pick the day"], { status: "blocked" });
+    await patch(tasks["Send the offer"], { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    // It waits on a task that nobody has started: blue until an approval is asked for.
+    await patch(tasks["Pay the deposit"], { status: "blocked", blockedByIssueIds: [(await create({ title: "Count the takings" })).id] });
+
+    const context = () => browser.newContext({ baseURL, storageState, viewport });
+    const fresh = async () => (await context()).newPage();
+    const row = (scope: Locator, title: Ask) => signs(scope, { [title]: tasks[title] } as unknown as Asked).then((read) => read[title]!);
+    const shows = (scope: Locator, title: Ask, value: string, message: string) =>
+      expect.soft.poll(() => row(scope, title), { message, timeout: 30_000 }).toBe(value);
+
+    // Work outside every responsibility follows its answer.
+    const loose = await fresh();
+    await openLive(loose, `/${prefix}/responsibilities?view=full`);
+    const section = loose.locator('section[aria-labelledby="loose-work-heading"]');
+    await section.getByRole("button", { name: /^show all/i }).last().click({ timeout: 60_000 });
+    const responsibility = await post(`/api/companies/${company.id}/responsibilities`, { title: "The fair" });
+    await shows(section, "Send the offer", `red · Person: ${SEND}`, "loose work, asked");
+    await loose.evaluate(() => { (window as any).__notReloaded = true; });
+    await patch(tasks["Send the offer"], { status: "todo", unblockDescriptor: null });
+    await expect.soft.poll(async () => (await row(section, "Send the offer")).split(" · ")[0], { message: "loose work, answered", timeout: 30_000 })
+      .not.toMatch(/^(red|no sign)$/);
+    expect.soft(await loose.evaluate(() => (window as any).__notReloaded), "loose work was not reloaded").toBe(true);
+    await loose.context().close();
+
+    const card = { id: randomUUID() };
+    const stalls = await post(`/api/companies/${company.id}/record-databases`, { path: "fair/stalls", name: "Stalls" });
+    const record = await post(`/api/companies/${company.id}/record-databases/${stalls.id}/records`, { title: "Cake stall" });
+    for (const title of ["Pick the day", "Pay the deposit"] as const) {
+      await post(`/api/companies/${company.id}/records/${record.id}/issues`, { issueId: tasks[title].id });
+      await post(`/api/responsibilities/${responsibility.id}/links`, { issueId: tasks[title].id });
+    }
+    const run = randomUUID();
+    const sql = await database();
+    try {
+      await sql`insert into status_cards (id, company_id, created_by_user_id, title, interest_prompt, refresh_policy, state, mentioned_issue_ids)
+        values (${card.id}, ${company.id}, 'local-board', 'The fair', 'The fair', ${sql.json({ mode: "manual", triggers: {
+          statusTransitions: false, membershipChanges: false, humanComments: false, assigneeChanges: false, anyUpdate: false } })},
+          'active', ${sql.json([tasks["Pick the day"].id, tasks["Pay the deposit"].id])})`;
+      // A finished run that worked on both tasks.
+      await sql`insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, context_snapshot, started_at, finished_at)
+        values (${run}, ${company.id}, ${agent.id}, 'issue', ${tasks["Pick the day"].id}, 'succeeded',
+          ${sql.json({ issueId: tasks["Pick the day"].id })}, now() - interval '2 minutes', now() - interval '1 minute')`;
+      await sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id)
+        values (${company.id}, 'agent', ${agent.id}, 'issue.updated', 'issue', ${tasks["Pay the deposit"].id}, ${agent.id}, ${run})`;
+    } finally {
+      await sql.end();
+    }
+
+    // Each view on a live page of its own, with a count of the reads it makes.
+    const views = await openFive(fresh, [
+      ["record", `/${prefix}/records/item/${record.id}`],
+      ["profile", `/${prefix}/u/local-board`],
+      ["responsibility", `/${prefix}/responsibilities/${responsibility.id}`],
+      ["status card", `/${prefix}/status/${card.id}`],
+      ["tasks touched", `/${prefix}/agents/${agent.id}/runs/${run}`],
+    ]);
+    const [recordView, profileView, responsibilityView, cardView, runView] = views as [Five, Five, Five, Five, Five];
+    const load = async (view: (typeof views)[number]) => {
+      view.socket = await openLive(view.page, view.url);
+      const scope = await view.scope();
+      await shows(scope, "Pick the day", RED_ANSWER, `${view.name}, loaded`);
+      await view.page.evaluate(() => { (window as any).__notReloaded = true; });
+      return scope;
+    };
+    const scopes = new Map<string, Locator>();
+    for (const view of views) scopes.set(view.name, await load(view));
+
+    // Another task is edited or commented on. Each page hears of it; none reads any of these again.
+    for (const [what, change] of [
+      ["renamed", () => patch(elsewhere, { title: "Water the plants twice" })],
+      ["described", () => patch(elsewhere, { description: "The ones by the door." })],
+      ["given a priority", () => patch(elsewhere, { priority: "high" })],
+      ["commented on", () => post(`/api/issues/${elsewhere.id}/comments`, { body: "Done by noon." })],
+    ] as const) {
+      await settle(views);
+      await changeHeardByAll(views, elsewhere.id, change);
+      for (const view of views) expect.soft(view.reads, `${view.name}: read again when another task was ${what}`).toEqual([]);
+    }
+    // A change of its status may reach these views: each shows a blocked task, which might wait on it.
+    await settle(views);
+    await changeHeardByAll(views, elsewhere.id, () => patch(elsewhere, { status: "done" }));
+    fs.writeFileSync(info.outputPath(`${device}-reads-after-status-change.json`),
+      JSON.stringify(Object.fromEntries(views.map((view) => [view.name, view.reads])), null, 2));
+
+    // A run's tasks lose the red with the answer.
+    const touched = scopes.get("tasks touched")!;
+    await picture(runView.page, info, `${device}-touched-asked`);
+    await runView.page.bringToFront();
+    await post(`/api/issues/${tasks["Pick the day"].id}/interactions/${question.id}/respond`, { answers: [{ questionId: "day", optionIds: ["mon"] }] });
+    await shows(touched, "Pick the day", BLUE, "tasks touched, answered");
+    expect.soft(await runView.page.evaluate(() => (window as any).__notReloaded), "the run page was not reloaded").toBe(true);
+    await picture(runView.page, info, `${device}-touched-answered`);
+
+    // An open record follows its task when an approval is created for it, unlinked and linked. Each step starts
+    // from a fresh load, so that each is proven on its own.
+    const approvals = `/api/issues/${tasks["Pay the deposit"].id}/approvals`;
+    let approval = { id: "" };
+    const steps = [
+      ["created", BLUE, RED_APPROVAL, async () => {
+        approval = await post(`/api/companies/${company.id}/approvals`,
+          { type: "request_board_approval", payload: { title: "Pay the deposit" }, issueIds: [tasks["Pay the deposit"].id] });
+      }],
+      ["unlinked", RED_APPROVAL, BLUE, async () => { await json(await request.delete(`${approvals}/${approval.id}`)); }],
+      ["linked", BLUE, RED_APPROVAL, async () => { await post(approvals, { approvalId: approval.id }); }],
+    ] as const;
+    for (const [step, before, after, change] of steps) {
+      await recordView.page.bringToFront();
+      recordView.socket = await openLive(recordView.page, recordView.url);
+      const linked = await recordView.scope();
+      await shows(linked, "Pay the deposit", before, `record, before the approval is ${step}`);
+      await recordView.page.evaluate(() => { (window as any).__notReloaded = true; });
+      await change();
+      await shows(linked, "Pay the deposit", after, `record, approval ${step}`);
+      expect.soft(await recordView.page.evaluate(() => (window as any).__notReloaded), "the record was not reloaded").toBe(true);
+      await picture(recordView.page, info, `${device}-record-approval-${step}`);
+    }
+
+    for (const view of [recordView, profileView, responsibilityView, cardView, runView]) await view.page.context().close();
+    await flags({ enableRecords: false, enableStatusCards: false, enableResponsibilities: false });
+  });
+}
+
+// Red only where somebody has to act now. A column's count, a filter and a past status are grey. The Blocked tab
+// leaves out a chain only where something in it really runs and nobody in it has to act.
+const inNewLook = (page: Page) => page.addInitScript(() => window.localStorage.setItem("paperclip.legacy-ui", "false"));
+
+/** One task of each kind, each made-up wait beside a second blocker that stands still, so the server calls it stalled. */
+async function seedQuiet(request: APIRequestContext) {
+  const company = await json(await request.post("/api/companies", { data: { name: `Quiet ${Date.now()}` } }));
+  const project = await json(await request.post(`/api/companies/${company.id}/projects`, { data: { name: "Autumn fair" } }));
+  const agent = async (name: string) => json(await request.post(`/api/companies/${company.id}/agents`, {
+    data: { name, adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: name !== "Resting one", maxConcurrentRuns: 1 } } },
+  }));
+  const [builder, leaving, idle] = [await agent("Builder"), await agent("Leaving one"), await agent("Resting one")];
+  const create = async (title: string, data: object = {}) => json(await request.post(`/api/companies/${company.id}/issues`, {
+    data: { title, status: "todo", projectId: project.id, ...data },
+  }));
+  const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+  const card = async (task: { id: string }, data: object) => json(await request.post(`/api/issues/${task.id}/interactions`, { data }));
+  const runsOf = async (task: { id: string }) => json(await request.get(`/api/issues/${task.id}/live-runs`));
+  const running = async (task: { id: string }) => expect.poll(async () => (await runsOf(task)).map((run: { status: string }) => run.status),
+    { timeout: 60_000 }).toContain("running");
+
+  const worked = await create("Build the stalls");
+  await patch(worked, { assigneeAgentId: builder.id });
+  await running(worked);
+  // The builder is busy, so this task's run waits in the queue.
+  const queued = await create("Paint the signs");
+  await patch(queued, { assigneeAgentId: builder.id });
+  const ending = await create("Count the chairs");
+  await patch(ending, { assigneeAgentId: leaving.id, status: "in_progress" });
+  await running(ending);
+  const stuck = await create("Order the tables");
+  const checked = await create("Wait for the printer");
+  const idling = await create("Draft the programme");
+  const asked = await create("Choose the music");
+  await card(asked, QUESTION);
+  const owned = await create("Sign the permit");
+  await patch(owned, { assigneeUserId: "local-board" });
+
+  const waits = async (title: string, ...blockers: { id: string }[]) => {
+    const task = await create(title);
+    await patch(task, { status: "blocked", blockedByIssueIds: [...blockers, stuck].map((blocker) => blocker.id) });
+    return task;
+  };
+  const rows = {
+    running: await waits("Set up after a run", worked),
+    queued: await waits("Set up after a queued run", queued),
+    checked: await waits("Set up after a check", checked),
+    ended: await waits("Set up after the chairs", ending),
+    asked: await waits("Set up after a question", asked, worked),
+    owned: await waits("Set up after a person", owned, worked),
+    idle: await waits("Set up after nothing", idling),
+    review: await waits("Open the gate", worked),
+    started: await waits("Open the doors", worked),
+  };
+  const sub = async (title: string, parent: { id: string }) => {
+    const task = await create(title, { parentId: parent.id });
+    await card(task, QUESTION);
+    return task;
+  };
+  const inReview = await sub("Which gate key?", rows.review);
+  await patch(inReview, { status: "in_review" });
+  const started = await sub("Which door key?", rows.started);
+
+  const sql = await database();
+  try {
+    await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where company_id = ${company.id} and id = ${stuck.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id}, monitor_next_check_at = now() + interval '1 hour'
+      where company_id = ${company.id} and id = ${checked.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id}
+      where company_id = ${company.id} and id in ${sql([idling.id, started.id])}`;
+  } finally {
+    await sql.end();
+  }
+  return { company, project, create, patch, card, runsOf, idle, worked, ending, checked, asked, rows, inReview, started };
+}
+
+const inTab = (page: Page, task: { identifier: string }) => main(page).locator(`a[href$="/issues/${task.identifier}"]`);
+const boardCount = (page: Page) => main(page).locator('div:has(> span:text-is("Blocked")) > .count-badge');
+
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`the Blocked tab keeps only what stands still or needs a person, and takes a task back (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    await inNewLook(page);
+    const { company, project, patch, runsOf, ending, checked, asked, rows, inReview, started } = await seedQuiet(request);
+    const prefix = company.issuePrefix;
+
+    await openLive(page, `/${prefix}/inbox/blocked`);
+    await expect(inTab(page, rows.asked).first()).toBeVisible({ timeout: 60_000 });
+    await picture(page, info, `${device}-tab`);
+    const listed = async (name: keyof typeof rows) => (await inTab(page, rows[name]).count()) > 0;
+    const seen: Record<string, boolean> = {};
+    for (const name of Object.keys(rows) as (keyof typeof rows)[]) seen[name] = await listed(name);
+    expect.soft(seen, "which of the made-up waits the tab lists").toEqual({
+      running: false, queued: false, checked: false, ended: false, started: true, review: true, asked: true, owned: true, idle: true,
+    });
+    // A sub-task that needs a person has its own row, whether it is in review or in progress with nothing running.
+    for (const task of [inReview, started]) {
+      await expect.soft(inTab(page, task).first(), `${task.title} has its own row`).toBeVisible();
+      expect.soft(await sign(rowSign(main(page), task)).catch(() => "no sign"), task.title).toBe(RED_ANSWER);
+    }
+
+    // The run ends, with no next check: the task is back in the open tab.
+    await page.evaluate(() => { (window as any).__notReloaded = true; });
+    for (const run of await runsOf(ending)) await json(await request.post(`/api/heartbeat-runs/${run.id}/cancel`, { data: {} }));
+    await expect.soft(inTab(page, rows.ended).first(), "back after its run ended").toBeVisible({ timeout: 90_000 });
+    // A check time passes with no event: the tab learns it by its next read.
+    const sql = await database();
+    try {
+      await sql`update issues set monitor_next_check_at = null, status = 'in_progress' where company_id = ${company.id} and id = ${checked.id}`;
+    } finally {
+      await sql.end();
+    }
+    await expect.soft(inTab(page, rows.checked).first(), "back after its check is gone").toBeVisible({ timeout: 90_000 });
+    expect.soft(await page.evaluate(() => (window as any).__notReloaded), "the tab was not reloaded").toBe(true);
+    await picture(page, info, `${device}-tab-back`);
+
+    // The tasks the tab leaves out still stand on the Tasks page under Blocked, and its count is grey.
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await page.getByRole("button", { name: "Board view" }).first().click();
+    // A column shows ten cards first: open the whole Blocked column.
+    await expect(boardCount(page).first()).toBeAttached({ timeout: 60_000 });
+    const more = main(page).getByRole("button", { name: /show \d+ more/i });
+    while (await more.count()) await more.first().click();
+    for (const task of [rows.running, rows.queued]) await expect.soft(inTab(page, task).first()).toBeAttached();
+    await boardCount(page).first().scrollIntoViewIfNeeded();
+    await expect.soft(boardCount(page).first(), "nobody has to act on a blocked task").not.toHaveClass(/chip-red/);
+    await picture(page, info, `${device}-board-count-waiting`);
+    // The board owns the next step and no blocking task is open any more.
+    await patch(rows.idle, { blockedByIssueIds: [], unblockDescriptor: { owner: "board", action: VENUE } });
+    await expect.soft(boardCount(page).first(), "somebody has to act on a blocked task").toHaveClass(/chip-red/, { timeout: 30_000 });
+    await picture(page, info, `${device}-board-count-needs-person`);
+    // That task is still red on the board, the project list, its own page and in Recents.
+    const red = `red · Person: ${VENUE}`;
+    const drawnIn = (scope: Locator) => sign(rowSign(scope, rows.idle)).catch(() => "no sign");
+    await expect.soft.poll(() => drawnIn(main(page)), { message: "board", timeout: 30_000 }).toBe(red);
+    await page.getByRole("button", { name: "List view" }).first().click();
+    await expect.soft.poll(() => drawnIn(main(page)), { message: "project list", timeout: 30_000 }).toBe(red);
+    await inTab(page, rows.idle).first().scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-list-needs-person`);
+    await page.goto(`/${prefix}/issues/${rows.idle.identifier}`);
+    await expect.soft.poll(() => pageSign(page).catch(() => "no sign"), { message: "task page", timeout: 30_000 }).toBe(red);
+    await picture(page, info, `${device}-page-needs-person`);
+    await openRecents(page, device === "phone");
+    expect.soft(await drawnIn(recents(page)), "Recents").toBe(red);
+    await picture(page, info, `${device}-recents-needs-person`);
+    if (device === "phone") await page.keyboard.press("Escape");
+    await page.goto(`/${prefix}/issues/${asked.identifier}`);
+    await expect.soft(page.getByText("Which day?").first()).toBeVisible({ timeout: 30_000 });
+  });
+
+  test(`a past or filtered blocked status is grey, and the task itself stays red (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    await inNewLook(page);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableStatusCards: true, enableConferenceRoomChat: true });
+    const { company, project, create, patch, idle, worked } = await seedQuiet(request);
+    const prefix = company.issuePrefix;
+    const parent = await create("Run the fair");
+    const waiting = await create("Hang the banners", { parentId: parent.id });
+    const needs = await create("Book the band", { parentId: parent.id });
+    await patch(waiting, { status: "blocked", blockedByIssueIds: [worked.id] });
+    await patch(needs, { status: "blocked", unblockDescriptor: { owner: "board", action: VENUE } });
+
+    const [statusCard, update, run] = [randomUUID(), randomUUID(), randomUUID()];
+    const sql = await database();
+    try {
+      // More tasks than one page of the task list holds, all ahead of these two.
+      await sql`insert into issues (company_id, title, status, priority, issue_number, identifier, updated_at)
+        select ${company.id}, 'Filler ' || n, 'todo', 'critical', 1000 + n, ${prefix} || '-' || (1000 + n), now() - interval '1 day'
+        from generate_series(1, 520) n`;
+      await sql`insert into status_cards (id, company_id, created_by_user_id, title, interest_prompt, refresh_policy, state, mentioned_issue_ids)
+        values (${statusCard}, ${company.id}, 'local-board', 'The fair', 'The fair', ${sql.json({ mode: "manual", triggers: {
+          statusTransitions: false, membershipChanges: false, humanComments: false, assigneeChanges: false, anyUpdate: false } })},
+          'active', ${sql.json([needs.id, waiting.id])})`;
+      await sql`insert into status_card_updates (id, card_id, kind, trigger, status, changes, finished_at)
+        values (${update}, ${statusCard}, 'incremental', 'manual', 'ok', ${sql.json([waiting, needs].map((task) => (
+          { issueId: task.id, identifier: task.identifier, from: "in_progress", to: "blocked", changeKind: "status" })))}, now())`;
+      // A finished run that reported "blocked".
+      const at = new Date(Date.now() - 60_000);
+      await sql`insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, context_snapshot, started_at, finished_at)
+        values (${run}, ${company.id}, ${idle.id}, 'issue', ${needs.id}, 'succeeded', ${sql.json({ issueId: needs.id })}, ${at}, ${at})`;
+      await sql`insert into heartbeat_run_events (company_id, agent_id, run_id, seq, event_type, created_at, payload)
+        values (${company.id}, ${idle.id}, ${run}, 1, 'run.result.accepted', ${at}, ${sql.json({ prpEvent: {
+          schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "run.result.accepted", runId: run, emittedAt: at.toISOString(),
+          payload: { result: { reportedWorkDisposition: "blocked", summary: "The band needs a date before it can be booked." } } } })})`;
+      await sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, agent_id, run_id)
+        values (${company.id}, 'agent', ${idle.id}, 'issue.comment_added', 'issue', ${needs.id}, ${idle.id}, ${run})`;
+    } finally {
+      await sql.end();
+    }
+
+    // The activity feed: a move to blocked is red only for the task that needs somebody now.
+    await openLive(page, `/${prefix}/board-chat`);
+    if (device === "phone") await page.getByRole("button", { name: "Open agent feed" }).click();
+    const feed = page.locator("aside").filter({ has: page.getByText("Agent Feed", { exact: true }) }).last();
+    await page.getByRole("button", { name: "filter by" }).last().click();
+    await page.getByRole("menuitemcheckbox", { name: "Show all activity" }).click();
+    await page.keyboard.press("Escape").catch(() => undefined);
+    if (device === "phone" && !(await feed.isVisible())) await page.getByRole("button", { name: "Open agent feed" }).click();
+    // The feed folds a task's events that follow each other: open every fold before reading a ring.
+    const ring = async (task: { id: string; identifier: string }) => {
+      const folded = feed.locator("button:has(svg.lucide-chevron-right)");
+      await expect(feed.locator('[data-fc="card"]').first()).toBeVisible({ timeout: 30_000 });
+      while (await folded.count()) await folded.first().click();
+      return feed.locator(`a[href$="/issues/${task.id}"], a[href$="/issues/${task.identifier}"]`)
+        .filter({ hasText: "moved to blocked" }).first().locator("span.rounded-full.border-2");
+    };
+    const ringIs = async (task: { id: string; identifier: string }, colour: "red" | "grey", why: string) => expect.soft.poll(
+      async () => (await (await ring(task)).getAttribute("class", { timeout: 5_000 }).catch(() => "no ring"))!
+        .replace(/.*(status-task-icon-blocked|border-muted-foreground).*/, (_, found) => found.startsWith("status") ? "red" : "grey"),
+      { message: why, timeout: 30_000 }).toBe(colour);
+    await ringIs(needs, "red", "needs somebody");
+    await ringIs(waiting, "grey", "only waits");
+    await (await ring(needs)).scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-feed`);
+    await patch(needs, { unblockDescriptor: null, blockedByIssueIds: [worked.id] });
+    await ringIs(needs, "grey", "nobody has to act any more");
+    await patch(needs, { blockedByIssueIds: [], unblockDescriptor: { owner: "board", action: VENUE } });
+    await ringIs(needs, "red", "needs somebody again");
+
+    // A status card's changes are past statuses; its watched task is red on the same page.
+    await page.goto(`/${prefix}/status/${statusCard}`);
+    const change = main(page).page().locator("div.rounded-md.border").filter({ hasText: "→" }).filter({ hasText: needs.identifier }).first();
+    await expect(change).toBeVisible({ timeout: 60_000 });
+    await expect.soft(change.locator(".status-chip").last()).toHaveText("Blocked");
+    await expect.soft(change.locator(".status-chip").last()).toHaveAttribute("style", /--muted-foreground/);
+    await change.scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-status-card-changes`);
+    await page.getByRole("tab", { name: /watched/i }).click();
+    const watched = page.getByRole("tabpanel").locator(".status-chip").filter({ hasText: `Person: ${VENUE}` });
+    await expect.soft(watched, "the watched task is red").toHaveClass(/chip-red/);
+    await picture(page, info, `${device}-status-card-watched`);
+
+    // The status filter of the side panel.
+    await page.goto(`/${prefix}/issues/${parent.identifier}`);
+    await expect(page.getByText("Run the fair").first()).toBeVisible({ timeout: 60_000 });
+    const chip = page.getByRole("button", { name: /^Blocked, \d+ tasks?$/ });
+    const all = page.getByRole("button", { name: /^All tasks/ });
+    if (!(await all.first().isVisible())) {
+      await page.getByRole("button", { name: /show properties|^properties$/i }).first().click();
+      await page.getByRole("option", { name: /^tasks/i }).or(page.getByRole("tab", { name: /^tasks/i })).first().click();
+    }
+    if (!(await chip.first().isVisible())) await all.first().click();
+    await expect(chip.first()).toBeVisible({ timeout: 30_000 });
+    await expect.soft(chip.first().locator('svg[role="img"]')).toHaveAttribute("style", /--muted-foreground/);
+    await picture(page, info, `${device}-side-panel-filter`);
+
+    // The run's result card is not red for "blocked"; the task is red on the run page and on its own page.
+    await page.goto(`/${prefix}/agents/${idle.id}/runs/${run}`);
+    const touched = page.locator("div.space-y-2").filter({ has: page.getByText(/^Tasks Touched/) }).last();
+    await expect(touched).toBeVisible({ timeout: 60_000 });
+    await expect.soft(touched.locator(".status-chip").first()).toHaveText(`Person: ${VENUE}`);
+    await touched.scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-run-tasks-touched`);
+    await page.getByRole("button", { name: "Inspect run" }).first().click();
+    const result = page.getByTestId("task-chat-run-result").first();
+    await expect(result).toBeVisible({ timeout: 60_000 });
+    await expect.soft(result).toContainText(/blocked/i);
+    await expect.soft(result.locator(".text-destructive"), "red parts of the result card").toHaveCount(0);
+    await result.scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-run-result-card`);
+    await page.goto(`/${prefix}/issues/${needs.identifier}`);
+    await expect.soft.poll(() => pageSign(page).catch(() => "no sign"), { timeout: 30_000 }).toBe(`red · Person: ${VENUE}`);
+    await picture(page, info, `${device}-task-header`);
+    await page.goto(`/${prefix}/projects/${project.urlKey}/issues`);
+    await flags({ enableStatusCards: false, enableConferenceRoomChat: false });
+  });
+}
+
+// Whenever in doubt the row stays, and a sign loses its red only on the server's word.
+
+/** A company where nothing runs: one task stands still, one is in progress with nobody on it and one has a check set. */
+async function seedStill(request: APIRequestContext) {
+  const company = await json(await request.post("/api/companies", { data: { name: `Still ${Date.now()}` } }));
+  const project = await json(await request.post(`/api/companies/${company.id}/projects`, { data: { name: "Winter fair" } }));
+  const idle = await json(await request.post(`/api/companies/${company.id}/agents`, {
+    data: { name: "Resting one", adapterType: "process", adapterConfig: { command: process.execPath },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } },
+  }));
+  const create = async (title: string) => json(await request.post(`/api/companies/${company.id}/issues`, {
+    data: { title, status: "todo", projectId: project.id },
+  }));
+  const patch = async (task: { id: string }, data: object) => json(await request.fetch(`/api/issues/${task.id}`, { method: "PATCH", data }));
+  const waits = async (title: string, ...blockers: { id: string }[]) => {
+    const task = await create(title);
+    await patch(task, { status: "blocked", blockedByIssueIds: blockers.map((blocker) => blocker.id) });
+    return task;
+  };
+  const stuck = await create("Order the tables");
+  const idling = await create("Draft the programme");
+  const checked = await create("Wait for the printer");
+  const sql = await database();
+  try {
+    await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where id = ${stuck.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id} where id = ${idling.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id}, monitor_next_check_at = now() + interval '1 hour'
+      where id = ${checked.id}`;
+  } finally {
+    await sql.end();
+  }
+  return { company, project, idle, create, patch, waits, stuck, idling, checked };
+}
+
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["phone", { width: 393, height: 1900 }]] as const) {
+  test(`the Blocked tab keeps a wait when in doubt, and counts what it lists (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    const { company, idle, create, patch, waits, stuck, idling, checked } = await seedStill(request);
+    const held = await create("Print the tickets");
+    const paused = await create("Hire the lights");
+    const saving = await create("Save the floor plan");
+    const rows = {
+      "a parked message": await waits("Set up after a parked message", idling, held),
+      "a check on a task nobody works on": await waits("Set up after a paused check", idling, paused),
+      "a done blocker still being saved": await waits("Set up after the floor plan", checked, saving),
+      "an external wait far down": await waits("Set up after the venue", checked, stuck),
+      "a check that is set": await waits("Set up after a check", checked, stuck),
+    };
+    await patch(rows["an external wait far down"], {
+      description: `${"Notes on the fair. ".repeat(70)}\n\nExternal owner: venue\nExternal action: confirm date\n`,
+    });
+    const [workspace] = [randomUUID()];
+    const sql = await database();
+    try {
+      await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where id = ${held.id}`;
+      // A message that waits until the task is unblocked: it is not queued work.
+      await sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, payload)
+        values (${company.id}, ${idle.id}, 'automation', 'deferred_issue_execution', ${sql.json({ issueId: held.id })})`;
+      await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id}, monitor_next_check_at = now() + interval '1 hour'
+        where id = ${paused.id}`;
+      // Done, but its workspace has work that is not saved yet.
+      await sql`insert into execution_workspaces (id, company_id, project_id, mode, strategy_type, name)
+        select ${workspace!}, ${company.id}, project_id, 'isolated_workspace', 'git_worktree', 'floor plan' from issues where id = ${saving.id}`;
+      await sql`update issues set status = 'done', execution_workspace_id = ${workspace!} where id = ${saving.id}`;
+      await sql`insert into workspace_operations (company_id, execution_workspace_id, issue_id, phase, status, started_at, finished_at)
+        values (${company.id}, ${workspace!}, ${saving.id}, 'workspace_provision', 'succeeded', now(), now())`;
+    } finally {
+      await sql.end();
+    }
+
+    const prefix = company.issuePrefix;
+    await openLive(page, `/${prefix}/inbox/blocked`);
+    await expect(inTab(page, rows["a parked message"]).or(inTab(page, stuck)).first()).toBeVisible({ timeout: 60_000 });
+    await picture(page, info, `${device}-tab-in-doubt`);
+    const listed = await json(await request.get(`/api/companies/${company.id}/issues?attention=blocked&includeBlockedInboxAttention=true&includeRoutineExecutions=true&limit=200`));
+    const reason = (task: { id: string }) => listed.find((row: { id: string }) => row.id === task.id)?.blockedInboxAttention.reason ?? "not listed";
+    expect.soft(Object.fromEntries(Object.entries(rows).map(([name, task]) => [name, reason(task)]))).toEqual({
+      "a parked message": "blocked_chain_stalled",
+      "a check on a task nobody works on": "blocked_chain_stalled",
+      "a done blocker still being saved": "blocked_chain_stalled",
+      "an external wait far down": "external_owner_action",
+      "a check that is set": "not listed",
+    });
+    const { count } = await json(await request.get(`/api/companies/${company.id}/issues/count?attention=blocked&includeRoutineExecutions=true`));
+    expect.soft(count, "the count and the list agree").toBe(listed.length);
+    expect.soft(JSON.stringify(listed), "the external owner's words stay redacted").not.toContain("confirm date");
+  });
+
+  test(`a task comes back on the Blocked tab's second page without a reload (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    const { company, waits, stuck, idling, checked } = await seedStill(request);
+    const prefix = company.issuePrefix;
+    // Task activity reads every list again, and only the timed read is on trial: leave Paperclip nothing to continue.
+    // It leaves a blocked task alone that names another agent to unblock it, and that asks nothing of a person.
+    const other = await json(await request.post(`/api/companies/${company.id}/agents`, {
+      data: { name: "Other one", adapterType: "process", adapterConfig: { command: process.execPath } },
+    }));
+    const waitsForOther = { owner: { agentId: other.id }, action: "Order them" };
+    let sql = await database();
+    try {
+      await sql`update issues set unblock_descriptor = ${sql.json(waitsForOther)} where id = ${stuck.id}`;
+      await sql`update issues set status = 'done' where id = ${idling.id}`;
+      // More stalled waits than one page holds, all older than the one that comes back, so it sorts last.
+      await sql`with made as (insert into issues (company_id, title, status, issue_number, identifier, updated_at)
+          select ${company.id}, 'Old wait ' || n, 'blocked', 1000 + n, ${prefix} || '-' || (1000 + n), now() - interval '1 day'
+          from generate_series(1, 210) n returning id)
+        insert into issue_relations (company_id, issue_id, related_issue_id, type)
+        select ${company.id}, ${stuck.id}, made.id, 'blocks' from made`;
+    } finally {
+      await sql.end();
+    }
+    const late = await waits("Set up after a late check", checked, stuck);
+    const activity: string[] = [];
+    page.on("websocket", (socket) => socket.on("framereceived", (frame) => {
+      if (String(frame.payload).includes('"activity.logged"')) activity.push(String(frame.payload));
+    }));
+    await openLive(page, `/${prefix}/inbox/blocked`);
+    const rows = main(page).locator(`a[href*="/issues/${prefix}-"]`);
+    await expect.poll(async () => {
+      await rows.last().scrollIntoViewIfNeeded().catch(() => undefined);
+      return rows.count();
+    }, { message: "the second page is loaded", timeout: 90_000 }).toBeGreaterThan(210);
+    await expect(inTab(page, late)).toHaveCount(0);
+    await page.evaluate(() => { (window as any).__notReloaded = true; });
+    sql = await database();
+    try {
+      await sql`update issues set status = 'blocked', monitor_next_check_at = null, unblock_descriptor = ${sql.json(waitsForOther)}
+        where id = ${checked.id}`;
+    } finally {
+      await sql.end();
+    }
+    await expect.soft(inTab(page, late).first(), "back on the second page").toBeVisible({ timeout: 90_000 });
+    expect.soft(await page.evaluate(() => (window as any).__notReloaded), "the tab was not reloaded").toBe(true);
+    expect.soft(activity, "no task activity told the tab to read again").toEqual([]);
+    if (await inTab(page, late).count()) await inTab(page, late).first().scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-tab-second-page`);
+  });
+
+  test(`the feed greys a ring only on the server's word, and asks only for what it shows (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    await inNewLook(page);
+    const flags = (data: object) => request.patch("/api/instance/settings/experimental", { data }).then(json);
+    await flags({ enableConferenceRoomChat: true });
+    const { company, create, patch, waits, stuck } = await seedStill(request);
+    const waiting = await waits("Hang the banners", stuck);
+    const plugin = await create("Fetch the price list");
+    const sql = await database();
+    try {
+      // A plugin's own task: the task list leaves it out, so no answer of it holds this task.
+      await sql`update issues set origin_kind = 'plugin:probe:operation' where id = ${plugin.id}`;
+    } finally {
+      await sql.end();
+    }
+    await patch(plugin, { status: "blocked", blockedByIssueIds: [stuck.id] });
+
+    const byId = (url: URL) => url.pathname === `/api/companies/${company.id}/issues` && url.searchParams.has("ids");
+    const feed = page.locator("aside").filter({ has: page.getByText("Agent Feed", { exact: true }) }).last();
+    const openFeed = async () => {
+      await openLive(page, `/${company.issuePrefix}/board-chat`);
+      if (device === "phone") await page.getByRole("button", { name: "Open agent feed" }).click();
+      await page.getByRole("button", { name: "filter by" }).last().click();
+      await page.getByRole("menuitemcheckbox", { name: "Show all activity" }).click();
+      await page.keyboard.press("Escape").catch(() => undefined);
+      if (device === "phone" && !(await feed.isVisible())) await page.getByRole("button", { name: "Open agent feed" }).click();
+      await expect(feed.locator('[data-fc="card"]').first()).toBeVisible({ timeout: 30_000 });
+      const folded = feed.locator("button:has(svg.lucide-chevron-right)");
+      while (await folded.count()) await folded.first().click();
+    };
+    const ring = (task: { id: string; identifier: string }) => feed
+      .locator(`a[href$="/issues/${task.id}"], a[href$="/issues/${task.identifier}"]`)
+      .filter({ hasText: "moved to blocked" }).first().locator("span.rounded-full.border-2");
+
+    await page.route(byId, (route) => route.abort());
+    const failed = page.waitForEvent("requestfailed", { predicate: (sent) => byId(new URL(sent.url())), timeout: 60_000 });
+    await openFeed();
+    await failed;
+    await expect.soft(ring(waiting), "red while the read has failed").toHaveClass(/status-task-icon-blocked/, { timeout: 15_000 });
+    await picture(page, info, `${device}-feed-read-failed`);
+    await page.unroute(byId);
+
+    await openFeed();
+    await expect.soft(ring(waiting), "grey on the server's word").toHaveClass(/border-muted-foreground/, { timeout: 30_000 });
+    await expect.soft(ring(plugin), "red for a task the answer does not hold").toHaveClass(/status-task-icon-blocked/);
+    await picture(page, info, `${device}-feed-plugin-task`);
+
+    await page.getByRole("button", { name: "filter by" }).last().click();
+    await page.getByRole("menuitemradio", { name: "Done" }).click();
+    await page.keyboard.press("Escape").catch(() => undefined);
+    const asked = page.waitForRequest((sent) => byId(new URL(sent.url())), { timeout: 8_000 }).catch(() => null);
+    await patch(waiting, { title: "Hang the new banners" });
+    expect.soft((await asked)?.url() ?? null, "no read while no move to blocked is on display").toBeNull();
+    await flags({ enableConferenceRoomChat: false });
+  });
+
+  test(`a blocked plan step keeps its cross (${device})`, async ({ page, request }, info) => {
+    test.setTimeout(600_000);
+    await page.setViewportSize(viewport);
+    const { company, idle, create } = await seedStill(request);
+    const task = await create("Book the band");
+    const run = randomUUID();
+    const sql = await database();
+    try {
+      const at = new Date(Date.now() - 60_000);
+      await sql`insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, status, context_snapshot, started_at, finished_at)
+        values (${run}, ${company.id}, ${idle.id}, 'issue', ${task.id}, 'succeeded', ${sql.json({ issueId: task.id })}, ${at}, ${at})`;
+      await sql`insert into heartbeat_run_events (company_id, agent_id, run_id, seq, event_type, created_at, payload)
+        values (${company.id}, ${idle.id}, ${run}, 1, 'plan.updated', ${at}, ${sql.json({ prpEvent: {
+          schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "plan.updated", runId: run, emittedAt: at.toISOString(),
+          payload: { complete: true, steps: [{ stepId: "venue", body: "Book venue", status: "blocked" }] } } })})`;
+    } finally {
+      await sql.end();
+    }
+    await page.goto(`/${company.issuePrefix}/agents/${idle.id}/runs/${run}`);
+    await page.getByRole("button", { name: "Inspect run" }).first().click();
+    const card = page.locator('[data-testid^="task-chat-"]').filter({ hasText: "Plan" }).first();
+    await expect(card).toBeVisible({ timeout: 60_000 });
+    if (!(await card.getByText("Book venue").isVisible())) await card.getByRole("button").first().click();
+    const step = card.locator("li, div").filter({ has: page.locator("svg") }).filter({ hasText: /^Book venue$/ }).last();
+    await expect(step).toBeVisible({ timeout: 15_000 });
+    await expect.soft(step.locator("svg.lucide-x"), "the blocked step's cross").toHaveCount(1);
+    await step.scrollIntoViewIfNeeded();
+    await picture(page, info, `${device}-plan-step`);
+  });
+}
+
+// The card's words and picture come from the record the server keeps for a sent link; only the colour of its dot is new.
+test("the card of a task that needs somebody has a red dot in review too", async ({ request }, info) => {
+  const { company, idle } = await seedStill(request);
+  const [application, connection, endpoint] = [randomUUID(), randomUUID(), randomUUID()];
+  const secret = Buffer.from(randomUUID().replaceAll("-", ""), "hex").toString("base64url");
+  const token = `${Buffer.from(endpoint.replaceAll("-", ""), "hex").toString("base64url")}.${secret}`;
+  const sql = await database();
+  try {
+    await sql`insert into tool_applications (id, company_id, name, type) values (${application}, ${company.id}, 'Cards', 'mcp_http')`;
+    await sql`insert into tool_connections (id, company_id, application_id, name, transport, uid)
+      values (${connection}, ${company.id}, ${application}, 'Cards', 'mcp_remote', ${connection})`;
+    await sql`insert into chat_endpoints (id, company_id, connection_id, provider, public_id, assigned_agent_id)
+      values (${endpoint}, ${company.id}, ${connection}, 'imessage-photon', ${randomUUID()}, ${idle.id})`;
+    await sql`insert into chat_sdk_state (company_id, endpoint_id, state_key, version, value)
+      values (${company.id}, ${endpoint}, ${`link-preview:${secret}`}, 1, ${sql.json({ schema: 1, kind: "issue", eyebrow: "FAIR-1",
+        title: "Which gate key?", subtitle: "Paperclip task", status: "In Review", actionRequired: true,
+        destinationPath: "/issues/FAIR-1", previewExpiresAt: new Date(Date.now() + 600_000).toISOString() })})`;
+  } finally {
+    await sql.end();
+  }
+  const png = await (await request.get(`/p/${token}/card.png`)).body();
+  fs.writeFileSync(info.outputPath("card-in-review-needs-person.png"), png);
+  const sharp = createRequire(path.resolve("server/package.json"))("sharp");
+  const { data, info: size } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
+  // The pill says "In Review", nine letters: its dot sits here.
+  const at = (120 * size.width + 946) * size.channels;
+  expect(`#${[data[at], data[at + 1], data[at + 2]].map((v: number) => v.toString(16).padStart(2, "0")).join("")}`).toBe("#ef4444");
+  expect(await (await request.get(`/p/${token}`)).text()).toContain('<meta property="og:description" content="In Review · Paperclip task" />');
+});

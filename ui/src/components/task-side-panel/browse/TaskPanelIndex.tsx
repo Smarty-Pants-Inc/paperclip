@@ -137,7 +137,7 @@ function StatusChip({ status, count, active, onToggle }: { status: string; count
             : "border-border text-muted-foreground hover:bg-accent/50 hover:text-foreground",
         )}
       >
-          <StatusIcon status={status} size="sm" />
+          <StatusIcon status={status} size="sm" lifecycle />
           {count}
         </button>
       </TooltipTrigger>

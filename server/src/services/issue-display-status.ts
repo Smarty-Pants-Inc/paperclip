@@ -26,6 +26,14 @@ export function issueStatusProjectionFields(companyId?: string) {
   };
 }
 
+/** The sign's fields for a list that names tasks without checking who may open them: it says no more about those. */
+export function readableSignFields(companyId: string, readable: SQL) {
+  return {
+    displayStatus: issueDisplayStatusSql(),
+    actionRequired: sql<ProjectedActionRequired | null>`CASE WHEN ${readable} THEN ${issueActionRequiredSql(companyId)} END`,
+  };
+}
+
 /** Internal flags keep lower-priority reasons available if a card or a board action falls away. */
 type ProjectedActionRequired = IssueActionRequired & { cards?: boolean; board?: boolean; recovery?: boolean };
 

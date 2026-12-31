@@ -1,4 +1,5 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
+import type { IssueSignFields } from "./issue.js";
 
 export const RECORD_DATABASE_MAX_PATH_SEGMENTS = 4;
 export const RECORD_DATABASE_RESERVED_ROOT_SEGMENTS = ["item"] as const;
@@ -339,7 +340,7 @@ export interface RecordHydratedAttachment {
   createdAt: string;
 }
 
-export interface RecordLinkedIssueSummary {
+export interface RecordLinkedIssueSummary extends IssueSignFields {
   linkId: string;
   issueId: string;
   identifier: string | null;

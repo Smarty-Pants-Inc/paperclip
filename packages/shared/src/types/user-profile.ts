@@ -1,4 +1,5 @@
 import type { IssuePriority, IssueStatus, IssueDisplayStatus } from "../constants.js";
+import type { IssueActionRequired } from "./issue.js";
 
 export interface UserProfileIdentity {
   id: string;
@@ -43,6 +44,7 @@ export interface UserProfileIssueSummary {
   title: string;
   status: IssueStatus;
   displayStatus?: IssueDisplayStatus;
+  actionRequired?: IssueActionRequired | null;
   priority: IssuePriority;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;

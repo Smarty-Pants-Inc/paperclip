@@ -66,6 +66,7 @@ import {
   ResizableSlideOverDrawer,
   SkillNameChip,
 } from "./CoordinationShared";
+import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 type DrawerTarget =
   | { kind: "routine"; routineId: string }
@@ -699,7 +700,7 @@ export function ResponsibilityCoordinationView({
                               to={`/issues/${encodeURIComponent(task.identifier ?? task.id)}`}
                               className="inline-flex min-w-0 items-center gap-2 text-sm font-medium text-foreground hover:underline"
                             >
-                              <IssueStatusBadge status={task.status} />
+                              <IssueStatusBadge {...taskStatusIconProps(task)} />
                               <span className="font-mono text-xs text-muted-foreground">
                                 {task.identifier ?? task.id.slice(0, 8)}
                               </span>

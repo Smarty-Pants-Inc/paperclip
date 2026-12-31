@@ -92,8 +92,8 @@ export function AgentStatusCapsule({ status }: { status: string }) {
  * Distinct from the generic {@link StatusBadge} so run/goal/approval badges are
  * unaffected.
  */
-export function IssueStatusBadge(props: TaskStatusPresentationInput) {
-  const { glyphStatus, label, ariaLabel } = resolveTaskStatusPresentation(props);
+export function IssueStatusBadge(props: TaskStatusPresentationInput & { lifecycle?: boolean }) {
+  const { glyphStatus, label, ariaLabel } = resolveTaskStatusPresentation(props, props.lifecycle ? "lifecycle" : "task");
   const cssVar = taskStatusVar[glyphStatus] ?? taskStatusVarDefault;
   return (
     <span

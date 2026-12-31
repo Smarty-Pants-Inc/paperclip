@@ -41,6 +41,7 @@ export function useLiveSidebarTasks<T extends Issue | IssueSummary>(
         // Core prefetches omit coverage. A full detail read can clear it.
         blockerAttention: source === "core" && issue.status === "blocked" && issue.blockerAttention === undefined
           ? summary.blockerAttention : issue.blockerAttention,
+        ...(issue.actionRequired !== undefined ? { actionRequired: issue.actionRequired } : {}),
         updatedAt: issue.updatedAt,
         title: issue.title,
         identifier: issue.identifier,
