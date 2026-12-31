@@ -11,6 +11,7 @@ import v8 from "node:v8";
 import * as Y from "yjs";
 
 import type { Answer, Call, OpenDoc } from "./doc-host.ts";
+import { kindOf } from "./kind-of.ts";
 
 const port = parentPort!;
 // Nobody waits for a thread that keeps documents, but it can work for a second at a
@@ -156,7 +157,7 @@ port.on("message", (calls: { id: number; call: Call }[]) => {
       replies.push({ id, value: a.value });
       transfer.push(...(a.transfer ?? []));
     } catch (err) {
-      replies.push({ id, error: err instanceof Error ? err.message : String(err) });
+      replies.push({ id, error: kindOf(err) });
     }
   }
   send();

@@ -12,6 +12,7 @@ import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { DeploymentMode } from "@paperclipai/shared";
+import { redactSensitiveText } from "../redaction.js";
 import type { FromService, ToService } from "./messages.js";
 
 export type SmartsState = "off" | "starting" | "ready" | "failed";
@@ -84,8 +85,8 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
     });
     child = started;
     let ready = false;
-    createInterface({ input: started.stdout! }).on("line", (line) => log.info({ process: "smarts" }, line));
-    createInterface({ input: started.stderr! }).on("line", (line) => log.warn({ process: "smarts" }, line));
+    createInterface({ input: started.stdout! }).on("line", (line) => log.info({ process: "smarts" }, redactSensitiveText(line)));
+    createInterface({ input: started.stderr! }).on("line", (line) => log.warn({ process: "smarts" }, redactSensitiveText(line)));
     started.on("message", (msg: FromService) => {
       if (child !== started) return;
       if (msg.t === "listening") address = { port: msg.port, secret };

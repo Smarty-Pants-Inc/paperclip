@@ -1,5 +1,5 @@
 // The one way to make a new Smart: one of Paperclip's documents, empty, with a live draft behind it.
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { issueDocuments, smartDocuments, type Db } from "@paperclipai/db";
 import { isArtifactReviewDocumentKey, isSystemIssueDocumentKey } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
@@ -26,7 +26,7 @@ function freeKey(wish: string, taken: ReadonlySet<string>): string {
  */
 export async function makeSmart(db: Db, input: { issueId: string; companyId: string; title: string; userId: string | null; key?: string }) {
   for (let attempt = 1; ; attempt++) {
-    const taken = await db.select({ key: issueDocuments.key }).from(issueDocuments).where(eq(issueDocuments.issueId, input.issueId));
+    const taken = await db.select({ key: issueDocuments.key }).from(issueDocuments).where(and(eq(issueDocuments.companyId, input.companyId), eq(issueDocuments.issueId, input.issueId)));
     const key = freeKey(input.key ?? keyFromTitle(input.title), new Set(taken.map((row) => row.key)));
     try {
       return await db.transaction(async (tx) => {

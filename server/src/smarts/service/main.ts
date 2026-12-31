@@ -22,6 +22,7 @@ import { type FromService, SECRET_HEADER, type ToService } from "../messages.ts"
 import { Access } from "./access.ts";
 import { Door, type SignIn } from "./door.ts";
 import { History } from "./history.ts";
+import { kindOf } from "./kind-of.ts";
 import * as memory from "./memory.ts";
 import { metrics } from "./metrics.ts";
 import * as own from "./own.ts";
@@ -48,7 +49,7 @@ if (process.platform === "linux")
   try {
     writeFileSync("/proc/self/oom_score_adj", "1000");
   } catch (err) {
-    console.error("[smarts] can't ask to be ended first when memory runs out:", err instanceof Error ? err.message : err);
+    console.error("[smarts] can't ask to be ended first when memory runs out:", kindOf(err));
   }
 
 const tell = (msg: FromService) => void process.send?.(msg);
@@ -57,10 +58,13 @@ const fail = (why: string, code = 1): never => {
   process.exit(code);
 };
 
+// Without this, Node would print the whole error, with the row or the text it is about.
+process.on("uncaughtException", (err) => fail(`ended by an error: ${kindOf(err)}`));
+
 let stop: ((close: { code: number; say: string }) => Promise<void>) | null = null;
 process.on("message", (msg: ToService) => {
   if (msg.t === "start") void start(msg).catch((err) => {
-    const why = err instanceof Error ? err.message : String(err);
+    const why = kindOf(err);
     tell({ t: "failed", why });
     fail(`could not start: ${why}`);
   });
@@ -97,7 +101,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
   const letGoOfRight = () => {
     if (lingering) clearTimeout(lingering);
     lingering = setTimeout(() => {
-      if (rooms.size === 0 && opening === 0 && !stopping) void store.right.giveBack().catch((err) => console.error("[smarts] the right to write wasn't given back:", err instanceof Error ? err.message : err));
+      if (rooms.size === 0 && opening === 0 && !stopping) void store.right.giveBack().catch((err) => console.error("[smarts] the right to write wasn't given back:", kindOf(err)));
     }, LINGER_MS);
   };
   /** It may come only when whoever waited for it has been turned away: then it's given back like any other. */
@@ -140,7 +144,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
       res.writeHead(200, { "content-type": "application/octet-stream", "cache-control": "no-store" });
       res.end(state);
     })().catch((err) => {
-      console.error("[smarts] a request failed:", err instanceof Error ? err.message : err);
+      console.error("[smarts] a request failed:", kindOf(err));
       if (res.headersSent) res.destroy();
       else if (err instanceof own.NoRoom) json(413, { code: "too-large", error: "This document is too large to show an earlier version." });
       else json(503, { code: "failed", error: "Smarts aren't working right now." });
@@ -152,7 +156,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
     opening += 1;
     void open(req, socket, head)
       .catch((err) => {
-        console.error("[smarts] a document didn't open:", err instanceof Error ? err.message : err);
+        console.error("[smarts] a document didn't open:", kindOf(err));
         socket.destroy();
       })
       .finally(() => {
