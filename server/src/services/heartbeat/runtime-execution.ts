@@ -359,7 +359,7 @@ export function createReassignmentStop(
     // Fork: the agent's tool hands on only tasks that its run doesn't work on. It is asked here, before the task's own run is stopped, and once more
     // where the change is saved.
     const [task] = await db.select().from(issues).where(and(eq(issues.companyId, target.companyId), eq(issues.id, target.issueId)));
-    if (task) await assertNoPersonMessageWaits(db, task, { assigneeAgentId: null }, null);
+    if (task) await assertNoPersonMessageWaits(db, task, { assigneeAgentId: null, asking: true }, null);
     await settleLiveRunnerGoalBeforeInterrupt(db, target);
     if (!target.runId) return;
     const prior = await getRun(target.runId);
