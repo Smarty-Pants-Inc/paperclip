@@ -3,6 +3,7 @@ import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
 import { and, asc, desc, eq, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
+import { HANDED_ON_FOR, NOT_ON_THEIR_ACCESS } from "../../lib/queued-comment-context.js";
 import { maskProviderCredentials, providerInputRedactor, providerTextPrefix } from "../provider-input-redaction.js";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -120,6 +121,11 @@ export async function buildNativeSessionHandoff(input: {
     // read as the user's message here). The card itself is in the handoff.
     sql`coalesce(${issueComments.clientRequestId}, '') not like ${`${CHAT_CARD_WAIT_NOTICE_KEY_PREFIX}%`}`,
     lte(issueComments.createdAt, input.before),
+    // A message handed on with its task waits for a turn on its writer's own access, or was refused there. Another person's turn must not take it as history.
+    sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
+      and ${agentWakeupRequests.payload}->>'issueId' = ${issueId} and ${agentWakeupRequests.payload} ? ${HANDED_ON_FOR}::text
+      and (${agentWakeupRequests.status} = 'deferred_issue_execution' or (${agentWakeupRequests.status} = 'cancelled' and ${agentWakeupRequests.error} = ${NOT_ON_THEIR_ACCESS}))
+      and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text)`,
     input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
     // A message moved to a later slot may be older than the active prompt.
     // Don't put still-waiting input in the handoff as if it were history.

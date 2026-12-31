@@ -3102,6 +3102,8 @@ function invalidateActivityQueries(
   }
 
   if (entityType === "company" && !action?.startsWith("inbox.") && !action?.startsWith("attention.")) {
+    // An emergency stop or its end changes what each agent waits for, not only the company.
+    if (action?.startsWith("company.emergency_")) queryClient.invalidateQueries({ queryKey: ["agents"] });
     queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
   }
 }

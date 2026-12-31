@@ -132,6 +132,8 @@ export function legacyExecutionNeedsReconciliation(
   // the intent before stopping the process; only its acknowledgement proves it stopped.
   if (run.runtimeMode === "legacy" && run.status === "cancelled" && run.errorCode === "issue_reassigned"
       && run.resultJson?.reassignmentStopConfirmed === true && stop?.state === "acknowledged" && stop.forced !== true
+      // A person who presses Stop while the hand-over waits for the process keeps the task held.
+      && run.resultJson.cancelledByActorType == null && run.resultJson.cancelledByUserId == null && run.resultJson.personStop == null
       && evidence === undefined && !hasWorkspaceRestoreFailure(run.resultJson) && !run.resultJson.workspaceRestoreRecovery
       && run.resultJson.acpToolInventoryComplete !== false && (run.resultJson.acpPendingToolCount ?? 0) === 0) {
     const cancellation = readRunCancellation(run.resultJson);
