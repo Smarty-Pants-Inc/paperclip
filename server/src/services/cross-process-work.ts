@@ -7,9 +7,12 @@ import {
   receiveDatabaseWorkNotification,
   reconcileDatabaseWorkNotifications,
   registerDatabaseWorkNotificationTopic,
+  sendDatabaseWorkHintsAfterCommit,
   shareDatabaseWorkSignals,
 } from "@paperclipai/db/work-signals";
+import { logger } from "../middleware/logger.js";
 import { ephemeralServerEnabled } from "./ephemeral-server-mode.js";
+import { readRunControllerReadiness, subscribeRunControllerReadiness } from "./run-start-handover.js";
 
 export const crossProcessWorkEnabled = () =>
   process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" && !ephemeralServerEnabled();
@@ -41,6 +44,46 @@ export function sendCrossProcessWorkBatch(db: Db, topic: string, items: readonly
   return publishDatabaseWorkBatch(db, topic, items);
 }
 
+/**
+ * Fork: PAPERCLIP_NOTIFY_AFTER_COMMIT=1 sends this server's hints after their commit, bundled (see
+ * sendDatabaseWorkHintsAfterCommit). Only while it holds the start lease: then the others notice its end, and whoever
+ * notices reads its own queues anew once, for the hints that server could no longer send. A server without a lease
+ * (serving pages only, starting, being emptied) goes on sending in the commit.
+ */
+function hintsAfterCommit(db: Db, client: ReturnType<typeof createDb>["$client"]) {
+  let failedAt = 0, peers: string[] = [];
+  const outbox = sendDatabaseWorkHintsAfterCommit(db, {
+    active: () => readRunControllerReadiness().self !== null,
+    send: payloads => client`select pg_notify(${DATABASE_WORK_CHANNEL}, payload)
+      from jsonb_array_elements_text(${JSON.stringify(payloads)}::text::jsonb) as notification(payload)`,
+    onError: err => {
+      if (Date.now() - failedAt < 60_000) return;
+      failedAt = Date.now();
+      logger.warn({ err }, "hints to other servers could not be sent; they are kept and sent again");
+    },
+  });
+  const look = () => {
+    const now = readRunControllerReadiness().peers.map(peer => peer.bootId);
+    const gone = peers.filter(bootId => !now.includes(bootId));
+    peers = now;
+    if (gone.length > 0) void readAnewIfFallen(gone);
+  };
+  async function readAnewIfFallen(bootIds: string[]) {
+    try {
+      // A server that leaves in order gives its lease back. One that fell only lets it run out.
+      const fallen = await client<{ boot_id: string }[]>`select boot_id from controller_instances
+        where boot_id = any(${bootIds}) and (dispatch_lease_expires_at is not null or fenced_at is not null)`;
+      if (fallen.length === 0) return;
+      logger.info({ bootIds: fallen.map(row => row.boot_id) }, "another server fell; reading this server's queues anew for hints it could no longer send");
+    } catch (err) { logger.warn({ err, bootIds }, "could not see how another server ended; reading this server's queues anew"); }
+    reconcileDatabaseWorkNotifications(db);
+  }
+  look();
+  const unsubscribe = subscribeRunControllerReadiness(look);
+  logger.info("hints to other servers go out after their commit");
+  return { stop: async () => { unsubscribe(); await outbox.stop(); } };
+}
+
 export async function startCrossProcessWork(db: Db, directDatabaseUrl: string, processMayOwnRuns = () => true) {
   const disable = enableRegisteredDatabaseWorkNotifications(db, () => processMayOwnRuns() ? "controller" : "api");
   const client = createDb(directDatabaseUrl, {
@@ -48,13 +91,18 @@ export async function startCrossProcessWork(db: Db, directDatabaseUrl: string, p
     connectTimeoutSeconds: 5,
     applicationName: "paperclip-cross-process-work",
   }).$client;
+  let hints: ReturnType<typeof hintsAfterCommit> | undefined;
   async function stop() {
-    try { await client.end({ timeout: 1 }); }
-    finally { disable(); }
+    try {
+      // The hints of finished transactions go out first; a database that doesn't answer holds nobody up.
+      await Promise.race([hints?.stop(), new Promise(resolve => setTimeout(resolve, 1_000).unref())]);
+      await client.end({ timeout: 1 });
+    } finally { disable(); }
   }
   try {
     await client.listen(DATABASE_WORK_CHANNEL, payload => receiveDatabaseWorkNotification(db, payload),
       () => reconcileDatabaseWorkNotifications(db));
+    if (process.env.PAPERCLIP_NOTIFY_AFTER_COMMIT === "1" && processMayOwnRuns()) hints = hintsAfterCommit(db, client);
     return stop;
   } catch (error) {
     await stop();
