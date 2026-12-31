@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { test, expect } from "@playwright/test";
 import { BASE, PROXY, Person, approve, at, call, pageOf, request, targets, type Json } from "./own-computer-people";
@@ -212,6 +213,33 @@ test("an agent that moves to a computer keeps the skills it was given", async ({
   await expect(page.getByText(/keeps its skills.*model.*AI account.*environment settings/i)).toBeVisible();
   expect((await approve(anna, challenge, target!)).status).toBe(200);
   expect(await kept()).toBe(before);
+});
+
+test("moving leaves the pool, fixed account or trial behind without resetting other runtime settings", async () => {
+  // Seed saved configurations directly in this test server. No outside account or router plugin is needed.
+  const pidFile = path.join(process.env.PAPERCLIP_E2E_OWN_COMPUTER_HOME!, "instances/default/db/postmaster.pid");
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")({ host: "127.0.0.1",
+    port: Number(fs.readFileSync(pidFile, "utf8").split("\n")[3]), user: "paperclip", password: "paperclip", database: "paperclip", max: 1 });
+  try {
+    for (const saved of [
+      { aiConnection: { mode: "router", connectionId: randomUUID() } },
+      { aiConnection: { mode: "shared", provider: "anthropic", method: "api_key", connectionId: randomUUID(), grantId: randomUUID() } },
+      { cloudTrialInference: true },
+    ]) {
+      const company = await admin.ok("POST", "/companies", { name: "Bakery" }), anna = await joins("Anna", company);
+      const agent = await anna.ok("POST", `/companies/${company.id}/agents`, {
+        name: "Baker", role: "general", adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-4-5" },
+      });
+      const keep = { heartbeat: { enabled: false, wakeOnDemand: true } };
+      await sql`update agents set runtime_config = ${sql.json({ ...saved, ...keep })} where company_id = ${company.id} and id = ${agent.id}`;
+      const runtime = async () => (await anna.ok("GET", `/agents/${agent.id}`)).runtimeConfig;
+      expect(await runtime()).toMatchObject(saved);
+      const challenge = await request("Anna's MacBook", company.id), [target] = await targets(anna, challenge);
+      expect(target!.agentId).toBe(agent.id);
+      expect((await approve(anna, challenge, target!)).status).toBe(200);
+      expect(await runtime()).toEqual(keep);
+    }
+  } finally { await sql.end(); }
 });
 
 test("an agent that worked with an AI account of the organization's works with hers after the move, on her computer", async () => {

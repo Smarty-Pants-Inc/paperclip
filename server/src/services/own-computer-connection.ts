@@ -118,9 +118,13 @@ export async function prepareOwnComputerAgentInTransaction(tx: ExternalAdmission
       const [other] = await tx.select({ id: dot.id }).from(dot).where(and(
         eq(dot.companyId, input.companyId), eq(dot.agentId, expected), isNull(dot.revokedAt))).for("update");
       if (other) throw changed();
+      // A fixed account, user default and pool all use aiConnection. The trial is independent.
+      const runtimeConfig = { ...agent.runtimeConfig };
+      delete runtimeConfig.aiConnection;
+      delete runtimeConfig.cloudTrialInference;
       const instructions = keptInstructions(agent.adapterConfig);
       await updateAgentConfigurationInTransaction(txDb, agent.id, {
-        adapterType: "paperclip_runner", adapterConfig: { ...instructions, ...RUNNER_CONFIG }, defaultEnvironmentId: null,
+        adapterType: "paperclip_runner", adapterConfig: { ...instructions, ...RUNNER_CONFIG }, defaultEnvironmentId: null, runtimeConfig,
       }, { recordRevision: { createdByUserId: input.userId, source: "own-computer" } });
       if (!Object.keys(instructions).some(key => key.startsWith("instructions"))) {
         const [moved] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, input.companyId)));
