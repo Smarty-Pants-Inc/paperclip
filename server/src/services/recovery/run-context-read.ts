@@ -32,4 +32,9 @@ export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`
   ) end
 `;
 
+// A run's profile weighs about 90 KB. Recovery asks a task's newest run thousands of times a minute and reads one word of it:
+// which provider the run had (continuation-cause.ts).
+export const recoveryRunProfileColumn = sql<{ nativeExecutionInput: { provider: { kind: unknown } } }>`jsonb_build_object('nativeExecutionInput',
+  jsonb_build_object('provider', jsonb_build_object('kind', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,kind}')))`;
+
 export const recoveryRunVersionColumn = sql<string>`${heartbeatRuns}.xmin::text`;
