@@ -178,6 +178,7 @@ import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { startMallocTrim } from "./services/malloc-trim.fork.js";
+import { startPreparedStatementReport } from "./services/prepared-statement-report.fork.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
@@ -1299,6 +1300,7 @@ async function startServerWithDatabaseTeardown(
   };
   // A failed startup closes the listener without the ordered shutdown path.
   server.once("close", stopProcessMonitors);
+  server.once("close", startPreparedStatementReport(db, pluginMigrationDb));
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();

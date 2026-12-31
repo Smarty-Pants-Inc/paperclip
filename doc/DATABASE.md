@@ -239,16 +239,37 @@ SQL uses the driver default. With `false`, preparation stays disabled.
 
 With `true`, a database client and its private pools admit up to 1,000 distinct
 SQL texts for preparation, first come, and never evict one. The usual limit is
-8,192 characters per text. Beside those 1,000, up to 64 SELECTs that the
-application marks as pinned hold slots of their own, at most 8 texts for each
-pin name, so a call site whose text varies cannot take them all. One SELECT
+8,192 characters per text. A text is admitted at its first use, unless
+`DATABASE_PREPARE_AFTER_USES` names a later one. With `30`, for example, it is
+admitted at its 30th use within ten minutes, so that texts which come only a few
+times do not take the slots. Until then the text is sent unprepared, and
+PostgreSQL plans it at each call. The counts start again every ten minutes, or
+sooner if a new text needs a count while 5,000 other texts are still being
+counted.
+
+Before you raise the number, look at the frequent statements that send as a
+value what the condition of a partial index names, such as a status. With a slot
+such a statement may run on one plan for all values, which cannot use that
+index, and `ANALYZE` does not change that. Write such a value into the text of
+the statement. Then raise the number on one server first, and compare the
+execution times of a full hour, the slowest calls among them.
+
+Beside those 1,000, up to 64 SELECTs that the application marks as pinned hold
+slots of their own, at most 8 texts for each pin name, so a call site whose text
+varies cannot take them all. One SELECT of more than 8,192 characters that is
 explicitly marked as long holds one more slot. A marked text may have up to
-40,960 characters; a mark that holds no slot is reported in the log, once
-per process for each name and cause: too long, no slot left for the name or in all,
-misplaced mark, changed result type, missing statement or duplicate name. A
-marked text takes its slot whatever the 1,000 hold; a pinned SELECT past its
-bounds competes for one of the 1,000 like any other text. The pools share
-these budgets. Demotion frees an ordinary slot but not a pinned or long slot. The
+40,960 characters. The server reports a mark without a slot once per process for
+each reported name (its first 64 UTF-16 code units) and cause: too long, no slot
+left for the name or in all, misplaced mark, changed result type, missing
+statement or duplicate name. The 200th report says that no more follow from this
+process. A text of up to 8,192 characters that is marked as long is not reported
+when it gets no slot.
+
+A text that can have such a slot of its own takes it at its first use, whatever
+the 1,000 hold. A marked text of up to 8,192 characters that gets none competes
+for one of the 1,000 like any other text; a longer one runs unprepared.
+All slots are shared by the pools, and none is given to another text if the
+client stops preparing the statement (a demotion, below). The
 assigned-work sweep uses the long slot for a company-and-issue lookup, not for
 a page of issues. Other long texts run unprepared. A transaction-mode pooler
 (PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
@@ -259,15 +280,18 @@ fails with that error, `prepared statement does not exist` (26000), or a
 duplicate statement name (42P05), the client stops preparing that text for the
 rest of the process and retries once without preparation. A pooled statement
 is retried on its own. When the failed statement is the first one that the
-transaction ran (after `SET TRANSACTION` only), the client rolls back, begins
-again with the same options, repeats the `SET TRANSACTION` statements, and runs
-the statement unprepared on the same connection. The transaction callback does
-not run again and receives the result. A later statement in a transaction, or a
-statement in a savepoint, is not retried, so that transaction or savepoint fails
-once for each affected text in each process. `preparedStatementStats(db)`
-reports the first-come texts held (`texts`), the pinned texts held (`pinned`,
-not counting the long one), and the unprepared, demoted, retried, and restarted
-counts.
+transaction ran (after `SET TRANSACTION` only) and no other statement of the
+transaction is waiting, the client rolls back, begins again with the same
+options, repeats the `SET TRANSACTION` statements, and runs the statement
+unprepared on the same connection. The transaction callback does not run again
+and receives the result. A later statement in a transaction, or a statement in a
+savepoint or on a reserved connection, is not retried, so that transaction or
+savepoint fails once for each affected text in each process. A statement that is
+read through a cursor or a row callback, or that is only described, is not
+retried either. `preparedStatementStats(db)`
+reports the first-come slots taken (`texts`, demoted texts included), the pinned
+texts held (`pinned`, not counting the long one), and the unprepared, demoted,
+retried, and restarted counts.
 
 ## Switching between modes
 
