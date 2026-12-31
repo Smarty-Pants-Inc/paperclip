@@ -5,6 +5,7 @@ import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./wa
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
+import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { nativeSandboxNeverLaunched } from "./native-runtime/native-restart-recovery.js";
 import { obsoleteBoxHoldsWarmSession, ownBoxStillNew } from "./native-runtime/obsolete-box-owner.fork.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -4928,8 +4929,11 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   if (!Number.isFinite(completedAt)) return true;
   if (completedAt >= startedAt.getTime()) return false;
   // Fork: a save that was kept because nothing had changed since is captured before the run's end, but holds everything up to its close.
+  // Older stamps lack the scope that ties a later close to this copy. The early capture alone isn't enough.
+  const scoped = readNativeHarnessBackupStamp(stamp, lease.providerLeaseId);
+  if (!scoped) return true;
   const { backupSavedThrough } = await import("./native-runtime/native-backup-saved-through.fork.js");
-  return await backupSavedThrough(db, lease.companyId, stamp as unknown as import("./native-runtime/native-harness-backup-stamp.js").NativeHarnessBackupStamp) < startedAt.getTime();
+  return await backupSavedThrough(db, lease.companyId, scoped) < startedAt.getTime();
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,

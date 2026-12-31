@@ -1,4 +1,5 @@
-import { controllerInstances } from "@paperclipai/db";
+import { controllerInstances, nativeHarnessBackups } from "@paperclipai/db";
+import type { NativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { warmSessionBackupOwed } from "./environment-runtime.js";
 import { LEASE_RELEASE_DEFERRAL_KEY } from "./environment-lease-release-deferral.js";
@@ -16,7 +17,7 @@ import { adoptSystemRecovery } from "./system-recovery.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { requestTaskRetry } from "./task-retry.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -62,12 +63,18 @@ describe("automatic retained workspace recovery", () => {
       const [run] = await db.update(heartbeatRuns).set({ status: options.status ?? "failed", startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt, processPid: 4_194_303 })
         .where(eq(heartbeatRuns.id, f.runId)).returning();
       const mark = options.mark === undefined ? now : options.mark;
+      const stamp: NativeHarnessBackupStamp | undefined = options.savedAt === undefined ? undefined : {
+        schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId: randomUUID(), runnerInstanceId: randomUUID(),
+        sourceProviderLeaseId: f.providerLeaseId, authorizedProviderLeaseId: f.providerLeaseId,
+        sessionScopeSha256: randomBytes(32).toString("hex"), manifestSha256: `sha256:${randomBytes(32).toString("hex")}`,
+        completedAt: new Date(finishedAt.getTime() + options.savedAt).toISOString(),
+      };
       const metadata = { [WARM_SANDBOX_IDLE_TIMEOUT_KEY]: 300_000,
         [ENVIRONMENT_LEASE_CONTROLLER_KEY]: { bootId: boot, pid: 4_194_303, hostHash: "peer", processStartedAt: null },
         ...(mark === null ? {} : { [WARM_CLOSE_OWED_KEY]: { leaseId: f.lease.id, since: new Date(mark).toISOString(), failedCloses: 0 },
           [LEASE_RELEASE_DEFERRAL_KEY]: { reason: "release_skipped", attempts: 1, retryAt: new Date(now + 30_000).toISOString(),
             failingSince: new Date(now).toISOString(), attemptedByBootIds: [boot], providerResourceDisposition: "stop_and_retain" } }),
-        ...(options.savedAt === undefined ? {} : { nativeHarnessBackup: { completedAt: new Date(finishedAt.getTime() + options.savedAt).toISOString() } }) };
+        ...(stamp ? { nativeHarnessBackup: stamp } : {}) };
       await db.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null,
         metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination') || ${JSON.stringify(metadata)}::jsonb` }).where(eq(environmentLeases.id, f.lease.id));
       const heartbeat = heartbeatService(db, { environmentRuntime: f.environmentRuntime });
@@ -76,7 +83,7 @@ describe("automatic retained workspace recovery", () => {
       const sweep = () => heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, leaseId: f.lease.id, onDeferredDeadline: at => deadlines.push(at) });
       const release = () => heartbeat.releaseEnvironmentLeasesForRun({ runId: f.runId, companyId: f.companyId, agentId: run!.agentId,
         status: run!.status, providerResourceDisposition: "stop_and_retain" });
-      return { ...f, leaseNow, sweep, release, deadlines };
+      return { ...f, leaseNow, sweep, release, deadlines, stamp, finishedAt };
     }
 
     it("leaves the sandbox up, looks again soon, and does not count that as an attempt", async () => {
@@ -125,9 +132,20 @@ describe("automatic retained workspace recovery", () => {
 
     it("does not take a save from before the run's end for the close's own, until the release has closed the session", async () => {
       const early = await onAnotherServer({ savedAt: -160, mark: null }), closed = await onAnotherServer({ savedAt: 0, mark: null });
-      expect(await warmSessionBackupOwed(db, await early.leaseNow())).toBe(true);
-      expect(await warmSessionBackupOwed(db, { ...await early.leaseNow(), status: "retained" })).toBe(false);
+      const lease = await early.leaseNow();
+      expect(await warmSessionBackupOwed(db, lease)).toBe(true);
+      expect(await warmSessionBackupOwed(db, { ...lease, status: "retained" })).toBe(false);
       expect(await warmSessionBackupOwed(db, await closed.leaseNow())).toBe(false);
+
+      // A close can vouch for an early capture, but only for that exact copy.
+      const { sessionScopeSha256, manifestSha256, completedAt, normalizedSessionId, runnerInstanceId } = early.stamp!;
+      await db.insert(nativeHarnessBackups).values({ companyId: early.companyId, issueId: early.issueId, runId: early.runId,
+        scopeDigest: sessionScopeSha256, manifestSha256, status: "current", reference: { close: { at: early.finishedAt.toISOString() } } });
+      expect(await warmSessionBackupOwed(db, lease)).toBe(false);
+      const owed = (nativeHarnessBackup: unknown) => warmSessionBackupOwed(db, { ...lease, metadata: { ...lease.metadata, nativeHarnessBackup } });
+      expect(await owed({ ...early.stamp, manifestSha256: closed.stamp!.manifestSha256 })).toBe(true);
+      expect(await owed({ schema: "paperclip.native-harness-backup-stamp.v1", normalizedSessionId, runnerInstanceId, manifestSha256, completedAt })).toBe(true);
+      expect(await owed({ completedAt })).toBe(true);
     });
   });
 
