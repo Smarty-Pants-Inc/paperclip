@@ -10,18 +10,22 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, plugins,
   sandboxCreationOperations as operations } from "@paperclipai/db";
 import type { Environment, PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { environmentService } from "../services/environments.js";
 import type { LostCreationServerRequest } from "./fixtures/lost-creation-server.fork.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const msPerMinute = 60_000;
 const pluginId = randomUUID();
 const driverKey = "lost-answers";
+const taskDriver = "lost-replacement";
 const manifest: PaperclipPluginManifestV1 = {
   id: `test.${pluginId}`, apiVersion: 1, version: "1.0.0", displayName: "Lost answers", description: "Test provider",
   author: "Test", categories: ["automation"], capabilities: ["environment.drivers.register"],
   entrypoints: { worker: "lost-creation-provider.fork.mjs" },
   environmentDrivers: [{ driverKey, kind: "sandbox_provider", displayName: "Lost answers",
-    creationOperationVersion: 1, configSchema: { type: "object" } }],
+    creationOperationVersion: 1, configSchema: { type: "object" } },
+    { driverKey: taskDriver, kind: "environment_driver", displayName: "Lost replacement",
+      supportsTasks: true, creationOperationVersion: 1, configSchema: { type: "object" } }],
 };
 
 describe("warnings for unanswered sandbox creations", () => {
@@ -166,40 +170,199 @@ describe("warnings for unanswered sandbox creations", () => {
     expect(row.count()).toBe(1);
   }, 120_000);
 
+  // Hold the operation across inspection, then let both servers race to hand it off,
+  // or let the task commit its own attachment before the cleanup server gets the lock.
+  async function overlap(row: Awaited<ReturnType<typeof loseAnswer>>, peer: typeof server | "attach") {
+    const sweeps: Promise<void>[] = [];
+    await db.transaction(async tx => {
+      const [operation] = await tx.select().from(operations).where(row.where).for("update");
+      if (peer === "attach") {
+        await environmentService(tx as unknown as typeof db).acquireLease({
+          creationOperationId: row.id, companyId: row.companyId, environmentId: row.environmentId,
+          heartbeatRunId: row.runId, provider: operation!.provider, providerLeaseId: row.id,
+          metadata: { driver: "plugin", runnerTaskLease: true, creationOperationId: row.id },
+        });
+      }
+      sweeps.push(server.sweep());
+      if (peer !== "attach") sweeps.push(peer.sweep());
+      // Wait for the sessions at this row, not just the provider calls. The second
+      // waiter can queue behind the first rather than directly behind our transaction.
+      const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      const deadline = Date.now() + 60_000;
+      for (;;) {
+        const [result] = await db.execute<{ queued: number }>(sql`
+          with waiting as (
+            select pid, pg_blocking_pids(pid) as blockers from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'
+              and (query like '%sandbox_creation_operations%' or query like '%"environments"%')
+          )
+          select count(*)::int as queued from waiting
+          where ${holder!.pid} = any(blockers) or blockers &&
+            array(select pid from waiting where ${holder!.pid} = any(blockers))`);
+        if (result!.queued === sweeps.length) break;
+        if (Date.now() >= deadline) throw new Error("Cleanup processes did not queue at the locked creation");
+      }
+    });
+    await Promise.all(sweeps);
+  }
+
   it("warns once when two servers inspect the same pending row together", async () => {
     const row = await loseAnswer();
     const peer = await startServer();
     try {
       await row.due();
-      const sweeps: Promise<void>[] = [];
-      await db.transaction(async tx => {
-        await tx.select().from(operations).where(row.where).for("update");
-        sweeps.push(server.sweep(), peer.sweep());
-        // Wait for both sessions at this row, not just both provider calls. The second
-        // waiter can queue behind the first rather than directly behind our transaction.
-        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-        const deadline = Date.now() + 60_000;
-        for (;;) {
-          const [result] = await db.execute<{ queued: number }>(sql`
-            with waiting as (
-              select pid, pg_blocking_pids(pid) as blockers from pg_stat_activity
-              where datname = current_database() and wait_event_type = 'Lock'
-                and query like '%sandbox_creation_operations%'
-            )
-            select count(*)::int as queued from waiting
-            where ${holder!.pid} = any(blockers) or blockers &&
-              array(select pid from waiting where ${holder!.pid} = any(blockers))`);
-          if (result!.queued === 2) break;
-          if (Date.now() >= deadline) throw new Error("Both cleanup processes did not queue at the locked operation");
-        }
-      });
-      await Promise.all(sweeps);
+      await overlap(row, peer);
       expect(row.questions()).toBe(2);
       expect(row.count()).toBe(1);
     } finally {
       await peer.stop();
     }
   }, 120_000);
+
+  async function lostReplacement(state = "pending") {
+    const row = await loseAnswer();
+    const { id, companyId, environmentId, runId } = row;
+    const file = join(boxes, `${id}.json`);
+    // Reproduce the saved replacement intent, not a returned task lease. The
+    // provider metadata on this intent belongs to the predecessor.
+    await db.update(operations).set({
+      state, requestKey: randomUUID(), provider: `plugin:${manifest.id}:${taskDriver}`, driverKey: taskDriver,
+      config: {}, metadata: { driver: "plugin", pluginId, pluginKey: manifest.id, driverKey: taskDriver,
+        creationHeartbeatRunId: runId, runnerTaskLease: true, runnerTaskCreationContextId: randomUUID(),
+        creationOperationVersion: 1, providerMetadata: { predecessor: true } },
+    }).where(row.where);
+    const publish = (overrides = {}) => writeFileSync(file,
+      JSON.stringify({ companyId, environmentId, runId, state: "running", ...overrides }));
+    const leases = () => db.select().from(environmentLeases).where(eq(environmentLeases.companyId, companyId));
+    return { ...row, publish, leases, boxState: () => JSON.parse(readFileSync(file, "utf8")).state };
+  }
+
+  async function expectCleanedOnce(row: Awaited<ReturnType<typeof lostReplacement>>) {
+    const { id, companyId, environmentId, runId } = row;
+    const saved = await row.read();
+    expect(saved).toMatchObject({ state: "resolved", metadata: { creationProviderLeaseId: id } });
+    const leases = await row.leases();
+    expect(leases).toHaveLength(1);
+    expect(leases[0]).toMatchObject({
+      id: saved.leaseId, providerLeaseId: id, companyId, environmentId, heartbeatRunId: runId,
+      status: "expired", cleanupStatus: "success", metadata: {
+        creationOperationId: id, pendingCleanupRetryAttempts: 1, runnerTaskRetiring: true,
+        failedCreateCleanup: { companyId, environmentId, runId, attemptId: id, providerLeaseId: id },
+        remoteExecutionTermination: { state: "destroyed" },
+      },
+    });
+    expect(leases[0]!.metadata).not.toHaveProperty("creationRecoveryWarnedAtMs");
+    expect(leases[0]!.metadata?.providerMetadata).not.toHaveProperty("predecessor");
+    expect(row.boxState()).toBe("destroyed");
+  }
+
+  it.each(["pending", "needs_reconciliation"])("cleans a %s task replacement at the first positive inspection", async state => {
+    const row = await lostReplacement(state);
+    await row.due();
+    await server.sweep();
+    expect(row.count()).toBe(1);
+    row.publish();
+    await row.due();
+    await server.sweep();
+    expect(row.questions()).toBe(2);
+    await expectCleanedOnce(row);
+    expect(row.count()).toBe(1);
+  });
+
+  it("hands a found replacement to cleanup once when two servers have already seen it", async () => {
+    const row = await lostReplacement();
+    const peer = await startServer();
+    try {
+      row.publish();
+      await row.due();
+      await overlap(row, peer);
+      expect(row.questions()).toBe(2);
+      await expectCleanedOnce(row);
+      expect(row.count()).toBe(0);
+    } finally {
+      await peer.stop();
+    }
+  }, 120_000);
+
+  it.each(["companyId", "environmentId", "runId", "attemptId", "providerLeaseId"])(
+    "warns on each foreign %s without transferring a task replacement", async field => {
+      const row = await lostReplacement();
+      await row.due();
+      await server.sweep();
+      row.publish({ [field]: randomUUID() });
+      for (let i = 0; i < 2; i++) {
+        await row.due();
+        await server.sweep();
+        const saved = await row.read();
+        expect(saved).toMatchObject({ state: "pending", leaseId: null });
+        expect(saved.metadata).not.toHaveProperty("creationProviderLeaseId");
+        expect(saved.nextAttemptAt.getTime() - saved.updatedAt.getTime()).toBeCloseTo(5 * msPerMinute, -3);
+      }
+      expect([row.questions(), row.count()]).toEqual([3, 3]);
+      expect(await row.leases()).toHaveLength(0);
+      expect(row.boxState()).toBe("running");
+    });
+
+  it("does not mistake the previous task ID for a replacement", async () => {
+    const row = await lostReplacement();
+    await db.update(operations).set({ requestKey: row.id }).where(row.where);
+    row.publish();
+    await row.due();
+    await server.sweep();
+    expect(await row.read()).toMatchObject({ state: "pending", leaseId: null });
+    expect(row.count()).toBe(1);
+    expect(row.boxState()).toBe("running");
+  });
+
+  it("retries the whole receipt if saving a replacement's cleanup lease fails", async () => {
+    const row = await lostReplacement();
+    await row.due();
+    await server.sweep();
+    row.publish();
+    await db.execute(sql.raw(`alter table environment_leases add constraint reject_task_handoff
+      check (company_id <> '${row.companyId}')`));
+    try {
+      await row.due();
+      await server.sweep();
+      expect(row.count()).toBe(2);
+      expect((await row.read()).metadata).not.toHaveProperty("creationProviderLeaseId");
+      expect(await row.leases()).toHaveLength(0);
+      expect(row.boxState()).toBe("running");
+    } finally {
+      await db.execute(sql`alter table environment_leases drop constraint reject_task_handoff`);
+    }
+    await row.due();
+    await server.sweep();
+    await expectCleanedOnce(row);
+    expect(row.questions()).toBe(3);
+  });
+
+  it("leaves the replacement running when the task attaches while inspection is in flight", async () => {
+    const row = await lostReplacement();
+    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, row.runId));
+    row.publish();
+    await row.due();
+    await overlap(row, "attach");
+    await server.sweep();
+    expect(row.questions()).toBe(1);
+    const leases = await row.leases();
+    expect(leases).toHaveLength(1);
+    expect(leases[0]).toMatchObject({ status: "active", providerLeaseId: row.id });
+    expect(await row.read()).toMatchObject({ state: "attached", leaseId: leases[0]!.id });
+    expect(row.boxState()).toBe("running");
+  }, 120_000);
+
+  it("still requires a creation lease for a login", async () => {
+    const row = await loseAnswer();
+    const { id, companyId, environmentId, runId } = row;
+    await db.update(operations).set({ metadata: { ...(await row.read()).metadata, driver: "plugin", purpose: "login" } })
+      .where(row.where);
+    writeFileSync(join(boxes, `${id}.json`), JSON.stringify({ companyId, environmentId, runId, state: "running" }));
+    await row.due();
+    await server.sweep();
+    expect(await row.read()).toMatchObject({ state: "pending", leaseId: null });
+    expect(row.count()).toBe(1);
+  });
 
   it("hands a late sandbox to cleanup at the very next inspection", async () => {
     const row = await loseAnswer();
