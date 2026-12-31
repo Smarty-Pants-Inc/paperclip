@@ -179,6 +179,7 @@ describe("instance settings service", () => {
       enableSandboxDuplexBridge: false,
       enableMcpTasks: false,
       enableAntigravitySwarm: false,
+      enableAssistantQuestionCards: false,
       enableRunnerPreviewIngress: false,
       enableWorktreeRunExecution: false,
       enableInteractiveDecisionViews: false,
