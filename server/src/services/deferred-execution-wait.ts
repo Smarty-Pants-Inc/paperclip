@@ -7,6 +7,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 
 /** Admission has saved this refusal on the caller's durable deferred receipt.
@@ -138,6 +139,8 @@ export async function upsertParkedAgentMessageNotice(db: Db, scope: { companyId:
 }
 
 export async function releaseDecisionHeldExecution(tx: object, scope: { companyId: string; issueId?: string | null }) {
+  // Fork: every answer on a card passes here before it is saved.
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.personMessages);
   if (!scope.issueId) return;
   const db = tx as Pick<Db, "select" | "update">;
   await db.select({ id: issues.id }).from(issues)

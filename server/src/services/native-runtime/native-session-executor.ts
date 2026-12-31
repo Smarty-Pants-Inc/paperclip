@@ -50,6 +50,7 @@ import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
+import { withdrawAnsweredStart } from "./alarm-answer.fork.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
@@ -20631,6 +20632,8 @@ async function executePaperclipNativeSessionAttempt(
                   });
                   return null;
                 }
+                // Fork: the agent has answered the message from the alarm's task meanwhile.
+                if (run && await withdrawAnsweredStart(tx as unknown as Db, run)) return null;
                 // A person can change the task while the sandbox opens. Once
                 // reserved, this is an ordinary turn, even during recovery.
                 if (run?.status === "running" && beforeCapTurn(run) &&

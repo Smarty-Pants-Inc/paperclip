@@ -5296,7 +5296,9 @@ export function heartbeatService(
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
-            { nativeStopRecovery: { exitedBeforeDispatch: askedForNoRunner || letGo || !nativeDispatchMayHaveStarted(), askedForNoRunner } },
+            // Fork: nor has a start that gave way to an answer from the alarm's task, also a resumed one; its executor has let go of the run.
+            { nativeStopRecovery: { exitedBeforeDispatch: askedForNoRunner || letGo || !nativeDispatchMayHaveStarted()
+              || await (await import("./native-runtime/alarm-answer.fork.js")).answeredStartLetGo(db, run.id), askedForNoRunner } },
           );
           // A waiter returns its own claim, not the previous turn's ownership of the save.
           if (err.claim && await giveBackClaimOfStoppedStart(db, run, err.claim) && !err.claim.waitedForSave) nativeOwnershipHeld = false;

@@ -9,6 +9,8 @@ export interface TaskComposerPause {
   resumeHref?: string;
   pending?: boolean;
   error?: string | null;
+  /** Fork: who paused the task and since when. */
+  paused?: string | null;
 }
 
 /** Replaces all input controls until the effective pause hold is released. */
@@ -19,6 +21,7 @@ export function TaskChatPausedTakeover({
   pending = false,
   error,
   onResume,
+  paused,
 }: {
   hasDraft?: boolean;
 } & TaskComposerPause) {
@@ -38,6 +41,7 @@ export function TaskChatPausedTakeover({
             {subtree ? "Subtree is paused." : "Task is paused."}
           </h2>
           <p className="text-sm text-muted-foreground">
+            {paused ? `${paused} ` : null}
             {subtree
               ? "Resume this subtree to send a message."
               : "Resume this task to send a message."}

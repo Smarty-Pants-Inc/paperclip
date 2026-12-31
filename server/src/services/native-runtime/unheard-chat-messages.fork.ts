@@ -6,6 +6,7 @@ import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, 
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext } from "../../lib/queued-comment-context.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
+import { answeredFromAlarmSql } from "../conversation-owed-input.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { isReattachmentLoss } from "../heartbeat/restart-interrupted-turn.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
@@ -86,6 +87,8 @@ export async function withUnheardMessages(tx: Pick<Db, "select">, issue: typeof 
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, [...new Set([...unheard, ...carried, last])]),
     eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, person), isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId),
     isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration), sql`btrim(${issueComments.body}) <> '/new'`,
+    // One that the agent has answered from the alarm's own task isn't unheard any more.
+    sql`(${issueComments.id} = ${last} or not ${answeredFromAlarmSql({ companyId: sql`issue_comments.company_id`, issueId: sql`issue_comments.issue_id`, id: sql`issue_comments.id` })})`,
     currentConversationCommentCondition())).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
   // This start is for somebody else's words, or for a message that is gone.
   if (!saved.includes(last) || !saved.some(id => unheard.includes(id))) return null;
@@ -104,5 +107,9 @@ export async function laterStartHasMessage(tx: Pick<Db, "select">, run: typeof h
     sql`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' ? ${commentId}`,
     // One that was withdrawn before it began leaves the message where it was, unless the person stopped it.
     sql`(${heartbeatRuns.status} <> 'cancelled' or ${heartbeatRuns.startedAt} is not null or coalesce(${heartbeatRuns.resultJson} ? 'personStop', false))`)).limit(1);
-  return !!later;
+  if (later) return true;
+  // Or HQ's own alarm has asked for this message's start since (person-message-alarm.ts), whether that has its run already or not.
+  const [asked] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.idempotencyKey, `person-message:${commentId}`),
+    sql`${agentWakeupRequests.createdAt} >= ${run.createdAt.toISOString()}::timestamptz and (${agentWakeupRequests.status} <> 'cancelled' or ${agentWakeupRequests.runId} is not null)`)).limit(1);
+  return !!asked;
 }

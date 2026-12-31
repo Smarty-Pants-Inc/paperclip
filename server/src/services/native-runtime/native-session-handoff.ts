@@ -9,7 +9,7 @@ import { maskProviderCredentials, providerInputRedactor, providerTextPrefix } fr
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
-import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
+import { PERSON_MESSAGE_ALARM_ORIGIN_KIND, fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
 import { lastTurnWasNotSaved, NOT_CONTINUED_HANDOFF, unsavedLastTurnHandoff } from "./unsaved-last-turn.fork.js";
 import { takenBackByStop } from "../person-stop-result.js";
@@ -166,7 +166,12 @@ export async function buildNativeSessionHandoff(input: {
         and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
         and ${agentWakeupRequests.payload} ? ${WAKE_DISPATCH_SLOT}::text)` : undefined,
     boundary ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundary.createdAt.toISOString()}::timestamptz, ${boundary.id}::uuid)` : undefined,
-    missing ? undefined : through);
+    // Fork: what the agent answered here from the alarm's own task comes after the message that this turn is for. Without it an earlier
+    // message would stand here as if nobody had answered it.
+    missing || !through ? undefined : or(through, issue.conversationAgentId ? and(eq(issueComments.authorAgentId, agentId), sql`exists (select 1 from heartbeat_runs answer_run
+      join issues alarm on alarm.company_id = answer_run.company_id and alarm.origin_kind = ${PERSON_MESSAGE_ALARM_ORIGIN_KIND}
+        and alarm.id::text = coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId')
+      where answer_run.company_id = ${companyId} and answer_run.id = ${issueComments.createdByRunId})`) : undefined));
   const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
     or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId}`)));
   const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',

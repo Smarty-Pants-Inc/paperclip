@@ -1,6 +1,6 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { isUuidLike, PERSON_MESSAGE_ALARM_ORIGIN_KIND } from "@paperclipai/shared";
 import { textAsUuid } from "../database-id-filter.js";
 import { nativeTurnWorkSql } from "./pre-dispatch-execution-evidence.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
@@ -89,6 +89,28 @@ function personRequestedAfter() {
   return sql`exists (select 1 from agent_wakeup_requests asked
     where asked.company_id = answer_run.company_id and asked.id = answer_run.wakeup_request_id
       and asked.requested_by_actor_type = 'user' and asked.created_at >= person.created_at)`;
+}
+
+/** Fork: whether `answer_run`, a run of the alarm's task, knew of the telling `told` by then: it began after it, or took its line in. */
+export function knewOfAlarmSql(by: ReturnType<typeof sql>) {
+  return sql`(greatest(answer_run.started_at, answer_run.created_at) >= told.created_at
+    or (answer_run.result_json#>>array['queuedSteeringAcknowledgements', told.details->>'toldCommentId', 'acknowledgedAt'])::timestamptz <= ${by})`;
+}
+
+/** Fork: the agent whom HQ's own alarm told of this very message answers in the chat from the alarm's task, not from a turn of the chat
+ * (person-message-alarm.ts). It counts only from that task and only from a run that knew of it: one that began after the telling, or
+ * that took the telling in before it wrote. `person` is the message, by its company, chat and id. */
+export function answeredFromAlarmSql(person: { companyId: ReturnType<typeof sql>; issueId: ReturnType<typeof sql>; id: ReturnType<typeof sql> }) {
+  return sql`exists (select 1 from activity_log told
+    join issues alarm on alarm.company_id = told.company_id and alarm.id::text = told.details->>'toldIssueId' and alarm.origin_kind = ${PERSON_MESSAGE_ALARM_ORIGIN_KIND}
+    join issue_comments reply on reply.company_id = told.company_id and reply.issue_id = ${person.issueId} and reply.created_at > told.created_at
+      and reply.author_type = 'agent' and reply.author_agent_id::text = told.details->>'toldAgentId' and reply.deleted_at is null and btrim(reply.body) <> ''
+    join heartbeat_runs answer_run on answer_run.company_id = reply.company_id and answer_run.id = coalesce(reply.created_by_run_id, reply.derived_created_by_run_id)
+      and answer_run.agent_id = reply.author_agent_id
+    where told.company_id = ${person.companyId} and told.entity_type = 'issue' and told.entity_id = ${person.issueId}::text
+      and told.action = 'issue.person_message_waiting' and told.details->>'messageId' = ${person.id}::text
+      and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId') = alarm.id::text
+      and ${knewOfAlarmSql(sql`reply.created_at`)})`;
 }
 
 /** Read saved person input, not attempted delivery. New-session boundaries,
@@ -226,6 +248,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
               then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
               where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))
+        and not ${answeredFromAlarmSql({ companyId: sql`person.company_id`, issueId: sql`person.issue_id`, id: sql`person.id` })}
         and not exists (select 1 from heartbeat_runs stopped
           where stopped.company_id = person.company_id and stopped.agent_id = issues.assignee_agent_id
             and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = person.issue_id::text

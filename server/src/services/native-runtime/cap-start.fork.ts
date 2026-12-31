@@ -11,6 +11,7 @@ import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
+import { ANSWERED_FROM_ALARM } from "./alarm-answer.fork.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_HINT, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE } from "./status-arbiter.js";
@@ -39,7 +40,7 @@ const personStopSql = sql<{ userId?: string | null } | null>`coalesce(${heartbea
  * executor itself lets go of the run: whoever owns a finalization holds back the next run of the task. */
 export function withdrawnBeforeTurn(run: Pick<Run, "resultJson">) {
   const fence = run.resultJson?.startupCancellation as { errorCode?: unknown } | null | undefined;
-  return run.resultJson?.firstTurnDispatchCommitted !== true && fence?.errorCode === CAP_START_REFUSED;
+  return run.resultJson?.firstTurnDispatchCommitted !== true && (fence?.errorCode === CAP_START_REFUSED || fence?.errorCode === ANSWERED_FROM_ALARM);
 }
 
 /** Such a start is over here: its executor has given up exactly this claim, and under the fence no turn could begin. Nobody is left who

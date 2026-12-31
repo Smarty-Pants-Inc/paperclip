@@ -9,6 +9,7 @@ import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime
 import { handedBackDecision } from "../../../services/native-runtime/refused-waiter-handback.js";
 import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
+import { ANSWERED_FROM_ALARM } from "../../../services/native-runtime/alarm-answer.fork.js";
 import { CAP_START_REFUSED } from "../../../services/native-runtime/native-tool-call-limit.js"; // Fork: see its use.
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
@@ -1772,6 +1773,8 @@ async function recordNativeTerminalRecoveryIfNeeded(
   if (run.errorCode === CAP_START_REFUSED && issue.status === "in_progress" && run.resultJson?.firstTurnDispatchCommitted !== true) return false;
   // Fork: the same Stop, only so early that there was nothing to deliver it to.
   if (await personStoppedBeforeRunner(tx, run)) return false;
+  // Nor is a chat's start whose message was answered from the alarm's task (alarm-answer.fork.ts).
+  if (run.errorCode === ANSWERED_FROM_ALARM) return false;
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
   if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;

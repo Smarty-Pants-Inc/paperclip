@@ -19,6 +19,7 @@ import { notifyScheduledRetryCancellation } from "../../../services/scheduled-re
 import { personBlockedWaitingRun } from "../../../services/native-runtime/person-block.fork.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
+import { ANSWERED_FROM_ALARM, ANSWERED_FROM_ALARM_MESSAGE, answeredStart, restAnsweredChat } from "../../../services/native-runtime/alarm-answer.fork.js";
 import { beforeCapTurn, capStart, withdrawnBeforeTurn } from "../../../services/native-runtime/cap-start.fork.js";
 import { lockedRun as runUnderLock, lockRunRow, type LoadedRun } from "../../../services/heartbeat/loaded-run.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
@@ -1833,7 +1834,8 @@ export function createPostgresRunDispatchAdapter(
             if (
               lockedIssueId !== hintedIssueId ||
               beforeCapTurn(lockedRun) ||
-              typeof precheckContext.workspaceReconstructionActionId === "string"
+              typeof precheckContext.workspaceReconstructionActionId === "string" ||
+              await answeredStart(tx, lockedRun)
             ) {
               return { kind: "fallback" as const };
             }
@@ -1880,6 +1882,12 @@ export function createPostgresRunDispatchAdapter(
           return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
             errorCode: result === "restored" || result === "handed_over" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
         }
+      }
+      // Fork: the agent has answered its message from the alarm's task.
+      if (issueId && run.status === "queued" && await answeredStart(tx, run)) {
+        const ended = await cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: ANSWERED_FROM_ALARM_MESSAGE, details: {}, errorCode: ANSWERED_FROM_ALARM }, "queued", input.now);
+        await restAnsweredChat(tx, { companyId: run.companyId, issueId }, run.id);
+        return ended;
       }
       if (!decision.stale || !issueId) {
         if (input.expectedStatus === "queued" && facts?.isInteractionWake) {

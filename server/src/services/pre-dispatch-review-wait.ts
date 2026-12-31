@@ -19,6 +19,7 @@ const staleDispatchReconciliationExemptions = {
   issue_continuation_waiting_on_review: true,
   issue_dependencies_blocked: true,
   issue_blocked: true,
+  answered_from_alarm: true,
   pi_tool_call_limit_start_refused: true,
   issue_execution_lock_changed: true,
   issue_terminal_status: true,

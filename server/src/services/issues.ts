@@ -14674,6 +14674,8 @@ export function issueService(db: Db) {
           await holdStoppedAnswersAtHandOver(tx as unknown as Db, { companyId: receiptExisting.companyId, issueId: id, agentId: receiptExisting.assigneeAgentId });
           await answerCustody.reproject(tx, { companyId: receiptExisting.companyId, issueId: id },
             patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : receiptExisting.assigneeAgentId);
+          // Fork: what a person wrote while nobody had the task is waiting for this agent now (person-message-alarm.ts).
+          if (!receiptExisting.assigneeAgentId && patch.assigneeAgentId) await notifyDeliveryWork(tx, DELIVERY_QUEUES.personMessages);
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           if (receiptExisting.assigneeAgentId) {
             const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
@@ -16880,6 +16882,7 @@ export function issueService(db: Db) {
       if (issue.conversationAgentId && actor.agentId && !actor.runId && !conversationAgentInput) {
         throw forbidden("Agent chat messages require an authenticated run");
       }
+      let savedAlarmAnswer: (() => Promise<void>) | null = null;
       if (issue.conversationAgentId && actor.runId) {
         const [run] = await dbOrTx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, actor.runId));
         const [current] = await dbOrTx.select().from(issues).where(eq(issues.id, issueId));
@@ -16910,6 +16913,8 @@ export function issueService(db: Db) {
         } else if (runTaskId !== issueId || run?.contextSnapshot?.conversationSessionGeneration !== current.conversationSessionGeneration) {
           throw conflict("Conversation session changed; this reply belongs to an earlier session");
         }
+        // Fork: from the alarm's task, for a message that waits here. The chat may have taken it up itself.
+        if (actor.agentId && run) savedAlarmAnswer = await (await import("./native-runtime/alarm-answer.fork.js")).alarmAnswer(dbOrTx, { companyId: issue.companyId, issueId, agentId: actor.agentId, run });
       }
       if (options?.completionReply && actor.agentId && actor.runId) {
         const delivered = await existingChatCompletionReply(dbOrTx, actor.runId, issueId);
@@ -17194,6 +17199,7 @@ export function issueService(db: Db) {
         }));
       }
       if (!comment) throw new Error("Failed to create issue comment");
+      if (insertedNewComment) await savedAlarmAnswer?.();
       if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {
         await emitChatStartedIfFirstOwnerTurn(dbOrTx, { issueId, actor, commentIds: [comment.id] });
       } else if (insertedNewComment && !issue.conversationAgentId && authorType === "user"

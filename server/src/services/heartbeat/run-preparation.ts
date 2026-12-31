@@ -2788,6 +2788,11 @@ export async function buildPaperclipWakePayload(input: {
   const readByEarlierTurnPromise = issueId && input.agentId
     ? readByEarlierTurnCommentIds(input.db, { companyId: input.companyId, issueId, agentId: input.agentId,
       commentIds: commentRows.filter(row => !row.deletedAt).map(row => row.id), currentRunId: input.runId ?? null })
+      .then(async read => {
+        // Fork: what the agent has answered in this chat from the alarm's task counts as read, too. The start can be for an open message beside it.
+        const answered = conversationMode ? await (await import("../native-runtime/alarm-answer.fork.js")).answeredFromAlarm(input.db, input.companyId, issueId, commentRows.map(row => row.id)) : [];
+        return new Set([...read, ...answered]);
+      })
       .catch(() => new Set<string>())
     : Promise.resolve(new Set<string>());
   const description = !conversationMode && issueSummary?.description != null

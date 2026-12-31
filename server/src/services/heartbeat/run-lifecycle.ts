@@ -792,7 +792,7 @@ export function runEndResultSql(status: string, incoming: SQL, setupFailure = fa
       select coalesce(jsonb_object_agg(stop_field.key, stop_field.value), '{}'::jsonb)
       from jsonb_each(${heartbeatRuns.resultJson}) as stop_field(key, value)
       where stop_field.key in ('nativeCancellation', 'executionCancellation', 'startupCancellation',
-        'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'reassignmentStopRequested')
+        'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'stoppedInChatByUserId', 'stoppedInChatAt', 'reassignmentStopRequested')
     ) else '{}'::jsonb end`;
 }
 
