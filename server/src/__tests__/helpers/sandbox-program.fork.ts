@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import type { EnvironmentDriverExecuteInput, EnvironmentRuntimeService } from "../../services/environment-runtime.js";
+import { environmentRuntimeService, type EnvironmentDriverExecuteInput, type EnvironmentRuntimeService } from "../../services/environment-runtime.js";
 import { programAccess } from "../../services/sandbox-program-checks.fork.js";
 import { agents, authUsers, companies, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -96,6 +96,7 @@ export async function startTurn(db: Db, root: string, prior?: Box, warm = true) 
   const acquired = await service.acquireLease({ companyId, environmentId, heartbeatRunId: runId,
     issueId, provider: "test", providerLeaseId, replacesReusableLeaseId: old?.id, executionWorkspaceId: workspace.id, leasePolicy: "reuse_by_environment",
     metadata: { agentId, driver: "sandbox", provider: "test", sandboxProviderPlugin: true, pluginId: "stand-in", remoteCwd: allocation,
+      ...(old ? { sandboxLeaseAcquisition: { outcome: "resumed" } } : {}),
       ...(warm ? { warmSandboxIdleTimeoutMs: 1000 } : {}) } });
   const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, acquired.id));
   const remote = await target(lease!);
@@ -114,7 +115,12 @@ export async function startTurn(db: Db, root: string, prior?: Box, warm = true) 
       await db.update(heartbeatRuns).set({ status: failedAtOpening ? "failed" : "succeeded", finishedAt: new Date(),
         ...(failedAtOpening ? { errorCode: "native_turn_start_refused" } : {}) }).where(eq(heartbeatRuns.id, runId));
       await db.update(issues).set({ executionRunId: null, checkoutRunId: null, executionWorkspaceId: workspace.id }).where(eq(issues.id, issueId));
-      if (!await service.releaseLease(lease!.id, "retained", { cleanupStatus: "success" })) throw new Error("lease handoff failed");
+      if (failedAtOpening) {
+        // The ordinary terminal-run policy requests a stop even on failed
+        // openings. Exercise the actual resource disposition, not a row edit.
+        const releases = await environmentRuntimeService(db).releaseRunLeases(runId, "failed", undefined, "stop_and_retain");
+        if (releases[0]?.providerResourceDisposition !== "keep_running") throw new Error("failed opening stopped the program");
+      } else if (!await service.releaseLease(lease!.id, "retained", { cleanupStatus: "success" })) throw new Error("lease handoff failed");
       return saved;
     } };
 }
