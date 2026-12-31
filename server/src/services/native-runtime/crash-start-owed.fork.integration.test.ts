@@ -6,6 +6,7 @@ import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
 import { heartbeatRunEvents, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
+import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -28,6 +29,7 @@ const VIOLET = "Check the violet ledger", ORANGE = "Check the orange ledger";
 describeEmbeddedPostgres("a person comes before the server's own start after a crash", () => {
   const crash = piCrashFixture();
   async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | "opening-three" | "opening-four" | undefined = "workspace") {
+    if (fault === "timeout") shortenProviderWait();
     const t = await crash(fault, during);
     // The plays share one database: a task that an earlier play left waiting would be served in this one.
     await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));
