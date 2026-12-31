@@ -713,6 +713,17 @@ save of a folder that the setting covers, whole ones too. If a folder has lost m
 half of either since the save before, that save and its base get no end date
 (`metadata.keptBeforeShrink`), and the cleanup leaves them alone.
 
+**After a lost base** a start is refused by name and the loss goes on record. A sandbox that
+still has the task's folder is then the only place with all its files, so the server
+stops it and doesn't remove it. No start uses it by itself.
+
+**In this build the task then waits,** as after every start that couldn't open its save. The
+folder stays bound to the start that failed, so a message is kept and tried again, but it
+doesn't get through, also when the base is back. A person's Retry takes a new, empty folder.
+The conversation doesn't go on there, and the old folder's record and saves stay as they were.
+So turn `on` only where a Retry stays in the task's own folder. `beside` isn't affected: no
+start needs a delta.
+
 **`beside` is for a trial.** Every save is whole, written as without the setting, and
 counts. The delta of the same moment is laid beside it. Nothing about it can fail the
 save, and the end of a turn waits at most 30 seconds in the sandbox and 60 on the server
