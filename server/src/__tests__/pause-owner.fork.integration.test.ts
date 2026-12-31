@@ -1,4 +1,5 @@
 // test-budget:allow-standalone-db: real native executor on a second server process sharing this test database.
+import { createRequire } from "node:module";
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -30,7 +31,7 @@ describe("manual Pause on another controller", () => {
     registerNativeCommandTopics(db);
     stop = await startCrossProcessWork(db, url);
     events = [];
-    owner = fork(new URL("./helpers/pause-owner.ts", import.meta.url), { execArgv: ["--import", "tsx"] });
+    owner = fork(new URL("./helpers/pause-owner.ts", import.meta.url), { execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")] });
     owner.on("message", event => events.push(String(event)));
     owner.on("exit", (code, signal) => events.push("exit:" + (code ?? signal)));
     owner.send(url);
