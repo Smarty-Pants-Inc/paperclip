@@ -13,7 +13,7 @@ import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding } from "@pap
 import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
 import { inspectPluginWorkspace, removePluginWorkspace, restorePluginWorkspace, pluginWorkspaceSupportsMergeAncestry, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { pluginWorkspaceReservationHasUsers } from "./plugin-workspace-reservations.js";
-import { acquireExecutionWorkspaceLifecycleLock, withExecutionWorkspaceLifecycleLock, type LifecycleLockBounds } from "./execution-workspace-lifecycle-lock.js";
+import { acquireExecutionWorkspaceLifecycleLock, withExecutionWorkspaceLifecycleLock, withWorkspaceLifecycleTransaction, type LifecycleLockBounds } from "./execution-workspace-lifecycle-lock.js";
 import { ScanMovedError } from "./instance-scan-lease.js";
 import { reachedTransactionLimit } from "./transaction-limits.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
@@ -2529,10 +2529,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     skipLog?: { event: string; message: string };
     sweepOwned?: boolean;
     lockBounds?: LifecycleLockBounds;
-    write: (context: { tx: DbTransaction; fresh: FenceableWorkspaceRow }) => Promise<T>;
+    write: (context: { tx: DbTransaction; fresh: FenceableWorkspaceRow; assertHeld: () => Promise<void> }) => Promise<T>;
   }): Promise<T> {
     return withExecutionWorkspaceLifecycleLock(db, input.workspaceId, (lock) =>
-      lock.transaction(async (tx) => {
+      withWorkspaceLifecycleTransaction(lock, async (tx, assertHeld) => {
         const row = await tx
           .select({ status: executionWorkspaces.status, metadata: executionWorkspaces.metadata })
           .from(executionWorkspaces)
@@ -2563,7 +2563,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           return input.onSkip();
         }
         if (!input.sweepOwned) await measureRunPhase("workspace.notification", () => notifyTerminalWorkspaceWork(tx, `workspace:${input.workspaceId}`));
-        return input.write({ tx, fresh });
+        return input.write({ tx, fresh, assertHeld });
       }),
       input.lockBounds,
     );
@@ -2796,7 +2796,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     // the move and again after it, in the same transaction. A task that resumes
     // in between leaves the terminal state or starts a run first, so the second
     // check fails and the directories move back before anything is deleted.
-    const move = await db.transaction(async (tx) => {
+    const move = await withWorkspaceLifecycleTransaction(db, async (tx, assertHeld) => {
       await acquireExecutionWorkspaceLifecycleLock(tx, workspace.id);
       const [fresh] = await tx
         .select({
@@ -2817,7 +2817,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       ) {
         return null;
       }
-      const moved = await moveWorkspaceDirsToTrash(worktreePath, relativePaths);
+      const moved = await moveWorkspaceDirsToTrash(worktreePath, relativePaths, assertHeld);
       try {
         await opts.afterWorkspaceCompactionMove?.(workspace);
         if (!(await terminalWorkspaceCompactionGuardPasses(tx, workspace))) {
@@ -2865,14 +2865,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         && !metadataHasReopenPendingConsumption(fresh.metadata)
         && isDeepStrictEqual(fresh.metadata?.workspaceProviderRemoval, workspace.metadata?.workspaceProviderRemoval),
       onSkip: () => false,
-      write: async ({ tx }) => {
+      write: async ({ tx, assertHeld }) => {
         const [current] = await tx.select().from(executionWorkspaces).where(and(
           eq(executionWorkspaces.companyId, workspace.companyId), eq(executionWorkspaces.id, workspace.id),
         ));
         if (!current || current.providerType !== "plugin" || current.providerRef !== null
           || readWorkspaceProviderBinding(current.metadata) || !current.metadata?.workspaceProviderRemoval
           || await pluginWorkspaceReservationHasUsers(tx as unknown as Db, current)) return false;
-        await removePluginWorkspace(tx as unknown as Db, opts.pluginWorkerManager, current, null);
+        await removePluginWorkspace(tx as unknown as Db, opts.pluginWorkerManager, current, null, undefined, undefined, assertHeld);
         return true;
       },
     });
@@ -2903,19 +2903,20 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         message: "execution workspace cleanup skipped because it was reopened",
       },
       onSkip: () => ({ cleaned: false, warnings: [], skippedReopened: true }),
-      write: () => runTerminalWorkspaceCleanup(workspace, expectedHeadSha, recoveryPullRequest, beforeRemove),
+      write: ({ assertHeld }) => runTerminalWorkspaceCleanup(workspace, expectedHeadSha, assertHeld, recoveryPullRequest, beforeRemove),
     });
   }
 
   async function runTerminalWorkspaceCleanup(workspace: ExecutionWorkspaceRow, expectedHeadSha: string | null,
+    assertHeld: () => Promise<void>,
     recoveryPullRequest?: { number: number; headSha: string }, beforeRemove?: () => Promise<void>) {
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
       if (await workspaceHasActiveRun(workspace)) throw conflict("Workspace still has active execution");
-      return cleanupRemoteWorkspaceAllocation({ db, workspace, destroyLease: destroyRemoteLease });
+      return cleanupRemoteWorkspaceAllocation({ db, workspace, destroyLease: destroyRemoteLease, assertHeld });
     }
     if (workspace.providerType === "plugin") {
       if (await workspaceHasActiveRun(workspace)) throw conflict("Workspace still has active execution");
-      await removePluginWorkspace(db, opts.pluginWorkerManager, workspace, expectedHeadSha, recoveryPullRequest, beforeRemove);
+      await removePluginWorkspace(db, opts.pluginWorkerManager, workspace, expectedHeadSha, recoveryPullRequest, beforeRemove, assertHeld);
       return { cleaned: true, warnings: [] };
     }
     const [
@@ -2956,7 +2957,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       await opts.beforeTerminalWorkspaceCleanup?.(workspace);
       await assertTerminalCleanupGitStateUnchanged(workspace, expectedHeadSha);
       await stopRuntimeServicesForExecutionWorkspace({
-        db,
+        db, assertHeld,
         executionWorkspaceId: workspace.id,
         workspaceCwd: workspace.cwd,
       });
@@ -2966,9 +2967,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         cleanupCommand: config?.cleanupCommand ?? null,
         teardownCommand: config?.teardownCommand ?? projectPolicy?.workspaceStrategy?.teardownCommand ?? null,
         recorder: workspaceOperationService(db).createRecorder({
+          beforeRun: assertHeld,
           companyId: workspace.companyId,
           executionWorkspaceId: workspace.id,
         }),
+        assertHeld,
         assertSafeToCleanup: () => assertTerminalCleanupGitStateUnchanged(workspace, expectedHeadSha),
         beforeBranchDelete: () => cleanupLock?.releaseBranchRefLock() ?? Promise.resolve(),
         expectedBranchHeadSha: expectedHeadSha,
@@ -2979,6 +2982,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         runCleanupCommands: false,
         forceWorktreeRemoval: false,
       });
+      await assertHeld();
       if (cleanup.cleaned && workspace.mode === "shared_workspace") {
         await db.transaction(async tx => {
           await notifyStatusCardIssueChange(tx, workspace.companyId);
@@ -2993,6 +2997,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
       const cleanupReason = [ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON, ...cleanup.warnings].join(" | ");
       if (!cleanup.cleaned || cleanup.warnings.length > 0) {
+        await assertHeld();
         await db
           .update(executionWorkspaces)
           .set({
@@ -3504,8 +3509,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       return toExecutionWorkspace(row, (runtimeServices?.get(row.id) ?? []).map(toRuntimeService));
     },
 
-    cleanupRemoteStorage: async (workspace: ExecutionWorkspace) => cleanupRemoteWorkspaceAllocation({
-      db, workspace, destroyLease: destroyRemoteLease,
+    cleanupRemoteStorage: async (workspace: ExecutionWorkspace, assertHeld?: () => Promise<void>) => cleanupRemoteWorkspaceAllocation({
+      db, workspace, destroyLease: destroyRemoteLease, assertHeld,
     }),
 
     getById: async (id: string) => {
@@ -5072,7 +5077,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           return rebuildFailed("copy_identity", error);
         }
       }
-      const result = await db.transaction(async (tx): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
+      const result = await withWorkspaceLifecycleTransaction(db, async (tx, assertHeld): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
         await acquireExecutionWorkspaceLifecycleLock(tx, input.workspaceId);
         const [boundTask] = await tx.select().from(issues).where(and(
           eq(issues.id, issue.id), eq(issues.companyId, issue.companyId),
@@ -5204,6 +5209,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             sourceWorkspaceId: row.projectWorkspaceId, boundWorkspace: row,
           });
           if (copyOnlyProvisioning) nextMetadata[CONTROLLER_PROVISION_COPY_ONLY] = true;
+          await assertHeld();
           const realized = await ensurePersistedExecutionWorkspaceAvailable({
             db: tx as unknown as Db,
             resolveGitAuth: gitAuth,
@@ -5660,7 +5666,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     fenceClosedWorkspaceDestruction: async <T>(input: {
       workspaceId: string;
       capturedGeneration: number;
-      destroy: () => Promise<T>;
+      destroy: (assertHeld: () => Promise<void>) => Promise<T>;
     }): Promise<{ skippedReopened: true } | { skippedReopened: false; result: T }> => {
       return fenceLifecycleGenerationWrite<
         { skippedReopened: true } | { skippedReopened: false; result: T }
@@ -5673,7 +5679,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           message: "execution workspace cleanup skipped because it was reopened",
         },
         onSkip: () => ({ skippedReopened: true as const }),
-        write: async () => ({ skippedReopened: false as const, result: await input.destroy() }),
+        write: async ({ assertHeld }) => ({ skippedReopened: false as const, result: await input.destroy(assertHeld) }),
       });
     },
 

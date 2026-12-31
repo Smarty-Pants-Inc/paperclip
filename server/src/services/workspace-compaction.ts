@@ -177,6 +177,7 @@ export type WorkspaceCompactionMove = {
 export async function moveWorkspaceDirsToTrash(
   worktreePath: string,
   relativePaths: string[],
+  assertHeld?: () => Promise<void>,
 ): Promise<WorkspaceCompactionMove> {
   const trashDir = path.join(
     path.dirname(worktreePath),
@@ -191,6 +192,7 @@ export async function moveWorkspaceDirsToTrash(
     if (!stat?.isDirectory()) continue;
     const trashPath = path.join(trashDir, String(index));
     try {
+      await assertHeld?.();
       await fs.rename(sourcePath, trashPath);
       moved.push({ relativePath, trashPath });
     } catch (error) {
