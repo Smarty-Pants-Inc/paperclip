@@ -45,6 +45,7 @@ export const help: Record<string, string> = {
   command: "The command to execute (e.g. node, python).",
   localCommand: "Override the path to the CLI command you want the adapter to call (e.g. /usr/local/bin/claude, codex, opencode).",
   args: "Command-line arguments, comma-separated.",
+  callsNoModel: "Turn on only if the script calls no model and no other paid service. Its runs then cost a known $0. A cost the script reports itself is still recorded. Changing the command, arguments, folder or environment turns this off again. It does not cover a run whose task, routine, project or execution environment changes the script's settings or adds variables.",
   extraArgs: "Extra CLI arguments for local adapters, comma-separated.",
   envVars: "Environment variables injected into the adapter process. Use plain values or secret references.",
   secretAccess:

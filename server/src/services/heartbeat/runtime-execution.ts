@@ -62,6 +62,7 @@ import {
   type NativeWorkspaceFinalizationOwnership,
 } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createRunUsageRecorder, readAcceptedRunUsageCheckpoint } from "../usage-receipts.js";
+import { workCostingCoversRun, workCostingTurn } from "../work-costing.js";
 import { applyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-result";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isConversation } from "../agent-conversations.js";
@@ -206,6 +207,8 @@ export interface HeartbeatRuntimeExecutionInput {
   config: Pick<Selection["config"], "runtimeConfig" | "resolvedConfig" | "managedAiRuntime"> & {
     resolvedInstanceSettings: { experimental: Pick<Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>>, "enableWorkspaceBranchReconcileForward" | "enableWorkspaceDirtyQuarantineRepair"> };
     configuredTaskEnvironment: Parameters<typeof configuredEnvironmentProjection>[0];
+    /** Fork: the task overrides some of the agent's adapter settings for this run. */
+    agentSettingsChangedForRun?: boolean;
     /** Names of configured entries resolved from secrets; values never leave the projection. */
     secretKeys?: ReadonlySet<string>;
     adapterEnv: Parameters<typeof buildNativeProviderEnvironment>[0];
@@ -993,7 +996,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               // configured provider values and the server-selected
               // workspace boundary authoritative.
               managedGitHub: !useHostGitHub && githubSelection.configured,
-              billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
+              billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" || managedAiRuntime.subscriptionBacked ? "subscription_included" : "metered_api" } : undefined,
               ...(agent.runtimeConfig?.quotaFallbackAgentId != null ? { quotaFallbackEnabled: true } : {}),
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
@@ -1160,6 +1163,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
+      const coveredByWorkCosting = await workCostingCoversRun(db, workCostingTurn(run.contextSnapshot));
+      // Fork: a command-line adapter names its route's billing itself and does not know the gateway's mark.
+      const asBilled = <T extends object>(usage: T): T => managedAiRuntime?.subscriptionBacked
+        ? { ...usage, billingType: "subscription_included" } : usage;
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted, answers) => {
@@ -1181,6 +1188,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 paperclipTaskMarkdownAssignmentCompact: `${compact}\n\n${answers}`,
               } : adapterContext,
               executionContinuation: executionContinuation ?? null,
+              ...(coveredByWorkCosting ? { coveredByWorkCosting } : {}),
+              ...(input.config.agentSettingsChangedForRun ? { agentSettingsChangedForRun: true } : {}),
               runtimeCommandSpec:
                 adapter.getRuntimeCommandSpec?.(runtimeConfig) ?? null,
               executionTarget,
@@ -1197,7 +1206,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onMeta: onAdapterMeta,
               onEvent: onAdapterEvent,
-              onUsage: legacyUsageRecorder ? async receipt => { await legacyUsageRecorder.capture(receipt); } : undefined,
+              onUsage: legacyUsageRecorder ? async receipt => { await legacyUsageRecorder.capture(asBilled(receipt)); } : undefined,
               onExecutionPhase: executionControl.phases.enter,
               startupTraceContext: getStartupTraceContext(),
               onRuntimeProgress: async (progress) => {
@@ -1256,7 +1265,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
-      adapterResult = await guardedDispatch.resultPromise;
+      adapterResult = asBilled(await guardedDispatch.resultPromise);
     }
     await addRunToolSecrets();
     adapterResult = identityRedactor.redact(adapterResult);

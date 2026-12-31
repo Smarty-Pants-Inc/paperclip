@@ -63,7 +63,7 @@ import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
-import { forbidden } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
 import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
@@ -118,6 +118,7 @@ function stripServerManagedExperimentalPatchFields(
   patch: PatchInstanceExperimentalSettings | Record<string, unknown>,
 ): PatchInstanceExperimentalSettings {
   const {
+    workCostingEnabledAt: _ignoredWorkCostingEnabledAt,
     worktreeRunExecutionActivatedAt: _ignoredActivatedAt,
     worktreeRunExecutionActivationInstanceId: _ignoredActivationInstanceId,
     ...patchable
@@ -136,6 +137,10 @@ export function applyExperimentalSettingsPatch(
     ...previousExperimental,
     ...patchable,
   });
+  // Fork: each turn of work costing has its own time. A run keeps the one it was claimed under (work-costing.ts).
+  if (!nextExperimental.enableWorkCosting) delete nextExperimental.workCostingEnabledAt;
+  else if (!previousExperimental.enableWorkCosting)
+    nextExperimental.workCostingEnabledAt = (options.now ?? (() => new Date()))().toISOString();
   const hasWorktreeRunExecutionPatch = Object.prototype.hasOwnProperty.call(
     patchable,
     "enableWorktreeRunExecution",
@@ -167,6 +172,20 @@ export function applyExperimentalSettingsPatch(
     worktreeRunExecutionActivatedAt: (options.now ?? (() => new Date()))().toISOString(),
     worktreeRunExecutionActivationInstanceId: getRuntimeInstanceId(runtimeEnv),
   };
+}
+
+/** Fork: the work costing switch moved between a save's read and its write. */
+class WorkCostingSwitchMoved extends Error {}
+
+/** Fork: work costing decides what is recorded as money, so a save never brings back an older value of its switch: a save
+ * that meets another value than it read starts over from what is stored now. */
+async function saveOverMovedWorkCosting<T>(save: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return await save(); } catch (error) {
+      if (!(error instanceof WorkCostingSwitchMoved)) throw error;
+      if (attempt === 5) throw conflict("The instance settings are changing. Try again.");
+    }
+  }
 }
 
 function suppressWorktreeRunExecution(
@@ -333,6 +352,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
       enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
+      enableWorkCosting: parsed.data.enableWorkCosting ?? false,
+      ...(parsed.data.workCostingEnabledAt ? { workCostingEnabledAt: parsed.data.workCostingEnabledAt } : {}),
       // Absent while unset, so the settings object stays as it was before the key existed.
       ...(parsed.data.principalAgentIds ? { principalAgentIds: parsed.data.principalAgentIds } : {}),
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
@@ -746,7 +767,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return saved;
     },
 
-    updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
+    updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => saveOverMovedWorkCosting(() => retryDeadlockedTransactionOnce(async () => {
       // Only a real change of the links' guard is passed on, after the commit; saving its value again is not.
       let linkSwitch: { kind: "links_enabled"; on: boolean } | null = null;
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
@@ -843,6 +864,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         }
         await notifyToolConnectionHealth(tx, "*");
         const switchesBefore = typeof patch.enablePrimaryAgentLinks === "boolean" ? await readLinkSwitches(tx, true) : null;
+        // Fork: the time stands for the switch: it is there while the switch is on, and each turn has its own.
+        const readSwitch = String((current.experimental as Record<string, unknown> | null)?.workCostingEnabledAt ?? "");
         const rows = await tx
           .update(instanceSettings)
           .set({
@@ -850,8 +873,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
             ...linksGuard,
             updatedAt: now,
           })
-          .where(eq(instanceSettings.id, current.id))
+          .where(and(eq(instanceSettings.id, current.id),
+            sql`coalesce(${instanceSettings.experimental}->>'workCostingEnabledAt', '') = ${readSwitch}`))
           .returning();
+        if (!rows.length) throw new WorkCostingSwitchMoved();
         const row = rows[0] ?? current;
         const settings = toInstanceSettings(row, projectExperimental(row));
         const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
@@ -870,7 +895,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
       if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
       return toInstanceSettings(updated ?? current);
-    }),
+    })),
 
     listCompanyIds: async (): Promise<string[]> => {
       const read = () => db

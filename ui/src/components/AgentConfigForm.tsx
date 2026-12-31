@@ -1441,6 +1441,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     perTurnOnly: runnerDiscovery.data?.find(item => item.type === "paperclip_runner")?.warmAdapters?.includes(productHarnessName) === false,
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
+    workCostingEnabled: experimentalSettings?.enableWorkCosting === true,
     museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
     dotWorkspaceAccessUnsupported,
   };

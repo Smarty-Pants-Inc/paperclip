@@ -3919,7 +3919,7 @@ export function heartbeatService(
       }
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
-        resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
+        resolvedConfig, configuredTaskEnvironment, environmentAddedToAgent, secretKeys, secretManifest,
         runtimeSkillEntries, nativeRunnerPreparationSpans, agentIdentity, observability, connectionInstructionOmissions,
       } = executionConfiguration;
       let { runtimeConfig } = executionConfiguration;
@@ -5063,6 +5063,7 @@ export function heartbeatService(
             resolvedConfig,
             resolvedInstanceSettings,
             configuredTaskEnvironment,
+            agentSettingsChangedForRun: environmentAddedToAgent === true || Object.keys(issueAssigneeOverrides?.adapterConfig ?? {}).length > 0,
             secretKeys,
             adapterEnv,
             agentIdentity,

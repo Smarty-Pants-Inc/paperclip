@@ -34,6 +34,7 @@ import {
   type ActivityPublication,
 } from "../services/index.js";
 import { environmentService } from "../services/environments.js";
+import { workCostingEnabled } from "../services/work-costing.js";
 // Loads the links' switch hooks, which the settings service calls on a real change of their kill switch or guard.
 import "../services/primary-agent-links.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
@@ -309,6 +310,12 @@ export function instanceSettingsRoutes(
         }
       }
       if ("principalAgentIds" in req.body) assertCanManageInstanceSettings(req);
+      // Fork: only an instance admin turns work costing on or off. Anybody else may send the settings back with the value
+      // unchanged, but that writes nothing: an admin may have changed it since it was read.
+      if ("enableWorkCosting" in req.body && !canManageInstanceSettings(req)) {
+        if (req.body.enableWorkCosting !== await workCostingEnabled(db)) assertCanManageInstanceSettings(req);
+        delete req.body.enableWorkCosting;
+      }
       // Hiding the whole Experimental page floors every toggle; otherwise
       // only individually hidden keys are floored.
       const hidden = getHiddenSettings();

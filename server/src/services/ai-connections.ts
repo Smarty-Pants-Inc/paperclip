@@ -32,6 +32,9 @@ import {
   aiConnectionCatalogSlug,
   getAppStoreDefinition,
   aiConnectionMetadataSchema,
+  canMarkAiConnectionSubscriptionBacked,
+  isAiConnectionSubscriptionBacked,
+  type UpdateAiConnectionSettings,
   aiSubscriptionNeedsIsolatedLogin,
   isAiConnectionCompatible,
   type AiConnectionBinding,
@@ -43,6 +46,7 @@ import {
   type CreateAiConnection,
   type AiConnectionLoginIntent,
 } from "@paperclipai/shared";
+import { workCostingEnabled } from "./work-costing.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
 import { requireAgySignIn, resolveAgySignIn, type AgySignIn } from "./agy-sign-in.js";
@@ -137,6 +141,11 @@ export function aiConnectionService(db: Db) {
     }
     const defaultGrantIds = new Set(defaults.map((d) => d.grantId));
     const ownerNames = new Map(owners.map((owner) => [owner.id, owner.name]));
+    // Only a gateway can carry the mark, so a list without one does not ask for the switch.
+    const workCosting = accounts.some(({ connection }) => {
+      const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
+      return metadata.success && canMarkAiConnectionSubscriptionBacked(metadata.data);
+    }) && await workCostingEnabled(db);
     return accounts.flatMap(({ connection, grant }) => {
       const metadata = aiConnectionMetadataSchema.safeParse(
         connection.config.ai,
@@ -156,6 +165,9 @@ export function aiConnectionService(db: Db) {
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
             // Off unless explicitly on, as the runtime runs it: a sign-in saved without a choice is off.
             ? { usePaidCredits: metadata.data.usePaidCredits === true }
+            : {}),
+          ...(workCosting && canMarkAiConnectionSubscriptionBacked(metadata.data)
+            ? { subscriptionBacked: isAiConnectionSubscriptionBacked(connection.config) }
             : {}),
           usageProbeSupported: accountUsageSupported(metadata.data, companyId),
           name: connection.name,
@@ -1464,9 +1476,9 @@ export function aiConnectionService(db: Db) {
     companyId: string,
     userId: string,
     connectionId: string,
-    input: { usePaidCredits: boolean },
+    input: UpdateAiConnectionSettings,
     options: { canManageShared: boolean },
-  ): Promise<{ connectionId: string; usePaidCredits: boolean; grantIds: string[] }> {
+  ): Promise<{ connectionId: string; settings: UpdateAiConnectionSettings; grantIds: string[] }> {
     const [connection] = await db
       .select()
       .from(toolConnections)
@@ -1480,7 +1492,10 @@ export function aiConnectionService(db: Db) {
       .limit(1);
     if (!connection) throw notFound("AI connection not found");
     const metadata = aiConnectionMetadataSchema.safeParse(connection.config?.ai);
-    if (
+    if ("subscriptionBacked" in input) {
+      if (!metadata.success || !canMarkAiConnectionSubscriptionBacked(metadata.data))
+        throw unprocessable("Only a connection that is routed through a gateway can be marked as backed by flat-fee subscriptions");
+    } else if (
       !metadata.success ||
       metadata.data.provider !== "google" ||
       metadata.data.method !== "subscription" ||
@@ -1488,7 +1503,7 @@ export function aiConnectionService(db: Db) {
     ) {
       throw unprocessable("Paid credit settings are only available for Google Antigravity sign-in connections");
     }
-    if (input.usePaidCredits) {
+    if ("usePaidCredits" in input && input.usePaidCredits) {
       if (metadata.data.agyOsUser) throw unprocessable("Paid credits must stay off for agy-managed sign-in.");
       await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, {
         method: metadata.data.method,
@@ -1516,7 +1531,7 @@ export function aiConnectionService(db: Db) {
     await db
       .update(toolConnections)
       .set({
-        config: {
+        config: "subscriptionBacked" in input ? { ...connection.config, aiSubscriptionBacked: input.subscriptionBacked } : {
           ...restConfig,
           ai: {
             ...metadata.data,
@@ -1529,7 +1544,7 @@ export function aiConnectionService(db: Db) {
       .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId)));
     return {
       connectionId,
-      usePaidCredits: input.usePaidCredits,
+      settings: input,
       grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
     };
   }

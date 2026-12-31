@@ -19,10 +19,12 @@ import { promises as fs } from "node:fs";
 import { priceAnthropicReceipt } from "./anthropic-pricing.js";
 import { priceCodexReceipt } from "./codex-pricing.js";
 import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
-import { replayUsageReceipts, indexPendingUsageReceipts, readPendingRunUsageReceipts, persistUsageReceiptInTransaction, reconcileLateRunUsageReceiptInTransaction, type UsageReceiptIndex } from "./usage-receipts.js";
+import { replayUsageReceipts, indexPendingUsageReceipts, readPendingRunUsageReceipts, persistUsageReceiptInTransaction, reconcileLateRunUsageReceiptInTransaction, unreportedUsage, type UsageReceiptIndex } from "./usage-receipts.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
+import { FINAL_USAGE_MISSING, NO_PAID_CALLS_VERSION, receiptListPrice, runListPrice, type RunListPriceResult } from "./run-list-price.js";
+import { workCostingCoversRun, workCostingTurnColumn } from "./work-costing.js";
 
 // What settlement reads of its run (here, in reconcileLateRunUsageReceiptInTransaction
 // and in settleChargedImageReceiptsInTransaction): the usage receipt, and of the
@@ -40,6 +42,7 @@ const accountingRunColumns = {
   finishedAt: heartbeatRuns.finishedAt,
   createdAt: heartbeatRuns.createdAt,
   usageJson: heartbeatRuns.usageJson,
+  workCostingTurn: workCostingTurnColumn,
   resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["executionRecovery", "imageToolReceipts"]),
 };
 
@@ -275,6 +278,29 @@ function estimateLostReceipt(usage: Record<string, unknown>) {
     evidence: [evidence, "final receipt lost; observed usage is a lower bound"].filter(Boolean).join("; ") } };
 }
 
+/** Fork: the run's value at list price, saved beside its cost and never part of it. */
+function settledListPrice(usage: Record<string, unknown>, parts: Record<string, unknown>[], receiptUnavailable: boolean): RunListPriceResult {
+  const provenance = object(usage.pricingProvenance);
+  if (receiptUnavailable) return { listPriceMissing: FINAL_USAGE_MISSING };
+  if (usage.usageSource === "session_cumulative")
+    return { listPriceMissing: "The receipt counts the whole session, not this run alone." };
+  if (parts.length > 1) return { listPriceMissing: "The run used several models and its receipt does not split the tokens between them." };
+  // One attempt that is named with its model settles which one used the tokens.
+  return receiptListPrice({ model: text(parts[0]?.model) ?? text(usage.model), pricingProvenance: parts.length ? { evidence: provenance.evidence } : provenance },
+    listPriceTokens(usage), unreportedUsage(usage, usage.accountingReceiptId));
+}
+/** Fork: the receipt of a script that ran under its mark says that there is nothing to price. That stays true if the switch
+ * was turned off before the run settled, so this asks only whether it was on when the run started. */
+function makesNoPaidCalls(usage: Record<string, unknown>) {
+  const provenance = object(usage.pricingProvenance);
+  return provenance.source === "operator" && provenance.version === NO_PAID_CALLS_VERSION && usage.costUsd === 0
+    && !amount(usage.inputTokens) && !amount(usage.outputTokens);
+}
+function listPriceTokens(usage: Record<string, unknown>) {
+  return { inputTokens: amount(usage.inputTokens), cachedInputTokens: amount(usage.cachedInputTokens),
+    cacheWriteTokens: amount(usage.cacheWriteTokens), outputTokens: amount(usage.outputTokens) };
+}
+
 /** The run's persisted usage is a durable receipt. Ledger, reservation handoff
  * and acknowledgement commit together, including after a restart or failed run. */
 export async function accountRunCost(db: Db, runId: string, hooks: BudgetServiceHooks = {}, receiptIndex?: UsageReceiptIndex) {
@@ -425,6 +451,8 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
       inputTokens: amount(usage.inputTokens) ?? 0, cachedInputTokens: amount(usage.cachedInputTokens) ?? 0, outputTokens: amount(usage.outputTokens) ?? 0,
       costCents, occurredAt: run.finishedAt ?? run.createdAt,
     };
+    // Fork: only a run that work costing covers gets a list price.
+    const costed = await workCostingCoversRun(tx, run.workCostingTurn);
     const parts = Array.isArray(usage.usageByModel) ? usage.usageByModel.map(object) : [];
     const tokensMatch = ["inputTokens", "cachedInputTokens", "outputTokens"].every((key) =>
       parts.reduce((sum, part) => sum + (amount(object(part.usage)[key]) ?? 0), 0) === (amount(usage[key]) ?? 0));
@@ -445,10 +473,13 @@ export async function accountRunCost(db: Db, runId: string, hooks: BudgetService
           ...receipt, idempotencyKey: `heartbeat:${run.id}:model:${index}`, model: text(part.model)!,
           inputTokens: amount(partUsage.inputTokens) ?? 0, cachedInputTokens: amount(partUsage.cachedInputTokens) ?? 0,
           outputTokens: amount(partUsage.outputTokens) ?? 0, costCents: partCents,
-        }, publications, undefined, { deferBudgetEvaluation: true });
+        }, publications, undefined, { deferBudgetEvaluation: true,
+          ...(costed ? { listPrice: receiptUnavailable ? settledListPrice(usage, parts, true) : runListPrice(text(part.model), listPriceTokens(partUsage)) } : {}) });
       }
     } else {
-      await createCostEventInTransaction(tx, run.companyId, receipt, publications, undefined, { deferBudgetEvaluation: true });
+      await createCostEventInTransaction(tx, run.companyId, receipt, publications, undefined, { deferBudgetEvaluation: true,
+        ...(run.workCostingTurn !== null && !receiptUnavailable && makesNoPaidCalls(usage) ? { listPrice: { listPriceNotNeeded: "The script makes no paid calls." } }
+          : costed ? { listPrice: settledListPrice(usage, parts, receiptUnavailable) } : {}) });
     }
     await queueBudgetEvaluation(tx, { companyId: run.companyId, agentId: run.agentId, projectId: text(scope.projectId) });
     // Late usage reported by a later run can arrive before this charge posts.

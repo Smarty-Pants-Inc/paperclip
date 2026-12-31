@@ -28,6 +28,8 @@ import { environmentRuntimeService } from "./environment-runtime.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { searchCustomerSuccessRuns } from "./customer-success-run-search.js";
 import { listRunPlatformDiagnostics } from "./run-platform-diagnostics.js";
+import { withoutRunListPrice } from "./run-list-price.js";
+import { workCostingEnabled } from "./work-costing.js";
 
 export interface CustomerSuccessInspectionOptions {
   pluginWorkerManager?: PluginWorkerManager;
@@ -300,6 +302,12 @@ export async function readCustomerSuccessResource(
             ...r,
             adapterConfig: redactAgentAdapterConfig(r.adapterConfig as Record<string, unknown>),
             runtimeConfig: redactEventPayload(r.runtimeConfig as Record<string, unknown>),
+          }));
+        // Fork: a list price saved while work costing was on is not shown once it is off.
+        if (q.resource === "costs" && !(await workCostingEnabled(tx)))
+          rows = rows.map((r) => ({
+            ...r,
+            pricingProvenance: withoutRunListPrice(r.pricingProvenance as Record<string, unknown> | null),
           }));
         if (q.resource === "agentConfigRevisions")
           rows = rows.map((r) => ({

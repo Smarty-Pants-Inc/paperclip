@@ -41,6 +41,22 @@ export const ANTHROPIC_RATE_CARDS: Readonly<Record<string, RateCard>> = Object.f
   "claude-haiku-4-5": { rates: ["1", "0.1", "2", "5"], version: "anthropic-standard-2026-12-03" },
 });
 
+// Fork: cards for a run's list-price figure (run-list-price.ts). The two newest models are listed here only, so
+// that adding them does not change what a metered API run records as spend.
+// Read on 2026-12-22 at https://platform.claude.com/docs/en/about-claude/pricing
+const ANTHROPIC_LIST_PRICE_CARDS: Readonly<Record<string, RateCard>> = Object.freeze({
+  ...ANTHROPIC_RATE_CARDS,
+  "claude-opus-5-6": { rates: ["4", "0.2", "8", "20"], version: "https://platform.claude.com/docs/en/about-claude/pricing read 2026-12-22" },
+  "claude-sonnet-5-6": { rates: ["2", "0.1", "4", "10"], version: "https://platform.claude.com/docs/en/about-claude/pricing read 2026-12-22" },
+});
+
+/** Fork: the card of exactly this model, or none. Unlike a spend estimate, a list price has no family maximum. */
+export function findAnthropicListPriceCard(model: string): (RateCard & { id: string }) | null {
+  const normalized = normalizeAnthropicModelId(model);
+  const id = [normalized, normalized.replace(/-\d{8}$/, "")].find(key => Object.hasOwn(ANTHROPIC_LIST_PRICE_CARDS, key));
+  return id ? { id, ...ANTHROPIC_LIST_PRICE_CARDS[id]! } : null;
+}
+
 // Reviewed, immutable per-family conservative maximums (must be >= every card in that family).
 // Bump the version date whenever a family maximum changes so stored provenance stays reproducible.
 export const ANTHROPIC_FAMILY_MAX_RATE_CARDS: Readonly<Record<AnthropicModelFamily, RateCard>> = Object.freeze({

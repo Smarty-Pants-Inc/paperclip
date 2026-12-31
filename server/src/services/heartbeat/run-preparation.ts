@@ -592,8 +592,9 @@ export async function resolveExecutionRunAdapterConfig(input: {
       secretKeys.add(key);
     }
   }
-  if ([environmentEnvResolution, projectEnvResolution, routineEnvResolution]
-    .some(({ env }) => Object.keys(env).length > 0)) {
+  const environmentAddedToAgent = [environmentEnvResolution, projectEnvResolution, routineEnvResolution]
+    .some(({ env }) => Object.keys(env).length > 0);
+  if (environmentAddedToAgent) {
     resolvedConfig.env = mergeExecutionEnv({
       environment: environmentEnvResolution.env,
       agent: parseObject(resolvedConfig.env),
@@ -671,6 +672,8 @@ export async function resolveExecutionRunAdapterConfig(input: {
   }
   return {
     resolvedConfig,
+    /** Fork: the environment, project or routine of this run adds variables to the agent's own. */
+    environmentAddedToAgent,
     // Capture resolved task values before provider credential injection or host
     // inheritance. Native-only launch limits are checked at native dispatch.
     configuredTaskEnvironment: Object.fromEntries(

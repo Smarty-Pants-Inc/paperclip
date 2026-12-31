@@ -6924,6 +6924,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
           nextAdapterConfig: rawEffectiveAdapterConfig,
         });
       }
+      // Fork: an operator said of one script that it makes no paid calls. Another script needs a word of its own. The
+      // settings form sends the whole configuration, so a mark in this save can be the old one: it is said again afterwards.
+      if (existingAdapterConfig.callsNoModel === true && (changingAdapterType
+        || ["command", "args", "cwd"].some(key => !isDeepStrictEqual(rawEffectiveAdapterConfig[key], existingAdapterConfig[key]))
+        || !isDeepStrictEqual(rawEffectiveAdapterConfig.env ?? {}, existingAdapterConfig.env ?? {}))) {
+        const { callsNoModel: _saidOfAnotherScript, ...unmarked } = rawEffectiveAdapterConfig;
+        rawEffectiveAdapterConfig = unmarked;
+      }
       if (requestedAdapterType === "paperclip_runner") {
         rawEffectiveAdapterConfig = normalizePaperclipRunnerAdapterConfig(requestedAdapterType, rawEffectiveAdapterConfig);
         if (agentHarnessType(requestedAdapterType, rawEffectiveAdapterConfig) === "claude_local") {

@@ -82,6 +82,22 @@ export const aiConnectionMetadataSchema = z.object({
 "An agy-managed sign-in requires a Google subscription, a target and paid credits off.");
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
 
+/** Only a gateway hides what pays for its key; every other route names its own biller. */
+export function canMarkAiConnectionSubscriptionBacked(metadata: Pick<AiConnectionMetadata, "method" | "routing">): boolean {
+  return metadata.method === "api_key" && metadata.routing?.kind === "gateway";
+}
+
+/**
+ * The owner's statement that flat-fee subscriptions stand behind this gateway.
+ * Saved beside `ai`, not inside it: servers that predate the mark parse `ai`
+ * strictly and would drop the whole connection on an unknown key.
+ */
+export function isAiConnectionSubscriptionBacked(config: Record<string, unknown> | null | undefined): boolean {
+  if (config?.aiSubscriptionBacked !== true) return false;
+  const metadata = aiConnectionMetadataSchema.safeParse(config.ai);
+  return metadata.success && canMarkAiConnectionSubscriptionBacked(metadata.data);
+}
+
 /**
  * Catalog source of a saved AI connection. It reads the AI metadata, not the
  * application, so accounts saved under an earlier catalog entry still resolve.
@@ -232,6 +248,8 @@ export interface AiManagedConnectionSummary {
   unavailableReason?: string;
   usageProbeSupported?: boolean;
   usePaidCredits?: boolean;
+  /** Present only on a gateway connection while work costing is on. */
+  subscriptionBacked?: boolean;
 }
 /** Safe provider account details for one authorized saved credential. */
 export interface AiConnectionAccountIdentity {
@@ -256,7 +274,12 @@ export const updateAiConnectionSettingsSchema = z
     usePaidCredits: z.boolean(),
   })
   .strict();
-export type UpdateAiConnectionSettings = z.infer<typeof updateAiConnectionSettingsSchema>;
+/** With work costing on. One setting per request: no connection supports both. */
+export const updateAiConnectionSettingsWithWorkCostingSchema = z.union([
+  updateAiConnectionSettingsSchema,
+  z.object({ subscriptionBacked: z.boolean() }).strict(),
+]);
+export type UpdateAiConnectionSettings = z.infer<typeof updateAiConnectionSettingsWithWorkCostingSchema>;
 
 export const createAiConnectionSchema = z
   .object({

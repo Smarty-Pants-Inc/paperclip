@@ -12,6 +12,22 @@ const RATES: Record<string, readonly [string, string, string, string]> = {
   "gpt-5.6-sol": ["4", "0.4", "5", "20"],
 };
 
+// Fork: cards for a run's list-price figure (run-list-price.ts). A model is listed here so that
+// its card does not change what a metered API run records as spend.
+// Read at https://developers.openai.com/api/docs/pricing. GPT-5.6 Sol's lower price above was a promotion that ended on
+// 2026-11-30, so its present list price stands here, and what a metered API run records stays as it is.
+const LIST_PRICE_ONLY_CARDS: Record<string, { rates: readonly [string, string, string, string]; version: string }> = {
+  "gpt-6.3-astra": { rates: ["8", "0.4", "10", "40"], version: "https://developers.openai.com/api/docs/pricing read 2026-12-22" },
+  "gpt-5.6-sol": { rates: ["5", "0.5", "6.25", "30"], version: "https://developers.openai.com/api/docs/models/gpt-5.6-sol read 2026-12-26" },
+};
+
+/** Fork: the card of exactly this model, or none. */
+export function findOpenAiListPriceCard(model: string) {
+  const id = model.trim().toLowerCase();
+  if (Object.hasOwn(LIST_PRICE_ONLY_CARDS, id)) return { id, ...LIST_PRICE_ONLY_CARDS[id]! };
+  return Object.hasOwn(RATES, id) ? { id, rates: RATES[id]!, version: VERSION } : null;
+}
+
 /** Price new, direct-API receipts only. A token-price estimate is not an invoice.
  * Run totals cannot establish per-request context length or cache-write splits;
  * preserve those assumptions instead of inferring a long request from a long run. */

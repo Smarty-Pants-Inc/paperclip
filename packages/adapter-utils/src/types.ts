@@ -57,6 +57,8 @@ export interface AdapterUsageCheckpoint {
   cacheAdjustedCostUsd?: number | null;
   providerRequestId?: string | null;
   complete: boolean;
+  /** What `usage` lacks: a cache count the provider left out (a 0 there then means "not said", not "none"), or a whole turn. */
+  unreportedUsage?: Array<"cache reads" | "cache writes" | "a turn">;
 }
 
 export type AdapterBillingType =
@@ -143,6 +145,8 @@ export interface AdapterExecutionResult {
   pricingProvenance?: { source: "provider_reported" | "provider_invoice" | "operator" | "rate_card" | "unknown"; version?: string; evidence?: string; inputCentsPerMillion?: string; cachedInputCentsPerMillion?: string; cacheWriteCentsPerMillion?: string; outputCentsPerMillion?: string; serviceTier?: string; contextTier?: "short" | "long" };
   providerRequestId?: string | null;
   usageComplete?: boolean;
+  /** What `usage` lacks, as on AdapterUsageCheckpoint. */
+  unreportedUsage?: AdapterUsageCheckpoint["unreportedUsage"];
   /**
    * Provider-billed cost after prompt-cache discounts. Adapters should set
    * this when they expose it separately; otherwise the server treats a
@@ -253,6 +257,11 @@ export interface AdapterExecutionContext {
   onProviderStopped?: () => Promise<void>;
   /** Server-owned, actor-attributed snapshot also rendered by legacy wake prompts. */
   executionContinuation?: ExecutionContinuationEnvelope | null;
+  /** The instance's work costing covers this run: it started after an admin turned `enableWorkCosting` on. Absent means no. */
+  coveredByWorkCosting?: boolean;
+  /** The run's task, routine, project or environment changes the agent's own settings or adds to its environment. What the
+   * operator said about the agent's own settings does not cover such a run. */
+  agentSettingsChangedForRun?: boolean;
   runId: string;
   agent: AdapterAgent;
   runtime: AdapterRuntime;

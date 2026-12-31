@@ -2,6 +2,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "../types.js";
+import { NO_PAID_CALLS_VERSION } from "../../services/run-list-price.js";
 import {
   asString,
   asNumber,
@@ -17,15 +18,37 @@ import {
   runChildProcess,
 } from "../utils.js";
 
+/** The receipt of a script its operator marked as making no paid call: a known
+ * zero under a flat arrangement, not metered or subscription usage. */
+const NO_PAID_CALL_RECEIPT = {
+  billingType: "fixed",
+  costUsd: 0,
+  costStatus: "reported",
+  pricingProvenance: { source: "operator", version: NO_PAID_CALLS_VERSION, evidence: "The agent's settings say this script makes no paid calls." },
+} as const satisfies Partial<AdapterExecutionResult>;
+
+/** The mark counts only for a run that work costing covers. Read it from the
+ * agent's own settings: `config` also carries what the run's task, routine,
+ * project and environment put in. None of them can set the mark or use it for
+ * another command or another environment. */
+function makesNoPaidCall({ agent, config, coveredByWorkCosting, agentSettingsChangedForRun }: AdapterExecutionContext): boolean {
+  if (coveredByWorkCosting !== true || agentSettingsChangedForRun === true) return false;
+  const own = parseObject(agent.adapterConfig);
+  return own.callsNoModel === true && config.command === own.command
+    && JSON.stringify(asStringArray(config.args)) === JSON.stringify(asStringArray(own.args));
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   let spawned = false;
   try {
-    return await executeProcess({ ...ctx, onSpawn: async (meta) => {
+    const result = await executeProcess({ ...ctx, onSpawn: async (meta) => {
       // Set this before metadata persistence: a failed callback cannot prove
       // that the already-created process did no billable work.
       spawned = true;
       await ctx.onSpawn?.(meta);
     } });
+    // A cost the result carries itself is stronger than the mark.
+    return makesNoPaidCall(ctx) ? { ...NO_PAID_CALL_RECEIPT, ...result } : result;
   } catch (error) {
     if (spawned) throw error;
     return { exitCode: 1, signal: null, timedOut: false,
@@ -95,6 +118,8 @@ async function executeProcess(ctx: AdapterExecutionContext): Promise<AdapterExec
       await writeFile(instructionsFile, JSON.stringify(instructions), { mode: 0o600 });
       env.PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE = instructionsFile;
     }
+    // Saved before the script starts, so a run whose server stops still has it.
+    if (makesNoPaidCall(ctx)) await ctx.onUsage?.({ ...NO_PAID_CALL_RECEIPT, complete: true });
     proc = await runChildProcess(runId, command, args, {
       cwd, env, timeoutSec, graceSec, onLog, onSpawn: ctx.onSpawn,
     });

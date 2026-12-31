@@ -520,6 +520,15 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  // Fork: work costing. Not "managed": the environment must not be able to change what is recorded.
+  enableWorkCosting: {
+    title: "Work costing",
+    description:
+      "Record what work costs when flat-fee subscriptions pay for it, and keep each run's list-price value beside its cost, for runs that start after this is turned on. Only an instance admin can set it.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
 };
 
 export const INSTANCE_FEATURE_KEYS = Object.keys(INSTANCE_FEATURE_CATALOG).sort() as InstanceFeatureKey[];

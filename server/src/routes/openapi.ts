@@ -7104,6 +7104,7 @@ const costSummaryPaths = [
   "by-user",
   "by-agent-model",
   "by-provider",
+  "list-price",
   "by-biller",
   "by-project",
   "finance-summary",
@@ -7120,6 +7121,8 @@ const costSummaryPaths = [
 const UNPRICED_COUNT_COST_REPORTS = new Set<string>(["summary", "by-agent", "by-user", "by-agent-model", "by-provider", "by-biller", "by-project"]);
 export const UNPRICED_COST_REPORT_DESCRIPTION = "costCents counts priced usage only. A row whose unpricedEventCount is above 0 includes usage with no known price, so its real cost is unknown, not zero: report that usage as unpriced and its total as incomplete, never as $0.00. To find that usage, list the agent's runs with GET /api/companies/{companyId}/heartbeat-runs?agentId=<agentId>: a run whose usageJson.costStatus is \"unpriced\" is one, and its usageJson.ledgerScope.issueId names its task. Link each run you cite at /<prefix>/agents/<agentId>/runs/<runId>, or its task.";
 
+const LIST_PRICE_REPORT_DESCRIPTION = "Answers 404 unless the experimental setting enableWorkCosting is on. What each run's tokens are worth at the model maker's list price, by UTC day, provider, model and agent. listPriceCents is a measure, not money spent: never add it to costCents or report it as spend. It is null when no charge in the row has a list price, never $0: report that as unknown when withoutListPriceEventCount is above 0, and otherwise as nothing to price. listPriceParts divides it by kind, each with its number of charges and its sum: exact, lower (can be too low) and upper (can be too high). withoutListPriceEventCount counts the charges that have no figure: the total leaves them out and can be too low. noPaidCallEventCount counts the charges of scripts marked as making no paid calls, where nothing is missing. These five counts add up to eventCount. Label every total by them, and add up the counts first when you add up rows: \"$X\" when lower, upper and without are all 0; \"at least $X\" when upper is 0 and lower or without is not; \"at most $X\" when upper is above 0 and lower and without are 0; \"about $X\" otherwise. When more than 5 in 100 charges have no figure, not counting noPaidCallEventCount, put \"incomplete\" in front and give the numbers, for example \"incomplete: about $X, 12 of 80 charges without a figure\". A run can have several charges. All figures are at standard rates: fast mode and regional processing cost more.";
+
 for (const segment of costSummaryPaths) {
   registry.registerPath({
     method: "get",
@@ -7127,6 +7130,8 @@ for (const segment of costSummaryPaths) {
     tags: ["costs"],
     summary: `Cost report: ${segment}`,
     ...(UNPRICED_COUNT_COST_REPORTS.has(segment) ? { description: UNPRICED_COST_REPORT_DESCRIPTION } : {}),
+    // Fork: say plainly that a list price is not money spent.
+    ...(segment === "list-price" ? { description: LIST_PRICE_REPORT_DESCRIPTION } : {}),
     request: {
       params: z.object({ companyId: z.string() }),
       ...(!["window-spend", "quota-windows"].includes(segment) ? {

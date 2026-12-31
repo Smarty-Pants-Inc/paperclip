@@ -14,7 +14,7 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 /** AI-only account controls; identity, access and navigation belong to AppDetail. */
 export function AiConnectionAccountControls({
   account, grant, currentUserId, readOnly, defaultPending, onMakeDefault, onReconnect, onRevoke, revocationDetails,
-  canEditPaidCredits, paidCreditsPending, onTogglePaidCredits,
+  canEditPaidCredits, paidCreditsPending, onTogglePaidCredits, subscriptionBackedPending, onToggleSubscriptionBacked,
 }: {
   account: AiConnectionSummary;
   grant: ConnectionGrant;
@@ -28,6 +28,9 @@ export function AiConnectionAccountControls({
   canEditPaidCredits?: boolean;
   paidCreditsPending?: boolean;
   onTogglePaidCredits?: (usePaidCredits: boolean) => void;
+  subscriptionBackedPending?: boolean;
+  /** Absent when this person may not change the setting. */
+  onToggleSubscriptionBacked?: (subscriptionBacked: boolean) => void;
 }) {
   const [revoking, setRevoking] = useState(false);
   const [revokePending, setRevokePending] = useState(false);
@@ -68,6 +71,22 @@ export function AiConnectionAccountControls({
             checked={usePaidCredits}
             disabled={readOnly || !canEditPaidCredits || !onTogglePaidCredits || paidCreditsPending}
             onCheckedChange={(checked) => onTogglePaidCredits?.(checked)}
+          />
+        </div>
+      )}
+      {account.subscriptionBacked !== undefined && (
+        <div className="flex items-center justify-between gap-4 rounded-lg border border-border p-3">
+          <div className="min-w-0 space-y-0.5">
+            <h3 className="text-sm font-semibold">Flat-fee subscriptions stand behind this gateway</h3>
+            <p className="text-xs text-muted-foreground">
+              New runs are recorded as subscription usage at $0 and never count as unpriced in a budget. Leave this off if the gateway bills per token.
+            </p>
+          </div>
+          <ToggleSwitch
+            aria-label="Flat-fee subscriptions stand behind this gateway"
+            checked={account.subscriptionBacked}
+            disabled={readOnly || !onToggleSubscriptionBacked || subscriptionBackedPending}
+            onCheckedChange={(checked) => onToggleSubscriptionBacked?.(checked)}
           />
         </div>
       )}

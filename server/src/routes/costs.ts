@@ -31,6 +31,7 @@ import { budgetService, costService, financeService, companyService, agentServic
 import { tryEmptyBudgetOverviewFastPath } from "../services/budget-overview-fast-path.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
+import { workCostingEnabled } from "../services/work-costing.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
 import { badRequest, forbidden } from "../errors.js";
@@ -116,7 +117,7 @@ export function costRoutes(
   }
 
   function coalesceCostRead<T>(
-    endpoint: "by-provider" | "by-biller" | "subscriptions",
+    endpoint: "by-provider" | "list-price" | "by-biller" | "subscriptions",
     companyId: string,
     req: Parameters<typeof assertCompanyAccess>[0],
     range: ReturnType<typeof parseCostDateRange>,
@@ -350,6 +351,17 @@ export function costRoutes(
     const range = parseCostDateRange(req.query);
     const rows = await coalesceCostRead("by-provider", companyId, req, range, () => costs.byProvider(companyId, range));
     res.json(rows);
+  });
+
+  // Fork: a run's value at list price beside its recorded cost, for programs. Same permission as by-provider.
+  // With work costing off, the path does not exist: it falls through to the API's own 404.
+  router.get("/companies/:companyId/costs/list-price", async (req, res, next) => {
+    if (!(await workCostingEnabled(db))) return next();
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    const range = parseCostDateRange(req.query);
+    res.json(await coalesceCostRead("list-price", companyId, req, range, () => costs.listPrice(companyId, range)));
   });
 
   router.get("/companies/:companyId/costs/by-biller", async (req, res) => {

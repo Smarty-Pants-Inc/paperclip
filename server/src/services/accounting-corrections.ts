@@ -3,6 +3,7 @@ import { costAdjustments, costEvents, decisionInvocations, promptInjectionInvoca
 import { normalizeCents } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { receiptFingerprint } from "./receipt-fingerprint.js";
+import { savedRunListPrice, withoutRunListPrice } from "./run-list-price.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -62,7 +63,8 @@ export async function applyCostCorrectionInTransaction(tx: Db, publications: Act
   const [adjustment] = await tx.insert(costAdjustments).values({ companyId, costEventId: eventId,
     invoiceLineId: input.invoiceLineId, idempotencyKey: input.idempotencyKey, receiptHash: hash,
     previousCents: expectedCents, correctedCents, previousStatus: event.event.costStatus,
-    previousPricing: event.event.pricingProvenance ?? {},
+    // Fork: the saved list price stays with the event; it was no part of the price this replaces.
+    previousPricing: withoutRunListPrice(event.event.pricingProvenance) ?? {},
     previousUsageJson: input.receiptUsage ? { inputTokens: event.event.inputTokens, cachedInputTokens: event.event.cachedInputTokens,
       outputTokens: event.event.outputTokens, providerRequestId: event.event.providerRequestId } : null,
     reason: input.reason, actorId: input.actorId,
@@ -77,7 +79,9 @@ export async function applyCostCorrectionInTransaction(tx: Db, publications: Act
       inputTokens: event.event.inputTokens, cachedInputTokens: event.event.cachedInputTokens,
       outputTokens: event.event.outputTokens, providerRequestId: event.event.providerRequestId,
     } } : {}),
-    costStatus: input.costStatus ?? (input.pricing.source === "rate_card" ? "estimated" : "reported"), pricingProvenance: input.pricing,
+    costStatus: input.costStatus ?? (input.pricing.source === "rate_card" ? "estimated" : "reported"),
+    // Fork: the correction replaces what the run cost, not what it is worth at list price.
+    pricingProvenance: { ...input.pricing, ...savedRunListPrice(event.event.pricingProvenance) },
   }).where(and(eq(costEvents.id, eventId), eq(costEvents.companyId, companyId))).returning();
   await queueBudgetEvaluation(tx, { companyId, agentId: updated.agentId, projectId: updated.projectId });
   await logActivity(tx, { companyId, actorType: input.actorId === "cost_accounting" ? "system" : "user", actorId: input.actorId,

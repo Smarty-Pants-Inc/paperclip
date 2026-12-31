@@ -4,6 +4,7 @@ import type { AdapterConfigFieldsProps } from "../types";
 import {
   Field,
   DraftInput,
+  ToggleField,
   help,
 } from "../../components/agent-config-primitives";
 
@@ -34,6 +35,7 @@ export function ProcessConfigFields({
   config,
   eff,
   mark,
+  workCostingEnabled,
 }: AdapterConfigFieldsProps) {
   return configFieldsForSection(section, (
     <>
@@ -75,6 +77,14 @@ export function ProcessConfigFields({
           placeholder="e.g. script.js, --flag"
         />
       </Field>
+      {!isCreate && workCostingEnabled && (
+        <ToggleField
+          label="This script makes no paid calls"
+          hint={help.callsNoModel}
+          checked={eff("adapterConfig", "callsNoModel", config.callsNoModel === true)}
+          onChange={(v) => mark("adapterConfig", "callsNoModel", v)}
+        />
+      )}
     </>
   ));
 }

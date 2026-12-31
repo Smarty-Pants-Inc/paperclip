@@ -83,6 +83,8 @@ export interface AdapterConfigFieldsProps {
   openAiDotEnabled?: boolean;
   /** Personal Muse is offered only with its own flag and the native Runner enabled. */
   museEnabled?: boolean;
+  /** The instance's `enableWorkCosting` setting; its adapter settings are not shown while it is off or unknown. */
+  workCostingEnabled?: boolean;
   /** The parent Harness control determines the profile; hide runner and ACP agent selectors. */
   hideRunnerHarness?: boolean;
   /** Whether the resolved execution target refuses OpenAI Dot workspace access. */

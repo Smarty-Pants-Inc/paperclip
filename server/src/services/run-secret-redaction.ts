@@ -9,6 +9,7 @@ import { credentialAccessConnectionNameSql } from "./credential-access-visibilit
 import { secretOutputForms } from "./agent-identity-redaction.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
+import { WORK_COSTING_CONTEXT_KEYS } from "./work-costing-context.js";
 
 /**
  * A run row's `error` without SQL statement text. Rows saved before run errors
@@ -343,21 +344,31 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
   if (key === REGISTRY_KEY && target && scrubTitles) await scrubRunTaskTitles(db, companyId, target, [...fingerprints.values()]);
 }
 
+/** Fork: only the stored row says what work costing saved. */
+function withoutWorkCosting<T extends Record<string, unknown>>(next: T): T {
+  return WORK_COSTING_CONTEXT_KEYS.some((key) => key in next)
+    ? Object.fromEntries(Object.entries(next).filter(([key]) => !(WORK_COSTING_CONTEXT_KEYS as readonly string[]).includes(key))) as T : next;
+}
+
 export function withRunRedactionHistory<T extends Record<string, unknown>>(next: T, current: unknown): T {
   const locked = asRecord(current) ?? {};
-  const preserved = [REGISTRY_KEY, OUTPUT_SECRET_KEY].filter((key) => Array.isArray(locked[key]));
-  return preserved.length === 0 ? next : { ...next, ...Object.fromEntries(preserved.map((key) => [key, locked[key]])) };
+  const preserved = [...[REGISTRY_KEY, OUTPUT_SECRET_KEY].filter((key) => Array.isArray(locked[key])),
+    ...WORK_COSTING_CONTEXT_KEYS.filter((key) => key in locked)];
+  const own = withoutWorkCosting(next);
+  return preserved.length === 0 ? own : { ...own, ...Object.fromEntries(preserved.map((key) => [key, locked[key]])) };
 }
 
 /**
  * `next` as the run's whole context, for a write that replaces it from an earlier read. Both encrypted arrays come from
  * the row as the update finds it (the update waits for a registration that holds the row), so a value registered since
- * the read is kept.
+ * the read is kept. Fork: so does what work costing saved.
  */
 export function runContextWithRedactionHistory(next: Record<string, unknown>): SQL<Record<string, unknown>> {
   const keep = (key: string) => sql`case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${key}'`)}) = 'array'
     then jsonb_build_object(${sql.raw(`'${key}'`)}, ${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${key}'`)}) else '{}'::jsonb end`;
-  return sql<Record<string, unknown>>`(${JSON.stringify(next)}::jsonb || ${keep(REGISTRY_KEY)} || ${keep(OUTPUT_SECRET_KEY)})`;
+  const keepWorkCosting = sql.join(WORK_COSTING_CONTEXT_KEYS.map((key) => sql`case when ${heartbeatRuns.contextSnapshot} ? ${sql.raw(`'${key}'`)}
+    then jsonb_build_object(${sql.raw(`'${key}'`)}, ${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${key}'`)}) else '{}'::jsonb end`), sql` || `);
+  return sql<Record<string, unknown>>`(${JSON.stringify(withoutWorkCosting(next))}::jsonb || ${keep(REGISTRY_KEY)} || ${keep(OUTPUT_SECRET_KEY)} || ${keepWorkCosting})`;
 }
 
 export function createRunOutputSecretStore(db: Db) {
