@@ -9,6 +9,7 @@ import { agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRu
   userCompanyPreferences } from "@paperclipai/db";
 import { activityRoutes } from "../../routes/activity.js";
 import { approvalRoutes } from "../../routes/approvals.js";
+import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.js";
 import { instanceSettingsRoutes } from "../../routes/instance-settings.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { primaryAgentListingRoutes } from "../../routes/primary-agent-listing.js";
@@ -44,7 +45,8 @@ export type Item = { id: string; kind: Kind; task: string; path: string };
 
 export function touchesFixture(ctx: EmbeddedPostgresContext) {
   const app = (actor: unknown) => routeApp(ctx.db, actor as never, primaryConversationWriteGate as never, issueRoutes as never, approvalRoutes as never,
-    activityRoutes as never, primaryAgentListingRoutes as never, ((db: typeof ctx.db) => instanceSettingsRoutes(db)) as never);
+    activityRoutes as never, primaryAgentListingRoutes as never, ((db: typeof ctx.db) => instanceSettingsRoutes(db)) as never,
+    ((db: typeof ctx.db) => headlessQueuesEventsRoutes(db)) as never);
 
   const person = async (companyId: string, name: string, role: string) => {
     const userId = `user-${randomUUID()}`;

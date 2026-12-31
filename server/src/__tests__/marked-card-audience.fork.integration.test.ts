@@ -90,6 +90,44 @@ describeEmbeddedPostgres("a marked card that names nobody is for people (fork)",
       .toEqual([PEOPLE_ONLY, [403, "interaction_creator_excluded"], ANSWERED]);
   }, 60_000);
 
+  // --- the one-line routes, which the command line uses ---
+
+  it("AU4: the one-line answer keeps to it too: a marked card for somebody other than its maker is closed to every agent there, yes and no, and a person answers it", async () => {
+    const w = await world();
+    const y = await other(w);
+    const oneLine = async (http: ReturnType<typeof app>, item: Item, verb: "approve" | "reject") => {
+      const res = await request(http).post(`/api/issues/${item.task}/${verb}`).send({ interactionId: item.id });
+      return [res.status, res.status < 300 ? null : codeOf(res), (await row(item)).status];
+    };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, touches] of [["marked", ["money"]], ["none_of_these", NONE], ["no mark", undefined]] as const) {
+      const card = await unaddressed(w, "request_confirmation", { resolverPolicy: "not_creator", ...(touches ? { touches } : {}) });
+      const second = await unaddressed(w, "request_confirmation", { resolverPolicy: "not_creator", ...(touches ? { touches } : {}) });
+      outcomes[name] = [await oneLine(card.x.http, card.item, "approve"), await oneLine(y, card.item, "approve"), await oneLine(y, second.item, "reject")];
+      if (name === "marked") outcomes["a person"] = [await oneLine(app(w.asP), card.item, "approve"), await oneLine(app(w.asP), second.item, "reject")];
+    }
+    const [CLOSED, ITS_OWN] = [[403, "human_resolver_required", "pending"], [403, "creator_cannot_resolve", "pending"]];
+    const byAny = [ITS_OWN, [200, null, "accepted"], [200, null, "rejected"]];
+    expect(outcomes).toEqual({ marked: [CLOSED, CLOSED, CLOSED], "a person": [[200, null, "accepted"], [200, null, "rejected"]], none_of_these: byAny, "no mark": byAny });
+  }, 90_000);
+
+  it("AU5: asked again in one line with the same key, another mark is another request, and the first card keeps its mark", async () => {
+    const w = await world();
+    const outcomes: Record<string, unknown> = {};
+    for (const [verb, text] of [["ask", { question: "Which offer?" }], ["confirm", { prompt: "Pay the invoice?" }]] as const) {
+      const issueId = await task(w);
+      const x = await atWork(w, w.X, issueId);
+      const again = (touches?: readonly string[]) => request(x.http).post(`/api/issues/${issueId}/${verb}`).send({ ...text, idempotencyKey: "pay", ...(touches ? { touches } : {}) });
+      const first = await again(["money", "access"]);
+      expect(first.status, first.text).toBe(200);
+      const same = await again(["access", "money"]);
+      const saved = await ctx.db.select({ touches: issueThreadInteractions.touches }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+      outcomes[verb] = [same.status, same.body.id === first.body.id, (await again(NONE)).status, (await again(["money"])).status, (await again()).status, saved];
+    }
+    const expected = [200, true, 409, 409, 409, [{ touches: ["money", "access"] }]];
+    expect(outcomes).toEqual({ ask: expected, confirm: expected });
+  }, 60_000);
+
   // --- his typed reply ---
 
   /** SP asks P on a card in their chat, in a turn that ends. */
