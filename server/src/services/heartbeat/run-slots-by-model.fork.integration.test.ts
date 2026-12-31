@@ -23,7 +23,7 @@ const claude = "paperclip/claude-opus-5-5", gpt = "paperclip/gpt-6.3-astra", use
 describe("free run slots by model maker", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: Db;
   let companyId: string, minutes: number;
-  const limits = (runSlotsByModel: { claude?: number; gpt?: number }) => instanceSettingsService(db).updateGeneral({ runSlotsByModel });
+  const limits = (runSlotsByModel: { claude?: number; gpt?: number; claudeHelpers?: number }) => instanceSettingsService(db).updateGeneral({ runSlotsByModel });
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-slots-by-model", { trackPlanning: true });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
@@ -258,21 +258,75 @@ describe("free run slots by model maker", () => {
     await patch({ gpt: -1 }).expect(400);
     await patch({ claude: 0.5 }).expect(400);
     await patch({ other: 1 }).expect(400);
+    await patch({ claudeHelpers: -1 }).expect(400);
+    await patch({ claudeHelpers: 1.5 }).expect(400);
     const pool = createDb(database.connectionString), s = server(pool);
     try {
       await turn(claude, { running: true });
       const held = await turn(claude), a = await turn(gpt), b = await turn(gpt);
       await s.drain();
       expect(s.started).toEqual([a.id]);
-      await patch({ claude: 1 }).expect(200);
+      await patch({ claude: 1, claudeHelpers: 0 }).expect(200);
       await request(app).patch(path).send({ censorUsernameInLogs: true }).expect(200);
-      expect((await request(app).get(path).expect(200)).body.runSlotsByModel).toEqual({ claude: 1 });
+      expect((await request(app).get(path).expect(200)).body.runSlotsByModel).toEqual({ claude: 1, claudeHelpers: 0 });
       await s.drain();
       expect(s.started).toEqual([a.id, b.id]);
       await patch({}).expect(200);
       await s.drain();
       expect(s.started).toEqual([a.id, b.id, held.id]);
     } finally { await pool.$client.end(); }
+  });
+
+  it("counts only turns of agents with the engineer role, even if they have reports, except for personal work", async () => {
+    await limits({ claude: 3, claudeHelpers: 1 });
+    const design = await turn(claude, { agent: { role: "designer" } }), mine = await turn(claude, { person: true });
+    const first = await turn(claude), held = await turn(claude), review = await turn(claude, { agent: { role: "qa" } }), next = await turn(gpt);
+    await db.update(agents).set({ reportsTo: first.agentId }).where(eq(agents.id, held.agentId));
+    const s = server();
+    await s.drain();
+    expect(s.started).toEqual([mine.id, design.id, first.id, review.id, next.id]);
+    await finish(design.id);
+    await s.drain();
+    expect(s.deps.getAgent.mock.calls.flat()).not.toContain(held.agentId);
+    await finish(first.id);
+    await s.drain();
+    expect(s.started.at(-1)).toBe(held.id);
+  });
+
+  it("starts other roles through a full helper limit, but not through the maker limit", async () => {
+    await limits({ claude: 2, claudeHelpers: 1 });
+    const busy = await turn(claude, { running: true }), blocked = await turn(claude, { priority: "critical" });
+    const first = await turn(claude, { agent: { role: "designer" } }), second = await turn(claude, { agent: { role: "qa" } });
+    const other = await turn(gpt), s = server();
+    await s.drain();
+    expect(s.started).toEqual([first.id, other.id]);
+    expect(s.deps.getAgent.mock.calls.flat()).not.toContain(second.agentId);
+    await finish(busy.id);
+    await s.drain();
+    expect(s.started.at(-1)).toBe(blocked.id);
+    await finish(first.id);
+    await s.drain();
+    expect(s.started.at(-1)).toBe(second.id);
+  });
+
+  it("checks a helpers-only zero at claim, on the card and in the watch, then clears it", async () => {
+    await limits({ claudeHelpers: 0 });
+    const held = await turn(claude), other = await turn(claude, { agent: { role: "designer" } }), next = await turn(gpt), s = server();
+    await db.update(agents).set({ reportsTo: held.agentId }).where(eq(agents.id, other.agentId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, held.id));
+    expect(await s.queue.claimQueuedRun(run!)).toBeNull();
+    const card = (await executionProjectionsForRuns(db, companyId, [held.id])).get(held.id);
+    expect(card?.cause).toBe("model_at_capacity");
+    const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), kinds: [], record: false });
+    expect(report.violations.filter(v => v.kind === "queued_run").map(v => v.runId).sort()).toEqual([other.id, next.id].sort());
+    await s.drain();
+    expect(s.started).toEqual([other.id, next.id]);
+    await limits({ claude: 1, claudeHelpers: 2 });
+    await s.drain();
+    expect(s.started).not.toContain(held.id); // room for helpers, no room on Claude
+    await limits({ claude: 2 });
+    await s.drain();
+    expect(s.started.at(-1)).toBe(held.id);
   });
 
   it("starts GPT but no ordinary Claude turn when leads alone exceed the Claude number", async () => {
