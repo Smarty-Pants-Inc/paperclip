@@ -2304,6 +2304,7 @@ export function buildHostServices(
               status: existing.status,
               assigneeAgentId: existing.assigneeAgentId,
               assigneeUserId: existing.assigneeUserId,
+              ...(patch.description !== undefined ? { description: existing.description } : {}), // Fork: whole.
             },
           },
         });

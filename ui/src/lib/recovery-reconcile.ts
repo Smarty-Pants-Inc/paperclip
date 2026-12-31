@@ -34,6 +34,12 @@ export function canBoardManageRuntime(
   return membership.membershipRole !== "viewer" && membership.membershipRole !== null;
 }
 
+/** Fork: who can write a task's title and text. The server turns away viewers only, so a member without a role can. */
+export function canBoardWriteTask(companyId: string, boardAccess: CurrentBoardAccess | undefined) {
+  return canBoardManageRuntime(companyId, boardAccess) || !!boardAccess?.memberships?.some(
+    (item) => item.companyId === companyId && item.status === "active" && item.membershipRole === null);
+}
+
 /** Client affordance for board task mutations; the server rechecks issue access. */
 export const canBoardResolveRecoveryAction = canBoardManageRuntime;
 
