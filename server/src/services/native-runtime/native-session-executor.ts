@@ -49,9 +49,10 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, authorityArchiveKey, resolveRunnerAuthorityCollision, showArchivedState } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { conversationsGoBack, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { onlyUndeliveredStartsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -11327,9 +11328,9 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
       || retained.admittedBy === "model_refusal";
     // Fork: the read changes nothing, so without an answer it is asked once more, with more time, unless the run was stopped.
-    const { binding } = input.execution;
-    const read = (limitMs?: number) => readRemoteRunnerState({ runner: target.runner!, limitMs,
-      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
+    const { binding } = input.execution, normalizedSessionId = nativeSessionKey(input.execution);
+    const runner = target.runner, stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, normalizedSessionId);
+    const read = (limitMs?: number) => readRemoteRunnerState({ runner, limitMs, stateDirectory });
     const unanswered = (err: unknown) => boxGaveNoAnswer(err) && !predecessorWaitStop(binding.runId)?.aborted;
     state = await read().catch(err => {
       if (!unanswered(err)) throw err;
@@ -11339,6 +11340,16 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
           logger.warn({ err: failure, runId: binding.runId }, "could not record that the saved conversation was not touched"));
         throw again;
       });
+    }).catch(async (error: unknown) => {
+      // Fork: a start that never got a Runner of its own had put this Runner's state aside. Its archive bears this Runner's
+      // name; everything below still holds for what is read from there.
+      const goodRunId = prior.runId;
+      if (!(error instanceof Error) || !error.message.startsWith("runner_remote_state_unavailable: exit=1 timedOut=false") || typeof goodRunId !== "string"
+        || !await onlyUndeliveredStartsSince(input.db, { companyId: binding.companyId, issueId: binding.issueId, agentId: binding.agentId,
+          normalizedSessionId, goodRunId, currentRunId: binding.runId })) throw error;
+      await showArchivedState(runner, posix.join(stateDirectory, "runner-state.json"), posix.join(posix.dirname(stateDirectory), "authority-epochs",
+        `epoch-${authorityArchiveKey(prior as unknown as DurableRecoveryIdentity)}`, "runner-state.json")).catch(() => { throw error; });
+      return read();
     });
     // The sandbox answers slowly. Another server may have taken or rejected that turn meanwhile, so ask once more.
     if (state.lifecycle === "suspended") await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
