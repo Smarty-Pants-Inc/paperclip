@@ -15,7 +15,7 @@ import { AgentRowHeld, agentRowIsFree, assertServerRunSlotFree } from "./run-slo
 import { executionProjectionsForRuns } from "../execution-projection.js";
 import { aliasedRun, queuedRunStalledSql } from "../recovery/stalled-queued-run-sql.js";
 import { createHeartbeatQueue } from "./queue.js";
-import { readRunsWaitingForSlot, runSlotMemory } from "./run-slot-priority.js";
+import { lineUpForSlots, readRunsWaitingForSlot, runSlotMemory } from "./run-slot-priority.js";
 
 // Every place on the server is taken and tasks wait. A place that becomes free went to whoever had waited longest, or to
 // the agent that had just finished and had another task of its own; how important the task is did not count.
@@ -187,6 +187,36 @@ describe("a free place goes to the most important waiting task", () => {
     await s.drain();
     expect(s.started).toEqual([critical.runId, medium.runId]);
   }, 120_000);
+
+  it("gives an agent with nothing at work its first place before a busy one's older tasks of the same priority", async () => {
+    // One busy agent with many old tasks, one that has waited with two of its own, and one with something less important.
+    const busy = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 9 } } }), idle = await agent({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 9 } } });
+    const work = (await db.insert(heartbeatRuns).values({ companyId: company, agentId: busy, status: "running", invocationSource: "automation",
+      triggerDetail: "system", startedAt: new Date() }).returning())[0]!;
+    const old = [await waits("high", { agentId: busy }), await waits("high", { agentId: busy })];
+    const own = [await waits("high", { agentId: idle }), await waits("high", { agentId: idle })];
+    const lesser = await waits("medium"), critical = await waits("critical", { agentId: busy });
+    const s = server(1), order: string[] = [];
+    let last = work.id;
+    for (let i = 0; i < 6; i++) { await s.ends(last); await s.drain(); last = s.started.at(-1)!; order.push(last); }
+    // The more important one still goes first. Then the idle agent's first task, not its second: that waits its turn by age.
+    expect(order[0]).toBe(critical.runId);
+    expect(new Set(order)).toEqual(new Set([critical, ...old, ...own, lesser].map(run => run.runId)));
+    expect(order.at(-1)).toBe(lesser.runId);
+  }, 120_000);
+
+  it("lifts one run of an idle agent, none of a busy one, and nothing past a person's word", () => {
+    const run = (id: string, agentId: string, o: object = {}) => ({ id, agentId, priority: "high", person: false, agentIdle: false, agentRoom: 1, ...o });
+    const line = (runs: object[]) => lineUpForSlots(runs as never, new Set()).map(entry => entry.id);
+    expect(line([run("b1", "busy"), run("b2", "busy"), run("i1", "idle", { agentIdle: true }), run("i2", "idle", { agentIdle: true }), run("j1", "also", { agentIdle: true })]))
+      .toEqual(["i1", "j1", "b1", "b2", "i2"]);
+    expect(line([run("b", "busy"), run("m", "idle", { agentIdle: true, priority: "medium" }), run("c", "busy", { priority: "critical" }), run("p", "busy", { person: true })]))
+      .toEqual(["p", "c", "b", "m"]);
+    // Its critical task will put the agent to work, so its high one is not lifted, too.
+    expect(line([run("b", "busy"), run("h", "idle", { agentIdle: true }), run("c", "idle", { agentIdle: true, priority: "critical" })])).toEqual(["c", "b", "h"]);
+    expect(line([run("p1", "busy", { person: true }), run("p2", "idle", { person: true, agentIdle: true })])).toEqual(["p1", "p2"]);
+    expect(line([run("b", "busy"), run("n", "paused", { agentIdle: true, agentRoom: 0 })])).toEqual(["b", "n"]);
+  });
 
   it("asks who goes first before an agent goes on with its own next task", async () => {
     const [turn] = await works(1), s = server(1);
