@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeHarnessBackups, workspaceOperations, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -10,7 +11,7 @@ import { REDACTED_EVENT_VALUE, sanitizeRecord } from "../../redaction.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { getStorageService } from "../../storage/index.js";
 import { providerInputRedactor } from "../provider-input-redaction.js";
-import { redactRegisteredSecretValues, redactionForms } from "../run-secret-redaction.js";
+import { redactRegisteredSecretValues, redactionForms, registeredSecretEdges } from "../run-secret-redaction.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
@@ -53,8 +54,54 @@ function wholeLines(sample: Buffer) {
   return { bytes: Buffer.concat([sample.subarray(0, headEnd), sample.subarray(start, end)]), truncated: start > headEnd };
 }
 
-function maskConversation(sample: Buffer, providerSessionId: string, values: string[], until: number):
-  { bytes: Buffer; truncated: boolean; torn: boolean } | "large" | "mismatch" | "unreadable" {
+// Leave headroom for the next whole JSONL record. A yield never buys a new deadline.
+function maskingSlice(signal: AbortSignal, until: number) {
+  let began = performance.now(), bytes = 0;
+  return async (read = 0) => {
+    bytes += read;
+    if (bytes >= 64 * 1024 || performance.now() - began >= 8) {
+      await setImmediate();
+      began = performance.now();
+      bytes = 0;
+    }
+    if (signal.aborted || Date.now() >= until) throw new Error("conversation timeout");
+  };
+}
+type Pause = ReturnType<typeof maskingSlice>;
+
+// A single tool result can fill the window. Keep it whole, but pause between
+// fields and between longest-first replacements on a large string. As in
+// redactText, find both partial edges on the original, never on a slice.
+async function maskFields(row: Record<string, unknown>, values: string[], pause: Pause) {
+  const forms = redactionForms(values);
+  const visit = async (fields: Record<string, unknown>): Promise<void> => {
+    for (const key of Object.keys(fields)) {
+      await pause();
+      const value = fields[key];
+      if (value && typeof value === "object") await visit(value as Record<string, unknown>);
+      if (typeof value !== "string") continue;
+      if (value.length < 8192) {
+        fields[key] = redactRegisteredSecretValues(value, values);
+        continue;
+      }
+      const { head, tail } = registeredSecretEdges(value, forms);
+      if (head >= tail) { fields[key] = REDACTED_EVENT_VALUE; continue; }
+      let middle = value.slice(head, tail);
+      for (const form of forms) {
+        await pause();
+        if (form) middle = middle.split(form).join(REDACTED_EVENT_VALUE);
+      }
+      fields[key] = (head ? REDACTED_EVENT_VALUE : "") + middle + (tail < value.length ? REDACTED_EVENT_VALUE : "");
+    }
+  };
+  // Strip internal fields and credentialAccess as usual. This parsed row is private to the masker.
+  const stripped = redactRegisteredSecretValues(row, []);
+  await visit(stripped);
+  return stripped;
+}
+
+async function maskConversation(sample: Buffer, providerSessionId: string, values: string[], pause: Pause):
+  Promise<{ bytes: Buffer; truncated: boolean; torn: boolean } | "large" | "mismatch" | "unreadable"> {
   const window = wholeLines(sample);
   if (!window) return "large";
   const forms = redactionForms(values);
@@ -63,9 +110,10 @@ function maskConversation(sample: Buffer, providerSessionId: string, values: str
   const lines: string[] = [];
   let torn = sample.at(-1) !== 10; // wholeLines already dropped an unfinished final write
   for (let start = 0, i = 0; start < window.bytes.length; i++) {
-    if (i >= 10_000 || Date.now() >= until) return "unreadable";
+    if (i >= 10_000) return "unreadable";
     const end = window.bytes.indexOf(10, start);
     const line = window.bytes.subarray(start, end);
+    await pause(line.length + 1);
     start = end + 1;
     // Only decoding and parsing can lose one line. Never skip the identity
     // check, a second session, or a failure in any of the masking steps.
@@ -81,12 +129,18 @@ function maskConversation(sample: Buffer, providerSessionId: string, values: str
     if (!row || typeof row !== "object" || Array.isArray(row) || (i && row.type === "session")) return "unreadable";
     if (i === 0 && (row.type !== "session" || row.id !== providerSessionId)) return "mismatch";
     if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text)) return "unreadable";
-    lines.push(redactInvitationTokens(JSON.stringify(sanitizeRecord(redactRegisteredSecretValues(row, values))), REDACTED_EVENT_VALUE));
+    const masked = forms.length ? await maskFields(row, values, pause) : redactRegisteredSecretValues(row, values);
+    const sanitized = sanitizeRecord(masked);
+    await pause();
+    lines.push(redactInvitationTokens(JSON.stringify(sanitized), REDACTED_EVENT_VALUE));
   }
   if (lines.length < 2) return "unreadable";
   // Refuse secrets still present in keys or non-string fields rather than breaking JSON syntax.
   const safe = lines.join("\n") + "\n";
-  if (forms.some(value => safe.includes(value))) return "unreadable";
+  for (const value of forms) {
+    await pause();
+    if (safe.includes(value)) return "unreadable";
+  }
   // Masking can expand a record. Fit the masked tail as whole lines too.
   const result = wholeLines(Buffer.from(safe));
   if (!result) return "large";
@@ -169,15 +223,18 @@ export async function keepEarlierConversation(db: Db, run: Run, runner: CommandM
     if (out[64] !== ":" || bytes.length > HEAD + TAIL || digest(bytes) !== out.slice(0, 64)) return { earlierConversation: "unreadable" };
     const { values } = await providerInputRedactor(db, { companyId, issueId, runId });
     signal.throwIfAborted();
-    const safe = maskConversation(bytes, providerSessionId, values, until);
+    const pause = maskingSlice(signal, until);
+    const safe = await maskConversation(bytes, providerSessionId, values, pause);
     if (typeof safe === "string") return { earlierConversation: safe };
+    await pause();
     const body = Buffer.from(JSON.stringify(createLocalEncryptedCipher("write").encrypt(safe.bytes.toString("utf8"))));
+    await pause();
     const { byteSize, sha256 } = await getStorageService().putFile({ companyId, objectKey: objectKey(run), namespace: "workspace-recovery",
       contentType: "application/octet-stream", originalFilename: null, body, signal });
     return { earlierConversation: "saved", conversationObject: { byteSize, sha256,
       ...(safe.truncated ? { truncated: true } : {}), ...(safe.torn ? { torn: true } : {}) } };
   };
-  return Promise.race([capture().catch((): Receipt => ({ earlierConversation: "unreadable" })),
+  return Promise.race([capture().catch((): Receipt => ({ earlierConversation: signal.aborted || Date.now() >= until ? "timeout" : "unreadable" })),
     new Promise<Receipt>(resolve => signal.addEventListener("abort", () => resolve({ earlierConversation: "timeout" }), { once: true }))]);
 }
 
@@ -247,7 +304,7 @@ async function readCut(db: Db, prior: Scope, signal: AbortSignal) {
   return { bytes, truncated: ref.truncated === true, torn: ref.torn === true };
 }
 
-async function readAnswered(db: Db, input: Handoff, prior: NonNullable<Awaited<ReturnType<typeof priorTurn>>>, signal: AbortSignal, until: number) {
+async function readAnswered(db: Db, input: Handoff, prior: NonNullable<Awaited<ReturnType<typeof priorTurn>>>, signal: AbortSignal, pause: Pause) {
   const { companyId, issueId } = input, providerSessionId = conversationId(prior, prior.checkpoint);
   if (!providerSessionId || !prior.runnerInstanceId) return null;
   const current = () => db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
@@ -266,7 +323,7 @@ async function readAnswered(db: Db, input: Handoff, prior: NonNullable<Awaited<R
     || latest.nativeSessionId !== prior.nativeSessionId || conversationId(latest, latest.checkpoint) !== providerSessionId) return null;
   const { values } = await providerInputRedactor(db, { companyId, issueId, runId: prior.id, extraValues: input.values });
   signal.throwIfAborted();
-  const safe = maskConversation(raw, providerSessionId, values, until);
+  const safe = await maskConversation(raw, providerSessionId, values, pause);
   return typeof safe === "string" ? null : safe;
 }
 
@@ -293,9 +350,14 @@ async function readEarlier(db: Db, input: Handoff, signal: AbortSignal, until: n
   if (!prior?.responsibleUserId || !await canReceive(db, input, prior.responsibleUserId)) return null;
   signal.throwIfAborted();
   const answered = prior.status === "succeeded";
-  const copy = answered ? await readAnswered(db, input, prior, signal, until) : await readCut(db, prior, signal);
-  if (!copy?.bytes.length || copy.bytes.length > CONVERSATION_FILE_LIMIT || redactionForms(input.values).some(value => copy.bytes.includes(value))) return null;
-  signal.throwIfAborted();
+  const pause = maskingSlice(signal, until);
+  const copy = answered ? await readAnswered(db, input, prior, signal, pause) : await readCut(db, prior, signal);
+  if (!copy?.bytes.length || copy.bytes.length > CONVERSATION_FILE_LIMIT) return null;
+  for (const value of redactionForms(input.values)) {
+    await pause();
+    if (copy.bytes.includes(value)) return null;
+  }
+  await pause();
   if (answered && !await canReceive(db, input, prior.responsibleUserId)) return null;
   return { name: `${prior.id}.jsonl`, ...copy, answered };
 }
@@ -309,10 +371,13 @@ export async function earlierConversationNotice(db: Db, input: Handoff): Promise
     new Promise<null>(resolve => signal.addEventListener("abort", () => resolve(null), { once: true }))]);
   if (!copy || signal.aborted || Date.now() >= until) return null;
   const { name, bytes, answered } = copy, sha = digest(bytes);
-  const command = async (script: string, stdin?: string) => target.runner!.execute({ command: "node", cwd: target.remoteCwd, bypassSession: true, timeoutMs: BUDGET,
+  const command = async (script: string, timeoutMs: number, stdin?: string) => target.runner!.execute({ command: "node", cwd: target.remoteCwd, bypassSession: true, timeoutMs,
     args: ["-e", script, target.remoteCwd, name, sha], stdin });
-  recipient.onCleanup(async () => { await command(removeEarlierConversation).catch(() => null); });
-  const written = await command(placeEarlierConversation, bytes.toString("base64"));
+  const stdin = bytes.toString("base64"), remaining = until - Date.now();
+  if (remaining <= 0) return null;
+  recipient.onCleanup(async () => { await command(removeEarlierConversation, BUDGET).catch(() => null); });
+  const written = await command(placeEarlierConversation, remaining, stdin);
+  if (signal.aborted || Date.now() >= until) return null;
   const file = written.stdout.trim();
   if (written.exitCode !== 0 || written.timedOut || !posix.isAbsolute(file) || !file.endsWith(`/paperclip-earlier/${name}`)
     || file.length > 1024 || /[\u0000-\u001f\u007f]/u.test(file)) return null;

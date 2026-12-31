@@ -35,6 +35,19 @@ describe("a fresh conversation after retained workspace recovery", () => {
     return [lines[0], tool("old result " + "🌊".repeat(700_000)), tool("recent result " + (exact ? "~".repeat(room) : "✓")), last].join("\n");
   }
 
+  // Together with token and env, 500 registered values. Put env across the first 64 KiB
+  // mark inside a single record, then fill exactly two MiB with whole lines.
+  async function busyHistory(companyId: string, runId: string, lines: string[]) {
+    const values = Array.from({ length: 498 }, (_, i) => `fixture-value-${i.toString().padStart(4, "0")}`);
+    await createRunOutputSecretStore(db).registerAll(companyId, runId, values);
+    const head = lines[0] + "\n", tail = lines.slice(1).join("\n") + "\n";
+    const row = (text: string) => JSON.stringify({ type: "message", text }) + "\n";
+    const first = head + row("begin slice " + "~".repeat(65536 - head.length - row("begin slice ").length - 5) + env + " intact");
+    const middle = row("~".repeat(8192 - row("").length)).repeat(246);
+    const end = "end slice " + values.at(-1);
+    return first + middle + row("~".repeat(2 * 1024 * 1024 - Buffer.byteLength(first + middle + row(end) + tail)) + end) + tail;
+  }
+
   async function cut(fault = "", earlier = 0) {
     const f = await seed(), { runId, companyId, issueId } = f;
     const { agentId } = await run(runId), runnerInstanceId = randomUUID(), nativeSessionId = randomUUID(), thread = randomUUID();
@@ -67,6 +80,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     else if (fault === "split") await writeFile(file, Buffer.concat([
       Buffer.from(lines.slice(0, -1).join("\n") + '\n{"text":"torn '), Buffer.from([0xe2]), Buffer.from(`\n${lines.at(-1)}\n`),
     ]));
+    else if (fault === "busy") await writeFile(file, await busyHistory(companyId, runId, lines));
     else if (fault === "long") await writeFile(file, longHistory(lines, true) + '{"type":"message","text":"torn');
     else if (fault !== "missing") await writeFile(file, lines.join("\n") + '\n{"type":"message","text":"torn');
     if (fault === "large") await truncate(file, 16 * 1024 * 1024);
@@ -124,7 +138,8 @@ describe("a fresh conversation after retained workspace recovery", () => {
     }
     if (fault === "long-header") lines[0] = JSON.stringify({ type: "session", id: randomUUID() });
     if (fault === "long-key") lines.push(JSON.stringify({ type: "message", [env]: true }));
-    await writeFile(join(dir, "session.jsonl"), fault.startsWith("long") ? longHistory(lines, false) : lines.join("\n") + "\n");
+    await writeFile(join(dir, "session.jsonl"), fault === "busy" ? await busyHistory(companyId, runId, lines)
+      : fault.startsWith("long") ? longHistory(lines, false) : lines.join("\n") + "\n");
     const saved = await persistNativeHarnessBackup({ db, storage: getStorageService(), root: remote, scopeDigest: hash(runId),
       owner: { kind: "offline_migration", companyId, issueId, runId, writersStopped: true } });
     if (fault === "ambiguous") await persistNativeHarnessBackup({ db, storage: getStorageService(), root: remote, scopeDigest: hash(nativeSessionId),
@@ -358,6 +373,34 @@ describe("a fresh conversation after retained workspace recovery", () => {
     expect(Buffer.byteLength(text) - Buffer.byteLength(lines[0]!) - 1).toBeLessThanOrEqual(2 * 1024 * 1024);
     await next.cleanup();
     await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 30_000);
+
+  it.each(["answered", "cut"])("lets other work run while masking a full %s file without cutting a value", async kind => {
+    // Count only between decoded records, not the database, archive or sandbox awaits.
+    const decode = TextDecoder.prototype.decode;
+    let active = false, pending = false, ticks = 0;
+    const reader = vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (this: TextDecoder, input, options) {
+      const text = decode.call(this, input, options);
+      if (text.includes("begin slice ")) active = true;
+      if (text.includes("end slice ")) active = false;
+      if (active && !pending) {
+        pending = true;
+        setImmediate(() => { if (active) ticks++; pending = false; });
+      }
+      return text;
+    });
+    try {
+      const next = await fresh(kind === "answered" ? await answered("busy") : await cut("busy"));
+      expect(next.prompt).toContain(next.file);
+      const text = await readFile(next.file, "utf8");
+      expect(text).toContain("begin slice ");
+      expect(text).toContain(" intact");
+      expect(text).toContain("end slice ");
+      expect(text).not.toMatch(/environment-value|only-to-the-old-turn|fixture-value|old-/);
+      expect(text.trimEnd().split("\n").map(line => JSON.parse(line).type)).toHaveLength(kind === "answered" ? 251 : 250);
+      await next.cleanup();
+      expect(ticks).toBeGreaterThan(1);
+    } finally { reader.mockRestore(); }
   }, 30_000);
 
   it.each(["long-header", "long-key"])("never relaxes identity or masking for a partial file: %s", async fault => {
