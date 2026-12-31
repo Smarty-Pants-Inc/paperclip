@@ -101,7 +101,7 @@ import {
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isVerifiedDependencyInteractionResponse, queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import { reopenForAnswerInTransaction } from "../question-answer-reopens.fork.js";
-import { blockedAnswerReadiness, listUnresolvedBlockerSummaries } from "../waiting-answer-on-blocked-task.fork.js";
+import { blockedAnswerReadiness, listUnresolvedBlockerSummaries, turnThatHeardAnswer } from "../waiting-answer-on-blocked-task.fork.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -7037,6 +7037,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             companyId: issue.companyId, issueId: issue.id, interactionId: enrichedContextSnapshot.interactionId,
           })) return { kind: "deferred" as const };
           if (blockedInteractionWake) {
+            // Fork: a finished turn can have read the answer from the task before anybody asked for its delivery. The request
+            // is then settled as it is made. A saved one is settled when its turn comes (wake-queue).
+            const heardBy = payload && !receiptRequest && !executionWaitRequestId && opts.idempotencyKey === `question-response:${payload.interactionId}`
+              ? await turnThatHeardAnswer(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, payload }) : null;
+            if (heardBy) {
+              await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail,
+                reason, payload, status: "coalesced", coalescedCount: 1, runId: heardBy.id, finishedAt: new Date(),
+                requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey });
+              return { kind: "coalesced" as const, run: heardBy };
+            }
             enrichedContextSnapshot.dependencyBlockedInteraction = true;
             enrichedContextSnapshot.unresolvedBlockerIssueIds =
               dependencyReadiness.unresolvedBlockerIssueIds;

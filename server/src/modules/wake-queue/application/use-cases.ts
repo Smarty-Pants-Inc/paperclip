@@ -249,6 +249,18 @@ async function runReleaseDrain(
       }
     }
 
+    // Fork: not only the turn that ends now can have read the answer. An earlier one can have, before the request was saved.
+    const heardBy = issue.status === "blocked" && candidate.payload.mutation === "interaction" && candidate.agentId === issue.assigneeAgentId &&
+      !candidate.authorizedFailedChatRetry && candidate.deferredContextSeed.resumeIntent !== true
+      ? await ports.transaction.turnThatHeardAnswer?.({ companyId: run.companyId, issueId: issue.id, agentId: candidate.agentId, payload: candidate.payload,
+        commentIds: [...candidate.queuedCommentIds, ...candidate.deferredCommentIds] })
+      : null;
+    if (heardBy) {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        consumedByRunId: heardBy, reason: "Interaction response read by an earlier turn", now: input.now });
+      continue;
+    }
+
     // An earlier reply in this conversation already reported this wake's
     // outcome. Settle it here so a duplicate report never becomes a run.
     if (await ports.transaction.skipAlreadyReportedChatWake({ companyId: run.companyId, issueId: issue.id, wake: candidate, now: input.now })) {

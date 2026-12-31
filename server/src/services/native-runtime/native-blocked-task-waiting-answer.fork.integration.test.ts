@@ -53,9 +53,12 @@ describeEmbeddedPostgres("a card answered on a blocked task, when the answer has
         options: [{ id: month, label: month }, { id: "later", label: "Later" }] }] } }, { agentId: t.agentId, runId: sourceRunId });
     return { id: card.id, month };
   }
-  async function answer(card: Awaited<ReturnType<typeof ask>>) {
+  async function record(card: Awaited<ReturnType<typeof ask>>) {
     const { month } = card;
     await issueThreadInteractionService(t.db).answerQuestions({ companyId: t.companyId, id: t.issueId }, card.id, { answers: [{ questionId: "months", optionIds: [month] }] }, { userId: t.owner });
+  }
+  async function answer(card: Awaited<ReturnType<typeof ask>>) {
+    await record(card);
     await worker.deliver(card.id);
     expect(await requests(card.id)).toHaveLength(1);
     return card.id;
@@ -189,6 +192,59 @@ describeEmbeddedPostgres("a card answered on a blocked task, when the answer has
     }
     await once(id, blocker);
     expect(await cardRuns(id)).toEqual(timing === "with a queued comment" ? [] : [scoped(blocker)]);
+  }, 200_000);
+
+  // The server fell between saving the answer and asking for its delivery. By the time a worker takes it up, the turn of an
+  // earlier comment has read the answer from the task.
+  boxIt.each(["at once", "while the agent is paused again", "after one more turn", "after one more turn, while the agent is paused again", "on two servers together"] as const)(
+    "asks for no second turn when one had read the answer before the worker came: %s", async scenario => {
+      const { first, blocker } = await blockedTask();
+      const card = await ask(first.id);
+      await setAgent("paused");
+      await expect(comment("Is March closed?", true)).rejects.toBeInstanceOf(PersistedExecutionWaitRefusal);
+      await record(card);
+      expect(await requests(card.id)).toEqual([]);
+      await setAgent("active");
+      await drain();
+      expect({ heard: await heard(card.id), requests: await requests(card.id), delivery: await delivery(card.id) })
+        .toEqual({ heard: 1, requests: [], delivery: { status: "pending", attempts: 0 } });
+      if (scenario.startsWith("after one more turn")) { await comment("And February?", true); await drain(); }
+      const before = (await t.runs()).length, told = await heard(card.id);
+      if (scenario === "on two servers together") {
+        const peer = questionResponseDeliveryService(t.db, { heartbeat: t.heartbeat });
+        await Promise.all([worker.sweepPending(), peer.sweepPending()]);
+      }
+      if (scenario.endsWith("while the agent is paused again")) {
+        await setAgent("paused");
+        await worker.sweepPending();
+        await setAgent("active");
+      }
+      await passes();
+      console.info("late first claim", JSON.stringify({ delivery: await delivery(card.id), wakes: await requests(card.id), heard: await heard(card.id) }));
+      expect(await heard(card.id)).toBe(told);
+      expect(await t.runs()).toHaveLength(before);
+      expect(await requests(card.id)).toEqual([expect.objectContaining({ status: "coalesced", error: null })]);
+      expect((await delivery(card.id)).status).toMatch(/^(fallback_queued|delivered)$/);
+      await stillBlocked(blocker);
+    }, 200_000);
+
+  // The request then carries that comment too, so it may not be settled. Hearing the answer again is the smaller harm.
+  boxIt("still asks for a turn when the card's own comment has reached no turn", async () => {
+    const { first, blocker } = await blockedTask();
+    const card = await ask(first.id);
+    await setAgent("paused");
+    await expect(comment("Is March closed?", true)).rejects.toBeInstanceOf(PersistedExecutionWaitRefusal);
+    await record(card);
+    await setAgent("active");
+    await drain();
+    expect(await heard(card.id)).toBe(1);
+    const [row] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner,
+      body: "Take the smaller ledger first." }).returning();
+    await t.db.update(issueThreadInteractions).set({ sourceCommentId: row!.id }).where(eq(issueThreadInteractions.id, card.id));
+    await passes();
+    expect(await cardRuns(card.id)).toEqual([scoped(blocker)]);
+    expect((await t.turns()).filter(turn => turn.text!.includes("Take the smaller ledger first."))).toHaveLength(1);
+    await stillBlocked(blocker);
   }, 200_000);
 
   boxIt("returns the same request once when blocked after queueing", async () => {
