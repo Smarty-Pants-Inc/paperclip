@@ -8,7 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
 import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
   reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
@@ -280,7 +280,9 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
             and(sql`${nativeHarnessBackups.runId} <> ${input.owner.runId}::uuid`,
               sql`${heartbeatRuns.createdAt} >= (select created_at from heartbeat_runs where id = ${input.owner.runId}::uuid)`),
             // An upload that began earlier in the same run must not end up in front of a later one that finished first.
-            and(sql`${nativeHarnessBackups.runId} = ${input.owner.runId}::uuid`, gt(nativeHarnessBackups.createdAt, pending.createdAt))))).limit(1);
+            // The same copy uploaded twice is no later one.
+            and(sql`${nativeHarnessBackups.runId} = ${input.owner.runId}::uuid`, ne(nativeHarnessBackups.manifestSha256, manifestSha256),
+              gt(nativeHarnessBackups.createdAt, pending.createdAt))))).limit(1);
       if (successor) fail("owner_superseded");
       await fence(tx, input.owner, inactiveSource, input.signal);
       if ("kind" in input.owner && input.owner.kind === "settled_controller_archive" && input.owner.filesystemIndependence) {

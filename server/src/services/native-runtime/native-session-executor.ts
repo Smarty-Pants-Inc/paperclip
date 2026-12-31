@@ -2763,8 +2763,8 @@ async function warmRunnerPortTakenBySuccessor(db: Db, entry: WarmNativeSession):
 /** A failed close is complete when its Runner is proven gone, its sandbox is destroyed, the run's own sandbox lease has a stop receipt, or a later run launched its own Runner on the same sandbox. */
 async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
   allowUnsettledStop = true, asksSandbox = true): Promise<boolean> {
-  // A stopped box may still have the only copy of the last turn.
-  if (entry.supersededClose || (error instanceof Error && error.message === "native_harness_storage_owner_superseded")) return false;
+  // This owner is keeping an earlier copy: its close must finish, or that copy can't be handed over.
+  if (entry.supersededClose) return false;
   const diagnostic = readRemoteRunnerRecoveryError(error);
   if (diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
   const runnerIdMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "process_runner_id_missing";
