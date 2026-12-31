@@ -6251,6 +6251,7 @@ export function environmentRuntimeService(
     },
 
     async destroyReusableSandboxLeases(input: {
+      assertHeld?: () => Promise<void>;
       companyId: string;
       issueId?: string | null;
       executionWorkspaceId?: string | null;
@@ -6326,6 +6327,7 @@ export function environmentRuntimeService(
         // it can still save. Once a later close has saved, this one lease is
         // destroyed, but only while its task (or workspace) is still terminal.
         if (leaseRow.providerLeaseId) {
+          await input.assertHeld?.();
           const failureReason = input.failureReason ?? "reusable_lease_destroyed";
           const warmSessions = await (await import("./native-runtime/native-session-executor.js"))
             .closeWarmNativeSessionsForEnvironment({
@@ -6336,7 +6338,8 @@ export function environmentRuntimeService(
               forceStopUnsettled: false,
               retryIdleCloseOnFailure: true,
               onLaterClose: () => {
-                void this.destroyReusableSandboxLeases({ ...input, leaseId: leaseRow.id }).catch((err) => {
+                // A later close uses its own terminal claim, not the expired archive transaction.
+                void this.destroyReusableSandboxLeases({ ...input, assertHeld: undefined, leaseId: leaseRow.id }).catch((err) => {
                   logger.warn({ err, leaseId: leaseRow.id }, "reusable sandbox lease destroy after its warm close failed");
                 });
               },
@@ -6357,6 +6360,7 @@ export function environmentRuntimeService(
           : sql`EXISTS (SELECT 1 FROM ${executionWorkspaces} WHERE ${executionWorkspaces.id} = ${input.executionWorkspaceId}
               AND ${executionWorkspaces.companyId} = ${input.companyId}
               AND ${executionWorkspaces.status} IN ('archived', 'cleanup_failed') FOR SHARE)`;
+        await input.assertHeld?.();
         const lease = await destroyClaimedSandboxLease({
           environment,
           leaseRow,

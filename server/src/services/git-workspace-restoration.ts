@@ -739,7 +739,7 @@ export async function recoverGitCacheExpirationLocks(workspace: Workspace) {
 
 // Both restart recovery and reopening finish only recorded, uniquely named trash.
 // No directory scan or age heuristic can authorize deleting an arbitrary path.
-export async function finishGitCacheTrash(workspace: Workspace) {
+export async function finishGitCacheTrash(workspace: Workspace, assertHeld?: () => Promise<void>) {
   const state = readGitCacheExpiration(workspace);
   if (!state) return;
   const recipe = readGitCacheRestoration(workspace)!;
@@ -751,6 +751,7 @@ export async function finishGitCacheTrash(workspace: Workspace) {
     const entry = await fs.lstat(target);
     if (!entry.isDirectory() || entry.isSymbolicLink()
       || await fs.realpath(target) !== path.join(await fs.realpath(path.dirname(target)), path.basename(target))) throw new GitCacheRestorationFailure();
+    await assertHeld?.();
     await fs.rm(target, { recursive: true, force: true });
   }
   if (!await exists(recipe.worktreePath) && await exists(state.worktreeAdmin)) {
@@ -763,6 +764,7 @@ export async function finishGitCacheTrash(workspace: Workspace) {
     const pointer = (await fs.readFile(path.join(state.worktreeAdmin, "gitdir"), "utf8")).trim();
     const expected = path.join(await fs.realpath(path.dirname(recipe.worktreePath)), path.basename(recipe.worktreePath), ".git");
     if (pointer !== expected) throw new GitCacheRestorationFailure();
+    await assertHeld?.();
     await fs.rm(state.worktreeAdmin, { recursive: true, force: true });
   }
   if (await exists(recipe.worktreePath)) return;
@@ -770,6 +772,7 @@ export async function finishGitCacheTrash(workspace: Workspace) {
     if (!checkout.worktree) continue;
     const base = await recordedNestedBase(recipe, checkout.source.repoUrl, checkout.worktree.base);
     if (!await exists(base)) continue;
+    await assertHeld?.();
     await forgetExpiredNestedRepositoryWorktree({ base: await fs.realpath(base), admin: checkout.worktree.admin,
       checkout: path.join(await fs.realpath(path.dirname(recipe.worktreePath)), path.basename(recipe.worktreePath), PROJECT_REPOSITORIES_DIR, checkout.name),
       branchName: checkout.branchName, commit: checkout.commit });
