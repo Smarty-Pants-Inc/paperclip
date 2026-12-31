@@ -1,5 +1,6 @@
-import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
-import { approvals, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { activeIssueInteractionCondition, governedActionPayloadSql, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import { columnPlaceholder, preparedStatement } from "../prepared-statements.js";
@@ -157,6 +158,41 @@ async function pendingNativeInteraction(input: {
     )
     .limit(1)
     .then((rows) => rows[0] ?? null);
+}
+
+/** A resolution can be saved without a wake. Only the named card's own delivery replaces the pending gate. */
+export async function nativeInteractionResponsePath(db: Db, issue: typeof issues.$inferSelect, runId: string,
+  interactionId: string, lock = false): Promise<"queued" | "taken" | null> {
+  if (!issue.assigneeAgentId) return null;
+  const card = issueThreadInteractions, wake = agentWakeupRequests, next = heartbeatRuns;
+  const query = db.select({ status: next.status }).from(card)
+    .innerJoin(wake, and(
+      eq(wake.companyId, issue.companyId), eq(wake.agentId, issue.assigneeAgentId), eq(wake.source, "automation"),
+      // Deferral and promotion rewrite the reason. The typed response stays on the wake in both cases.
+      sql`${wake.payload}->>'issueId' = ${issue.id} and ${wake.payload}->>'mutation' = 'interaction'
+        and ${wake.payload}->>'interactionId' = ${interactionId} and ${wake.payload}->>'interactionStatus' = ${card.status}
+        and ${wake.payload}->>'interactionKind' = ${card.kind}
+        and coalesce(${wake.payload}->>'sourceRunId', ${runId}) = ${runId}`,
+    ))
+    .leftJoin(next, and(eq(next.id, wake.runId), ne(next.id, runId), eq(next.companyId, issue.companyId),
+      eq(next.agentId, wake.agentId), eq(boundRunIssueIdSql(), issue.id),
+      or(eq(next.wakeupRequestId, wake.id), sql`${next.contextSnapshot}->>'interactionId' = ${interactionId}
+        and ${next.contextSnapshot}->>'interactionStatus' = ${card.status}`)))
+    .where(and(
+      eq(card.companyId, issue.companyId), eq(card.issueId, issue.id), eq(card.sourceRunId, runId),
+      // Compare as text: an arbitrary continuation key is not necessarily a UUID.
+      sql`${card.id}::text = ${interactionId}`, isNull(card.dismissedAt), isNotNull(card.resolvedAt),
+      inArray(card.status, ["answered", "accepted", "rejected"]),
+      or(and(isNull(wake.runId), inArray(wake.status, ["deferred_issue_execution", "queued", "claimed"])),
+        and(inArray(wake.status, ["queued", "claimed", "running", "coalesced", "completed", "succeeded", "retrying", "scheduled_retry"]),
+          inArray(next.status, ["queued", "scheduled_retry", "running", "succeeded"]))),
+    )).limit(1);
+  const [receipt] = await (lock ? query.for("share", { of: [card, wake], noWait: true }) : query);
+  if (!receipt) return null;
+  // Projecting in_review releases checkout. Never release a successor's lock or undo its progress.
+  return receipt.status === "running" || receipt.status === "succeeded" ||
+    (issue.executionRunId && issue.executionRunId !== runId) || (issue.checkoutRunId && issue.checkoutRunId !== runId)
+    ? "taken" : "queued";
 }
 
 export async function pendingNativeGovernance(input: {

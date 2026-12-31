@@ -671,11 +671,23 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
-        const rows = await tx
-          .insert(issueRecoveryActions)
-          .values(buildInsertValues(input, ownerType, ownerUserId, now))
-          .returning();
-        if (rows[0]) await logRecoveryAssignment(tx, rows[0]);
+        const values = buildInsertValues(input, ownerType, ownerUserId, now);
+        // Match the continuation's lock order (task before action). A writer that
+        // saw no active watchdog may have been waiting for its twin to settle.
+        const runId = values.evidence.runId;
+        const [issue] = ownerType === "system" && input.kind === "active_run_watchdog"
+          && input.cause === "native_continuation_requires_reconciliation" && typeof runId === "string"
+          && isUuidLike(runId) && input.fingerprint === `native-continuation:${runId}`
+          ? await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
+            eq(issues.id, input.sourceIssueId))).for("update") : [];
+        const rows = await tx.insert(issueRecoveryActions).values(values).returning();
+        const [row] = rows;
+        if (issue && row) {
+          const { settleLateWatchdogTwin } = await import("./fresh-continuation-fallback.js");
+          const settled = await settleLateWatchdogTwin(tx, issue, row);
+          if (settled) return [settled];
+        }
+        if (row) await logRecoveryAssignment(tx, row);
         return rows;
       }, { companyId: input.companyId, issueId: input.sourceIssueId });
       return toReadModel(created!);

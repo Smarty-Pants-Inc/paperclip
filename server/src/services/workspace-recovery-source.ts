@@ -267,8 +267,8 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
     const preservationOnly = legacyDescriptor ? await hasMigratedLegacyWorkspaceSource(db, {
       companyId: input.companyId, runId: run.id, reference: legacyDescriptor,
     }) : false;
-    sources.push({ lease, environment, reference: legacyDescriptor, preservationOnly, remoteReference: remoteDescriptor,
+    sources.push({ lease, environment, firstLease: history.length === 0, reference: legacyDescriptor, preservationOnly, remoteReference: remoteDescriptor,
       remoteWorkspace: remoteDescriptor ? remoteWorkspace : null, remoteCwd });
   }
-  return { run, action, sources };
+  return { run, action, sources, coordinator };
 }

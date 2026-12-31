@@ -36,6 +36,7 @@ import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { readLimitFromEnv } from "../env-limits.js";
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { issueService } from "../issues.js";
 import { isLowTrustQuarantined } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -854,7 +855,12 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
 }) {
   const [run] = await input.db
     .select({
-      contextSnapshot: heartbeatRuns.contextSnapshot,
+      // Every key read below; a long task's context is megabytes, and this runs twice for each file.
+      contextSnapshot: heartbeatRunJsonKeys(
+        heartbeatRuns.contextSnapshot,
+        ["nativeReviewInteractionId", "nativeReviewDecisionId", "paperclipWake"],
+        { paperclipWake: ["comments"] },
+      ),
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,
       issueSourceTrust: issues.sourceTrust,

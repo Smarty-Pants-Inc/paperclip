@@ -9,12 +9,13 @@ import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, RUN_END_CLOCK_DIFFERENCE, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
 import { preparedStatement, supportsPreparedStatements } from "../prepared-statements.js";
 import { effectivePersonStopPresses } from "./native-person-stop-delivery.js";
-import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
+import { isCompanyEmergencyStop, isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { steeredReplyCoversSql } from "../steered-reply-coverage.js";
 import { findHeartbeatRunCompletionComment, resolveHeartbeatRunResponse } from "../heartbeat-run-summary.js";
@@ -30,11 +31,11 @@ const REMOTE_PROVIDER_PRE_LAUNCH_FAILURES: ReadonlySet<string> = new Set([
   "runner_remote_provider_launch_unprepared",
 ]);
 
-/** A manual Pause stopped this run before any provider work (#23245): its Runner may have
+/** A manual Pause, or the company's STOP, stopped this run before any provider work (#23245): its Runner may have
  * started, but the provider never opened a session or took a turn, so its input was never
  * sent. A person's Stop is different: it hands the input back to the composer. */
 async function manualPauseStoppedBeforeProviderWork(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect) {
-  if (run.status !== "cancelled" || !isManualOnlyPauseStop(run)) return false;
+  if (run.status !== "cancelled" || !(isManualOnlyPauseStop(run) || isCompanyEmergencyStop(run))) return false;
   const result = parseObject(run.resultJson);
   if (result.personStop !== undefined || result.cancelledByActorType !== undefined) return false;
   const [work] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
@@ -48,7 +49,8 @@ async function manualPauseStoppedBeforeProviderWork(tx: Pick<Db, "select">, run:
 
 /** Settle passive receipts on delivery proof, independently of the run outcome. */
 async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "update">,
-  issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect) {
+  issue: typeof issues.$inferSelect, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId">
+    & { contextSnapshot: { conversationSessionGeneration?: unknown } | null }) {
   const person = issue.conversationUserId ?? run.responsibleUserId;
   if (issue.assigneeAgentId !== run.agentId || issue.executionRunId && issue.executionRunId !== run.id ||
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
@@ -334,12 +336,23 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       // With routed Stops, the task's queued wakes come before the run (THE RULE's order).
       await lockQueuedStopWakes(tx, { companyId: scope.companyId, agentId: owner.agentId, issueId: issue.id });
     }
-    const [row] = await tx.select({ run: heartbeatRuns, config: agents.adapterConfig }).from(heartbeatRuns)
+    // Most ended runs owe nothing here, so lock the run with the few columns that
+    // decide it and read the whole row, under the same lock, only for a failed or cancelled one.
+    const [locked] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt, run: {
+      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["conversationSessionGeneration"]),
+    }, config: agents.adapterConfig }).from(heartbeatRuns)
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
       .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)))
       .for("update", { of: heartbeatRuns });
-    if (!row || row.config.provider !== "pi_rpc") return;
-    if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
+    if (!locked || locked.config.provider !== "pi_rpc") return;
+    if (locked.finishedAt) await settlePassiveInput(tx, issue, locked.run);
+    // A pause stop is a cancelled run (isGovernancePauseStop), so no other status reaches the checks below.
+    if (locked.status !== "failed" && locked.status !== "cancelled") return;
+    const [row] = await tx.select({ run: heartbeatRuns }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
+    if (!row) return;
     const result = parseObject(row.run.resultJson);
     const stop = parseObject(result.personStop);
     // A manual Pause may already have cancelled a turn while its owner's Stop was settling.
@@ -386,6 +399,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       const ids = parseObject(value).questionCommentIds;
       return Array.isArray(ids) ? ids : [];
     }));
+    // The asking turn already heard this message. Its answer goes back to its own typed wake, not the comment queue.
+    if (contextSnapshot.source === "issue.interaction.respond" && contextSnapshot.interactionKind === "ask_user_questions" &&
+        typeof contextSnapshot.sourceCommentId === "string") answered.add(contextSnapshot.sourceCommentId);
     // A comment a person's Stop handed back to the input box is the person's to send again, never the next run's.
     const returned = parseObject(result.personStop).returned;
     if (Array.isArray(returned)) for (const id of returned) answered.add(id);

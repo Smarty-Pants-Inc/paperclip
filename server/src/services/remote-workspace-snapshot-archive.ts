@@ -49,9 +49,11 @@ export async function workspaceArchive(input: {
   /**
    * Capture only: write the compressed format (COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, whose layout
    * remote-workspace-archive-io.ts describes). The list and its digest are the same in both formats.
-   * Nothing in the product passes this yet, and no setting does: every server must read the format first.
    */
   compressFiles?: boolean;
+  /** Optional inclusive bounds on the v1 size, including the header and manifest. */
+  minExpandedBytes?: number;
+  maxExpandedBytes?: number;
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
   const fs = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
@@ -810,11 +812,14 @@ export async function workspaceArchive(input: {
         chunk.copy(writeBuf, writeUsed); writeUsed += chunk.length;
       };
       const fileEntries = entries.filter(entry => entry.type === "file");
-      const compress = input.compressFiles === true, table = Buffer.alloc(compress ? totalBytes + rowBytes * fileEntries.length : 0);
-      // Git's packs and loose objects are compressed already. Each chunk of another file is deflated on its own
-      // and flushed to a byte boundary, so the chunks and one empty last block form a single deflate stream.
-      const deflate = (bytes: Buffer, finishFlush: number) => new Promise<Buffer>((resolve, reject) =>
-        zlib.deflateRaw(bytes, { finishFlush }, (error, packed) => error ? reject(error) : resolve(packed)));
+      const fileBytes = input.compressFiles ? fileEntries.reduce((sum, entry) => sum + entry.size!, 0) : 0;
+      const expanded = magic.length + length.length + body.length + fileBytes;
+      const compress = input.compressFiles === true && expanded >= (input.minExpandedBytes ?? 0) && expanded <= (input.maxExpandedBytes ?? Infinity);
+      const table = Buffer.alloc(compress ? totalBytes + rowBytes * fileEntries.length : 0);
+      // Git objects are already packed. Independent, byte-aligned chunks can share a final empty block.
+      const deflate = (bytes: Buffer, finishFlush: number = zlib.constants.Z_SYNC_FLUSH) => new Promise<Buffer>((resolve, reject) =>
+        zlib.deflateRaw(bytes, { finishFlush, level: zlib.constants.Z_BEST_SPEED, chunkSize: bytes.length > 65536 ? 131072 : 16384 },
+          (error, packed) => error ? reject(error) : resolve(packed)));
       const deflates = (entry: Entry) => compress && entry.size! > 0 && !/(?:^|\/)\.git\/objects\//u.test(entry.path);
       const writeRow = (index: number, deflated: boolean, stored: number) => {
         if (!compress) return;
@@ -834,7 +839,7 @@ export async function workspaceArchive(input: {
               buffered += bytes.length; if (buffered > size) failChanged("archive_entry", "size", nextEntry.path);
               chunks.push(Buffer.from(bytes));
             }, !singlePass, nextEntry.path);
-            const packed = deflates(nextEntry) ? await deflate(Buffer.concat(chunks), zlib.constants.Z_FINISH) : null;
+            const packed = deflates(nextEntry) ? await deflate(chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks), zlib.constants.Z_FINISH) : null;
             return packed && packed.length < buffered ? { ...observed, chunks: [packed], deflated: true } : { ...observed, chunks, deflated: false };
           })();
           promise.catch(() => undefined);
@@ -858,16 +863,23 @@ export async function workspaceArchive(input: {
             for (const chunk of observed.chunks) await appendWrite(chunk);
             writeRow(i, observed.deflated, observed.chunks.reduce((sum, chunk) => sum + chunk.length, 0));
           } else {
-            // A large file streams. Its first chunk decides whether it is compressed.
-            const kept = { size: 0, deflated: deflates(entry) ? null as boolean | null : false };
-            const append = async (bytes: Buffer) => { kept.size += bytes.length; await appendWrite(bytes); };
-            const observed = await readStableFile(path.join(originals.has(entry.path) ? root : tree, entry.path), !compress ? appendWrite : async bytes => {
-              const packed = kept.deflated === false ? bytes : await deflate(bytes, zlib.constants.Z_SYNC_FLUSH);
-              kept.deflated ??= packed.length < bytes.length;
-              await append(kept.deflated ? packed : bytes);
+            // Let the first chunk decide, then deflate up to four 1 MiB chunks in parallel, writing in order.
+            const batch: Buffer[] = [];
+            let packed: boolean | undefined, stored = 0;
+            const append = async (bytes: Buffer) => { stored += bytes.length; await appendWrite(bytes); };
+            const drain = async () => {
+              for (const part of await Promise.all(batch.splice(0).map(bytes => deflate(bytes)))) await append(part);
+            };
+            const observed = await readStableFile(path.join(originals.has(entry.path) ? root : tree, entry.path), !deflates(entry) ? appendWrite : async bytes => {
+              if (packed === undefined) {
+                const first = await deflate(bytes);
+                packed = first.length < bytes.length;
+                await append(packed ? first : bytes);
+              } else if (!packed) await appendWrite(bytes);
+              else if (batch.push(Buffer.from(bytes)) === 4) await drain();
             }, !singlePass, entry.path);
-            if (kept.deflated) await append(Buffer.from([3, 0]));
-            writeRow(i, kept.deflated === true, kept.size);
+            if (packed) { await drain(); await append(Buffer.from([3, 0])); }
+            writeRow(i, packed === true, packed ? stored : observed.size);
             if (observed.size !== entry.size) failChanged("archive_entry", "size", entry.path);
             if (observed.mode !== entry.mode) failChanged("archive_entry", "mode", entry.path);
             entry.sha256 = observed.sha256;
@@ -878,7 +890,7 @@ export async function workspaceArchive(input: {
         if (body.length !== length.readUInt32BE(0)) failChanged("manifest_write", "size", ".");
         await writeAllBytes(body, body.length, magic.length + 4);
         if (compress) {
-          table.writeBigUInt64BE(BigInt(fileEntries.reduce((sum, entry) => sum + entry.size!, 0)), 0);
+          table.writeBigUInt64BE(BigInt(fileBytes), 0);
           await writeAllBytes(table, table.length, magic.length + 4 + body.length);
         }
       } finally {
@@ -958,11 +970,11 @@ export async function workspaceArchive(input: {
     if (!Number.isSafeInteger(bodySize) || !Number.isSafeInteger(archiveSize) || (await archive.stat()).size !== archiveSize) fail("size_mismatch");
     const parent = await fs.realpath(path.dirname(input.targetDir!));
     const existing = await fs.lstat(input.targetDir!).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
-    // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs
-    // in the sandbox, on the workspace's own) it must leave this much room, or nothing is written.
+    // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs in
+    // the sandbox) it must leave 5% of the disk free, 256 MiB at least, or nothing is written.
     if (compressed && input.consumeArchive !== true) {
       const disk = await fs.statfs(parent);
-      if (bodySize > disk.bavail * disk.bsize - 256 * 1024 * 1024) fail("no_room_to_expand");
+      if (bodySize > disk.bavail * disk.bsize - Math.max(2 ** 28, disk.blocks * disk.bsize / 20)) fail("no_room_to_expand");
     }
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink() || (await fs.readdir(input.targetDir!)).length)) fail("target_not_empty");
     check();
@@ -1009,11 +1021,11 @@ export async function workspaceArchive(input: {
     }
     // Hands over one file's own bytes, and fails unless they are exactly the listed ones.
     const readBody = async (entry: Entry, consume?: (part: Buffer) => Promise<void>) => {
-      const body = bodies.get(entry)!, digest = crypto.createHash("sha256");
+      const body = bodies.get(entry)!, digest = crypto.createHash("sha256"); let size = 0;
       try {
-        for await (const part of body.deflated ? inflated(entry, body) : storedBytes(body)) { await consume?.(part); digest.update(part); }
+        for await (const part of body.deflated ? inflated(entry, body) : storedBytes(body)) { await consume?.(part); digest.update(part); size += part.length; }
       } catch (error) { inflateFailed(error as { code?: unknown }); }
-      if (digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
+      if (size !== entry.size || digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
     };
     // Every compressed file is expanded and checked once before anything is written.
     for (const entry of files) if (bodies.get(entry)!.deflated) await readBody(entry);
@@ -1305,5 +1317,5 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digestOrMax, modeOrMin] = process.argv.slice(2), budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,compressFiles:Number(digestOrMax)>0,maxExpandedBytes:Number(digestOrMax),minExpandedBytes:Number(modeOrMin)} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digestOrMax,consumeArchive:modeOrMin === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }
