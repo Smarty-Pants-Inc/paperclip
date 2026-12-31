@@ -5883,6 +5883,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const openedStatusSocket = useRef<string | null>(null);
   if (statusSocketConnected) openedStatusSocket.current = companyId ?? null;
   else if (openedStatusSocket.current !== companyId) openedStatusSocket.current = null;
+  const statusLineReconnecting = Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected);
   const deliveryAgent = agentMap?.get(liveRun?.agentId ?? issueAssigneeAgentId ?? "");
   const assigneeChatDelivery = agentChatDeliveryDefault(deliveryAgent);
   const assigneeNeedsExplicitSteer = agentChatDeliveryNeedsExplicitSteer(deliveryAgent);
@@ -6012,7 +6013,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         ? statusLineNoWordsYet ? undefined : nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? fallbackActivity),
       items: statusLineGoesOn ? [] : statusLineReplyItems,
       stopping: stoppingReply,
-      reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
+      reconnecting: statusLineReconnecting,
       // A run sent back to the queue names no step, not even one still held for reading.
       startupLabel: !statusLineGoesOn && !turnProgress && statusLineBeforeTurn && statusLineRun.status === "running" ? statusLineStartupWords : null,
     })}
@@ -6568,7 +6569,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A blocked task or a paused agent doesn't go on by itself either.
   const continuationOver = Boolean(composerPause) || issueStatus === "blocked" || agentMap?.get(continuationRun?.agentId ?? "")?.status === "paused" || (!!continuationRun && props.interruption?.observedRunId === continuationRun.runId &&
     (props.interruption.observedRunPersonStopped || isTerminalRunStatus(props.interruption.observedRunStatus ?? "")));
-  const statusLine = continuationRun && !stoppingReply ? continuationOver ? null : <TaskChatStatusLine
+  // Fork: the turn is over and its files are being saved. No answer, given or awaited, ends that; only the server says when.
+  const savingLine = liveRun && liveExecution?.saving && !stoppingReply && !stopMarkerRunIds.has(liveRun.id) &&
+    !isTerminalRunStatus(terminalStatuses.get(liveRun.id) ?? liveRun.status) ? <TaskChatStatusLine
+      clockKey={`save:${liveRun.id}`}
+      startedAtMs={null}
+      agent={agentMap?.get(liveRun.agentId ?? linkedRunMetaById.get(liveRun.id)?.agentId ?? "")}
+      state={{ label: statusLineReconnecting ? "Reconnecting" : "Saving", working: true }}
+    /> : null;
+  const statusLine = savingLine ? savingLine : continuationRun && !stoppingReply ? continuationOver ? null : <TaskChatStatusLine
     clockKey={continuationRun.runId} startedAtMs={null} agent={agentMap?.get(continuationRun.agentId)} agentName={continuationRun.agentName}
     state={{ label: continuationLabel, working: false }} wrap
   /> : (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (interruptWaiting ? <TaskChatStatusLine
