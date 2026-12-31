@@ -143,6 +143,38 @@ test("only the instance admin can allow, pause and turn off links for this serve
           await page.reload();
           await expect(pause).toBeVisible();
           await expect(toggle).not.toBeChecked();
+
+          // A second signed-in browser changes the switch under a stop. Check both
+          // returning to the card and staying on it while the change arrives.
+          const second = await browser.newPage({ ...device, storageState: await admin.storageState() });
+          try {
+            await save(page, "general", () => pause.click());
+            await expect(stopped).toBeVisible();
+            const nav = page.getByRole("navigation", { name: "Settings" });
+            if (name === "desktop") {
+              await nav.getByRole("link", { name: "Profile" }).click();
+              await expect(page.getByRole("heading", { name: "Profile", exact: true })).toBeVisible();
+            }
+            await second.goto(path);
+            const secondToggle = second.getByRole("switch", { name: title });
+            await expect(second.getByRole("button", { name: "Lift emergency stop" })).toBeEnabled();
+            await expect(secondToggle).not.toBeChecked();
+            await save(second, "experimental", () => secondToggle.click());
+            if (name === "desktop") await nav.getByRole("link", { name: "Experimental" }).click();
+            await expect(toggle).toBeChecked();
+            await expect(stopped).toBeVisible();
+            await expect(page.getByText(/leave links turned off/)).toHaveCount(0);
+            await save(page, "general", () => lift.click());
+            await expect(toggle).toBeChecked();
+            await expect(second.getByRole("button", { name: "Pause all links" })).toBeEnabled();
+            const saved = await read(admin, settings);
+            expect(saved.experimental.enablePrimaryAgentLinks).toBe(true);
+            expect(saved.general.primaryAgentLinksStopped ?? false).toBe(false);
+            await turnOff();
+            await expect(secondToggle).not.toBeChecked();
+          } finally {
+            await second.close();
+          }
         } finally {
           await other.close();
           await page.close();

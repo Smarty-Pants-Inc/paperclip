@@ -2657,6 +2657,9 @@ function invalidateActivityQueries(
   if (action === "instance.settings.experimental_updated") {
     void invalidateAfterInFlightRead(queryClient, ["primary-agent", companyId]);
   }
+  if (action === "instance.settings.experimental_updated" || action === "instance.settings.general_updated") {
+    void invalidateAfterInFlightRead(queryClient, queryKeys.instance.primaryAgentLinkControls);
+  }
 
   if (action?.startsWith("primary_agent.") || action?.startsWith("company_member")) {
     // An agent's detail says whether its name is fixed (someone's primary agent, listed or not); a change of

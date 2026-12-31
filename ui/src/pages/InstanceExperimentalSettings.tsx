@@ -141,11 +141,9 @@ function ExperimentalToggleCard({
 }
 
 function PrimaryAgentLinksSetting({
-  enabled,
   disabled,
   onChange,
 }: {
-  enabled: boolean;
   disabled: boolean;
   onChange: (enabled: boolean) => void;
 }) {
@@ -156,24 +154,42 @@ function PrimaryAgentLinksSetting({
     queryFn: accessApi.getCurrentBoardAccess,
   });
   const isAdmin = access.isSuccess && (access.data.isInstanceAdmin || access.data.source === "local_implicit");
-  const general = useQuery({
-    queryKey: queryKeys.instance.generalSettings,
-    queryFn: instanceSettingsApi.getGeneral,
+  // The normal settings views can survive a reload for five minutes. Another
+  // admin can change either restriction in that time, so don't restore this pair.
+  const controls = useQuery({
+    queryKey: queryKeys.instance.primaryAgentLinkControls,
+    queryFn: ({ signal }) => instanceSettingsApi.getPrimaryAgentLinkControls(signal),
     enabled: isAdmin,
+    gcTime: 0,
+    staleTime: 0,
   });
-  const generalView = useQueryView(general);
+  const view = useQueryView(controls);
   const stop = useMutation({
-    mutationFn: (stopped: boolean) => instanceSettingsApi.updateGeneral({ primaryAgentLinksStopped: stopped }),
+    mutationFn: async (next: boolean) => {
+      if (!next) {
+        // A missed live event must not turn a stale click into a restart.
+        const shown = controls.data;
+        const current = await controls.refetch({ throwOnError: true });
+        if (!current.data?.stopped || current.data.enabled !== shown?.enabled) return null;
+      }
+      return instanceSettingsApi.updateGeneral({ primaryAgentLinksStopped: next });
+    },
     onSuccess: (updated) => {
+      if (!updated) return;
       queryClient.setQueryData(queryKeys.instance.generalSettings, updated);
       return queryClient.invalidateQueries({ queryKey: queryKeys.instance.generalSettings });
     },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: queryKeys.instance.primaryAgentLinkControls }),
   });
   if (!isAdmin) return null;
+  if (view.kind === "error") {
+    return <QueryErrorState error={view.error} action="check primary agent links" onRetry={view.retry} retrying={view.isFetching} />;
+  }
+  if (!view.data || typeof view.data.enabled !== "boolean") return null;
 
   const { title, description } = INSTANCE_FEATURE_CATALOG.enablePrimaryAgentLinks;
-  const stopped = general.data?.primaryAgentLinksStopped === true;
-  const busy = disabled || stop.isPending;
+  const { enabled, stopped } = view.data;
+  const busy = disabled || stop.isPending || view.isFetching || view.kind !== "ready";
   return (
     <ExperimentalToggleCard
       settingKey="enablePrimaryAgentLinks"
@@ -181,33 +197,21 @@ function PrimaryAgentLinksSetting({
       description={description}
       ariaLabel={title}
       checked={enabled}
-      disabled={busy || (!enabled && generalView.kind !== "ready")}
+      disabled={busy}
       onCheckedChange={(next) => next ? onChange(true) : setConfirming(true)}
       action={
         <div className="space-y-2">
-          {generalView.kind === "error" ? (
-            <QueryErrorState
-              error={generalView.error}
-              action="check the emergency stop"
-              onRetry={generalView.retry}
-              retrying={generalView.isFetching}
-            />
-          ) : !isQueryViewSettled(generalView.kind) ? (
-            <p>Checking the emergency stop…</p>
-          ) : (
-            <>
-              <p role="status" className={stopped ? "font-medium text-foreground" : undefined}>
-                {stopped
-                  ? "Emergency stop is on. All links on this server are paused."
-                  : "In an emergency, pause all links on this server without changing the switch."}
-              </p>
-              {stopped && !enabled && <p>Lifting the stop will leave links turned off.</p>}
-              <Button variant="outline" disabled={busy} onClick={() => stop.mutate(!stopped)}>
-                {stopped ? "Lift emergency stop" : "Pause all links"}
-              </Button>
-              {stop.error && <p role="alert" className="text-destructive">{describeError(stop.error).body}</p>}
-            </>
-          )}
+          <p role="status" className={stopped ? "font-medium text-foreground" : undefined}>
+            {stopped
+              ? "Emergency stop is on. All links on this server are paused."
+              : "In an emergency, pause all links on this server without changing the switch."}
+          </p>
+          {stopped && <p>Lifting the stop can resume links for everyone on this server.</p>}
+          <Button variant="outline" disabled={busy} onClick={() => stop.mutate(!stopped)}>
+            {stopped ? "Lift emergency stop" : "Pause all links"}
+          </Button>
+          {stop.data === null && stopped && <p role="alert">Settings changed. Check the switch before lifting the stop.</p>}
+          {stop.error && <p role="alert" className="text-destructive">{describeError(stop.error).body}</p>}
           <AlertDialog open={confirming} onOpenChange={setConfirming}>
             <AlertDialogContent>
               <AlertDialogHeader>
@@ -282,6 +286,11 @@ export function InstanceExperimentalSettings() {
         queryClient.invalidateQueries({ queryKey: queryKeys.health }),
         queryClient.invalidateQueries({ queryKey: ["apps"] }),
       ]);
+    },
+    onSettled: (_data, _error, patch) => {
+      if (patch.enablePrimaryAgentLinks !== undefined) {
+        return queryClient.invalidateQueries({ queryKey: queryKeys.instance.primaryAgentLinkControls });
+      }
     },
     onError: (error, _patch, context) => {
       if (context?.previousSettings) {
@@ -764,9 +773,8 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle Paperclip Runner experimental setting"
         />
 
-        {isVisible("enablePrimaryAgentLinks") && typeof experimentalQuery.data?.enablePrimaryAgentLinks === "boolean" && (
+        {isVisible("enablePrimaryAgentLinks") && (
           <PrimaryAgentLinksSetting
-            enabled={experimentalQuery.data.enablePrimaryAgentLinks}
             disabled={toggleMutation.isPending}
             onChange={(enabled) => toggleMutation.mutate({ enablePrimaryAgentLinks: enabled })}
           />
