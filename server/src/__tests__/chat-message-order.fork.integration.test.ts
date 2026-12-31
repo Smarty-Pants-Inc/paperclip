@@ -27,6 +27,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { registerNativeCommandTopics } from "../services/native-runtime/native-command-delivery.js";
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
+import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { handBackRefusedWaiterMessages } from "../services/native-runtime/refused-waiter-handback.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -238,9 +239,9 @@ if (process.argv[2] === "--report-server") {
     const monitor = () => owner!.heartbeat.wakeup(agentId, { source: "automation", reason: "issue_monitor_due", triggerDetail: "system",
       requestedByActorType: "system", requestedByActorId: "monitor", payload: { issueId, mutation: "monitor" },
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_monitor_due", source: "issue.monitor" } });
-    async function askCard() {
+    async function askCard(about: { sourceCommentId?: string; sourceRunId?: string } = {}) {
       const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "pending",
-        continuationPolicy: "wake_assignee", createdByAgentId: agentId, sourceRunId: turns[0]!.run, title: "Garden", payload: { version: 1, questions: [
+        continuationPolicy: "wake_assignee", createdByAgentId: agentId, sourceRunId: turns[0]!.run, ...about, title: "Garden", payload: { version: 1, questions: [
           { id: "path", prompt: "How wide is the path?", selectionMode: "single", required: true, options: [{ id: "a", label: "30 cm" }, { id: "b", label: "40 cm" }] }] } }).returning();
       return card!.id;
     }
@@ -565,6 +566,44 @@ if (process.argv[2] === "--report-server") {
       expect(inputs(live)).toEqual(words.slice(0, 3));
       finish();
       expect(await settled()).toEqual([words.slice(0, 3), [""]]);
+    }, 120_000);
+
+    // The reply has taken the second text in, but the agent has not read it yet when it asks. The card's wake-up then names that text.
+    it.each(["before", "after"])("texts written after a card about a text that joined still join the running reply: that text was saved %s it began", async when => {
+      const finish = hold(0, when === "before"), next = hold(1);
+      await start();
+      if (when === "before") { await send("Prepare the garden."); await turn(0); }
+      await send(words[0]!);
+      const joined = when === "before" ? await send(words[1]!) : (await turn(0), await send(words[1]!));
+      if (when === "before") finish();
+      const live = await turn(when === "before" ? 1 : 0); await look();
+      expect(inputs(live)).toEqual(words.slice(0, 2));
+      await answerCard(await askCard({ sourceRunId: live.run, sourceCommentId: joined })); await look();
+      await send(words[2]!); await send(words[3]!); await look();
+      expect(inputs(live)).toEqual(words.slice(0, 4));
+      finish(); next();
+      expect((await settled()).at(-1)).toEqual([""]);
+    }, 120_000);
+
+    it.each([0, 1])("texts given back together keep their place before a newer one when number %i of them is discarded meanwhile", async gone => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc", model: "example/first" } }).where(eq(agents.id, agentId));
+      const finish = hold(0), next = hold(1), sent: string[] = [];
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      for (const word of words.slice(0, 3)) sent.push(await send(word));
+      await look(); expect(inputs(live)).toEqual(["", ...words.slice(0, 3)]);
+      windDown(); await send(words[3]!); await look();
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+      finish("unread");
+      await waitForCondition("the three to come back", async () => Object.keys(((await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, live.run)))[0]?.result?.steeredWakeReleases ?? {}) as object).length === 3, 30_000);
+      const { queueId, revision } = await queue();
+      await request(app).delete(`${chat}/queued-comments/${sent[gone]}`).send({ queueId, revision }).expect(200);
+      await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+      await db.transaction(tx => notifyDeferredExecutionWork(tx, { companyId, requestId: queueId }));
+      await turn(1); await send(words[4]!); await look(); next();
+      const heard = (await settled()).slice(1).flat().flatMap(text => text.split("+"));
+      expect(heard).toEqual([...words.slice(0, 4).filter((_word, index) => index !== gone), words[4]!]);
     }, 120_000);
 
     it("returns just the unanswered order after a partial answer", async () => {
