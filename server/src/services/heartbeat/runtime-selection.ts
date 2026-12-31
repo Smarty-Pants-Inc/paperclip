@@ -3,6 +3,7 @@ import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contrac
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { conversationsGoBack } from "../native-runtime/last-saved-turn-pin.fork.js";
+import type { ResumePointer } from "../native-runtime/resume-pointer.js";
 import type { NativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
@@ -240,6 +241,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    taskResumePointer?: ResumePointer;
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
@@ -1655,6 +1657,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             runnerProfileJson: {
               ...nativeRuntimeResolution.profile,
               ...lockedProfile,
+              // Keep the pointer that selected this conversation, not the run that supplied
+              // the archive (which can be older). Never renew it on a controller restart.
+              ...(!lockedProfile.nativeExecutionInput && input.session.taskResumePointer && taskResumeSessionId === persistedNativeSessionId
+                ? { nativeResumePointer: { ...input.session.taskResumePointer, sessionId: taskResumeSessionId } } : {}),
               ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
               ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
               nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId

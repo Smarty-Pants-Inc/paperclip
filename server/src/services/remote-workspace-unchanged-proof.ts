@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import {
   executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
   nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db,
@@ -11,6 +11,7 @@ import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherite
 import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
+import { nativeRunnerCheckpointBeforeTurn } from "./native-runtime/native-runner-checkpoint.js";
 import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
@@ -78,7 +79,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     return { proven: false, reason: "authority_mismatch" };
 
   const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-    nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt,
+    nativeSessionId: heartbeatRuns.nativeSessionId, nativeIssueId: heartbeatRuns.nativeIssueId,
+    runnerInstanceId: heartbeatRuns.runnerInstanceId, createdAt: heartbeatRuns.createdAt,
     status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt,
     processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
@@ -107,12 +109,33 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     if (!proof || !("retiredLeases" in proof) || !proof.retiredLeases.some(lease =>
       lease.id === location.leaseId && lease.providerLeaseId === location.providerLeaseId)) return { proven: false, reason: "runner_commanded" };
   }
-  const beforeProviderTurn = input.retiredAttachmentOnly || failedBeforeTurn !== null || stoppedFollower
+  // Reset cancelled a resumed opening, not a person's running turn. Only the
+  // executor's committed handoff and the complete no-turn journal together
+  // can account for a process here. All file, event and result checks still apply.
+  const [reset] = run.status === "cancelled" && run.resultJson?.firstTurnDispatchCommitted == null
+    ? await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+      eq(nativeRunFinalizations.phase, "terminal_failure"), eq(nativeRunFinalizations.failureCode, "native_retry_cancelled"),
+      isNull(nativeRunFinalizations.resultId), isNull(nativeRunFinalizations.leaseOwner),
+      sql`${nativeRunFinalizations.failureDetail}->'sessionReset' = 'true'::jsonb`)) : [];
+  const [commanded] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
+    eq(nativeRunnerCheckpoints.companyId, workspace.companyId), eq(nativeRunnerCheckpoints.runId, runId))).limit(1);
+  const checkpoint = object(run.runnerProfileJson?.sessionCheckpoint);
+  // Before Runner registration there is no journal and no new process.
+  // After attach the provider id must match the rebound session exactly.
+  const resetBeforeTurn = reset && run.nativeIssueId && run.nativeSessionId && run.runnerInstanceId
+    && (commanded
+      ? object(checkpoint.identity).runId === run.id && object(checkpoint.identity).sessionId === run.nativeSessionId
+        && (run.sessionIdAfter === null || run.sessionIdAfter === checkpoint.providerSessionId)
+        && await nativeRunnerCheckpointBeforeTurn(tx, { companyId: run.companyId, issueId: run.nativeIssueId, runId },
+          { normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId })
+      : run.sessionIdAfter === null && run.processPid === null && run.processGroupId === null && run.processStartedAt === null);
+  const beforeProviderTurn = resetBeforeTurn || input.retiredAttachmentOnly || failedBeforeTurn !== null || stoppedFollower
     || await runnerEndpointNeverAcquired(tx, run);
   // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
   // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any
   // provider work and its rebound checkpoint had already recorded that inherited session (stopped-follower.ts).
-  if (run.sessionIdAfter !== null && ((failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE && !stoppedFollower)
+  if (!resetBeforeTurn && run.sessionIdAfter !== null && ((failedBeforeTurn?.technicalCause !== REFUSED_TURN_COMMAND_CAUSE && !stoppedFollower)
     || run.sessionIdAfter !== await inheritedSessionId(tx, workspace.companyId, runId, run.runnerProfileJson)))
     return { proven: false, reason: "process_recorded" };
   if (!beforeProviderTurn && (run.processPid !== null || run.processGroupId !== null || run.processStartedAt !== null)
@@ -125,7 +148,6 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     || reference.data.remoteCwd !== authority.location.remoteCwd) return { proven: false, reason: "reference_mismatch" };
   // A rebound admission checkpoint may name this run; it proves nothing ran
   // only while it holds no turn, result or terminal state of its own.
-  const checkpoint = object(profile.sessionCheckpoint);
   if (object(checkpoint.identity).runId === runId && (checkpoint.activeTurnId != null || checkpoint.semanticResult != null
     || checkpoint.terminal != null || (checkpoint.terminalTurns != null
       && (!Array.isArray(checkpoint.terminalTurns) || checkpoint.terminalTurns.length > 0))))
@@ -139,8 +161,6 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     eq(nativeRunResults.companyId, workspace.companyId), eq(nativeRunResults.runId, runId))).limit(1);
   if (result) return { proven: false, reason: "result_recorded" };
   // The controller writes this checkpoint before every runner command.
-  const [commanded] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
-    eq(nativeRunnerCheckpoints.companyId, workspace.companyId), eq(nativeRunnerCheckpoints.runId, runId))).limit(1);
   if (commanded && !beforeProviderTurn) return { proven: false, reason: "runner_commanded" };
   // The strict event check above is the one in nativeRunNeverLaunchedRunner. Don't use the weaker
   // no-provider-turn or inherited-process exceptions to excuse a first save. Only its own settled

@@ -80,7 +80,7 @@ import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAG
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
+import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
@@ -2387,7 +2387,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && livenessRun.runtimeMode === "legacy" && !livenessRun.nativeSessionId && !livenessRun.sessionIdAfter
             && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
           // Fork: a rejected model never wrote the inherited thread or its settings.
-          const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
+          // A different writer (or a Stop that prevented fresh continuation) must
+          // not be overwritten by the rejected opening's preparation snapshot.
+          const sessionUntouched = findNativeCheckpointResumeRefusal(err)?.reason === "task_session_changed"
+            || unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false))

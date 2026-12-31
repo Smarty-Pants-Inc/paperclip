@@ -87,9 +87,13 @@ let thread = lines()[0]?.id, cut = false, atWork = false, stopping = false;
 // Who is at work leaves a trace, as a program does that writes into the folder.
 setInterval(() => { if (atWork) appendFileSync(shared + "/at-work", Date.now() + "\\n"); }, 250).unref();
 // The child waits for its finish call's reply. While it waits, the model can call a tool in that same turn.
-let modelCall;
+let modelCall, resumeReply;
 createInterface({ input: child.stdout }).on("line", line => answer(JSON.parse(line)));
 function answer(frame) {
+  if (resumeReply !== undefined && frame.id === resumeReply && existsSync(shared + "/pause-resume")) {
+    writeFileSync(shared + "/resumed", "");
+    return setTimeout(() => answer(frame), 25);
+  }
   if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
     error: { code: "provider_turn_lost_on_restore", recoverable: true } }];
   // The program begins a turn for a new goal, also while one is running. Codex doesn't.
@@ -159,6 +163,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     log({ event: "start", thread });
   }
   if (method === "thread/resume") {
+    resumeReply = id;
     log({ event: "resume", thread: params.threadId });
     if (existsSync(shared + "/hold-next-resume")) {
       renameSync(shared + "/hold-next-resume", shared + "/held");
@@ -618,6 +623,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
     startIsHeld: () => existsSync(join(shared, "start-held")),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    pauseResume: () => writeFile(join(shared, "pause-resume"), ""),
+    resumed: () => existsSync(join(shared, "resumed")),
+    releaseResume: () => rm(join(shared, "pause-resume")),
     /** The provider ends the next turn by itself, before its answer. Nobody asked it to stop. */
     cutNextTurn: (status: "interrupted" | "cancelled" = "interrupted") => writeFile(join(shared, "cut-next-turn"), status),
     waitForInput: () => writeFile(join(shared, "hold-answer"), ""),

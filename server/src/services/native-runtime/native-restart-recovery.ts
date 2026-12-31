@@ -1368,7 +1368,7 @@ const ENDED_RUN_NEXT_ACTION = "This run stopped before it finished. Your saved w
  * The pass that settles holds skips a run with a recorded successor, so the
  * notice would stay open. Only the run's own agent-held notice is closed:
  * never another run's, nor one that a person or the system took over. */
-async function settleSupersededResumeNotice(tx: Db, scope: { companyId: string; issueId: string; runId: string }) {
+export async function settleSupersededResumeNotice(tx: Db, scope: { companyId: string; issueId: string; runId: string }) {
   const [notice] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, scope.companyId),
     eq(issueRecoveryActions.sourceIssueId, scope.issueId),

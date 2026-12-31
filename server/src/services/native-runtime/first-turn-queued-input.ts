@@ -538,7 +538,14 @@ export async function claimFirstTurnQueuedInput(
       opening.push(row.id);
       ownInput.add(row.id);
     }
-    const commentIds = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(id => !ownInput.has(id));
+    // A Reset left the queue unsealed. A message waiting since the old opening
+    // may already be in the fresh retry's full prompt. Its ordinary retry-history
+    // receipt covers it on success; leave edits and attachments to the seal.
+    const waiting = [...new Set(joining.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
+    if (waiting.length && !issue?.conversationAgentId && run.retryOfRunId && run.contextSnapshot?.sessionResetFromRunId === run.retryOfRunId) {
+      for (const row of await parkedInRetryHistory(tx, { ...binding, responsibleUserId: run.responsibleUserId }, waiting)) ownInput.add(row.id);
+    }
+    const commentIds = waiting.filter(id => !ownInput.has(id));
     const pressedAt = nonEmptyString(record(record(run.resultJson).personStopHeld).pressedAt);
     const taken = (await readQueuedMessages(tx as unknown as Db, { ...binding, responsibleUserId: run.responsibleUserId,
       commentIds, excludeDelivered: true, chat: Boolean(issue?.conversationAgentId) })).filter(message => !pressedAt || message.createdAt.getTime() <= Date.parse(pressedAt));

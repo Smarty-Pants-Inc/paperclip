@@ -72,6 +72,7 @@ import { heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } fr
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
+import { SessionResetContinued } from "../native-runtime/resume-pointer.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
 import {
   buildNativeProviderEnvironment,
@@ -1359,6 +1360,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await completeWorkspace();
     }
   } catch (thrown) {
+    if (thrown instanceof SessionResetContinued) throw thrown;
     if (thrown instanceof ConfigurationSupersededFailure && thrown.beforeRunnerLaunch) {
       // Refused before any Runner was spawned: no provider work, no output. Ownership is decided only by the
       // heartbeat's owner-checked park, and another controller may already hold the run. Until then nothing

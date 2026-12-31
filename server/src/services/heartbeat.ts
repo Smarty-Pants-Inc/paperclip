@@ -464,6 +464,7 @@ import {
   resolveHeartbeatNativeRuntimeMode,
 } from "./native-runtime/index.js";
 
+import { SessionResetContinued } from "./native-runtime/resume-pointer.js";
 import { nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.js";
 import {
   configuredEnvironmentProjection,
@@ -4574,6 +4575,10 @@ export function heartbeatService(
             persistedNativeExecutionInput,
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
+            taskResumePointer: taskSessionForRun?.lastRunId ? {
+              id: taskSessionForRun.id, adapterType: taskSessionForRun.adapterType,
+              taskKey: taskSessionForRun.taskKey, lastRunId: taskSessionForRun.lastRunId,
+            } : undefined,
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
@@ -4820,6 +4825,13 @@ export function heartbeatService(
           issueContext, onLog,
         }));
       } catch (err) {
+        if (err instanceof SessionResetContinued) {
+          // The executor handed this unopened turn to a fresh run. Do normal lease
+          // cleanup below, but neither fail this wake nor publish its checkpoint.
+          await runOutput.closeDeferredAttempt(runLogStore).catch(() => undefined);
+          await finalizeAgentStatus(run.agentId, "cancelled");
+          return;
+        }
         if (err instanceof ConfigurationSupersededFailure ||
             (err instanceof StaleExecutionContinuationError && err.code === "continuation_provider_changed")) throw err;
         await persistUsageCaptureFailure?.();

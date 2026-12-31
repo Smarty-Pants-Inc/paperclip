@@ -9,6 +9,11 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { agentRoutes } from "../../routes/agents.js";
+import { errorHandler } from "../../middleware/index.js";
+import { freshAfterReset } from "../../__tests__/helpers/reset-before-turn.fork.js";
 import { afterEach, beforeEach, expect } from "vitest";
 import { heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -21,7 +26,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { encryptNativeRunnerCheckpointParts, loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
+import { archiveRemoteRunnerAuthorityState, closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 type Json = Record<string, any>;
 type Archive = Parameters<typeof archiveRemoteRunnerAuthorityState>[0];
@@ -308,6 +313,52 @@ describeEmbeddedPostgres("the start after a fallen one, on another server", () =
       .toEqual([[opened!.thread, 0], [opened!.thread, 1]]);
     expect(await t.heard(WORDS)).toBe(1);
     expect(t.boxes.size).toBe(1);
+  }, 400_000);
+
+  boxIt.each(["during archive", "after resume"])("Reset %s sends the waiting message to a new conversation once", async phase => {
+    await t.writeMonthOnNextTurn();
+    const { first, fallen, other } = await fallOnFirstServer();
+    const board = express().use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: true };
+      next();
+    }).use("/api", agentRoutes(t.db)).use(errorHandler);
+    let opening = "";
+    const reset = async () => {
+      const run = (await t.runs()).at(-1)!;
+      expect(run).toMatchObject({ status: "running", nativeSessionId: first.nativeSessionId });
+      expect(run.resultJson?.firstTurnDispatchCommitted).not.toBe(true);
+      expect(await t.heard(WORDS)).toBe(0);
+      const result = await request(board).post(`/api/agents/${t.agentId}/runtime-state/reset-session`)
+        .send({ taskKey: phase === "during archive" ? null : t.issueId }).expect(200);
+      expect(result.body.clearedTaskSessions).toBe(1);
+      opening = run.id;
+    };
+    if (phase === "during archive") t.provider.beforeArchive = async () => {
+      delete t.provider.beforeArchive;
+      await reset();
+    };
+    else await t.pauseResume();
+    const continued = continueOnOtherServer(other, fallen.id);
+    if (phase === "after resume") {
+      try {
+        await expect.poll(t.resumed, { timeout: 60_000 }).toBe(true);
+        await reset();
+      } finally { await t.releaseResume(); }
+    }
+    await continued;
+    expect(opening).toBeTruthy();
+    expect(await t.heard(WORDS)).toBe(0);
+    const next = await freshAfterReset(t, opening);
+    const folder = next.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
+    expect(await readFile(join(t.boxes.get(folder.providerLeaseId)!.outside(folder.remoteCwd), "month.txt"), "utf8")).toBe("March");
+    const turns = await t.turns();
+    expect(turns.map(turn => turn.before)).toEqual([0, 0]);
+    expect(turns[1]!.thread).not.toBe(turns[0]!.thread);
+    expect(await t.heard(WORDS)).toBe(1);
+    // The contract can repeat its criterion, not a second request.
+    expect(turns[1]!.text!.split(/\\*"criteria\\*":/)[0]!.split(WORDS)).toHaveLength(2);
+    expect((await t.holds()).filter(h => h.status === "active")).toEqual([]);
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
   }, 400_000);
 
   boxIt("refuses a foreign item even on the fallen run, then hears her once in a new conversation", async () => {
