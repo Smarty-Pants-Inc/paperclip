@@ -8,6 +8,7 @@ import { currentControllerBootId } from "./controller-process-identity.js";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { personMessageWakeRequestSql } from "./person-own-wake.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
@@ -199,6 +200,22 @@ const otherTemporaryPauseSql = sql`exists (select 1 from ${agents} where ${agent
   and not (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) ? 'company_archived'))
   and not ${ordinaryCompanyPauseSql}`;
 
+// A failed start left input for the next opening, not a request for Resume to launch.
+// Keep the receipt untouched. As in pendingParkedInputCondition, a bare input-only
+// flag (including a stopped turn's input) isn't proof of a failed start.
+const parkedInputSql = sql`coalesce((
+  ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
+  and ${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb
+  and ${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')
+  and exists (select 1 from heartbeat_runs failed join issues task on task.company_id = failed.company_id
+    and task.id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'issueId'`)}
+    where failed.id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'preDispatchSourceRunId'`)}
+      and failed.company_id = ${agentWakeupRequests.companyId} and failed.agent_id = ${agentWakeupRequests.agentId}
+      and failed.status = 'failed' and task.assignee_agent_id = failed.agent_id
+      and coalesce(failed.native_issue_id::text, failed.issue_id::text, failed.context_snapshot->>'issueId') = task.id::text
+      and (task.conversation_agent_id is null or ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,conversationSessionGeneration}'
+        = to_jsonb(task.conversation_session_generation)))), false)`;
+
 /** A person's own wake still waiting for the agent: queued, or saved, with no run. */
 const personWaitingWakeSql = and(
   inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), isNull(agentWakeupRequests.runId),
@@ -226,9 +243,9 @@ const personWaitingCommentSql = personCommentSql(personWaitingWakeSql);
  * agent. Each resumes through its own path (the chat's live authorization, the Interrupt's own resume),
  * whose admission still refuses a paused agent, so the pause's stop keeps it as it is.
  */
-export const keptPersonPauseMessageSql = sql`(${personWaitingWakeSql} and (${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql})
-  and (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
-    or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))`;
+export const keptPersonPauseMessageSql = sql`((${ordinaryCompanyPauseSql} or ${otherTemporaryPauseSql})
+  and (${parkedInputSql} or (${personWaitingWakeSql} and (coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'chat-inbound:%'
+    or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))))`;
 
 /**
  * A pause of any cause but an archived company is temporary, and an accepted message is
@@ -313,7 +330,7 @@ export async function saveCompanyStopMessages(tx: Db, companyId: string, request
 /** A person's request the company's STOP leaves waiting (saveCompanyStopMessages, and the two that come back by their own way). So does a
  * message that a stopped start handed back for the Resume (native-predispatch-input.ts): it keeps the hour it was sent, before the STOP,
  * and a second press must not take it for something that still waited. */
-export const keptByCompanyStopSql = sql`coalesce((${personWaitingWakeSql} and (${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
+export const keptByCompanyStopSql = sql`coalesce(${parkedInputSql} or (${personWaitingWakeSql} and (${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
   or ${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%' or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))
   or (${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null and ${agentWakeupRequests.requestedByActorType} = 'user'
     and ${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'
