@@ -299,7 +299,7 @@ for await (const line of createInterface({input:process.stdin})) {
   }, 240_000);
 
   it.each(["independent", "merged into the first push's saved wake"] as const)(
-    "keeps a person's board comment out of the GitHub exception after a status-change run is superseded: %s", async mode => {
+    "admits a board comment only on its own saved request after a status-change run is superseded: %s", async mode => {
     const f = await runningReviewWithNewerHead();
     await f.service.shutdown();
     const review = githubChatReviewService(db, f.providerFetch, stopSuperseded);
@@ -354,7 +354,7 @@ for await (const line of createInterface({input:process.stdin})) {
     await heartbeat.drainActiveRunExecutions();
     await blockedByEarlierRelease(f, statusRun.id);
     await receiptStatus("deferred_issue_execution");
-    // Without a saved GitHub receipt, the comment keeps a person's rule.
+    // A comment cannot borrow the push's saved request, even if it joined that request.
     const refusals: string[] = [];
     const admit = (queued: boolean) => db.transaction(async tx => {
       await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
@@ -364,8 +364,8 @@ for await (const line of createInterface({input:process.stdin})) {
         onBlocked: reason => refusals.push(reason) });
     });
     expect(await admit(false)).toBeNull();
-    expect(await admit(true)).toBeNull();
     expect(refusals).toContain("message_predates_stop");
+    expect(await admit(true)).toEqual(mode === "independent" ? { previousRunId: statusRun.id, commentId: note } : null);
     expect((await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.id, receipt.id)))[0]).toEqual({ status: "deferred_issue_execution", runId: null });
   }, 240_000);

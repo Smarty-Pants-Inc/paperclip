@@ -57,6 +57,7 @@ import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization, newerResultAttempt } from "./preserved-result-finalization.js";
+import { isSupersededReviewStop } from "./superseded-review-stop.js";
 import { retireSavedResult, savedResultRetirementProof, type SavedResultRetirement } from "./superseded-preserved-result.fork.js";
 import { ownStopOnMessage, savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
@@ -165,11 +166,7 @@ function processStopped(pid: number): boolean {
 async function isSavedGitHubReviewReplacement(
   db: Db, run: Run, issueId: string, commentId: string | null, savedGitHubConversationId: string | null,
 ): Promise<boolean> {
-  if (!commentId || !savedGitHubConversationId || run.runtimeMode !== "native" ||
-      run.status !== "cancelled" || run.errorCode !== "github_review_superseded") return false;
-  const cancellation = readRunCancellation(run.resultJson);
-  if (!cancellation?.expected || cancellation.source !== "control_plane" ||
-      cancellation.initiator.type !== "system") return false;
+  if (!commentId || !savedGitHubConversationId || run.runtimeMode !== "native" || !isSupersededReviewStop(run)) return false;
   if ((run.contextSnapshot?.source !== "chat:github" ||
       readWakeChatConversationId(run.contextSnapshot) !== savedGitHubConversationId) &&
       !(await runGitHubSourceInConversation(db, run, savedGitHubConversationId))) return false;
@@ -490,6 +487,7 @@ export async function admitExplicitNativeContinuation(input: {
   const stoppedSessions: Array<{ evidence: Record<string, unknown>; retire: () => boolean }> = [];
   const cancelledStartupIds = new Set<string>();
   const superseded = new Map<string, SavedResultRetirement>();
+  let reviewMessageAt: Date | undefined;
   for (const action of sourceChecks) {
     // R53: a live hold resting on the workspace's Git state continues only through the
     // fallback after a person's refused Retry, never through a strategy chosen here,
@@ -690,17 +688,21 @@ export async function admitExplicitNativeContinuation(input: {
       ? await (await import("./native-runtime/crash-start-returned.fork.js")).returnedMessageMayStart(db, run, issueId, savedQueue!)
       : typeof run.resultJson?.turnStoppedAt === "string" && commentId !== null
         && await ownStopOnMessage(db, run, issueId, actorId, commentId, queuedCommentIdsFromWakePayload(savedQueue!.payload)) === "free");
+    // A newer push stopped the review, not this independently queued message. Check the
+    // author's own Stop (including a held press) against the message time below.
+    const reviewMessage = queuedRequest && !queuedInterrupt && comment?.authorUserId === actorId
+      && run.runtimeMode === "native" && isSupersededReviewStop(run);
+    if (reviewMessage) reviewMessageAt = comment.createdAt;
+    const followsCancellation = authorizedAt > stoppedAt || cameBack || reviewMessage;
     if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission &&
-        !(queuedRequest && run.runtimeMode === "native" &&
-          (run.status !== "cancelled" || authorizedAt > stoppedAt || cameBack)) &&
+        !(queuedRequest && run.runtimeMode === "native" && (run.status !== "cancelled" || followsCancellation)) &&
         !(queuedRequest && cancelledStartup && authorizedAt > run.finishedAt!) &&
         !(nativeQueuedSend && (run.runtimeMode === "native" || cancelledStartup) &&
           (authorizedAt > run.finishedAt! || interruptedByThisClick)) &&
         !(queuedInterrupt && response?.source.requiresFreshSession && run.runtimeMode === "native")) return null;
-    // A saved native message sent after Stop is a new user direction. Older
-    // input cannot restart a cancelled run merely because it is still queued.
+    // Being queued alone is never enough to override a person's Stop.
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
-        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && (authorizedAt > stoppedAt || cameBack)) &&
+        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && followsCancellation) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
     const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)
@@ -718,10 +720,9 @@ export async function admitExplicitNativeContinuation(input: {
     const unrequestedCancelledTurn = committedCancelledNativeRun && isUnrequestedNativeCancellation(run, coordinator)
       && canActorRetryConversation(task, actorId)
       && (taskRetry?.sourceRunId === run.id || saidAfterStop);
-    // Fork: the system stopped this review for the newer version that this saved request asks for. Its committed
-    // cancellation is history too; no later step would ever change it, so waiting for one would park the request for good.
-    const supersededReviewTurn = committedCancelledNativeRun
-      && await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId);
+    // The committed cancellation is history for both the replacement review and a queued board message.
+    const supersededReviewTurn = committedCancelledNativeRun && (reviewMessage
+      || await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId));
     const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
     const cancelledAcceptedConfirmationRetry = Boolean(
       committedCancelledNativeRun
@@ -886,7 +887,8 @@ export async function admitExplicitNativeContinuation(input: {
     sources.push(run);
   }
   if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
-  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt, null, input.actorId, queuedCommentIdsFromWakePayload(savedQueue?.payload)))
+  if ((superseded.size || reviewMessageAt) && !await savedInputFollowsStops(db, task, agentId,
+    reviewMessageAt ?? authorizedAt, null, input.actorId, queuedCommentIdsFromWakePayload(savedQueue?.payload)))
     return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is
