@@ -66,6 +66,8 @@ const MINIMAL_WORKTREE_EXCLUDED_TABLES = [
   "agent_task_sessions",
   "agent_wakeup_requests",
   "cost_events",
+  "heartbeat_run_event_shortenings",
+  "heartbeat_run_event_copies",
   "heartbeat_run_events",
   "heartbeat_runs",
   "workspace_runtime_services",

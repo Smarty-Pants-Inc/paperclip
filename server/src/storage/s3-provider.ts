@@ -31,7 +31,7 @@ interface S3ProviderConfig {
   forcePathStyle?: boolean;
 }
 
-function normalizePrefix(prefix: string | undefined): string {
+export function normalizePrefix(prefix: string | undefined): string {
   if (!prefix) return "";
   return prefix
     .trim()
@@ -306,8 +306,14 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     }
   }
 
+  // Bind durable copies to a location even for the default AWS endpoint.
+  const endpoint = config.endpoint || process.env.AWS_ENDPOINT_URL_S3 || process.env.AWS_ENDPOINT_URL;
+  const location = endpoint ? new URL(endpoint) : null;
   return {
     id: "s3",
+    objectStoreId: createHash("sha256").update(JSON.stringify(["s3",
+      location ? location.origin + location.pathname : "aws", region, bucket, prefix, Boolean(config.forcePathStyle),
+    ])).digest("hex"),
     immutableObjectNamespace: config.endpoint ? createHash("sha256").update(JSON.stringify(["s3",
       new URL(config.endpoint).href, region, bucket, prefix, Boolean(config.forcePathStyle),
     ])).digest("hex") : undefined,

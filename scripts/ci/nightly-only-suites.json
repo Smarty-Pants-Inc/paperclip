@@ -2,6 +2,16 @@
   "$comment": "Real-clock soak, crash-recovery, lease-expiry, restart, workspace-recovery, and large-scale performance suites skipped in ordinary PR CI unless PAPERCLIP_CI_FULL=1. Always executed on master, release-verify, cloud-readiness, and local runs.",
   "suites": [
     {
+      "path": "server/src/__tests__/run-event-copies-size.fork.integration.test.ts",
+      "category": "storage-load",
+      "reason": "Linux process high-water marks for expanded multi-MiB payloads and a large event stream."
+    },
+    {
+      "path": "server/src/__tests__/run-event-copies-recovery.fork.integration.test.ts",
+      "category": "storage-crash-recovery",
+      "reason": "Loss of the PostgreSQL commit reply and replay of an interrupted command."
+    },
+    {
       "path": "server/src/__tests__/agent-chat-messages.test.ts",
       "category": "channel-integration-soak",
       "reason": "External chat/voice/connector channel integration soak (34.7s in run 45238253588)",
