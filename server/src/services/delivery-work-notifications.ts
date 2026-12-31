@@ -31,6 +31,7 @@ export const DELIVERY_QUEUES = {
   activeRecoveryActions: "active-recovery-actions",
   strandedAssignments: "stranded-assignments",
   assignedWorkInvariant: "assigned-work-invariant",
+  assignmentOwner: "assignment-owner",
   resolvedDependencies: "resolved-dependencies",
   taskWatchdogs: "task-watchdogs",
   staleIssueLocks: "stale-issue-locks",
