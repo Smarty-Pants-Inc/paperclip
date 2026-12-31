@@ -45,13 +45,17 @@ export async function goesOnForCalledOffStart(db: Pick<Db, "select">, fallen: Fa
   return !!own && ownStartCalledOff(db, fallen);
 }
 
-/** Whether two starts in a row fell while Pi opened this conversation, and it is still the task's own. Then it may be the cause itself, so the
- * next message begins a new one, whoever writes it. */
-export async function fellOpeningTwice(db: Pick<Db, "select">, last: Omit<Fallen, "normalizedSessionId">): Promise<boolean> {
-  const [run] = await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, last.companyId),
-    eq(heartbeatRuns.id, last.runId), eq(heartbeatRuns.agentId, last.agentId)));
-  return !!run?.sessionId && await fellOpeningConversation(db, { ...last, normalizedSessionId: run.sessionId })
-    && await previousStartCrashed(db, last, run.sessionId) && crashSourceStillSaved(db, last);
+/** Whether the task's last two starts fell while Pi opened this conversation, and it is still the task's own. Then it may be the cause itself, so
+ * the next message begins a new one, whoever writes it. */
+export async function fellOpeningTwice(db: Pick<Db, "select">, task: { companyId: string; issueId: string; agentId: string }): Promise<boolean> {
+  const { loadLatestAttemptRunIdsForIssues } = await import("../task-retry-eligibility.js");
+  const runId = (await loadLatestAttemptRunIdsForIssues(db, task.companyId, [task.issueId])).get(task.issueId);
+  const [run] = runId ? await db.select({ sessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId),
+    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, task.agentId))) : [];
+  if (!runId || !run?.sessionId) return false;
+  const last = { ...task, runId };
+  return await fellOpeningConversation(db, { ...last, normalizedSessionId: run.sessionId }) && await previousStartCrashed(db, last, run.sessionId)
+    && crashSourceStillSaved(db, last);
 }
 
 /** Whether this run is the second start in a row that falls while Pi opens the conversation, and nobody comes after it by itself. A message that

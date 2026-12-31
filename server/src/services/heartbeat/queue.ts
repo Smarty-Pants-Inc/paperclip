@@ -219,7 +219,7 @@ import {
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
-import { calledOffAfter } from "../native-runtime/called-off-start.fork.js";
+import { calledOffAfter, fellOpeningTwice } from "../native-runtime/called-off-start.fork.js";
 import { answerCameBack, liftBlockForReturnedAnswer, messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation, returnedMessageMayStart, mayStartAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
@@ -8819,8 +8819,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const interrupted = userId ? await interruptedCommentsForFollowup(tx, {
               companyId: issue.companyId, issueId: issue.id, agentId, userId, byAgent,
             }) : null;
+            // Fork: without files to save there is no explicit continuation that would ask for a new conversation after a second fallen opening.
+            if (userId && await fellOpeningTwice(tx, { companyId: issue.companyId, issueId: issue.id, agentId }))
+              Object.assign(enrichedContextSnapshot, freshAfterUnfinishedRun(enrichedContextSnapshot));
             if (interrupted) {
-              if (interrupted.fresh) Object.assign(enrichedContextSnapshot, freshAfterUnfinishedRun(enrichedContextSnapshot)); // Fork: nobody asked for it.
               liveRestartIds = interrupted.ids;
               liveAgentIds = interrupted.agentIds ?? [];
               heldRunId = interrupted.heldRunId;
