@@ -103,7 +103,6 @@ import { markdownToPlainText } from "../lib/markdown-plain-text";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
 import { noteChatChange, readChatsAgainAfterOpen } from "../lib/chat-read-gap.fork";
-import { dropEndedRunFromOpenReads } from "../lib/issue-chat-bootstrap";
 import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
@@ -3780,9 +3779,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         try {
           const parsed = JSON.parse(raw) as LiveEvent;
           noteChatChange(queryClient, parsed);
-          const endedRunId = parsed.type === "heartbeat.run.status" && TERMINAL_RUN_STATUSES.has(readString(parsed.payload?.status) ?? "")
-            ? readString(parsed.payload?.runId) : null;
-          if (endedRunId) dropEndedRunFromOpenReads(queryClient, endedRunId);
           if (transcripts.receive(parsed, startOver)) {
             return;
           }
