@@ -22450,6 +22450,7 @@ async function remoteRunnerPathExists(input: {
     args: ["-c", `test -${input.kind === "file" ? "f" : "d"} '${escapedPath}'`],
     bypassSession: true,
     timeoutMs: 10_000,
+    repeatAfterMs: 10_000,
   });
   return result.exitCode === 0 && !result.timedOut;
 }
@@ -24808,6 +24809,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
           args: ["-c", "uname -s; uname -m"],
           bypassSession: true,
           timeoutMs: target.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10000,
+          repeatAfterMs: 10_000,
         });
         const [os, arch] = platform.stdout.trim().split(/\r?\n/);
         if (platform.exitCode !== 0 || platform.timedOut) {
@@ -26525,6 +26527,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const escapedProviderState = posix
       .join(remoteStateDirectory, runnerProviderStateFilename(input.execution))
       .replaceAll("'", "'\\''");
+    const limitMs = besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox); // Fork
     const inspect = () => activeRemoteCommandRunner.execute({
       command: "sh",
       args: [
@@ -26534,7 +26537,9 @@ async function createRunnerdBackendWithinSessionClaim(
           : `base64 < '${escapedRunnerState}'`),
       ],
       bypassSession: true,
-      timeoutMs: besideNewPackLimitMs(source === "host_preparation" && newPackInKeptSandbox), // Fork
+      timeoutMs: limitMs,
+      // Fork: it only reads. While a start prepares, the sandbox's runner asks once more without an answer, whatever is known about the first asking.
+      ...(source === "host_preparation" ? { repeatAfterMs: limitMs } : {}),
     });
     let inspected: Awaited<ReturnType<typeof inspect>>;
     try {
@@ -26546,8 +26551,7 @@ async function createRunnerdBackendWithinSessionClaim(
       // state read's transient road below), under any recovery policy.
       const evidence = source === "host_preparation" ? boatCommandUnconfirmedEvidence(error) : null;
       if (!evidence) throw error;
-      // Only Boat's own history showing the command never ran permits one
-      // re-run of this read-only inspection; ran or unknown is never re-run.
+      // Upstream's re-run after Boat's own history shows that the command never ran.
       logger.warn({ err: error, runId: input.execution.binding.runId, rereading: evidence === "not_recorded" },
         "remote harness state inspection unconfirmed");
       if (evidence !== "not_recorded") {
@@ -29671,6 +29675,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       cwd: remoteTarget.remoteCwd,
       bypassSession: true,
       timeoutMs: 30_000,
+      repeatAfterMs: 30_000,
     });
     if (inspectProviderPacks && input.providerPackRoots?.length && metadataResult.exitCode !== null
       && metadataResult.exitCode !== 0 && !metadataResult.timedOut && !metadataResult.signal) {
@@ -29969,6 +29974,7 @@ export function createRemoteNativeArtifactPreparation(input: {
             cwd: remoteTarget.remoteCwd,
             bypassSession: true,
             timeoutMs: remoteTarget.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10_000,
+            repeatAfterMs: 10_000,
           });
           const [remoteOs = "", remoteArch = ""] = platform.stdout
             .trim()
