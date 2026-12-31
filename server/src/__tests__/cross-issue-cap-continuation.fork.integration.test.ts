@@ -412,13 +412,15 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     const w = await world();
     const t = await w.task();
     const run = await w.start(t, undefined, true);
-    // No write on the failed turn. The ordinary release queue can create a recovery run
-    // before the failed-turn wake is dispatched. That run also needs the spent budget.
+    // No write on the failed turn. Its saved retry owns the next step, so the release creates no
+    // recovery run beside it. The server's pass brings that retry, and its run also needs the spent budget.
     const failed = await w.end(t, run, "failed", undefined, false);
     expect(failed.decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
-    expect(failed.retries).toMatchObject([{ status: "queued", contextSnapshot: {
-      executionRetryAccounting: { toolCallLimitContinuations: 1, crossIssueCapContinuations: 2 } } }]);
-    const recovery = await w.start(t, failed.retries[0]!.id);
+    expect(failed.retries).toEqual([]);
+    await heartbeatService(w.db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } }).dispatchPendingNativeStatusWakeups({ companyId: w.companyId });
+    const waiting = await w.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, t.issueId), eq(heartbeatRuns.status, "queued")));
+    expect(waiting).toMatchObject([{ contextSnapshot: { executionRetryAccounting: { toolCallLimitContinuations: 1, crossIssueCapContinuations: 2 } } }]);
+    const recovery = await w.start(t, waiting[0]!.id);
     await w.writeUntilRefused(recovery);
     const result = await w.end(t, recovery);
     expect(result.decision.reasonCode).toBe(EXHAUSTED);
