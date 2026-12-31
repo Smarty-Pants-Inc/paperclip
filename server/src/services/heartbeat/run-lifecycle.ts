@@ -1291,7 +1291,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   async function setRunStatusIfRunning(
     runId: string,
     status: string,
-    patch?: Partial<typeof heartbeatRuns.$inferInsert>,
+    patch?: import("../run-log-journal-stores.js").RunStatusPatch,
     failureReport?: RunFailureReportOptions,
     options?: { setupFailure?: true; writeCondition?: SQL; deferLiveStatusBroadcast?: true; onlyWhileNativeLeaseLapsed?: true },
   ) {
@@ -1307,7 +1307,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     runId: string,
     status: string,
     fromStatuses: string[],
-    patch?: Partial<typeof heartbeatRuns.$inferInsert>,
+    patch?: import("../run-log-journal-stores.js").RunStatusPatch,
     failureReport?: RunFailureReportOptions,
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
     options?: {

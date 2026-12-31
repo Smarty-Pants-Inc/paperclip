@@ -1,3 +1,5 @@
+import { retryThroughStorageOutage } from "../../storage/storage-unavailable.js";
+import { isJournaledRunLogStore, isPieceStore } from "../run-log-journal-stores.js";
 import { and, asc, desc, eq, gt, isNotNull, lte, not, or, sql } from "drizzle-orm";
 import { StringDecoder } from "node:string_decoder";
 import { heartbeatRunEvents, type Db } from "@paperclipai/db";
@@ -328,17 +330,26 @@ export async function nativeRunLogPrefixCursor(input: {
 }) {
   const bytes = input.handle.initialBytes ?? 0;
   const watermark = input.handle.initialSourceCursor ?? 0;
+  const readPrefix = (offset: number, limitBytes: number) => {
+    const read = () => input.store.read!(input.handle, { offset, limitBytes, signal: input.signal, priority: "background" });
+    return isPieceStore(input.handle.store) ? retryThroughStorageOutage(read, input.signal) : read();
+  };
   const unproven = () => new Error("native_log_source_coverage_unproven");
   if (!Number.isSafeInteger(bytes) || bytes < 0 || !Number.isSafeInteger(watermark) || watermark < 0)
     throw unproven();
   if (!bytes && !watermark) {
+    if (isPieceStore(input.handle.store) && !input.handle.firstClaim) {
+      if (!input.store.read) throw unproven();
+      const empty = await readPrefix(0, 1);
+      if (empty.content || empty.nextOffset !== undefined) throw unproven();
+    }
     await recordOptionalSourceProof(input, 0);
     return 0;
   }
   if (input.handle.initialSourcePrefixVerified) {
     const sequence = input.handle.initialSequence ?? 0;
     const [company, , run, extra] = input.handle.logRef.split("/");
-    if (input.handle.store !== "s3_segments" || company !== input.companyId || run !== input.runId || extra ||
+    if (!isJournaledRunLogStore(input.handle.store) || company !== input.companyId || run !== input.runId || extra ||
       !bytes || !Number.isSafeInteger(sequence) || sequence < 0 || (watermark > 0 && sequence === 0)) throw unproven();
     // A separate immutable proof binds this exact journal index/end/sequence/cursor.
     // Legacy maximum-cursor metadata alone never establishes ordered coverage.
@@ -360,9 +371,7 @@ export async function nativeRunLogPrefixCursor(input: {
   let offset = 0;
   while (offset < bytes) {
     input.signal?.throwIfAborted();
-    const page = await input.store.read(input.handle, {
-      offset, limitBytes: Math.min(256_000, bytes - offset), signal: input.signal, priority: "background",
-    });
+    const page = await readPrefix(offset, Math.min(256_000, bytes - offset));
     const content = Buffer.from(page.content);
     if (!content.length || offset + content.length > bytes) throw unproven();
     await verifier.write(content);

@@ -8,12 +8,15 @@ import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
-import { createObjectRunLogStore } from "./object-run-log-store.js";
+import { createObjectRunLogStore, createPieceRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
+import type { WriterAuthority } from "./heartbeat/run-log-authority.js";
+import { isJournaledRunLogStore, isPieceStore, type PieceStore } from "./run-log-journal-stores.js";
+import { RunLogKeptError } from "./run-log-pieces.js";
 
-export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
+export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive" | PieceStore;
 export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
-  return value === "local_file" || value === "s3_segments" || value === "s3_archive";
+  return value === "local_file" || value === "s3_archive" || isJournaledRunLogStore(value);
 }
 
 export interface RunLogHandle {
@@ -21,8 +24,11 @@ export interface RunLogHandle {
   logRef: string;
   attemptId?: string;
   initialBytes?: number;
+  firstClaim?: () => Promise<never>;
+  mayHaveLostLines?: boolean;
   initialSequence?: number;
   initialSourceCursor?: number;
+  finalSourceCursor?: number;
   /** Exact immutable prefix has a durable source-coverage proof, not just a max cursor. */
   initialSourcePrefixVerified?: boolean;
 }
@@ -39,6 +45,7 @@ export interface RunLogReadOptions {
 }
 
 export interface RunLogReadResult {
+  mayHaveLostLines?: boolean;
   content: string;
   nextOffset?: number;
 }
@@ -65,8 +72,14 @@ export interface RunLogBeginInput {
   // the run may be a retry or recovery and the durable mirror is checked.
   newRun?: boolean;
 
-  assertWriterAuthority?: () => Promise<void>;
+  assertWriterAuthority?: WriterAuthority;
   previousStore?: RunLogStoreType;
+  /** An ended run with no live writer, being repaired for a reader. */
+  settled?: boolean;
+  recordedBytes?: number;
+  /** Kept beside a log in numbered pieces, whose name does not say whose it is. */
+  issueId?: string | null;
+  sessionId?: string | null;
   signal?: AbortSignal;
   /**
    * Set by the execution that owns the handle, never by a repair or a reader. The signal then only refuses NEW writes (Stop, a shutdown
@@ -94,6 +107,8 @@ export interface RunLogStore {
    * log is not closed at this size.
    */
   closedSourceCursor?(handle: RunLogHandle, bytes: number, signal?: AbortSignal): Promise<number | null>;
+  /** A later release has finalized this log. Never clear its recorded size for a repair. */
+  isFinalized?(handle: RunLogHandle, signal?: AbortSignal): Promise<false | { bytes: number; sha256?: string }>;
   /** Record the caller's complete ordered source-prefix proof without changing log bytes. */
   recordVerifiedSourcePrefix?(handle: RunLogHandle, sourceCursor: number): Promise<void>;
   finalize(handle: RunLogHandle, options?: {
@@ -663,13 +678,21 @@ export function runLogBaseRef(handle: RunLogHandle): string {
   return base;
 }
 
-export function composeRunLogStore(local: RunLogStore, external: RunLogStore | null): RunLogStore {
+/** New logs are opened as numbered pieces. A log keeps the form it was opened in, whatever this says later. */
+const opensRunLogPieces = () => process.env.PAPERCLIP_RUN_LOG_PIECES === "true";
+
+export function composeRunLogStore(local: RunLogStore, external: RunLogStore | null, pieces?: (runId: string, recorded?: string) => RunLogStore): RunLogStore {
   const writer = external ?? local;
   function writable(handle: RunLogHandle) {
     if (handle.store === "s3_archive") throw new Error("Historical run log archives are read-only");
     if (handle.store === "local_file") return local;
+    if (isPieceStore(handle.store)) return inPieces(handle);
     if (!external) throw new Error("Object run log storage is not configured");
     return external;
+  }
+  function inPieces(handle: RunLogHandle) {
+    if (!pieces) throw new Error("Object run log storage is not configured");
+    return pieces(handle.logRef.split("/")[2]!, handle.store);
   }
   return {
     begin: input => {
@@ -678,6 +701,10 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
       if (input.previousStore === "s3_segments") {
         if (!external) throw new Error("Object run log storage is not configured");
         return external.begin(input);
+      }
+      if (isPieceStore(input.previousStore) || (pieces && opensRunLogPieces())) {
+        if (!pieces) throw new Error("Object run log storage is not configured");
+        return pieces(input.runId, input.previousStore).begin(input);
       }
       return writer.begin(input);
     },
@@ -692,8 +719,13 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
       await writable(handle).recordVerifiedSourcePrefix?.(handle, sourceCursor);
     },
     closedSourceCursor: async (handle, bytes, signal) => {
-      if (handle.store !== "s3_segments" || !external?.closedSourceCursor) throw new Error("Object run log storage is not configured");
-      return external.closedSourceCursor(handle, bytes, signal);
+      const store = isPieceStore(handle.store) ? inPieces(handle) : handle.store === "s3_segments" ? external : null;
+      if (!store?.closedSourceCursor) throw new Error("Object run log storage is not configured");
+      return store.closedSourceCursor(handle, bytes, signal);
+    },
+    isFinalized: async (handle, signal) => {
+      if (!isPieceStore(handle.store)) return false;
+      return inPieces(handle).isFinalized!(handle, signal);
     },
     finalize: (handle, options) => writable(handle).finalize(handle, options),
     read: (handle, opts) => {
@@ -701,9 +733,11 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
         if (!external) throw new Error("Object run log storage is not configured");
         return external.read(handle, opts);
       }
+      if (isPieceStore(handle.store)) return inPieces(handle).read(handle, opts);
       return local.read(handle, opts);
     },
     remove: async (handle, signal) => {
+      if (isPieceStore(handle.store)) throw new RunLogKeptError();
       if (!local.remove) throw new Error("Run log removal is unavailable");
       const base = runLogBaseRef(handle);
       if (external?.remove) {
@@ -714,7 +748,7 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
       }
       await local.remove({ store: "local_file", logRef: `${base}.ndjson` }, signal);
     },
-    flushInflightMirrors: async () => { await Promise.all([local.flushInflightMirrors?.(), external?.flushInflightMirrors?.()]); },
+    flushInflightMirrors: async () => { await Promise.all([local, external].map(store => store?.flushInflightMirrors?.())); },
   };
 }
 
@@ -725,14 +759,22 @@ export function getRunLogStore() {
   const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
   const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
   const s3 = resolveRunEvidenceStorage();
+  const assertWriterAuthority = async (input: RunLogBeginInput) => {
+    if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
+    await input.assertWriterAuthority();
+  };
   const external = s3 ? createObjectRunLogStore({
-    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
-    assertWriterAuthority: async input => {
-      if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
-      await input.assertWriterAuthority();
-    },
+    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs", assertWriterAuthority,
   }) : null;
-  cachedStore = composeRunLogStore(local, external);
+  const writers = new Map<PieceStore, RunLogStore>();
+  const combined = composeRunLogStore(local, external, s3 && ((id, recorded) => {
+    const target = s3.pieces(id, recorded);
+    if (!writers.has(target.store)) writers.set(target.store, createPieceRunLogStore({ ...target, provider: target.create(), assertWriterAuthority }));
+    return writers.get(target.store)!;
+  }));
+  cachedStore = { ...combined, async flushInflightMirrors() {
+    await Promise.all([combined, ...writers.values()].map(store => store.flushInflightMirrors?.()));
+  } };
   return cachedStore;
 }
 

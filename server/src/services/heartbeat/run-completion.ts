@@ -1,3 +1,5 @@
+import { nativeRunLogSourceWhere } from "../native-runtime/native-run-log-export.js";
+import { isPieceStore, matchesLogStore, knownBytes, isJournaledRunLogStore, type RunStatusPatch } from "../run-log-journal-stores.js";
 import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
@@ -257,7 +259,20 @@ interface RunCompletionOutput {
  * completed the log meanwhile, so an unknown size must not replace the one that the read recorded.
  */
 function recordedLogEnd(handle: RunLogHandle | null, summary: { bytes: number | null; sha256?: string | null } | null) {
-  return handle?.store === "s3_segments" && summary?.bytes === null ? {} : { logBytes: summary?.bytes, logSha256: summary?.sha256 };
+  if (handle && isPieceStore(handle.store) && summary?.bytes != null) {
+    const [company, , run] = handle.logRef.split("/");
+    const allow = sql`${matchesLogStore(handle.store)} and ${knownBytes} <= ${summary.bytes}
+      and (${heartbeatRuns.logBytes} is null or ${heartbeatRuns.logBytes} < ${summary.bytes})
+      and not exists (select 1 from ${heartbeatRunEvents} where ${nativeRunLogSourceWhere(company!, run!)}
+        and ${heartbeatRunEvents.seq} > ${handle.finalSourceCursor ?? 0})`;
+    return {
+      logBytes: sql`case when ${allow} then ${summary.bytes}::bigint else ${heartbeatRuns.logBytes} end`,
+      logSha256: sql`case when ${allow} then ${summary.sha256} else ${heartbeatRuns.logSha256} end`,
+      lastOutputBytes: sql`case when ${matchesLogStore(handle.store)}
+        then greatest(${heartbeatRuns.lastOutputBytes}, nullif(${summary.bytes}::bigint, 0)) else ${heartbeatRuns.lastOutputBytes} end`,
+    } satisfies RunStatusPatch;
+  }
+  return isJournaledRunLogStore(handle?.store) && summary?.bytes === null ? {} : { logBytes: summary?.bytes, logSha256: summary?.sha256 };
 }
 
 interface RunCompletionSession {
@@ -1067,7 +1082,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     ), runErrorCode, runErrorMessage);
 
     const ledgerScope = runLedgerScope;
-    const finalRunPatch: Partial<typeof heartbeatRuns.$inferInsert> = {
+    const finalRunPatch: RunStatusPatch = {
       // Accounting must acknowledge even a proven pre-provider failure:
       // that transaction releases the reservation without creating a charge.
       costAccountingPending: true,

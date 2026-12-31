@@ -20,6 +20,7 @@ import {
 import { deriveBundleState } from "./agent-instructions.js";
 import { readInstructionBytes } from "./agent-instruction-files.js";
 import { skillPackageStore } from "./skill-package-store.js";
+import { recordedFloor } from "./run-log-journal-stores.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { createRemoteWorkspaceFiles } from "./remote-workspace-files.js";
 import { createSavedWorkspaceLoader } from "./remote-workspaces.js";
@@ -422,7 +423,7 @@ export async function readCustomerSuccessResource(
           {
             offset: q.range?.start ?? q.offset ?? 0,
             limitBytes: q.range ? q.range.end - q.range.start + 1 : 256000,
-            recordedBytes: typeof run.logBytes === "number" ? run.logBytes : undefined,
+            recordedBytes: recordedFloor(run),
           },
         );
         return createRunSecretRedactionRegistry(tx).redactForRun(

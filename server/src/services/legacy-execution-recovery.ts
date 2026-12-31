@@ -226,7 +226,7 @@ export async function terminalizeLegacyExecution(input: {
   db: Db;
   run: Run;
   status: string;
-  patch?: Partial<typeof heartbeatRuns.$inferInsert>;
+  patch?: import("./run-log-journal-stores.js").RunStatusPatch;
   fromStatuses?: string[];
   reconcileIfNeeded?: boolean;
   writeConditions?: SQL[];
