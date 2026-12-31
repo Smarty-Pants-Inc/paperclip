@@ -170,11 +170,13 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       const finishedAt = new Date();
       expect(savedAt.getTime()).toBeLessThan(finishedAt.getTime());
       await t.db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, first!.id));
-      if (eventType === "pending upload") {
+      if (eventType === "pending upload" || eventType === "nothing") {
         const current = copies.find(row => row.status === "current")!;
         await t.db.insert(nativeHarnessBackups).values({ companyId: t.companyId, issueId: t.issueId, runId: first!.id,
-          scopeDigest: current.scopeDigest, manifestSha256: current.manifestSha256, status: "pending", reference: {} });
-      } else if (eventType !== "nothing") await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: first!.id, agentId: t.agentId,
+          scopeDigest: current.scopeDigest, manifestSha256: current.manifestSha256, status: "pending", reference: {},
+          // An upload that failed before the good copy was made stays pending for good. It holds nobody up.
+          ...(eventType === "nothing" ? { createdAt: new Date(current.createdAt.getTime() - 60_000) } : {}) });
+      } else await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: first!.id, agentId: t.agentId,
         seq: 1_000_000, eventType, createdAt: eventType === "turn.submitted" ? savedAt : finishedAt,
         sourceInstanceId: first!.runnerInstanceId, sourceEventId: randomUUID(), sourceSeq: 1_000_000,
         payload: eventType === "item.completed" ? { prpEvent: { payload: { kind: "steering_acknowledgement" } } } : {} });
