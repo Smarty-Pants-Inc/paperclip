@@ -726,18 +726,18 @@ async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: 
   authority: RemoteWorkspaceAuthority, saved: NonNullable<Awaited<ReturnType<typeof getWorkspaceSnapshot>>>, directory: string) {
   const { companyId, objectKey } = saved, storage = input.storage ?? getStorageService();
   if (await isThereAfterAll(storage, saved)) return "as_before";
-  const older = await findOlderSave(input.db, storage, saved);
+  const passedOver: string[] = [], older = await findOlderSave(input.db, storage, saved, passedOver);
   const askedByPerson = await askedByRetry(input.db, { companyId, runId: input.runId, snapshotId: saved.id });
   const decided = older !== null || askedByPerson || await hasAnotherFolder(input.db, storage, saved);
   // All this takes a while. Somebody can have brought the object back meanwhile, or have stopped the run.
   if ((await storage.headObject(companyId, objectKey)).exists) return "as_before";
   if (!decided) {
-    await recordMissingSave(input.db, { companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, epoch: authority.epoch, objectKey, setAside: false });
+    await recordMissingSave(input.db, { companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id, epoch: authority.epoch, objectKey, setAside: false, ...(passedOver.length ? { passedOver } : {}) });
     return "person_decides";
   }
   const answer = await input.db.transaction(async tx => {
     await lockWorkspaceRunParents(tx, companyId, input.runId, input.issueId);
-    return setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, lease: input.lease, askedByPerson });
+    return setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, passedOver, lease: input.lease, askedByPerson });
   });
   if (answer === "many_at_once") logger.error({ companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id },
     "Many saved workspaces are missing in the store within an hour, so this task waits for a person's Retry. Check whether the storage settings were changed");
