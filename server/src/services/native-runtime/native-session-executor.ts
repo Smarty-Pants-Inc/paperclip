@@ -18730,11 +18730,14 @@ async function executePaperclipNativeSessionAttempt(
               const lost = runnerLoss.evidence();
               return lost ? nativeRunnerLostTurnMessage(lost) : null;
             },
-            getUnreadSteeredMessages: () => readUnreadSteeredMessages(input.db, {
-              companyId: input.execution.binding.companyId,
-              runId: input.execution.binding.runId,
-              issueId: input.execution.binding.issueId,
-            }),
+            // As a send gives them: masked.
+            getUnreadSteeredMessages: async () => {
+              const { companyId, runId, issueId } = input.execution.binding;
+              const unread = await readUnreadSteeredMessages(input.db, { companyId, runId, issueId });
+              const mask = unread.length ? await providerInputRedactor(input.db, { companyId, runId, issueId }).catch(() => null) : null;
+              return unread.map(({ id, text }) => ({ id, text: mask ? mask(text)
+                : `This message could not be passed on safely. Read it with your Paperclip tools, id ${id}.` }));
+            },
             // Fork: a Runner that never authenticated cannot have rejected Pi state.
             retryRunnerSignIn: async (failure, saved, retried) => {
               if (runnerExecution.provider.kind !== "pi_rpc" || failure.failureClass || failure.providerFailure) return false;
