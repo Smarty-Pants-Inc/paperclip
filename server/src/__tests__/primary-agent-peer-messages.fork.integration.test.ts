@@ -418,16 +418,17 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     };
     const saved = () => db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, peer)));
+    const onlyStarts = expect.stringMatching(/only starts the agent.*write on the task/i);
     await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(eq(issues.id, chat));
     expect.soft(await wake()).toEqual({ status: "skipped", reason: expect.stringMatching(/conversation_waiting|heartbeat.not_admitted/),
       delivery: expect.objectContaining({ woken: false }) });
     expect(await saved()).toHaveLength(0);
     await db.update(issues).set({ status: "in_progress", conversationState: "active" }).where(eq(issues.id, chat));
-    expect(await wake()).toEqual({ id: expect.any(String), status: "queued", delivery: expect.objectContaining({ reason: "queued" }) });
+    expect(await wake()).toEqual({ id: expect.any(String), status: "queued", delivery: expect.objectContaining({ reason: "queued", message: onlyStarts }) });
     const second = await wake();
     expect(await saved()).toContainEqual({ status: "deferred_issue_execution", runId: null });
     expect(second).toEqual({ status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true,
-      delivery: expect.objectContaining({ reason: "deferred" }) });
+      delivery: expect.objectContaining({ reason: "deferred", message: onlyStarts }) });
   });
 
   it.each(["wakeup", "heartbeat/invoke"])("does not promise a saved peer wake for a recovery diagnostic via %s", async path => {

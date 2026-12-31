@@ -1,11 +1,17 @@
 // test-budget:allow-standalone-db: check what a sender is told, from the saved comment, task and start.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, createDb, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, agentWakeupRequests, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
+
+// No provider runs here. What is handed into a running turn is caught; whether the model was given it is read from the turn's events.
+const handedIn = vi.hoisted(() => vi.fn(async (_db: unknown, _input: { runId: string; messageId: string; message: string }) => ({ turnId: "turn-1" })));
+vi.mock("../services/queued-comment-steering.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../services/queued-comment-steering.js")>(), deliverSteeredMessage: handedIn,
+}));
 
 // One agent asks another for something, and nobody ever reads it. The sender has to hear that, once.
 // The letters go through the agent's real tool, a person's clicks through the real route. The regular check is called by
@@ -64,22 +70,25 @@ describe("a request that nobody read comes back to its sender", () => {
     await db.insert(issues).values({ id: target, companyId: f.companyId, title: "The secret walrus plan", status: "todo", assigneeAgentId: receiver,
       responsibleUserId: f.userId, identifier });
     await db.update(issues).set({ responsibleUserId: f.userId }).where(eq(issues.id, f.issueId));
-    const ask = async (text = TEXT) => {
+    const askAndRead = async (text = TEXT) => {
       const answer = await f.authority.execute({ tool: "comment_on_task", callId: randomUUID(), arguments: { taskId: target, body: text } });
       expect(answer).toMatchObject({ ok: true, status: 201 });
-      return (answer as { data: { id: string } }).data.id;
+      return (answer as { data: { id: string; delivery: { message: string } } }).data;
     };
+    const ask = async (text = TEXT) => (await askAndRead(text)).id;
     const click = async (status: string) => {
       const res = await fetch(`${server.apiUrl}/api/issues/${target}`, { method: "PATCH", body: JSON.stringify({ status }),
         headers: { cookie: await server.humanSession(f.userId!), origin: server.apiUrl, "content-type": "application/json" } });
       expect(res.status).toBe(200);
     };
-    const endTurn = async (status: "in_progress" | "done" = "in_progress") => {
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), runtimeMode: "legacy", nativeIssueId: null })
+    const endTurn = async (status: "in_progress" | "done" = "in_progress", outcome: "succeeded" | "failed" = "succeeded") => {
+      await db.update(heartbeatRuns).set({ status: outcome, finishedAt: new Date(), runtimeMode: "legacy", nativeIssueId: null })
         .where(eq(heartbeatRuns.id, f.runId));
       await db.update(issues).set({ executionRunId: null, checkoutRunId: null, status, completedAt: status === "done" ? new Date() : null })
         .where(eq(issues.id, f.issueId));
     };
+    /** The requests that the regular check still looks at. */
+    const due = async () => Array.from(await db.execute(sql`select comment_id from agent_messages where issue_id = ${target}::uuid and due_at is not null`));
     /** What the sender's own task shows. */
     const words = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
       eq(issueComments.authorType, "system")))).filter(row => row.body.includes(`#comment-`));
@@ -94,7 +103,7 @@ describe("a request that nobody read comes back to its sender", () => {
       return (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued"))))
         .filter(run => (run.contextSnapshot as { issueId?: string } | null)?.issueId === issueId);
     };
-    return { ...f, db, receiver, target, identifier, ask, click, endTurn, words, tasksOf, startsOn, runsOn };
+    return { ...f, db, receiver, target, identifier, ask, askAndRead, due, click, endTurn, words, tasksOf, startsOn, runsOn };
   }
 
   it.each([["cancelled", /cancelled/i], ["done", /person finished/i]] as const)(
@@ -239,5 +248,103 @@ describe("a request that nobody read comes back to its sender", () => {
       .filter(run => ((run.contextSnapshot as { wakeCommentIds?: string[] } | null)?.wakeCommentIds ?? []).includes(comment));
     expect(runs).toHaveLength(1);
     expect(await f.words()).toHaveLength(1);
+  }, 60_000);
+
+  // Of a refusal he reads in the answer to his call, he needs no second word, unless the turn that read it died.
+  it.each([["switched off", "succeeded", 0], ["switched off", "failed", 1], ["quiet turns", "succeeded", 0], ["quiet turns", "failed", 1]] as const)(
+    "refused at once (%s), and the turn that read it %s: told %i more times", async (why, outcome, times) => {
+      const f = await setup();
+      await f.db.update(agents).set(why === "switched off" ? { status: "terminated" } : awake).where(eq(agents.id, f.receiver));
+      // Two turns on that task that changed nothing: the brake holds the next start back.
+      if (why === "quiet turns") await f.db.insert(heartbeatRuns).values([2, 1].map(ago => ({ companyId: f.companyId, agentId: f.receiver, status: "succeeded",
+        invocationSource: "automation", startedAt: new Date(Date.now() - ago * 10_000), finishedAt: new Date(Date.now() - ago * 5_000), contextSnapshot: { issueId: f.target } })));
+      expect((await f.askAndRead()).delivery.message).toMatch(/not delivered/i);
+      await pass();
+      expect(await f.words(), "his turn is still open").toEqual([]);
+      expect(await f.due(), "a turn that dies has read nothing").toHaveLength(1);
+      await f.endTurn("in_progress", outcome);
+      await pass(f.db, second);
+      await pass();
+      expect(await f.words()).toHaveLength(times);
+      expect(await f.startsOn(f.agentId, f.issueId)).toHaveLength(times);
+      if (!times) expect(await f.due()).toEqual([]);
+    }, 60_000);
+
+  it.each(["succeeded", "failed"] as const)("the turn that was started with the word %s: only then it's settled, and never a second word", async outcome => {
+    const f = await setup();
+    await f.ask();
+    await f.click("cancelled");
+    await f.endTurn();
+    await pass();
+    const [word] = await f.words();
+    const [run] = await f.runsOn(f.agentId, f.issueId);
+    expect(run!.contextSnapshot).toMatchObject({ wakeCommentId: word!.id });
+    expect(await f.due(), "told isn't read").toHaveLength(1);
+    await f.db.update(heartbeatRuns).set({ status: outcome, startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+    await f.db.update(agentWakeupRequests).set({ status: outcome === "succeeded" ? "completed" : "failed", finishedAt: new Date() })
+      .where(and(eq(agentWakeupRequests.agentId, f.agentId), eq(agentWakeupRequests.status, "queued")));
+    await f.db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issueId));
+    await pass(f.db, second);
+    const again = await f.startsOn(f.agentId, f.issueId);
+    expect(again, "a turn that died is followed by another start").toHaveLength(outcome === "failed" ? 1 : 0);
+    if (outcome === "failed") expect(again[0]!.payload).toMatchObject({ commentId: word!.id });
+    expect(await f.due()).toHaveLength(outcome === "failed" ? 1 : 0);
+    expect(await f.words()).toHaveLength(1);
+  }, 60_000);
+
+  it.each([true, false])("a turn that has run for more than an hour gets the word too; the model was given it: %s", async given => {
+    const f = await setup();
+    handedIn.mockClear();
+    await f.db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 61 * 60_000) }).where(eq(heartbeatRuns.id, f.runId));
+    const comment = await f.ask();
+    await f.click("cancelled");
+    await pass(f.db, second);
+    await pass();
+    const told = await f.words();
+    expect(told, "the word stands on his task while he works").toHaveLength(1);
+    const calls = handedIn.mock.calls.filter(([, input]) => input.messageId === told[0]!.id);
+    expect(calls, "handed in once").toHaveLength(1);
+    expect(calls[0]![1]).toMatchObject({ runId: f.runId, message: expect.stringContaining(comment) });
+    expect(await f.startsOn(f.agentId, f.issueId)).toEqual([]);
+    expect(await f.due(), "the provider's receipt isn't a reading").toHaveLength(1);
+    if (given) await f.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: -1, sourceEventId: `${f.runId}:word`,
+      eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${told[0]!.id}`, payload: { kind: "userMessage" } } } });
+    await f.endTurn();
+    await pass(f.db, second);
+    expect(await f.startsOn(f.agentId, f.issueId)).toHaveLength(given ? 0 : 1);
+    expect(await f.due()).toHaveLength(given ? 0 : 1);
+    expect(await f.words(), "never a second word").toHaveLength(1);
+  }, 60_000);
+
+  it("a pause is waited for, but for a day at most: then the lead gets it, and he doesn't any more", async () => {
+    const f = await setup();
+    const lead = randomUUID();
+    await f.db.insert(agents).values({ id: lead, companyId: f.companyId, name: "Lead", adapterType: "process", adapterConfig: { command: "/usr/bin/true" }, ...awake });
+    await f.ask();
+    await f.click("cancelled");
+    await f.endTurn();
+    await f.db.update(agents).set({ ...paused, reportsTo: lead }).where(eq(agents.id, f.agentId));
+    await pass();
+    expect(await f.tasksOf(lead), "the first day").toEqual([]);
+    await f.db.execute(sql`update agent_messages set previous = jsonb_set(previous, '{news,pausedSince}', to_jsonb(${new Date(Date.now() - 25 * 3_600_000).toISOString()}::text))
+      where issue_id = ${f.target}::uuid`);
+    await pass(f.db, second);
+    expect(await f.tasksOf(lead)).toHaveLength(1);
+    await f.db.update(agents).set(awake).where(eq(agents.id, f.agentId));
+    await pass();
+    expect(await f.words()).toEqual([]);
+    expect(await f.tasksOf(f.agentId)).toEqual([]);
+  }, 60_000);
+
+  it("a request that somebody has been working on for an hour isn't reported as unread", async () => {
+    const f = await setup();
+    await f.db.update(agents).set(awake).where(eq(agents.id, f.receiver));
+    const comment = await f.ask();
+    await f.endTurn();
+    await expect.poll(async () => (await f.runsOn(f.receiver, f.target)).length, { timeout: 5_000 }).toBe(1);
+    await f.db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(Date.now() - 61 * 60_000) }).where(eq(heartbeatRuns.agentId, f.receiver));
+    await f.db.execute(sql`update agent_messages set created_at = now() - interval '61 minutes' where comment_id = ${comment}::uuid`);
+    await pass();
+    expect(await f.words()).toEqual([]);
   }, 60_000);
 });

@@ -27,9 +27,11 @@ export function personReview(issue: Pick<MessageTarget, "status" | "assigneeUser
 
 // Called only for a newly inserted comment, on the same transaction and under
 // the destination issue lock. A duplicate write cannot reopen or reset a row.
+// Without an intent it's no agent's call: the server wrote it, such as a turn's last word. On that turn's own task it asks nobody.
 export async function rememberAgentMessage(tx: Db, issue: MessageTarget, comment: {
   id: string; issueId: string; companyId: string; createdByRunId: string | null;
-}, senderAgentId: string, intent: MessageIntent = {}) {
+}, senderAgentId: string, given?: MessageIntent) {
+  const intent = given ?? {};
   const { companyId, issueId, createdByRunId: senderRunId } = comment;
   const receiverAgentId = issue.assigneeAgentId;
   const self = senderAgentId === receiverAgentId;
@@ -37,12 +39,12 @@ export async function rememberAgentMessage(tx: Db, issue: MessageTarget, comment
   const review = personReview(issue);
   const before = intent.before ?? issue;
   const cancelled = issue.status === "cancelled" || before.status === "cancelled";
-  const note = cancelled || intent.note || intent.commentOnly || ownTurn || (!intent.request &&
-    (intent.closing || intent.handingOver || self || issue.status === "done"));
   const [sender] = senderRunId ? await tx.select({ issueId: boundRunIssueIdSql(),
     depth: sql<number>`coalesce((select max(depth) from agent_messages where run_id = ${senderRunId}), 0)`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, senderRunId), eq(heartbeatRuns.companyId, companyId),
     eq(heartbeatRuns.agentId, senderAgentId))) : [];
+  const note = cancelled || intent.note || intent.commentOnly || ownTurn || (!given && sender?.issueId === issueId) || (!intent.request &&
+    (intent.closing || intent.handingOver || self || issue.status === "done"));
   const [receiver] = !note && !review && receiverAgentId ? await tx.select({ status: agents.status }).from(agents)
     .where(and(eq(agents.id, receiverAgentId), eq(agents.companyId, companyId))) : [];
   const unavailable = !review && (!receiver || ["terminated", "pending_approval"].includes(receiver.status));
@@ -61,7 +63,8 @@ export async function rememberAgentMessage(tx: Db, issue: MessageTarget, comment
     previous: reopened ? { status: before.status, statusVersion: before.statusVersion, parentId: before.parentId,
       completedAt: before.completedAt, executionState: before.executionState,
       blockedOwnerNotifiedAt: before.blockedOwnerNotifiedAt } : null,
-    dueAt: state === "waiting" ? nextMessageCheck() : state === "returned" ? new Date() : null });
+    // A refusal is read in the answer to this very call (refusalReadInCall), so the check gives that a moment.
+    dueAt: note ? null : nextMessageCheck() });
 }
 
 export async function agentMessage(db: Pick<Db, "select">, commentId: string): Promise<AgentMessage | undefined> {

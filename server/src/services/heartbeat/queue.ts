@@ -1,4 +1,5 @@
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
+import { nextMessageCheck } from "../agent-message-state.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { nobodyAsksForNew, somebodyAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { pendingSteeredWakeReleases, steeredReleaseHoldsChat } from "../pending-steered-wake-release.js";
@@ -3436,13 +3437,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   AND live_issue_run.status IN ('queued', 'running', 'scheduled_retry'))`,
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
+    // One start for each task: a person's goes first, as it did when only a person's message was saved here.
+    pauseLifted.sort((a, b) => Number(a.wake.requestedByActorType === "agent") - Number(b.wake.requestedByActorType === "agent"));
     const pauseLiftedIssues = new Set<string>();
     for (const { wake: due } of pauseLifted) {
       // A cut turn gives several messages back at once (steered-wake-release.ts). They keep the order of their requests: those that
       // joined it as they were sent, then the turn's own opening.
       const cutRunId = due.payload?.steeredWakeReleasedFromRun;
       const wake = cutRunId ? pauseLifted.map(row => row.wake).filter(other => other.agentId === due.agentId
-        && other.payload?.steeredWakeReleasedFromRun === cutRunId).sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime())[0]! : due;
+        && other.requestedByActorType === due.requestedByActorType && other.payload?.steeredWakeReleasedFromRun === cutRunId).sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime())[0]! : due;
       const issueKey = `${wake.companyId}:${String(wake.payload?.issueId)}`;
       if (pauseLiftedIssues.has(issueKey)) continue;
       pauseLiftedIssues.add(issueKey);
@@ -6086,10 +6089,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Check the locked task on every attempt, before handing off or queuing the message.
           if (issue.status === "cancelled" && !receiptRequest && isNewUserMessage()) return skippedWake("issue_cancelled");
 
-          if (opts.agentMessageId) {
-            const [pending] = await tx.select({ id: agentMessages.commentId }).from(agentMessages).where(and(
-              eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.issueId, issue.id),
-              eq(agentMessages.receiverAgentId, agentId), eq(agentMessages.state, "waiting"), isNull(agentMessages.runId)));
+          // A pause replay has the validated wake and comment, not the original caller's options.
+          // Bind its run (or quiet-turn refusal) to the same receipt, without requiring one on legacy wakes.
+          const messageId = opts.agentMessageId ?? (executionWaitRequestId && opts.requestedByActorType === "agent" &&
+            wakeCommentId && isUuidLike(wakeCommentId) ? wakeCommentId : null);
+          const waitingMessage = messageId && and(eq(agentMessages.commentId, messageId), eq(agentMessages.issueId, issue.id),
+            eq(agentMessages.receiverAgentId, agentId), eq(agentMessages.state, "waiting"), isNull(agentMessages.runId));
+          if (opts.agentMessageId && waitingMessage) {
+            const [pending] = await tx.select({ id: agentMessages.commentId }).from(agentMessages).where(waitingMessage);
             if (!pending || issue.assigneeAgentId !== agentId || ["done", "cancelled"].includes(issue.status)) {
               return skippedWake("message_target_changed");
             }
@@ -7531,8 +7538,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
 
             if (admission.kind === "coalesced") {
-              if (opts.agentMessageId) await tx.update(agentMessages).set({ runId: admission.run.id as string, reason: null })
-                .where(and(eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.state, "waiting")));
+              if (waitingMessage) await tx.update(agentMessages).set({ runId: admission.run.id as string, reason: null }).where(waitingMessage);
               return {
                 kind: "coalesced" as const,
                 run: admission.run as typeof heartbeatRuns.$inferSelect,
@@ -7682,10 +7688,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   idempotencyKey: opts.idempotencyKey ?? null,
                   finishedAt: throttleNow,
                 });
-                // Don't let a crash between admission and the HTTP reply defeat the brake.
-                if (opts.agentMessageId) await tx.update(agentMessages).set({ state: "returned",
-                  reason: "issue_rewake_throttled", dueAt: null }).where(and(eq(agentMessages.commentId, opts.agentMessageId),
-                  eq(agentMessages.state, "waiting")));
+                // Don't let a crash between admission and the HTTP reply defeat the brake. It stays due: whoever
+                // doesn't read this in the answer to his call is told, and nothing starts the receiver again.
+                if (waitingMessage) await tx.update(agentMessages).set({ state: "returned",
+                  reason: "issue_rewake_throttled", dueAt: nextMessageCheck() }).where(waitingMessage);
                 return { ...skippedWake("issue_rewake_throttled"), nextAllowedAt: throttleDecision.nextAllowedAt };
               }
             }
@@ -8054,8 +8060,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
-          if (opts.agentMessageId) await tx.update(agentMessages).set({ runId: newRun.id, reason: null })
-            .where(and(eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.state, "waiting")));
+          if (waitingMessage) await tx.update(agentMessages).set({ runId: newRun.id, reason: null }).where(waitingMessage);
           if (opts.requestedByActorType === "user" && issue.assigneeAgentId === agentId && !issue.conversationAgentId)
             await carrySavedStarts(tx as unknown as Db, newRun, issue.id);
           if (runContext.preTurnRetrySession != null) {

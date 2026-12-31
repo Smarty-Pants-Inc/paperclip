@@ -1,7 +1,7 @@
 import { and, eq } from "drizzle-orm";
 import { agentMessages, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { failAgentMessageStart, returnAgentMessage, type AgentMessage } from "./agent-message-state.js";
+import { failAgentMessageStart, refusalReadInCall, returnAgentMessage, type AgentMessage } from "./agent-message-state.js";
 import { canStartMessage, messageWake, personReview } from "./agent-messages.js";
 import type { WakeupOptions } from "./heartbeat/run-preparation.js";
 import { storedSteeringAcknowledgement } from "./run-identity.js";
@@ -10,6 +10,18 @@ import { describeTaskCancellation, closedTaskNoteDelivery } from "./issue-commen
 export type Delivery = { woken: boolean; reason: string; message: string };
 export type MessageWake = (id: string, opts: WakeupOptions) => Promise<{ id: string; status: string } | null>;
 const receipt = (reason: string, message: string, woken = false): Delivery => ({ woken, reason, message });
+/** Each refusal in startReceipt begins with this; a reopened task puts a sentence before it. */
+const REFUSED = "Not delivered";
+const isDailyLimit = (reason?: string | null) => reason?.startsWith("heartbeat.daily_") === true;
+/** These last for hours. Each try leaves a line in the queue's record, so the next one isn't after 30 seconds. */
+const STANDING_WAITS = ["paused", "company.inactive", "budget.blocked", "issue_tree_hold_active", "issue_dependencies_blocked"];
+const STANDING_RECHECK_MS = 5 * 60_000;
+
+/** A direct start saves no message, so nothing brings an answer back. */
+export function directStart(delivery: Delivery): Delivery {
+  return delivery.message.startsWith(REFUSED) ? delivery
+    : { ...delivery, message: `${delivery.message} This only starts the agent. If you want an answer, write on the task.` };
+}
 
 export function startReceipt(status: string | null, deferred: boolean, reason?: string | null, until?: Date): Delivery {
   if (status === "running") return receipt("started", "Started.", true);
@@ -18,6 +30,7 @@ export function startReceipt(status: string | null, deferred: boolean, reason?: 
   if (reason === "issue_rewake_throttled") return receipt(reason,
     `Not delivered: quiet turns. Try again ${until ? `after ${until.toISOString()}` : "when the cooldown ends"}.`);
   if (reason === "budget.blocked") return receipt(reason, "Waiting: budget used up or paused.");
+  if (reason && isDailyLimit(reason)) return receipt(reason, "Waiting: the agent's limit for today is reached.");
   if (reason === "paused" || reason === "issue_tree_hold_active" || reason === "company.inactive") {
     return receipt(reason, `Waiting: ${reason === "paused" ? "the agent" : reason === "company.inactive" ? "the company" : "the task"} is paused.`);
   }
@@ -64,12 +77,14 @@ export async function startAgentMessage(db: Db, wake: MessageWake, row: AgentMes
       companyId: row.companyId, runId: task.runId, messageId: row.commentId,
     })) {
       await db.update(agentMessages).set({ runId: task.runId, reason: null }).where(waiting);
-      return receipt("joined", "With him now.", true);
+      return receipt("joined", "With him now, not read yet.", true);
     }
   }
-  if (deferred || (reason && ["paused", "company.inactive", "budget.blocked", "issue_tree_hold_active",
-    "issue_dependencies_blocked", "message_target_changed", "conversation_waiting", "issue_continuation_pending"].includes(reason))) {
-    await db.update(agentMessages).set({ reason: reason ?? "deferred" }).where(waiting);
+  const standing = !!reason && (STANDING_WAITS.includes(reason) || isDailyLimit(reason));
+  if (deferred || standing || (reason && ["heartbeat.scheduling_suppressed", "message_target_changed", "conversation_waiting",
+    "issue_continuation_pending"].includes(reason))) {
+    await db.update(agentMessages).set({ reason: reason ?? "deferred",
+      ...(standing ? { dueAt: new Date(Date.now() + STANDING_RECHECK_MS) } : {}) }).where(waiting);
     if (reason === "message_target_changed") return;
     return startReceipt(null, true, reason);
   }
@@ -109,6 +124,10 @@ export async function messageAnswer<T>(db: Db, response: T, row?: AgentMessage, 
     const delivery = await Promise.race([describe(db, row, attempt), new Promise<Delivery>(resolve => {
       timer = setTimeout(() => resolve(fallback), 5000);
     })]);
+    // Only what he really reads here counts. "In line" after five seconds isn't a refusal, even if one follows.
+    if (delivery !== fallback && (row.state === "returned" || delivery.message.includes(REFUSED))) {
+      await refusalReadInCall(db, row).catch(() => logger.warn({ commentId: row.commentId }, "refusal not marked as read in its call"));
+    }
     return { delivery, ...response };
   } catch {
     logger.warn({ commentId: row.commentId }, "message receipt unavailable");

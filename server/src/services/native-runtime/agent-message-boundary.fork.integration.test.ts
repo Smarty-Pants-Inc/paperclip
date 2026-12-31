@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
-  heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
   CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
@@ -120,6 +120,38 @@ describe.skipIf(!support.supported)("unread requests at the finish boundary", ()
     await finish(run!.id);
     expect((await f.task()).status).toBe("done");
     expect(await f.receipts()).toMatchObject([{ comment_id: comment.id, run_id: run!.id }]);
+  }, 30_000);
+
+  // Handed into the running turn isn't read. The sure sign is the provider's own user item, before the accepted finish.
+  it.each([
+    ["the provider names the message on its user item", true], ["the provider's second user item of that turn", true],
+    ["only the acknowledgement and a completed turn", false], ["a user item after the accepted finish", false],
+  ] as const)("a message handed into the turn: %s, read=%s", async (sign, read) => {
+    const f = await pair();
+    await f.working(f.b);
+    const { comment } = await f.ask();
+    const { runId, agentId } = f.b;
+    const own = ["item.started", "item-1", "userMessage"], taken = ["item.completed", `turn-1:steer:${comment.id}`, "steering_acknowledgement"];
+    const entered = ["item.started", "item-2", "userMessage"];
+    const events = async (from: number, rows: string[][]) => db.insert(heartbeatRunEvents).values(rows.map(([eventType, itemId, kind], i) => ({
+      companyId: f.companyId, runId, agentId, seq: from + i, sourceEventId: `${runId}:${from + i}`, eventType: eventType!,
+      payload: { prpEvent: { turnId: "turn-1", itemId, payload: { kind } } } })));
+    await events(-9, sign.startsWith("the provider names") ? [own, taken, ["item.started", `turn-1:input:${comment.id}`, "userMessage"]]
+      : sign.startsWith("the provider's second") ? [own, taken, entered]
+      : sign.startsWith("only") ? [own, taken, ["turn.completed", "turn-1:end", "turn"]] : [own, taken]);
+    await accept(f, runId, 0);
+    if (sign.startsWith("a user item")) await events(9_001, [entered]);
+    await finish(runId);
+    expect((await f.task()).status).toBe(read ? "done" : "in_progress");
+    expect(await f.receipts()).toMatchObject([{ comment_id: comment.id, ...(read ? { run_id: runId } : { state: "waiting" }) }]);
+  }, 30_000);
+
+  it("a turn's own last word on a task that was handed on asks nobody for anything", async () => {
+    const f = await pair();
+    await f.working(f.b);
+    await db.update(issues).set({ assigneeAgentId: f.other }).where(eq(issues.id, f.b.issueId));
+    await f.svc.addComment(f.b.issueId, "The figures are in the report.", f.b);
+    expect(await f.receipts()).toMatchObject([{ kind: "note", state: "withdrawn", due_at: null }]);
   }, 30_000);
 
   it.each(["person", "cancel", "other", "sender"] as const)("%s closes over unread input", async who => {

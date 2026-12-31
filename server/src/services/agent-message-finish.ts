@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { agentMessages as messages, heartbeatRunEvents, heartbeatRuns, nativeRunResults, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
@@ -10,9 +10,34 @@ type Writer = Reader & Pick<Db, "update">;
 type Finish = { issueId: string; agentId?: string | null; runId?: string | null };
 const waiting = (issueId: string) => and(eq(messages.issueId, issueId), eq(messages.state, "waiting"));
 
+/**
+ * A provider that names no message on its user items (`<turn>:input:<message>`) still records one for each message that
+ * enters the conversation, in the order in which it had acknowledged them. The first item of a turn is the turn's own input.
+ * An acknowledgement alone says that the provider has the message, not that the model was given it; nor does a completed turn.
+ */
+async function enteredUnnamed(tx: Reader, runId: string, until: SQL | undefined, items: Array<{ seq: number; turn: string | null }>) {
+  const entered = new Map<string, number>();
+  for (const { turn } of items) if (turn) entered.set(turn, (entered.get(turn) ?? -1) + 1);
+  if (![...entered.values()].some(count => count > 0)) return [];
+  const e = heartbeatRunEvents;
+  const acknowledged = await tx.select({ turn: sql<string | null>`${e.payload}->'prpEvent'->>'turnId'`, item: sql<string | null>`${e.payload}->'prpEvent'->>'itemId'` })
+    .from(e).where(and(eq(e.runId, runId), until, sql`${e.eventType} = 'item.completed'`, sql`${e.sourceEventId} is not null`,
+      sql`${e.payload}#>>'{prpEvent,payload,kind}' = 'steering_acknowledgement'`)).orderBy(e.seq);
+  const ids = new Set<string>();
+  const seen = new Set<string>();
+  for (const { turn, item } of acknowledged) {
+    const id = item?.split(":steer:")[1];
+    if (!turn || !id || seen.has(id)) continue;
+    seen.add(id);
+    const left = entered.get(turn) ?? 0;
+    if (left > 0) { ids.add(id); entered.set(turn, left - 1); }
+  }
+  return [...ids];
+}
+
 // A wake that merely waited behind this run is not its input. Opening input
 // belongs to the run; in-turn input needs a provider event before its finish.
-async function inputForRun(tx: Reader, { issueId, agentId, runId }: Finish) {
+export async function inputForRun(tx: Reader, { issueId, agentId, runId }: Finish) {
   const ids = new Set<string>();
   if (!runId || !agentId) return ids;
   const snapshot = heartbeatRuns.contextSnapshot;
@@ -31,16 +56,18 @@ async function inputForRun(tx: Reader, { issueId, agentId, runId }: Finish) {
     if (typeof id === "string") ids.add(id);
   }
   const e = heartbeatRunEvents;
-  const events = await tx.select({ type: e.eventType, item: sql<string>`${e.payload}->'prpEvent'->>'itemId'` })
-    .from(e).where(and(eq(e.runId, runId), run.accepted ? sql`${e.createdAt} <= ${run.accepted}::timestamptz` : undefined,
+  const beforeFinish = run.accepted ? sql`${e.createdAt} <= ${run.accepted}::timestamptz` : undefined;
+  const events = await tx.select({ seq: e.seq, type: e.eventType, item: sql<string | null>`${e.payload}->'prpEvent'->>'itemId'`,
+    turn: sql<string | null>`${e.payload}->'prpEvent'->>'turnId'` })
+    .from(e).where(and(eq(e.runId, runId), beforeFinish,
       sql`(${e.eventType} = 'run.result.accepted' or
       (${e.sourceEventId} is not null and ${e.eventType} = 'item.started'
         and ${e.payload}#>>'{prpEvent,payload,kind}' = 'userMessage'))`)).orderBy(e.seq);
-  for (const event of events) {
-    if (event.type === "run.result.accepted") break;
-    const id = event.item?.split(":input:")[1];
-    if (id) ids.add(id);
-  }
+  const finish = events.find(event => event.type === "run.result.accepted");
+  const items = events.filter(event => event.type === "item.started" && (!finish || event.seq < finish.seq));
+  const named = items.flatMap(event => event.item?.split(":input:")[1] ?? []);
+  for (const id of named.length ? named
+    : await enteredUnnamed(tx, runId, finish ? sql`${e.seq} < ${finish.seq}` : beforeFinish, items)) ids.add(id);
   for (const id of Object.keys(run.releases ?? {})) ids.delete(id);
   return ids;
 }

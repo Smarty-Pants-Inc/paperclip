@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -64,6 +64,8 @@ describe("runner task reassignment", () => {
     expect(f.enqueueWakeup.mock.calls[0]![1].idempotencyKey).toEqual(f.enqueueWakeup.mock.calls[1]![1].idempotencyKey);
     expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.reassigned")))).toHaveLength(1);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.targetId))).toHaveLength(1);
+    // The reason goes along with the new agent's own start. As a request it would hold his finish up and start him twice.
+    expect(await db.execute(sql`select kind from agent_messages where issue_id = ${f.targetId}::uuid`)).toMatchObject([{ kind: "note" }]);
   });
 
   it("records human assignment fields for native creation and reassignment", async () => {
