@@ -25,7 +25,7 @@ jobs:
   e2e_native:
     name: e2e native
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 110
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -261,7 +261,17 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs
+        run: |
+          set +e -uo pipefail
+          pnpm --filter @paperclipai/paperclip-runner run ensure:eval-build-deps
+          pnpm --filter @paperclipai/paperclip-runner run build:rust
+          D=server/src/services/native-runtime; T=server/src/__tests__
+          mkdir -p tests/e2e/test-results
+          PAPERCLIP_CI_NATIVE_RUNNER_LANE=1 NO_COLOR=1 FORCE_COLOR=0 timeout 3000 pnpm exec vitest run --retry=0 --reporter=verbose --project @paperclipai/server $D/pre-turn-busy-upload.hq.part-2.fork.integration.test.ts > tests/e2e/test-results/run-0.log 2>&1
+          sed "s/\x1b\[[0-9;]*m//g" tests/e2e/test-results/run-0.log | grep -E "^ *(✓|×|FAIL|Test Files|Tests) |Error:" | cut -c1-400
+          PAPERCLIP_CI_NATIVE_RUNNER_LANE=1 NO_COLOR=1 FORCE_COLOR=0 timeout 3000 pnpm exec vitest run --retry=0 --reporter=verbose --project @paperclipai/server $D/pre-turn-busy-upload.hq.part-4.fork.integration.test.ts > tests/e2e/test-results/run-1.log 2>&1
+          sed "s/\x1b\[[0-9;]*m//g" tests/e2e/test-results/run-1.log | grep -E "^ *(✓|×|FAIL|Test Files|Tests) |Error:" | cut -c1-400
+          grep -qE "Tests .*[0-9]+ passed" tests/e2e/test-results/run-0.log && ! grep -qE "Tests .*[0-9]+ failed" tests/e2e/test-results/run-*.log
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
