@@ -196,9 +196,6 @@ export async function assignTask(
     if (opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
-    // Fork: the task is locked here. "force" overrules another run, not a person who waits.
-    if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: resolvedAgentId }, opts?.actorRunId ?? null);
-
     const now = new Date();
     const clearingLease = hasActiveWork(issue);
     const shouldPromoteBacklog =
@@ -208,6 +205,8 @@ export async function assignTask(
     const nextStatus: IssueStatus = shouldPromoteBacklog || shouldReturnLeasedToTodo
       ? "todo"
       : (issue.status as IssueStatus);
+    // Fork: the task is locked here. "force" overrules another run, not a person who waits. The status counts too: it can change without a new agent.
+    if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: resolvedAgentId, status: nextStatus }, opts?.actorRunId ?? null);
 
     if (clearingLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
