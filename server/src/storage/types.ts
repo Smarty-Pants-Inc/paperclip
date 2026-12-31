@@ -65,6 +65,13 @@ export interface HeadObjectResult {
   contentLength?: number;
   etag?: string;
   lastModified?: Date;
+  /** The object version the store would serve now, when it reports one. */
+  versionId?: string;
+}
+
+export interface HeadObjectInput extends Pick<GetObjectInput, "objectKey" | "signal"> {
+  /** Send one request and never repeat it, whatever comes back. For a check that the caller can do without. */
+  singleAttempt?: boolean;
 }
 
 export interface PresignObjectInput {
@@ -86,7 +93,7 @@ export interface StorageProvider {
   readonly immutableObjectNamespace?: string;
   putObject(input: PutObjectInput): Promise<void | PutObjectReceipt>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
-  headObject(input: GetObjectInput): Promise<HeadObjectResult>;
+  headObject(input: HeadObjectInput): Promise<HeadObjectResult>;
   deleteObject(input: DeleteObjectInput): Promise<void>;
 
   presignPutObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
@@ -131,7 +138,7 @@ export interface StorageService {
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
-  headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal">): Promise<HeadObjectResult>;
+  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "singleAttempt">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;

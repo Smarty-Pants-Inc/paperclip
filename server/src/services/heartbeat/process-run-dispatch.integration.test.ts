@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, controllerInstances, createDb, heartbeatRuns,
+import { agents, agentTaskSessions, authUsers, companies, companyMemberships, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns,
   environmentLeases, environments, issues, nativeRunFinalizations, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 
@@ -167,4 +167,39 @@ describe("warm follow-up placement", () => {
       for (const id of [f.runId, f.busy]) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
     }
   });
+
+  // The last turn has ended, but the server that holds the conversation is still tidying up after it and takes no new turn
+  // until then. Its mark for the end of that is the event 'task.run.measured'. The next turn was made 13 seconds ago.
+  async function afterTidying(ended: number, tidiedAgo: number | null) {
+    const f = await followUp("ended"), now = Date.now();
+    await db.update(heartbeatRuns).set({ finishedAt: new Date(now - ended) }).where(eq(heartbeatRuns.id, f.prior));
+    await db.update(heartbeatRuns).set({ createdAt: new Date(now - 13_000) }).where(eq(heartbeatRuns.id, f.runId));
+    const mark = (at: number) => db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: f.prior, seq: 1,
+      eventType: "lifecycle", stream: "system", level: "info", message: "task.run.measured", payload: { phase: "task.run.measured" }, createdAt: new Date(at) });
+    if (tidiedAgo !== null) await mark(now - tidiedAgo);
+    return { ...f, now, mark, done: () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId)) };
+  }
+
+  // A person's Stop interrupts the turn, but its session goes on: such a turn ends as succeeded, and the holder still has the conversation.
+  it.each([["the last turn ended well", null], ["a person stopped it and it ended as succeeded", { personStop: { requestedAt: new Date().toISOString() } }]] as const)(
+    "a peer leaves the next turn to the holder for as long as it is tidying up, and the holder takes it then: %s", async (_how, resultJson) => {
+    const f = await afterTidying(14_000, null);
+    await db.update(heartbeatRuns).set({ resultJson }).where(eq(heartbeatRuns.id, f.prior));
+    try {
+      const waits = await peer.request(f);
+      expect(waits).toMatchObject({ claimed: null, status: "queued" });
+      expect(waits.nextAt, "it looks again soon").toBeLessThanOrEqual(Date.now() + 3_000);
+      await f.mark(Date.now());
+      expect(await peer.request(f), "the holder has its time after the tidying").toMatchObject({ claimed: null, status: "queued" });
+      expect(await owner.request(f)).toMatchObject({ claimed: owner.bootId, status: "running", sourceRunId: f.prior, waitingOn: null });
+    } finally { await f.done(); }
+  });
+
+  it.each([["the holder had its time after the tidying and did not take it", 28_000, 13_000, "succeeded"], ["the holder hangs in its tidying", 31_000, null, "succeeded"],
+    ["the last turn was cancelled, and its end can take many minutes", 14_000, null, "cancelled"], ["the last turn failed", 14_000, null, "failed"]] as const)(
+    "a peer takes the next turn: %s", async (_why, ended, tidiedAgo, status) => {
+      const f = await afterTidying(ended, tidiedAgo);
+      await db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, f.prior));
+      try { expect(await peer.request(f)).toMatchObject({ claimed: peer.bootId, status: "running" }); } finally { await f.done(); }
+    });
 });

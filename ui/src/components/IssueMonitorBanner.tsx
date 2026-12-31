@@ -238,8 +238,11 @@ export function buildMonitorSurfaceCopy(
   switch (derived.state) {
     case "scheduled":
     case "retrying":
-      bannerTitle = isScheduledRetryOnly ? `Agent resumes ${eta}` : `Waiting on monitor — resumes ${eta}`;
-      stripTitle = `Resumes ${eta}`;
+      // Fork: a look the agent booked for itself blocks nobody. Say first that a
+      // message is answered now; "Resumes in 2h" read as if the task were asleep.
+      bannerTitle = isScheduledRetryOnly ? `Agent resumes ${eta}` : "You can write any time";
+      stripTitle = isScheduledRetryOnly ? `Resumes ${eta}` : "You can write any time";
+      if (!isScheduledRetryOnly) statusHint = `The agent also checks back by itself ${eta}`;
       break;
     case "due-now":
       bannerTitle = isScheduledRetryOnly ? "Agent retry due now" : "Waiting on monitor — due now";
@@ -254,7 +257,7 @@ export function buildMonitorSurfaceCopy(
       break;
   }
 
-  const attemptLabel = derived.attemptCount >= 1 ? `Attempt ${derived.attemptCount}` : null;
+  const attemptLabel = derived.attemptCount >= (isScheduledRetryOnly ? 1 : 2) ? `Attempt ${derived.attemptCount}` : null;
   const serviceLabel = derived.serviceName ? `Watching: ${derived.serviceName}` : null;
 
   const bannerMeta = [statusHint, `${absolute} (your time)`, attemptLabel, serviceLabel].filter(

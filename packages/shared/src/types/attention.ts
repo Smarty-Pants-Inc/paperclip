@@ -140,6 +140,12 @@ export interface AttentionItemDismissal {
   isActive: boolean;
 }
 
+type AttentionBlockingIssue = {
+  id: string | null;
+  identifier: string | null;
+  title: string | null;
+};
+
 export type AttentionItemDetail =
   | {
       kind: "approval";
@@ -192,11 +198,8 @@ export type AttentionItemDetail =
     }
   | {
       kind: "blocker";
-      blockingIssue: {
-        id: string | null;
-        identifier: string | null;
-        title: string | null;
-      } | null;
+      blockingIssue: AttentionBlockingIssue | null;
+      additionalBlockingIssues?: AttentionBlockingIssue[];
       blockedTaskCount?: number;
       images: AttentionDetailImage[];
     }
