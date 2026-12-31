@@ -196,6 +196,7 @@ interface TaskChatComposerProps {
   onWorkModeChange?: (mode: IssueWorkMode) => Promise<void> | void;
   disabled?: boolean;
   disabledReason?: string | null;
+  awaitsReturns?: boolean; // looks as usual, but takes no text and sends nothing yet
   resendHeld?: boolean; // keep a waiting send, but send nothing by itself
   placeholder?: string;
   /** Preferred upload path: attaches the file to the task (mirrors legacy). */
@@ -409,6 +410,7 @@ export function TaskChatComposer({
   onWorkModeChange,
   disabled = false,
   disabledReason,
+  awaitsReturns = false,
   resendHeld = false,
   placeholder,
   onAttachImage,
@@ -1197,11 +1199,11 @@ export function TaskChatComposer({
     (showAssignee || showConversationModel) && Boolean(companyId && modelAgents), modelRetry ? modelRetry.pending : null,
     showSecondaryStop, showStop, splitSend, noteOnly].join("|");
   useLayoutEffect(() => fitPhoneRow(), [fitPhoneRow, phoneControls]);
-  const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
+  const sendDisabled = disabled || awaitsReturns || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
 
   async function submit(mode?: ChatSendMode, reopenTask = false) {
-    if (disabled || (pause && !canResetPausedConversation)) return;
+    if (disabled || awaitsReturns || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
       if (parseSwarmCommand(bodyRef.current)) {
@@ -1710,10 +1712,18 @@ export function TaskChatComposer({
 
   // Swapping editors can lose a new task's draft. Stop also needs synchronous setValue and caret restore.
   const ComposerEditor = MarkdownEditor;
+  // Whoever pressed the box while it took no text yet gets the caret as soon as it does.
+  const pressedWhileHeldRef = useRef(false);
+  useEffect(() => {
+    if (awaitsReturns || !pressedWhileHeldRef.current) return;
+    pressedWhileHeldRef.current = false;
+    requestAnimationFrame(() => { if (!document.activeElement || document.activeElement === document.body) editorRef.current?.focus(); });
+  }, [awaitsReturns]);
   // Share the editor instance/handlers between the legacy layout and the phone row.
   const composerInput = (
     <div
       data-testid="task-chat-composer-input"
+      onPointerDown={awaitsReturns ? () => { pressedWhileHeldRef.current = true; } : undefined}
       className={phoneRow ? undefined : "min-h-(--sz-48px)"}
       onScrollEndCapture={phoneRow ? (event) => {
         const field = event.target;
@@ -1745,7 +1755,7 @@ export function TaskChatComposer({
             ? (disabledReason ?? "Composer disabled")
             : effectivePlaceholder
         }
-        readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
+        readOnly={disabled || awaitsReturns || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
         mentions={mentions}
         actionCommands={editorActionCommands}
         onSubmit={() => void submit()}
