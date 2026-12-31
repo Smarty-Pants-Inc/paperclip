@@ -1,4 +1,6 @@
+import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { mergeAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -2042,6 +2044,7 @@ export function mergeCoalescedContextSnapshot(
     incoming.forceFreshSession === true
   ) {
     merged.forceFreshSession = true;
+    mergeAsksForNew(merged, existing, incoming); // Fork: a new conversation that was asked for wins.
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
@@ -3206,6 +3209,8 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
+    // Fork: other agents' answers that waited until a person continued a refused task (refused-task-hold.fork.ts).
+    ...(Array.isArray(input.contextSnapshot.savedInteractionIds) ? { savedInteractionIds: input.contextSnapshot.savedInteractionIds } : {}),
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
@@ -3240,7 +3245,9 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        // Fork: the turn before was stopped, and this run has taken the place of its continuation.
+        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+          freshSession: input.contextSnapshot.forceFreshSession === true }),
     interactionKind,
     interactionStatus,
     interactionId,

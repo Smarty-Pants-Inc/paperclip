@@ -1,3 +1,9 @@
+import { controllerInstances } from "@paperclipai/db";
+import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
+import { warmSessionBackupOwed } from "./environment-runtime.js";
+import { LEASE_RELEASE_DEFERRAL_KEY } from "./environment-lease-release-deferral.js";
+import { WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
+import { WARM_SANDBOX_IDLE_TIMEOUT_KEY } from "./warm-sandbox-expiry.js";
 import { inspectWorkspaceSource } from "./workspace-source-inspection.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "./adapter-execution-control.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
@@ -45,6 +51,85 @@ vi.mock("./environment-execution-target.js", async importOriginal => {
 
 describe("automatic retained workspace recovery", () => {
   useWorkspaceRecoveryFixture(targets);
+
+  describe("a finished run whose own server still saves its session (fork)", () => {
+    // This process is the second server: it holds no session. The first one is a live row of the server list.
+    async function onAnotherServer(options: { status?: "failed" | "cancelled"; mark?: number | null; finishedAt?: number; peerUp?: boolean; savedAt?: number } = {}) {
+      const f = await failedWarmSource(true);
+      const boot = randomUUID(), now = Date.now(), finishedAt = new Date(options.finishedAt ?? now);
+      await db.insert(controllerInstances).values({ bootId: boot, processSpace: "peer", pid: 4_194_303,
+        leaseExpiresAt: new Date(now + (options.peerUp === false ? -1_000 : 120_000)) });
+      const [run] = await db.update(heartbeatRuns).set({ status: options.status ?? "failed", startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt, processPid: 4_194_303 })
+        .where(eq(heartbeatRuns.id, f.runId)).returning();
+      const mark = options.mark === undefined ? now : options.mark;
+      const metadata = { [WARM_SANDBOX_IDLE_TIMEOUT_KEY]: 300_000,
+        [ENVIRONMENT_LEASE_CONTROLLER_KEY]: { bootId: boot, pid: 4_194_303, hostHash: "peer", processStartedAt: null },
+        ...(mark === null ? {} : { [WARM_CLOSE_OWED_KEY]: { leaseId: f.lease.id, since: new Date(mark).toISOString(), failedCloses: 0 },
+          [LEASE_RELEASE_DEFERRAL_KEY]: { reason: "release_skipped", attempts: 1, retryAt: new Date(now + 30_000).toISOString(),
+            failingSince: new Date(now).toISOString(), attemptedByBootIds: [boot], providerResourceDisposition: "stop_and_retain" } }),
+        ...(options.savedAt === undefined ? {} : { nativeHarnessBackup: { completedAt: new Date(finishedAt.getTime() + options.savedAt).toISOString() } }) };
+      await db.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null,
+        metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination') || ${JSON.stringify(metadata)}::jsonb` }).where(eq(environmentLeases.id, f.lease.id));
+      const heartbeat = heartbeatService(db, { environmentRuntime: f.environmentRuntime });
+      const leaseNow = async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id)))[0]!;
+      const deadlines: number[] = [];
+      const sweep = () => heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, leaseId: f.lease.id, onDeferredDeadline: at => deadlines.push(at) });
+      const release = () => heartbeat.releaseEnvironmentLeasesForRun({ runId: f.runId, companyId: f.companyId, agentId: run!.agentId,
+        status: run!.status, providerResourceDisposition: "stop_and_retain" });
+      return { ...f, leaseNow, sweep, release, deadlines };
+    }
+
+    it("leaves the sandbox up, looks again soon, and does not count that as an attempt", async () => {
+      const f = await onAnotherServer();
+      for (let pass = 0; pass < 8; pass++) await f.sweep();
+      expect(await f.leaseNow()).toMatchObject({ status: "active", metadata: { [LEASE_RELEASE_DEFERRAL_KEY]: { attempts: 1 } } });
+      expect(f.deadlines).toHaveLength(8);
+      expect(Math.max(...f.deadlines)).toBeLessThanOrEqual(Date.now() + 30_000);
+    });
+
+    it.each([["after its hold is recorded", undefined], ["before its hold is recorded", null]] as const)("a release on another server does not stop it %s", async (_name, mark) => {
+      const f = await onAnotherServer({ mark });
+      await f.release();
+      expect(await f.leaseNow()).toMatchObject({ status: "active" });
+    });
+
+    // With PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT a finished turn is saved in the background while its session stays open; the
+    // close saves once more, and reads the agent's files after that. So no save says that the run's own server is done.
+    it.each([
+      ["the early save came before the run's end", { savedAt: -160 }],
+      ["the early save came before the run's end, and the hold is not recorded yet", { savedAt: -160, mark: null }],
+      ["the early save came after the run's end, and the hold is not recorded yet", { savedAt: 160, mark: null }],
+      ["the closing save is there, and the close still runs", { savedAt: 3_000 }],
+    ] as const)("leaves the sandbox to its own server when %s", async (_name, options) => {
+      const f = await onAnotherServer(options);
+      await f.release();
+      await f.sweep();
+      expect(await f.leaseNow()).toMatchObject({ status: "active" });
+      expect(f.deadlines).toHaveLength(1);
+    });
+
+    it.each([
+      ["the hold is over", { mark: Date.now() - WARM_CLOSE_HOLD_MS - 1_000, finishedAt: Date.now() - WARM_CLOSE_HOLD_MS - 1_000 }],
+      ["that server is gone", { peerUp: false }],
+      ["that server is gone after its save", { peerUp: false, savedAt: 3_000 }],
+      ["a person stopped the run", { status: "cancelled" }],
+    ] as const)("stops and keeps the sandbox at once when %s", async (_name, options) => {
+      const f = await onAnotherServer(options);
+      await f.sweep();
+      expect((await f.leaseNow()).status).not.toBe("active");
+      if ("status" in options) return;
+      // Stopped and kept: the work is still there to be saved.
+      await recoverRetainedWorkspace(f.input);
+      expect(await readFile(path.join(f.host, "saved.txt"), "utf8")).toBe("finished work\n");
+    });
+
+    it("does not take a save from before the run's end for the close's own, until the release has closed the session", async () => {
+      const early = await onAnotherServer({ savedAt: -160, mark: null }), closed = await onAnotherServer({ savedAt: 0, mark: null });
+      expect(await warmSessionBackupOwed(db, await early.leaseNow())).toBe(true);
+      expect(await warmSessionBackupOwed(db, { ...await early.leaseNow(), status: "retained" })).toBe(false);
+      expect(await warmSessionBackupOwed(db, await closed.leaseNow())).toBe(false);
+    });
+  });
 
 
   it("unblocks a pending workspace selection only after a superseded retry's real files are preserved", async () => {

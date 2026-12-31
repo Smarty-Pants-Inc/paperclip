@@ -14,6 +14,7 @@ import { readFailedPreparationSettlement } from "./failed-preparation-settlement
 import { failedPreparationOwnsBoundedRetry } from "./failed-preparation-retry.js";
 import { hasVerifiedPreparationLog } from "./verified-preparation-log.js";
 import { executionStartedEventPredicate, isPreDispatchResourceWait, noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.js";
+import { claimedOnlyForRetry } from "./native-runtime/same-run-resume-disposition.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "status" | "startedAt" | "finishedAt" | "runtimeMode" |
@@ -320,8 +321,9 @@ export async function cancelledNativeStartupRunIds(
       cancellation?.beforeNativeSelection === true;
     const neverClaimed = run.runtimeMode === "native" && Boolean(coordinator) &&
       ["observed", "terminal_failure"].includes(coordinator!.phase) && coordinator!.attempt === 0 &&
-      coordinator!.controllerGeneration === 0 && !coordinator!.controllerBootId &&
-      !coordinator!.controllerPid && !coordinator!.leaseOwner && !coordinator!.leaseExpiresAt &&
+      // Fork: a retry stopped while it was prepared leaves the name of the controller that prepared it.
+      (coordinator!.controllerGeneration === 0 && !coordinator!.controllerBootId && !coordinator!.controllerPid
+        || claimedOnlyForRetry(coordinator!)) && !coordinator!.leaseOwner && !coordinator!.leaseExpiresAt &&
       !coordinator!.resultId && !coordinator!.failureDetail?.successorRunId;
     if (!beforeSelection && !neverClaimed) continue;
     const settled = beforeDispatch || unclaimedWorkspaceRetry || typeof run.resultJson?.startupPreparationSettledAt === "string";

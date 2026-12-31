@@ -2,6 +2,7 @@ import type { ConnectionAvailability, ConnectionReplay } from "../connection-ins
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { conversationsGoBack } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -267,6 +268,8 @@ export interface HeartbeatRuntimeSelectionInput {
     }) | null;
     isDotRun: boolean;
     projectRepositoryPaths: string[];
+    /** Fork: the provider's own look at the sandbox of an earlier lease. */
+    inspectLease?: Parameters<typeof import("../native-runtime/last-saved-turn.fork.js")["goBackToLastSavedTurn"]>[1]["inspect"];
     onCheckpoint?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onCheckpoint"];
     onPhase?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onPhase"];
   };
@@ -943,6 +946,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           )
         : Promise.resolve(undefined),
     ]);
+    // Fork: before anything is chosen from the newest turn, be sure that it can still be opened.
+    const savedSessionId = run.nativeSessionId ?? taskResumeSessionId;
+    if (conversationsGoBack() && savedSessionId && !isDotRun && !persistedNativeExecutionInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
+      const { goBackToLastSavedTurn } = await import("../native-runtime/last-saved-turn.fork.js");
+      await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
+        createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise });
+    }
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
     resumeStatePromise.catch(() => {});
@@ -1039,6 +1049,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       typeof rebindNativeSessionCheckpoint
     > = null;
     const persistedProfile = persistedRunnerProfile;
+    // Also for a run started again on its saved input: it can open a new conversation too. The Runner asks for the handoff
+    // only then, never for a conversation it recovered.
+    // The handoff masks its own text with the same strict union (native-session-handoff.ts).
+    getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
     if (persistedNativeExecutionInput) {
       nativeExecution = persistedNativeExecutionInput;
       toolRefreshOnResume = persistedProfile.nativeToolRefreshOnResume === true;
@@ -1189,8 +1203,6 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // planningContext.sha256 below stays the stored plan's receipt.
       const storedPlanMarkdown = pinnedPlan?.body ?? "";
       const pinnedPlanMarkdown = maskForProvider(storedPlanMarkdown);
-      // The handoff masks its own text with the same strict union (native-session-handoff.ts).
-      getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
         || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))

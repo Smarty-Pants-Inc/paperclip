@@ -1,3 +1,4 @@
+import { withdrawContinuationOfStoppedRun } from "./cap-start.fork.js";
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -39,8 +40,9 @@ import { hasPendingNativeChildCompletion } from "./native-child-completion-deliv
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
 import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
+import { wentBackUnheard } from "./last-saved-turn-pin.fork.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
-import { PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { isOpenAiFlagRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
@@ -2084,7 +2086,7 @@ export async function finalizeNativeRun(input: {
         ? readNativePlanWait(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId })
         : Promise.resolve(null),
       acceptedOutcome
-        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, initialPiRefusal: false })
+        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null, piRefusal: false, initialPiRefusal: false })
         : readPersistedNativeFailureEvidence(input.db, run, resultRow.turnId, envelope.terminal as PrpTerminalState),
       !reviewContext
         ? hasPendingNativeChildCompletion(input.db, childCompletionRecipient)
@@ -2120,8 +2122,7 @@ export async function finalizeNativeRun(input: {
         (!planWait || nativeSha256(planWait.result) !== nativeSha256(result))) {
       throw new Error("native_plan_wait_authority_lost");
     }
-    const { providerFailure, turnFailure, providerExplanation, initialPiRefusal } = unwrapSettled(failureEvidenceSettled);
-    const policyRefusal = initialPiRefusal && !reviewContext && !isConversation(authoritativeIssue);
+    const { providerFailure, turnFailure, providerExplanation, piRefusal, initialPiRefusal } = unwrapSettled(failureEvidenceSettled);
     const ownsProviderFailureDecision =
       (!authoritativeIssue.executionRunId || authoritativeIssue.executionRunId === run.id) &&
       (reviewContext ? nativeReview?.interaction.status === "pending"
@@ -2182,6 +2183,7 @@ export async function finalizeNativeRun(input: {
         : Promise.resolve(false),
       terminalState === "failed" && ownsProviderFailureDecision && !reviewContext
         ? isFailedTurnContinuationRun(input.db, run, authoritativeIssue.id)
+          .then(async used => used && !await wentBackUnheard(input.db, { companyId: run.companyId, runId: run.id })) // Fork
         : Promise.resolve(false),
       assessment.reportedDisposition === "yielded" &&
         (externalChatResponseWaitAuthorization === "authorized" || monitorWaitAt !== null)
@@ -2200,6 +2202,10 @@ export async function finalizeNativeRun(input: {
       await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
         { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
+    // Fork: a refusal after some work holds the task as one at the first call does. Only OpenAI's flag goes on once there.
+    // A refused review is held where a lost review is asked again (pending-native-review-recovery.ts).
+    const policyRefusal = (initialPiRefusal || (piRefusal && (failedTurnContinuationUsed || !isOpenAiFlagRefusal(providerExplanation))))
+      && !reviewContext && !isConversation(authoritativeIssue);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
@@ -2218,6 +2224,8 @@ export async function finalizeNativeRun(input: {
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerPolicyRefused: policyRefusal,
+      blockNamesNoPerson: !authoritativeIssue.unblockDescriptor ||
+        (typeof authoritativeIssue.unblockDescriptor.owner === "object" && "agentId" in authoritativeIssue.unblockDescriptor.owner),
       providerFailureSuperseded: (providerFailure?.errorCode === "native_provider_overloaded" || policyRefusal) && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
       toolCallLimitStopped: capSequence !== null,
@@ -2681,6 +2689,9 @@ export async function finalizeNativeRun(input: {
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;
+      // Fork: a person pressed Stop after the decision above, on the run they still saw.
+      if (updatedRun && nativeRunTurnStopRequested(updatedRun.resultJson))
+        await withdrawContinuationOfStoppedRun(input.db, updatedRun, coordinator.issueId);
       // A run that left running wakes its workspace-busy waiters after the
       // commit, never under this transaction's run lock.
       if (input.projectRunStatus && projection?.before.status === "running")

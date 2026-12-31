@@ -22,9 +22,11 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
+import { conversationsGoBack, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { personsPiCrash } from "./native-terminal-hold.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
@@ -34,6 +36,7 @@ import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { claimedOnlyForRetry } from "./same-run-resume-disposition.js";
 
 export type NativeToolExecutionTargetKind = "local" | "remote";
 
@@ -461,10 +464,17 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     } catch { /* measuring only */ }
     return null;
   }
+  // Fork: this run goes on from the last saved turn. The turns behind it are neither resumed from nor searched again.
+  const back = conversationsGoBack() && input.currentRunId ? await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId }) : null;
+  if (back) {
+    const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
+    return saved?.id === back.savedRunId ? saved : null;
+  }
   const barrier = await selectNativeSessionResumeBarrier(db, input, []);
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
+    if (await personsPiCrash(db, { ...input, runId: input.currentRunId }, barrier.id)) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     const pin = await readKeptRestart(db, input, barrier);
     if (pin && !pin.stage) return { ...barrier, [keptForSuccessor]: input.currentRunId };
     if (pin?.stage) {
@@ -501,6 +511,11 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
       (checkpoint.cursor == null || isDeepStrictEqual(checkpoint.cursor, source.cursor));
   });
   return inherited ? selected : barrier;
+}
+
+/** Fork: the newest run of this session but these. The caller proves of each of them that it says nothing more than the run before it. */
+export function findNativeSessionRunBefore(db: Db, input: NativeSessionResumeSelection, runIds: string[]) {
+  return selectNativeSessionResumeBarrier(db, input, runIds);
 }
 
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
@@ -629,6 +644,8 @@ export async function nativeRunHasNoProviderWork(db: Db,
     resultId: nativeRunFinalizations.resultId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
     controllerPid: nativeRunFinalizations.controllerPid,
+    attempt: nativeRunFinalizations.attempt, recoveryHistory: nativeRunFinalizations.recoveryHistory,
+    controllerBootId: nativeRunFinalizations.controllerBootId, controllerGeneration: nativeRunFinalizations.controllerGeneration,
     processStart: sql<boolean>`exists (select 1 from ${heartbeatRunEvents}
       where ${heartbeatRunEvents.companyId} = ${heartbeatRuns.companyId} and ${heartbeatRunEvents.runId} = ${heartbeatRuns.id}
         and ${heartbeatRunEvents.eventType} in (${sql.join(OWN_PROCESS_START_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}))`,
@@ -669,7 +686,9 @@ export async function nativeRunHasNoProviderWork(db: Db,
         evidence.processPid !== null || evidence.processGroupId !== null || evidence.processStartedAt !== null)) return false;
   }
   const noProviderWork = (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
-    evidence.processStartedAt === null && evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart)) &&
+    evidence.processStartedAt === null && evidence.leaseOwner === null &&
+    // Fork: the server's own retry names its controller before it is prepared. That is no executor's claim.
+    (evidence.controllerPid === null || claimedOnlyForRetry(evidence)) && !evidence.processStart)) &&
     (options.allowDispatchHandoff || evidence.dispatchHandedOffAt == null) &&
     record(evidence.profile?.nativeControllerRecovery).schema !== "paperclip.native-controller-recovery.v1" &&
     checkpoint.activeTurnId == null &&

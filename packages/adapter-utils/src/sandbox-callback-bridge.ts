@@ -14,6 +14,7 @@ import {
   type SandboxCallbackBridgeBody,
 } from "./sandbox-callback-bridge-body.js";
 import type { BridgeBodyReservation } from "./http2-bridge-server.js";
+import { PAPERCLIP_RUNNER_INGRESS_PORT } from "./runner-connectivity.js";
 
 import {
   runWithoutActiveStep,
@@ -53,6 +54,8 @@ function requestChangesNothing(text: string): boolean {
   }
 }
 const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
+/** Fork: how often the system is asked for a port before the bridge gives up on one that is not the Runner's. */
+export const BRIDGE_PORT_MAX_ASKS = 10;
 // A `BridgeBodyReservation` owner (`http2-bridge-server.ts`) now bounds the
 // process-wide total of live request and response body bytes at
 // `HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES` (1 GiB), so this per-body limit can
@@ -2025,16 +2028,64 @@ export async function startSandboxCallbackBridgeServer(input: {
     maxBodyBytes: input.maxBodyBytes,
   });
   const nodeCommand = input.nodeCommand?.trim() || "node";
-  const startResult = await runSandboxBridgeControlCommand(input.runner, {
+  // Fork: this start's own program, whoever else has a bridge in this folder; and the word that this start has fallen,
+  // for a launch that the sandbox carries out only after that.
+  const own = path.posix.join(input.queueDir, `server-${randomUUID()}`);
+  const ownPidFile = `${own}.pid`, fallenFile = `${own}.fallen`;
+  /** Ends this start's program. A failed end is told and tried once more, inside the same time limit. */
+  const end = async (fallen: boolean): Promise<void> => {
+    const command = [
+      ...(fallen ? [`mkdir -p ${shellQuote(input.queueDir)} && : > ${shellQuote(fallenFile)}`] : []),
+      `if [ -s ${shellQuote(ownPidFile)} ]; then`,
+      `  pid="$(cat ${shellQuote(ownPidFile)})"`,
+      "  kill \"$pid\" 2>/dev/null || true",
+      "  i=0",
+      "  while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 40 ]; do",
+      "    i=$((i + 1))",
+      "    sleep 0.05",
+      "  done",
+      "fi",
+      `rm -f ${shellQuote(ownPidFile)} ${shellQuote(directories.pidFile)} ${shellQuote(directories.readyFile)}`,
+    ].join("\n");
+    const action = "stop sandbox callback bridge";
+    const twice: CommandManagedRuntimeRunner["execute"] = async (stop) => {
+      const once = async () => requireSuccessfulResult(action, await input.runner.execute(stop));
+      return once().catch(() => {
+        console.warn(`[paperclip] The sandbox callback bridge in ${input.queueDir} did not end; trying once more.`);
+        return once();
+      });
+    };
+    try {
+      await runSandboxBridgeControlCommand({ ...input.runner, execute: twice }, {
+        command: shellCommand,
+        args: shellCommandArgs(command),
+        cwd: input.remoteCwd,
+        env: { [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE },
+        timeoutMs,
+      });
+    } catch (error) {
+      console.warn(`[paperclip] The sandbox callback bridge in ${input.queueDir} may still run: it could not be ended.`);
+      throw error;
+    }
+  };
+  /** The start falls with its own error, and takes with it the program that it began, or that the sandbox still begins. */
+  const fall = async (error: unknown): Promise<never> => {
+    await end(true).catch(() => undefined);
+    throw error;
+  };
+  await runSandboxBridgeControlCommand(input.runner, {
     command: shellCommand,
     args: shellCommandArgs(
       [
         `mkdir -p ${shellQuote(directories.requestsDir)} ${shellQuote(directories.responsesDir)} ${shellQuote(directories.logsDir)}`,
+        `[ ! -e ${shellQuote(fallenFile)} ] || exit 1`,
         `rm -f ${shellQuote(directories.readyFile)} ${shellQuote(directories.pidFile)}`,
         `nohup ${shellQuote(nodeCommand)} ${shellQuote(remoteEntrypoint)} ` +
           `>> ${shellQuote(directories.logFile)} 2>&1 < /dev/null &`,
         "pid=$!",
         `printf '%s\\n' \"$pid\" > ${shellQuote(directories.pidFile)}`,
+        `printf '%s\\n' \"$pid\" > ${shellQuote(ownPidFile)}`,
+        `[ ! -e ${shellQuote(fallenFile)} ] || kill $!`,
         "printf '{\"pid\":%s}\\n' \"$pid\"",
       ].join("\n"),
     ),
@@ -2044,8 +2095,7 @@ export async function startSandboxCallbackBridgeServer(input: {
       ...env,
     },
     timeoutMs,
-  });
-  requireSuccessfulResult("start sandbox callback bridge", startResult);
+  }).then((result) => requireSuccessfulResult("start sandbox callback bridge", result)).catch(fall);
 
   const readyResult = await runShell(
     input.runner,
@@ -2070,16 +2120,15 @@ export async function startSandboxCallbackBridgeServer(input: {
     ].join("\n"),
     timeoutMs,
     shellCommand,
-  );
-  requireSuccessfulResult("wait for sandbox callback bridge readiness", readyResult);
+  ).then((result) => requireSuccessfulResult("wait for sandbox callback bridge readiness", result)).catch(fall);
 
   let readyData: { host?: string; port?: number; baseUrl?: string; pid?: number };
   try {
     readyData = JSON.parse(readyResult.stdout.trim()) as { host?: string; port?: number; baseUrl?: string; pid?: number };
   } catch (error) {
-    throw new Error(
+    return fall(new Error(
       `Sandbox callback bridge wrote invalid readiness JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    ));
   }
 
   const host = typeof readyData.host === "string" && readyData.host.trim().length > 0
@@ -2087,7 +2136,7 @@ export async function startSandboxCallbackBridgeServer(input: {
     : "127.0.0.1";
   const port = typeof readyData.port === "number" && Number.isFinite(readyData.port) ? readyData.port : 0;
   if (!port) {
-    throw new Error("Sandbox callback bridge did not report a listening port.");
+    return fall(new Error("Sandbox callback bridge did not report a listening port."));
   }
   const baseUrl =
     typeof readyData.baseUrl === "string" && readyData.baseUrl.trim().length > 0
@@ -2100,33 +2149,7 @@ export async function startSandboxCallbackBridgeServer(input: {
     port,
     pid: typeof readyData.pid === "number" && Number.isFinite(readyData.pid) ? readyData.pid : 0,
     directories,
-    stop: async () => {
-      const stopResult = await runSandboxBridgeControlCommand(input.runner, {
-        command: shellCommand,
-        args: shellCommandArgs(
-          [
-            `if [ -s ${shellQuote(directories.pidFile)} ]; then`,
-            `  pid="$(cat ${shellQuote(directories.pidFile)})"`,
-            "  kill \"$pid\" 2>/dev/null || true",
-            "  i=0",
-            "  while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 40 ]; do",
-            "    i=$((i + 1))",
-            "    sleep 0.05",
-            "  done",
-            "fi",
-            `rm -f ${shellQuote(directories.pidFile)} ${shellQuote(directories.readyFile)}`,
-          ].join("\n"),
-        ),
-        cwd: input.remoteCwd,
-        env: {
-          [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE,
-        },
-        timeoutMs,
-      });
-      if (stopResult.timedOut) {
-        throw new Error(buildRunnerFailureMessage("stop sandbox callback bridge", stopResult));
-      }
-    },
+    stop: () => end(false),
   };
 }
 
@@ -2802,12 +2825,25 @@ async function runFileGateway() {
       process.exit(1);
     }
   });
-  server.listen(port, host, async () => {
-    clearInterval(bindKeepalive);
+  // Fork: asked for any free port, the system now and then gives the Runner's own, and then no Runner can start here.
+  // Give it back and ask again. Looking first would not do: the system can give it right after the look.
+  let portAsks = 1;
+  const onListening = async () => {
     const address = server.address();
     if (!address || typeof address === "string") {
+      clearInterval(bindKeepalive);
       throw new Error("Bridge server did not expose a TCP address.");
     }
+    if (port === 0 && address.port === ${PAPERCLIP_RUNNER_INGRESS_PORT}) {
+      if (portAsks >= ${BRIDGE_PORT_MAX_ASKS}) {
+        process.stderr.write("[paperclip-bridge] the system gave the Runner's port " + address.port + " each of " + portAsks + " times; the bridge does not start\\n");
+        process.exit(1);
+      }
+      portAsks += 1;
+      server.close(() => server.listen(port, host, onListening));
+      return;
+    }
+    clearInterval(bindKeepalive);
     const ready = {
       pid: process.pid,
       host,
@@ -2821,7 +2857,8 @@ async function runFileGateway() {
     // The readiness file is on disk, so the host will adopt this process.
     // From here on an uncaught fault must not kill the listener.
     gatewayReady = true;
-  });
+  };
+  server.listen(port, host, onListening);
 }
 
 // ---------------------------------------------------------------------------

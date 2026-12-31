@@ -15,6 +15,22 @@ cd -- "$1"
 shift
 tar --format=gnu --sort=name --numeric-owner --owner=0 --group=0 --mtime=@0 --hard-dereference "$@" -cf - . | sha256sum`;
 
+const wholeTree = (result: { stdout: string; stderr: string }) =>
+  !result.stderr && /^[0-9a-f]{64}  -$/.test(result.stdout.trim()) ? result.stdout.trim().slice(0, 64) : null;
+
+/** The checksum of a folder on this server, or null when it cannot be read whole. */
+export async function localTreeChecksum(root: string, excludeArgs: readonly string[] = []): Promise<string | null> {
+  return wholeTree(await promisify(execFile)("bash", ["-c", checksum, "paperclip-handover-checksum", root, ...excludeArgs],
+    { timeout: 10_000, maxBuffer: 4096 }));
+}
+
+/** The same checksum taken in the sandbox. Only the digest leaves it. */
+export async function sandboxTreeChecksum(runner: CommandManagedRuntimeRunner, root: string, excludeArgs: readonly string[] = []): Promise<string | null> {
+  const result = await runner.execute({ command: "bash", args: ["-c", checksum, "paperclip-handover-checksum", root, ...excludeArgs],
+    bypassSession: true, timeoutMs: 10_000 });
+  return result.timedOut || result.exitCode !== 0 ? null : wholeTree(result);
+}
+
 /** Boat normally installs a private snapshot (umask 077) with the requested mode on its
  * root and each regular file. Defer that mapping until the source-mode comparison is done.
  * Only walk the unpublished directory. Never chmod a link or its target through the link. */
@@ -63,15 +79,8 @@ export async function tryWarmHandoverCapture(input: {
     for (const name of await readdir(lineage)) {
       if (/^lineage-\d+-\d+\.json$/.test(name)) await rename(join(lineage, name), join(staging, name));
     }
-    const args = ["-c", checksum, "paperclip-handover-checksum"];
-    const [local, live] = await Promise.allSettled([
-      promisify(execFile)("bash", [...args, source], { timeout: 10_000, maxBuffer: 4096 }),
-      runner.execute({ command: "bash", args: [...args, remote, ...excludeArgs], bypassSession: true, timeoutMs: 10_000 }),
-    ]);
-    if (local.status !== "fulfilled" || live.status !== "fulfilled" || live.value.timedOut || live.value.exitCode !== 0
-      || local.value.stderr || live.value.stderr) return false;
-    const digest = local.value.stdout.trim();
-    if (!/^[0-9a-f]{64}  -$/.test(digest) || live.value.stdout.trim() !== digest || !current()) return false;
+    const [local, live] = await Promise.allSettled([localTreeChecksum(source), sandboxTreeChecksum(runner, remote, excludeArgs)]);
+    if (local.status !== "fulfilled" || live.status !== "fulfilled" || !local.value || live.value !== local.value || !current()) return false;
     if (input.publishMode !== undefined) await applyWarmSnapshotMode(source, input.publishMode);
     if (!current()) return false;
     await rename(source, target);

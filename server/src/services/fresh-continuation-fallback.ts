@@ -1,4 +1,5 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
+import { nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -19,7 +20,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCo
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { personStopOutcome } from "./person-stop-result.js";
-import { isOrdinaryCompanyPauseStop } from "./governance-pause-stop.js";
+import { isCompanyEmergencyStop, isOrdinaryCompanyPauseStop, isRunCutByPause } from "./governance-pause-stop.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -424,6 +425,7 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   if (!head) return;
   const payload = object(head.payload);
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
+    ...(input.sessionKept ? {} : nobodyAsksForNew(object(payload[DEFERRED_WAKE_CONTEXT_KEY]))), // Fork
     previousRunId: input.sourceRunId,
     ...(input.refusedBackup ? { refusedBackupSourceRunId: input.sourceRunId } : {}),
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
@@ -919,8 +921,14 @@ export async function freshContinuationIsolatesRun(db: Db, input: { companyId: s
 export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">,
   options: { skipFailureCode?: boolean } = {}): string | null {
-  if (!options.skipFailureCode && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
-    return run.errorCode!;
+  // Fork: the company's Emergency STOP only puts the work off, unless a person had stopped it herself just before. The server that
+  // carries it out can close the run as "cancelled", which is a person's own stop everywhere else. Such a run goes on after the
+  // Resume, as one does that the press itself closed.
+  const byCompanyStop = isCompanyEmergencyStop(run);
+  if (byCompanyStop && !isRunCutByPause(run)) return "stopped_on_request";
+  const errorCode = byCompanyStop && run.errorCode === "cancelled" ? "company_emergency_stop" : run.errorCode;
+  if (!options.skipFailureCode && (isPersonOwnedFailureCode(errorCode) || (errorCode && !continuationCauseIsSystemOwned({ ...run, errorCode }))))
+    return errorCode!;
   // A Stop a person (or an agent acting on the task) asked for is never undone.
   const cancellation = readRunCancellation(run.resultJson);
   if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
@@ -1724,14 +1732,20 @@ export async function continueBackedOffTaskForPersonInput(tx: Db, input: { compa
  * way is excluded (it is checked again by its owner and here afterwards).
  */
 export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit: number) {
+  const savedWorkState = sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`;
+  const sourceFinishedAt = sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
+      and source.id = ${sourceRunKey(heldRunIdSql())})`;
   return db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     runId: sql<string>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.companyId, issueRecoveryActions.companyId)))
     .where(and(heldExecutionWhere(), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
-    // Newest interruption first: the most recent work is the work someone is waiting for.
-    .orderBy(desc(sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
-      and source.id = ${sourceRunKey(heldRunIdSql())})`),
+    // Fork: finished saves first, the longest wait first, so that a burst cannot pass a task that is ready to go on.
+    // Saves still under way come last: their check starts nothing.
+    // Otherwise newest interruption first: the most recent work is the work someone is waiting for.
+    .orderBy(sql`case when ${savedWorkState} = 'complete' then 0 when ${savedWorkState} in ('scheduled', 'running', 'awaiting_evidence') then 2 else 1 end`,
+      sql`case when ${savedWorkState} = 'complete' then ${sourceFinishedAt} end`,
+      desc(sourceFinishedAt),
       asc(issueRecoveryActions.id))
     .limit(limit);
 }
@@ -1809,6 +1823,8 @@ export async function continueHeldExecutions(db: Db, now = new Date(), limit = B
         return decided;
       }));
       if (result.kind === "continued") continued += 1;
+      // Fork: a recovery still under way started no run, so its check gives its place in the minute back.
+      else if (result.kind === "exact_recovery_pending" && times.includes(now.getTime())) times.splice(times.indexOf(now.getTime()), 1);
     } catch (error) {
       logger.warn({ err: error, recoveryActionId: candidate.id }, "Fresh continuation of a held task deferred");
       await recordFreshContinuationCheck(db, { companyId: candidate.companyId, actionId: candidate.id },
