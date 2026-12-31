@@ -1,6 +1,7 @@
 import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.fork.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { nobodyAsksForNew, somebodyAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
+import { pendingSteeredWakeReleases, steeredReleaseHoldsChat } from "../pending-steered-wake-release.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
@@ -2411,6 +2412,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     async function lockIssueExecutionClaim(tx: Db) {
       const [owner] = issueId ? await tx.select({
         assigneeAgentId: issues.assigneeAgentId,
+        conversationAgentId: issues.conversationAgentId,
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
@@ -2424,6 +2426,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
         return { ownsIssue, blocked: true };
       };
+      // A retry or an older controller can have queued this run outside fresh admission.
+      if (issueId && owner?.conversationAgentId && await steeredReleaseHoldsChat(tx, run.companyId, issueId)) {
+        return declined("steered_release_pending");
+      }
       if (issueId && savedDecision(run) && !await savedRunCurrent(tx, run, "claim")) {
         savedClaimRefused = true;
         return declined("saved_request_changed");
@@ -3295,6 +3301,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function resumeDeferredExecutionReceipts(scope: DeferredReceiptRecoveryOptions = {}) {
     if ((await getSchedulingSuppression()).suppressed) return;
+    // Do not depend on finding a deferred receipt, or on the marked turn still being the newest.
+    const cutoff = await getWorktreeExecutionCutoff();
+    const noted = await pendingSteeredWakeReleases(db, scope, cutoff);
+    for (const run of noted) {
+      try {
+        await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
+        if (scope.steeredRunId && (await pendingSteeredWakeReleases(db, scope, cutoff)).length) {
+          scope.onDeferredDeadline?.(Date.now() + 10_000);
+        }
+      } catch (err) {
+        scope.onError?.(err);
+        logger.warn({ err, runId: run.id }, "failed to resume a pending steered wake release");
+      }
+    }
+    if (scope.steeredRunId) return;
     const usePrepared = supportsPreparedStatements(db);
     let scopedProbe: {
       status: string;
@@ -3336,7 +3357,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (needsExecutionWaitComments) {
       await resumeExecutionWaitComments(scope);
     }
-    const cutoff = await getWorktreeExecutionCutoff();
     const scopeShape = deferredScopeShape(scope.companyId, scope.requestId, cutoff);
     const scopeNoCutoffShape = deferredScopeNoCutoffShape(scope.companyId, scope.requestId);
     const scopeParams = {
@@ -3675,6 +3695,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (wake.payload?.mutation === "interaction" && await (await import("../superseded-preserved-result.fork.js"))
         .resumeEarlierSavedAnswer(db, issueIdStr, wake, enqueueWakeup)) continue;
       const releaseSource = `${latest.companyId}:${issueIdStr}:${latest.id}:${latest.sourceVersion}`;
+      if (noted.some(run => run.id === latest.id)) continue;
       if (latest.runtimeMode === "native" && releasedNativeSources.has(releaseSource)) continue;
       if (latest.runtimeMode === "legacy") {
         const cancelledAdmission = latest.status === "cancelled" && !latest.startedAt &&
@@ -7674,6 +7695,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 .where(eq(agents.id, agentId));
             }
             return skippedWake(dailyCapBlock.reason);
+          }
+
+          // A swept execution lock does not settle the last turn's cancelled wakes. Save this
+          // request instead of admitting it or recursively resuming the apparent head ahead of them.
+          if (isConversation(issue) && await steeredReleaseHoldsChat(tx, issue.companyId, issue.id)) {
+            continuationWait = { reason: "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
+            return deferBlockedExecution(continuationHold());
           }
 
           // A just-finished run may have left older person input deferred.
