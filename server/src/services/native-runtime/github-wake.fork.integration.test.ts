@@ -636,6 +636,19 @@ describe("GitHub events on native one-shot monitors", () => {
     expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: success");
   });
 
+  it.each([403, 404])("still waits for a check that hasn't begun if the login may not read statuses (%i)", async status => {
+    statusAnswer = async () => new Response(null, { status });
+    const w = await waiter(), named = await waiter();
+    expect(await w.book([check])).not.toHaveProperty("notices");
+    await named.book([count]);
+    await w.release(); await named.release();
+    await tick(28);
+    run = completed;
+    await tick(30);
+    expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: success");
+    expect(event(await named.read())).toBe("GitHub doesn't show ci-count on 1a2b3c4 after 30 minutes");
+  });
+
   it("shares one commit status page across three names and keeps each answer on 304", async () => {
     const names = [count, `acme/widget@${sha}:review`, `widget@${sha}:Review`];
     const jobs = [await waiter(), await waiter(), await waiter()];

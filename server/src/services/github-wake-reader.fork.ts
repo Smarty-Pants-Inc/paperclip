@@ -368,7 +368,9 @@ export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, sig
       let answer = await request(signal, s => readCommit(db, q, "check-runs", s, now)).catch(() => retry);
       if (answer.kind === "absent") {
         page.read ??= request(signal, s => readCommit(db, page, "status", s, now)).catch(() => retry);
-        answer = await page.read;
+        // A login may read checks but not statuses. It still waits for a check that hasn't begun.
+        const marks = await page.read;
+        if (marks.kind !== "unreadable") answer = marks;
       }
       await report([q], [forName(answer, q.watch)]);
     });
