@@ -2,6 +2,7 @@ import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../repla
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
+import { readTaskDrain } from "../task-admission.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { ACTIVE_RUN_STALE_THRESHOLD_MS, RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
 import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
@@ -1156,7 +1157,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     const preparationRenewals = new Map<string, NativeExecutionLeaseRenewal>();
     try {
-      const dispositions = await claimNativeRestartRecoveries({
+      // Fork: a server that starts nothing may finish what it has, but not take over another's turn. It would put it back into the
+      // line, where nobody looks for a turn at work. Every other server has heard of the hand-over, too.
+      const drained = options?.trigger !== "same_run_retry" && readTaskDrain(new Date()) !== null;
+      const dispositions = drained ? [] : await claimNativeRestartRecoveries({
         onClaim: (claim, scope) => {
           if (!scope.remote) return;
           // Start before the rest of the batch or its event writes can delay dispatch.
