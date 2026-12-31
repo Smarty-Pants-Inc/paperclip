@@ -199,7 +199,7 @@ import {
 } from "@/components/task-chat/RunnerGoalWidget";
 import { queuedMessageSteersIntoLiveReply } from "@/components/task-chat/queued-message-steering";
 import { agentChatDeliveryDefault, agentChatDeliveryNeedsExplicitSteer } from "@/components/task-chat/agent-chat-delivery";
-import { isRequestHeld } from "@/components/task-chat/TaskChatStatusContext";
+import { isRequestHeld, useReportContinuation } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
 type TaskChatQueuedMessagesComponent =
   typeof import("@/components/task-chat/TaskChatQueuedMessages")["TaskChatQueuedMessages"];
@@ -2660,28 +2660,42 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   // A scheduled run may have no live record or transcript yet. Give the wait to the
   // single status line, not to each segment of the preceding turn or the live tail.
-  const continuationRun = useMemo(() => {
-    const run: LinkedRun | undefined = liveRun
+  const continuation = useMemo(() => {
+    const schedule = props.scheduledRetry;
+    // The task can arrive before its run window. Never replace a newer run with an old schedule.
+    const compact = schedule && !linkedRunMetaById.has(schedule.runId) &&
+      (!newestLinkedRun || newestLinkedRun.runId === schedule.retryOfRunId) ? schedule : null;
+    const current: LinkedRun | undefined = liveRun
       ? linkedRunMetaById.get(liveRun.id) ?? { ...liveRun, runId: liveRun.id } : newestLinkedRun;
-    if (!run || liveRun?.status === "running" || liveRun?.startedAt || terminalStatuses.has(run.runId) ||
-      statusRelevance.isHistoricalRun(run.runId) || isUserStop(run.runId)) return null;
-    const scheduled = props.scheduledRetry?.runId === run.runId ? props.scheduledRetry : null;
+    const run = compact && !liveRun ? { ...compact, execution: undefined, agentName: compact.agentName ?? undefined } : current;
+    if (!run) return null;
+    const scheduled = schedule?.runId === run.runId ? schedule : null;
     const interruption = props.interruption?.observedRunId === run.runId ? props.interruption : null;
     const execution = run.execution ?? liveRun?.execution;
     const parentId = run.retryOfRunId ?? execution?.predecessorRunId ?? scheduled?.retryOfRunId;
-    if (scheduled?.status === "running" || (parentId && isUserStop(parentId))) return null;
-    const parentStatus = parentId ? terminalStatuses.get(parentId) ?? linkedRunMetaById.get(parentId)?.status : undefined;
-    return isContinuationWait({ ...run, execution }, parentStatus, interruption, scheduled?.scheduledRetryReason) ? run : null;
+    const parentObservation = parentId && props.interruption?.observedRunId === parentId ? props.interruption : null;
+    const parentStatus = parentId ? terminalStatuses.get(parentId) ?? linkedRunMetaById.get(parentId)?.status ?? parentObservation?.observedRunStatus : undefined;
+    const noLongerWaiting = liveRun?.status === "running" || liveRun?.startedAt || terminalStatuses.has(run.runId) ||
+      run.status === "running" || isTerminalRunStatus(run.status) || statusRelevance.isHistoricalRun(run.runId) ||
+      isUserStop(run.runId) || (parentId && isUserStop(parentId)) || parentObservation?.observedRunPersonStopped ||
+      scheduled?.status === "running" || scheduled?.status === "cancelled" || interruption?.observedRunStatus === "running";
+    // When the task still lists a schedule after start or Stop, retire its notices too.
+    const candidate = noLongerWaiting && scheduled?.status === "scheduled_retry" ? scheduled : { ...run, execution };
+    const wait = interruption?.observedRunStatus === "running" ? { ...interruption, observedRunStatus: undefined } : interruption;
+    return isContinuationWait(candidate, parentStatus, wait, scheduled?.scheduledRetryReason)
+      ? { runId: run.runId, pending: noLongerWaiting ? null : run } : null;
   }, [liveRun, linkedRunMetaById, newestLinkedRun, terminalStatuses, statusRelevance, isUserStop, props.scheduledRetry, props.interruption]);
+  useReportContinuation(continuation?.runId ?? null);
+  const continuationRun = continuation?.pending;
 
   const waitForRun = useCallback((id: string, status: string, execution: LinkedRun["execution"]) => {
-    if (id === continuationRun?.runId) return null;
+    if (id === continuation?.runId) return null;
     const run = linkedRunMetaById.get(id);
     const started = (status === "queued" || status === "scheduled_retry" || status === "retry_scheduled") &&
       (run?.startedAt || run?.status === "running" || (props.scheduledRetry?.runId === id && props.scheduledRetry.status === "running"));
     return pendingRunWaitLabel(started ? "running" : status, execution,
       props.interruption?.observedRunId === id ? props.interruption : null);
-  }, [continuationRun, linkedRunMetaById, props.scheduledRetry, props.interruption]);
+  }, [continuation, linkedRunMetaById, props.scheduledRetry, props.interruption]);
 
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
@@ -6104,7 +6118,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (props.interruption.observedRunPersonStopped || isTerminalRunStatus(props.interruption.observedRunStatus ?? "")));
   const statusLine = continuationRun && !stoppingReply ? continuationOver ? null : <TaskChatStatusLine
     clockKey={continuationRun.runId} startedAtMs={null} agent={agentMap?.get(continuationRun.agentId)} agentName={continuationRun.agentName}
-    state={{ label: continuationLabel, working: false }}
+    state={{ label: continuationLabel, working: false }} wrap
   /> : (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending || queuedBehindFinish ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={null}

@@ -20,7 +20,10 @@ export function pendingRunWaitLabel(status: string, execution?: ExecutionProject
 
 /** A retry link also joins successful turns. Never infer success from an unrelated recent run. */
 export function isContinuationWait(
-  run: IssueChatLinkedRun & { scheduledRetryReason?: string | null },
+  run: Pick<IssueChatLinkedRun, "status" | "execution" | "errorCode"> & {
+    startedAt?: Date | string | null;
+    scheduledRetryReason?: string | null;
+  },
   predecessorStatus: string | undefined,
   interruption?: TaskInterruptionPresentation | null,
   scheduledReason?: string | null,
@@ -30,7 +33,10 @@ export function isContinuationWait(
   const { execution } = run;
   if (execution && !["queued", "retry_scheduled", "reconnecting"].includes(execution.phase)) return false;
   if (interruption?.observedRunStatus === "running" || interruption?.state === "failed" || interruption?.responsibility === "user" ||
-    interruption?.providerFailure || (interruption?.retryWait && interruption.retryWait.message !== RETRY_SCHEDULED)) return false;
+    interruption?.failure || interruption?.providerFailure || interruption?.setupFailure || interruption?.workspaceFailure ||
+    interruption?.runtimeSecretFailure || interruption?.configurationLimitFailure || interruption?.retryScheduledReason ||
+    interruption?.recoveryStep || interruption?.retryRefusal ||
+    (interruption?.retryWait && interruption.retryWait.message !== RETRY_SCHEDULED)) return false;
   const label = pendingRunWaitLabel(run.status, execution, interruption);
   if (label && label !== RETRY_SCHEDULED) return false;
   const reason = run.scheduledRetryReason ?? scheduledReason ?? run.errorCode ?? execution?.cause;
