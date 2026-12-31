@@ -421,6 +421,33 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       expect(await t.heard(hers)).toBe(true);
     }, 60_000);
 
+  // The request takes the free task for its run first. Refused after that, it gives the task back, and what was put off behind that run starts by itself. On a
+  // task that no run has worked on yet, nothing else would start it. The run on the other task is a real one.
+  it.each((["a message", "an answer", "a yes"] as const).flatMap(what => (["sets it to done", "gives it back"] as const).map(way => [what, way] as const)))(
+    "%s arrives after the run has taken the task and before it %s: that is refused, the task is free again, and she is heard", async (what, way) => {
+      const other = await t.realRunOn(t.y, 5_000);
+      try {
+        let hers = "", put: unknown;
+        const save = t.db.transaction.bind(t.db), through = Object.assign(Object.create(t.db) as typeof t.db, { transaction: async (...args: Parameters<typeof save>) => {
+          const result: unknown = await save(...args);
+          if (!hers && Object.hasOwn(Object(result), "checkoutRunId")) {
+            hers = "-";
+            hers = await (what === "a message" ? t.personWrites() : what === "a yes" ? sheSaysYes() : sheAnswers());
+            put = [await t.entered(), (await t.wakesOf()).map(wake => wake.status)];
+          }
+          return result;
+        } });
+        const server = request(t.as(other.id, t.worker, through as typeof t.db));
+        const answer = await (way === "gives it back" ? server.post(`/api/issues/${t.x}/release`).send({}) : server.patch(`/api/issues/${t.x}`).send({ status: "done" }));
+        expect(put, "the request had taken the task, and hers was put off behind it").toEqual([{ checkoutRunId: other.id, executionRunId: other.id }, ["deferred_issue_execution"]]);
+        expect({ status: answer.status, code: answer.body.details?.code }, JSON.stringify(answer.body)).toEqual({ status: 409, code: "person_message_waits" });
+        expect(await t.entered()).toEqual({ checkoutRunId: null, executionRunId: null });
+        await other.over();
+        expect(await t.listens(hers, 25_000)).toBe(true);
+        expect(await t.hearers(hers)).toEqual([t.worker]);
+      } finally { await other.close(); }
+    }, 60_000);
+
   // A change of the priority and a close by one turn, in the two orders in which the first of them can fall short.
   it("the run's change of the priority isn't saved, an answer comes, and the run then sets the task to done", async () => {
     await workedOn();
