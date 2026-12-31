@@ -25,7 +25,10 @@ for (const screen of [{ name: "desktop", width: 1280, height: 900 }, { name: "ph
   async function openFromSidebar(page: Page, name: string) {
     if (phone) await page.getByRole("button", { name: /^Open sidebar/ }).click();
     const sidebar = page.getByRole("navigation", { name: "Workspace navigation" });
-    await sidebar.getByRole("link", { name, exact: true }).click();
+    // An unread badge adds a count to the link's accessible name, not to the agent label.
+    const link = sidebar.getByRole("link").filter({ has: page.getByText(name, { exact: true }) });
+    await expect(link).toBeVisible();
+    await link.click();
   }
 
   async function leaveChat(page: Page) {
