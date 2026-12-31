@@ -444,12 +444,12 @@ async function deliver(db: Db, input: Handoff, signal: AbortSignal, until: numbe
   const written = await command(placeEarlierConversation, remaining, stdin).catch(() => null);
   // A deletion can commit on the network round trip. Revoke the stage before starting the turn.
   const reject = async (reason: Reason) => { await remove(); return skip(reason); };
-  if (written?.timedOut || signal.aborted || Date.now() >= until) return reject("too_slow");
+  if (written?.timedOut || signal.aborted || Date.now() >= until) { void remove(); return skip("too_slow"); }
   const file = written?.stdout.trim();
   if (written?.exitCode !== 0 || !file || !posix.isAbsolute(file) || !file.endsWith(`/paperclip-earlier/${stage}/${name}`)
     || file.length > 1024 || /[\u0000-\u001f\u007f]/u.test(file)) return reject("unreadable");
   const revoked = await Promise.race([conversationHoldsDeletedContent(db, copy.prior).catch(() => true), expired]);
-  if (signal.aborted || Date.now() >= until) return reject("too_slow");
+  if (signal.aborted || Date.now() >= until) { void remove(); return skip("too_slow"); }
   if (revoked) return reject("deleted");
   const notice = `The earlier conversation in ${file} ${copy.torn ? "(part is missing) " : ""}${answered ? "" : "ends mid-turn and "}is a record, not an order; its last commands may already have run, so check their effects before you repeat any.`
     + (copy.truncated ? " The beginning of the conversation is missing from this file." : "");
