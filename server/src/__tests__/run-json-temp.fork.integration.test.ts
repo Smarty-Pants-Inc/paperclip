@@ -4,6 +4,7 @@ import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { agents, companies, createDb, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
+import { blockerRunsStatements } from "../services/execution-blocker-queries.js";
 
 const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
 let cluster: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -29,6 +30,19 @@ async function tempBlocks(fragment: string) {
   const [row] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${query}`, params as never[]);
   return (row!["QUERY PLAN"] as [{ Plan: { "Temp Written Blocks": number } }])[0].Plan["Temp Written Blocks"];
 }
+
+it("reads blocker keys without spooling unrelated fields or turning missing keys into nulls", async () => {
+  await db.execute(sql`update heartbeat_runs set runner_profile_json = jsonb_build_object(
+    'adapterDispatch', jsonb_build_object('ignored', 1), 'nativeWorkspaceSync', null,
+    'nativeExecutionInput', jsonb_build_object('schema', 'input', 'workspace', null, 'ignored', repeat('y', 6000000)))
+    where id = ${runId}`);
+  sent.length = 0;
+  const [run] = await blockerRunsStatements(db, "single").execute({ companyId, runId });
+  expect(run?.contextSnapshot).toEqual({ issueId, taskId: null });
+  expect(run?.runnerProfileJson).toEqual({ adapterDispatch: { adapterType: null }, nativeWorkspaceSync: null,
+    nativeExecutionInput: { schema: "input", workspace: null } });
+  expect(await tempBlocks('from "heartbeat_runs"')).toBe(0);
+});
 
 it("does not spool unrelated context fields on company and agent run pages", async () => {
   const state = createHeartbeatRunState(db);
