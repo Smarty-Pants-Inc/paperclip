@@ -297,6 +297,23 @@ describe("a document is locked, and what was typed last can't be finished just t
     expect((await agentReads(key)).body).toBe("Words for nobody's log\n");
   }, 60_000);
 
+  it("it is asked of a server that doesn't run the process: it isn't locked as long as something is unfinished", async () => {
+    const other = await TestServer.start({ DATABASE_URL: server.databaseUrl, PAPERCLIP_SMARTS_SERVICE: "off" });
+    try {
+      const { id, key } = await newSmart("Asked elsewhere");
+      const elsewhere = () => ben.at(other).ask("POST", `/api/issues/${task}/documents/${key}/lock`);
+      const a = await ada.open(id);
+      await line(a, "Still writing");
+      expect([(await elsewhere()).status, (await doc(key)).lockedAt]).toEqual([503, null]);
+      await line(a, "and nobody stops her");
+      await go(a);
+      await reads(key, "Still writing\n\nand nobody stops her\n");
+      expect((await elsewhere()).status).toBe(200);
+    } finally {
+      await other.end();
+    }
+  }, 200_000);
+
   it("its page can't be made into a text at all: it is locked all the same, or it could never be", async () => {
     const { id, key } = await newSmart("Too many pieces");
     const a = await ada.open(id);

@@ -57,8 +57,9 @@ the draft. The process makes one of the draft
   later without one;
 - right before the document is locked, and when Smarts are switched off. If that can't
   be done just then, because the process is starting for example, the document isn't
-  locked, and whoever wanted to is told to try again (`503`). A page that can't be made
-  into a text at all is locked with the text it has.
+  locked, and whoever wanted to is told to try again (`503`). A server that doesn't run
+  the process can't have it done, so there that holds as long as something is unfinished.
+  A page that can't be made into a text at all is locked with the text it has.
 
 The times come from the saved edits, so a restart in between changes nothing. A
 restart by itself finishes nothing.
