@@ -1216,9 +1216,9 @@ child.on('exit', code => process.exit(code ?? 0));
     .filter(Boolean).map(Number).flatMap(child => [child, ...processesBelow(child)]);
 
   /** A turn that takes the interrupt and never ends: its run is cancelled, and the task gets a hold. */
-  async function heldTask(t: Task, options: { waiting?: string; ofBlake?: boolean } = {}) {
+  async function heldTask(t: Task, options: { waiting?: string; waitingOf?: string; ofBlake?: boolean } = {}) {
     const run = await t.openTurn(options.ofBlake ? t.blake : t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
-    const waiting = options.waiting ? await t.comment(t.avery, options.waiting) : null;
+    const waiting = options.waiting ? await t.comment(options.waitingOf ?? t.avery, options.waiting) : null;
     await t.quiet(run, 31);
     await t.workers();
     expect(await t.read(run)).toMatchObject({ status: "running", resultJson: { stallTurnStop: { interrupt: { state: "acknowledged" } } } });
@@ -1266,10 +1266,11 @@ child.on('exit', code => process.exit(code ?? 0));
       expect.soft(retry.body.details).toMatchObject({ code: "stalled_run_owner_changed" });
       const message = await t.commentOnPage(t.avery, "Please check the build.");
       await t.drain();
+      if (waitingId) { await t.workers(); await t.drain(); }
       const received = await t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, t.companyId),
-        eq(heartbeatRuns.agentId, other)));
-      expect(received.filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(message.id)))
-        .toMatchObject([{ status: "succeeded", sessionIdBefore: null }]);
+        eq(heartbeatRuns.agentId, other))).orderBy(asc(heartbeatRuns.createdAt));
+      expect(received[0]).toMatchObject({ status: "succeeded", sessionIdBefore: null });
+      expect(received.filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(message.id))).toMatchObject([{ status: "succeeded" }]);
       expect(received.every(run => run.nativeSessionId !== t.first.nativeSessionId)).toBe(true);
       expect(await activeHolds(t)).toEqual([]);
       expect(await t.delivered(message.id)).toEqual([]);
@@ -1285,39 +1286,57 @@ child.on('exit', code => process.exit(code ?? 0));
         expect((await t.opens()).filter(call => call.startsWith("thread/")).at(-1)).toBe("thread/start:-");
       }
       if (waitingId) {
-        // Assignment revokes prior direction. The comment remains in the task, not as a new command to either agent.
+        // It went along with the task: the new agent has heard it, once, and the first one doesn't hear it any more.
         const saved = await request(t.app).get(`${page}/comments/${waitingId}`).set("x-person", t.avery);
         expect(saved.body).toMatchObject({ id: waitingId, body: "And May." });
         expect(await t.delivered(waitingId)).toEqual([]);
-        expect(received.some(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(waitingId))).toBe(false);
+        expect(received.filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(waitingId))).toMatchObject([{ status: "succeeded", responsibleUserId: t.avery }]);
       }
       expect(await t.delivered(back.id)).toEqual([resumed]);
       expect(await t.delivered(message.id)).toEqual([]);
     });
 
   /** The task belongs to another agent: nothing holds it any more, nothing on it names the first agent's conversation, and that agent has it going, in
-   * a conversation of its own. What waited for the first agent starts nothing. */
-  async function expectHandedOver(t: Task, other: string, before: number, waitingId?: string) {
+   * a conversation of its own, for Avery. A message that waited for the first agent isn't in that start. It has the next turn, once, for its writer. */
+  async function expectHandedOver(t: Task, other: string, before: number, waiting?: { id: string; authorUserId: string | null }) {
     expect(await activeHolds(t)).toEqual([]);
     const page = await request(t.app).get(`/api/issues/${t.issueId}`).set("x-person", t.blake);
     // A channel's task comes with its thread, and there the stall's notice stays, as what was said then.
     expect(JSON.stringify(page.body.issue ?? page.body)).not.toContain("A message from Avery continues it.");
     expect(await t.issue()).toMatchObject({ assigneeAgentId: other, unblockDescriptor: null });
-    const ofOther = () => t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.agentId, other)));
+    const threads = async () => (await t.opens()).filter(call => call.startsWith("thread/")), earlier = (await threads()).length;
+    const ofOther = () => t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.agentId, other)))
+      .orderBy(asc(heartbeatRuns.createdAt));
+    const worked = waiting ? 2 : 1;
     t.working.push(t.drain());
     await waitForCondition("the new agent has worked on the task", async () => (await ofOther()).some(run => run.status === "succeeded"), 30_000);
+    await waitForCondition("nothing waits on the task any more", async () => { await t.workers(); await t.drain(); return (await ofOther()).length >= worked; }, 60_000);
     for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
     const started = await ofOther();
-    expect(started).toMatchObject([{ status: "succeeded", sessionIdBefore: null }]);
+    expect(started).toMatchObject([{ status: "succeeded", sessionIdBefore: null, responsibleUserId: t.avery },
+      ...(waiting ? [{ status: "succeeded", responsibleUserId: waiting.authorUserId }] : [])]);
     expect(started[0]!.nativeSessionId).not.toBe(t.first.nativeSessionId);
-    expect((await t.opens()).filter(call => call.startsWith("thread/")).at(-1)).toBe("thread/start:-");
+    expect((await threads())[earlier]).toBe("thread/start:-");
     expect(await t.runs()).toHaveLength(before);
     expect(await t.issue()).toMatchObject({ status: "done", assigneeAgentId: other, unblockDescriptor: null, blockedTransitionAt: null });
-    if (waitingId) {
-      expect([...await t.delivered(waitingId), ...queuedCommentIdsFromRunContext(started[0]!.contextSnapshot)]).toEqual([]);
-      expect((await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, t.companyId),
-        sql`${agentWakeupRequests.payload}::text like ${`%${waitingId}%`}`))).map(wake => wake.status)).toEqual(["cancelled"]);
-    }
+    if (!waiting) return;
+    expect(await t.delivered(waiting.id)).toEqual([]);
+    expect(started.map(run => queuedCommentIdsFromRunContext(run.contextSnapshot))).toEqual([[], [waiting.id]]);
+    expect(JSON.stringify(started[0]!.contextSnapshot)).not.toContain(waiting.id);
+  }
+
+  /** The task goes on to a third agent, and he isn't given a message that somebody before him has heard. */
+  async function expectNotSaidAgain(t: Task, waitingId: string) {
+    const third = await t.builder();
+    await t.onPage(async () => {
+      const response = await request(t.app).patch(`/api/issues/${t.issueId}`).set("x-person", t.avery).send({ assigneeAgentId: third, status: "todo" });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    });
+    const ofThird = () => t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.agentId, third)));
+    await waitForCondition("the third agent has worked on the task", async () => { await t.drain(); return (await ofThird()).some(run => run.status === "succeeded"); }, 60_000);
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    expect(await ofThird()).toMatchObject([{ status: "succeeded" }]);
+    expect(queuedCommentIdsFromRunContext((await ofThird())[0]!.contextSnapshot)).not.toContain(waitingId);
   }
   // The page's own change is the measure for the other roads.
   for (const kind of ["a cancelled stall", "two stalls in a row"] as const)
@@ -1329,9 +1348,9 @@ child.on('exit', code => process.exit(code ?? 0));
             queueConfig: { managedPool: { agentId: other, maxConcurrency: 1 } } }).returning();
           await t.db.update(issues).set({ channelId: channel!.id }).where(t.ofTask);
         }
-        let waiting: string | undefined;
-        if (kind === "a cancelled stall") waiting = (await heldTask(t, { waiting: "And May." })).waiting!.id;
-        else await expectHeldBy(t, (await stalledOnce(t)).second, "The run before it stalled too");
+        // Blake had written into Avery's turn.
+        const waiting = kind === "a cancelled stall" ? (await heldTask(t, { waiting: "And May.", waitingOf: t.blake })).waiting! : undefined;
+        if (!waiting) await expectHeldBy(t, (await stalledOnce(t)).second, "The run before it stalled too");
         const before = (await t.runs()).length;
         await t.onPage(async () => {
           if (road === "a plugin") {
@@ -1349,6 +1368,7 @@ child.on('exit', code => process.exit(code ?? 0));
           expect(response.status, JSON.stringify(response.body)).toBe(200);
         });
         await expectHandedOver(t, other, before, waiting);
+        if (waiting) await expectNotSaidAgain(t, waiting.id);
       });
 
   scenario("a person's handoff of a held task to nobody new sets it going with its own agent, as the page's change to To do does", async () => {
@@ -1429,14 +1449,15 @@ child.on('exit', code => process.exit(code ?? 0));
 
   scenario("a held task that a person took from its agent and checks out for another one goes on with that one", async () => {
     const t = await task(), other = await t.builder(), url = `/api/issues/${t.issueId}`;
-    const { waiting } = await heldTask(t, { waiting: "And May." });
+    const { waiting } = await heldTask(t, { waiting: "And May.", waitingOf: t.blake });
     await t.onPage(async () => {
       for (const sent of [request(t.app).patch(url).send({ assigneeAgentId: null }), request(t.app).post(`${url}/checkout`).send({ agentId: other, expectedStatuses: ["blocked"] })]) {
         const response = await sent.set("x-person", t.avery);
         expect(response.status, JSON.stringify(response.body)).toBe(200);
       }
     });
-    await expectHandedOver(t, other, 2, waiting!.id);
+    await expectHandedOver(t, other, 2, waiting!);
+    await expectNotSaidAgain(t, waiting!.id);
   });
 
   /** Written, not lived: what the system leaves when it has put back the files of a stopped run whose box is kept. It is a second

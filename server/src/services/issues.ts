@@ -4960,6 +4960,13 @@ export async function ensureAssignmentIssueAccessGrant(
   return grant;
 }
 
+/** Fork: an agent has checked out a task that nobody had. What people had written on it goes along, as with the page's own change of the assignee:
+ * each of them is heard once, on their own access, behind the turn that this checkout belongs to. */
+async function passOnWaitingWords(tx: DbTransaction, companyId: string, issueId: string, toAgentId: string) {
+  const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js");
+  await handOverWaitingStarts(tx as unknown as Db, { companyId, issueId, fromAgentId: null, toAgentId });
+}
+
 async function ensurePreviousResponsibleUserAccessGrant(
   dbOrTx: any,
   issue: typeof issues.$inferSelect,
@@ -15560,6 +15567,9 @@ export function issueService(db: Db) {
           notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
           notifyRoutineExecutionStatus(tx, id),
         ]);
+        // Fork: who had the task, read under the lock that the change below takes anyway.
+        const holder = checkoutPrevious ?? (await tx.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
+          .where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update"))[0];
         const row = await tx
           .update(issues)
           .set({
@@ -15612,6 +15622,7 @@ export function issueService(db: Db) {
           .then((rows) => rows[0] ?? null);
         // Fork: a task that a person took from a stalled agent can come here with that agent's hold.
         if (row) await endStallHoldAtHandover(tx, row, agentId, Boolean(options.actorUserId));
+        if (row && holder?.assigneeAgentId !== agentId) await passOnWaitingWords(tx, companyId, id, agentId);
         if (row && claimedResponsibleUserId !== undefined) {
           await ensurePreviousResponsibleUserAccessGrant(tx, row, checkoutPrevious, {
             userId: options.actorUserId ?? null,
@@ -15759,7 +15770,7 @@ export function issueService(db: Db) {
           }
           const staleExecutionRunId = current.executionRunId;
           const adopted = await db.transaction(async tx => {
-            const [locked] = await tx.select({ status: issues.status, executionState: issues.executionState })
+            const [locked] = await tx.select({ status: issues.status, executionState: issues.executionState, assigneeAgentId: issues.assigneeAgentId })
               .from(issues).where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
             if (!locked) return null;
             Object.assign(adoptionSet, reviewPatchOnReopen(locked, "in_progress"));
@@ -15774,7 +15785,7 @@ export function issueService(db: Db) {
               notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
               notifyRoutineExecutionStatus(tx, id),
             ]);
-            return tx
+            const [row] = await tx
               .update(issues)
               .set(adoptionSet)
               .where(
@@ -15789,8 +15800,9 @@ export function issueService(db: Db) {
                   ),
                 ),
               )
-              .returning()
-              .then((rows) => rows[0] ?? null);
+              .returning();
+            if (row && locked.assigneeAgentId !== agentId) await passOnWaitingWords(tx, companyId, id, agentId);
+            return row ?? null;
           });
           if (adopted) {
             return formatCheckedOutIssue(adopted);
