@@ -12418,7 +12418,7 @@ export function issueRoutes(
       const postCommitActivityPublications: ActivityPublication[] = [];
       const resolvedEntry = (
         issue: { id: string; companyId: string; identifier: string | null },
-        action: NonNullable<Awaited<ReturnType<typeof recoveryActionsSvc.resolveActiveForIssue>>>,
+        action: Pick<typeof issueRecoveryActions.$inferSelect, "id" | "status" | "outcome" | "resolutionNote">,
       ): Parameters<typeof logActivity>[1] => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
