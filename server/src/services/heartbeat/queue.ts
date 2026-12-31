@@ -24,6 +24,7 @@ import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
+import { activeNativeMonitorRun, monitorHeldByAnotherTask } from "./issue-monitor-deferral.js";
 import { pendingHeldReview } from "../held-github-review.js";
 import { laterStatusHoldsReviewRequests } from "../superseded-review-stop.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
@@ -6570,10 +6571,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { kind: "skipped" as const };
           }
+          // A holder may have appeared since the scheduler claimed the check.
+          // Recheck both bindings under the issue lock, including finalization.
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
-            : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
-              eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+            : await tx.select({ id: issues.id }).from(issues).where(and(
+              eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+              or(activeNativeMonitorRun(), monitorHeldByAnotherTask()),
             )).limit(1).then(rows => rows[0] ?? null);
           // Under the issue lock, so overlapping sweeps cannot both continue
           // the same run. A skipped, failed or cancelled wake is no successor.
@@ -7294,6 +7297,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
 
           if (!activeExecutionRun && issue.executionRunId) {
+            if (issue.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
             await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
             await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
             await tx

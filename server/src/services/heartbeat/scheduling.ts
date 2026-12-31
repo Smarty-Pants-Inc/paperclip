@@ -7,7 +7,6 @@ import {
   issues,
   issueComments,
   heartbeatRuns,
-  nativeRunFinalizations,
   companies,
   agentTaskSessions,
   agentWakeupRequests,
@@ -26,6 +25,7 @@ import {
 import {
   and,
   eq,
+  not,
   notInArray,
   desc,
   sql,
@@ -70,7 +70,10 @@ import type { createHeartbeatRetries, HeartbeatRetryDependencies } from "./retri
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { NativeSessionGoalControl } from "../../vendor/paperclip-runner/index.js";
 import {
+  activeNativeMonitorRun,
   eligibleDeferredMonitorCondition,
+  monitorHeldByAnotherTask,
+  monitorRecoversWithoutWake,
   nextIssueMonitorAtSelectSql,
   nextIssueMonitorWhereCondition,
   resolveScheduledMonitorDeferralUpdate,
@@ -995,25 +998,21 @@ export function createHeartbeatScheduling(
     }
   }
 
-  /** A person paused the agent this check would wake (a `manual` hold). The
-   * wake waits, as for a monitor parked on a recovery hold: dispatch would
-   * refuse it and clear the check. The check's deadline stays scheduled, and a
-   * Board deadline (escalate_to_board, create_recovery_issue) still runs, at its
-   * timeoutAt or, with its attempts used up, at once. Other pauses keep
-   * dispatching. Resume re-notifies the monitor queue.
-   * The target is the one dispatchClaimedIssueMonitor wakes: the pending review
-   * participant for a provider-quota review monitor, else the assignee. */
-  function monitorWakeHeldByManualPause() {
+  /** A manual pause or a lock from another task holds the wake, not the
+   * board's action. Exhausted attempts act when the check is due; the
+   * deferral queries keep a later non-owner timeout on the calendar.
+   * For quota review, the pause to check is the review participant's. */
+  function monitorWakeHeld() {
     // Qualified by hand: inside the agents subquery a bare column name binds to
     // agents first, and an UPDATE renders issue columns without their table.
     const issue = (column: string) => sql.raw(`"issues"."${column}"`);
     const monitor = sql`${issue("execution_policy")}->'monitor'`;
     const participant = sql`${issue("execution_state")}->'currentParticipant'`;
-    const boardAttemptsUsedUp = sql`coalesce((coalesce(${monitor}->>'recoveryPolicy', 'wake_owner') in ('escalate_to_board', 'create_recovery_issue')
+    const boardAttemptsUsedUp = sql`coalesce((${monitorRecoversWithoutWake()}
       and (${monitor}->>'maxAttempts') ~ '^[0-9]+$'
       and coalesce(${issue("monitor_attempt_count")}, 0) + 1 > (${monitor}->>'maxAttempts')::int), false)`;
     // Never NULL: it is negated and used in CASE WHEN.
-    return sql`coalesce((not ${boardAttemptsUsedUp} and exists (select 1 from ${agents} monitor_target
+    return sql`coalesce((not ${boardAttemptsUsedUp} and (${monitorHeldByAnotherTask()} or exists (select 1 from ${agents} monitor_target
       where monitor_target.id = (case
           when ${issue("status")} = 'in_review'
             and ${monitor}->>'serviceName' = ${PROVIDER_QUOTA_MONITOR_SERVICE_NAME}
@@ -1023,24 +1022,13 @@ export function createHeartbeatScheduling(
           then (${participant}->>'agentId')::uuid
           else ${issue("assignee_agent_id")} end)
         and monitor_target.status = 'paused'
-        and monitor_target.lifecycle_holds @> '["manual"]'::jsonb)), false)`;
+        and monitor_target.lifecycle_holds @> '["manual"]'::jsonb))), false)`;
   }
 
-  function noActiveNativeMonitorRun() {
-    // A reassignment after an event must not forward that booking to the new owner.
+  /** A reassignment after an event must not forward that booking to the new owner. */
+  function monitorBookingStillOwned() {
     return sql`(${issues.executionPolicy} #>> '{monitor,wakeBooking,agentId}' is null
-      or ${issues.executionPolicy} #>> '{monitor,wakeBooking,agentId}' = ${issues.assigneeAgentId}::text)
-      and not exists (select 1 from ${heartbeatRuns} monitor_run
-      where monitor_run.company_id = ${issues.companyId}
-        and monitor_run.native_issue_id = ${issues.id}
-        and monitor_run.runtime_mode = 'native'
-        and (monitor_run.status in ('queued', 'running', 'scheduled_retry')
-          or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
-            where monitor_finalization.company_id = monitor_run.company_id
-              and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure')
-              and not (monitor_finalization.result_id is null
-                and coalesce(monitor_finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
+      or ${issues.executionPolicy} #>> '{monitor,wakeBooking,agentId}' = ${issues.assigneeAgentId}::text)`;
   }
 
   async function triggerIssueMonitor(
@@ -1106,7 +1094,9 @@ export function createHeartbeatScheduling(
         .where(
           and(
             eq(issues.id, issueId),
-            noActiveNativeMonitorRun(),
+            monitorBookingStillOwned(),
+            not(activeNativeMonitorRun()),
+            not(monitorHeldByAnotherTask()),
             sql`${issues.monitorNextCheckAt} is not null`,
             isNull(issues.assigneeUserId),
             sql`${issues.assigneeAgentId} is not null`,
@@ -1148,10 +1138,11 @@ export function createHeartbeatScheduling(
       .where(
         and(
           eq(companies.status, "active"),
-          noActiveNativeMonitorRun(),
+          monitorBookingStillOwned(),
+          not(activeNativeMonitorRun()),
           sql`${issues.monitorNextCheckAt} is not null`,
           lte(issues.monitorNextCheckAt, now),
-          eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
+          eligibleDeferredMonitorCondition(now, monitorWakeHeld()),
           isNull(issues.assigneeUserId),
           sql`${issues.assigneeAgentId} is not null`,
           inArray(issues.status, ["in_progress", "in_review"]),
@@ -1180,10 +1171,11 @@ export function createHeartbeatScheduling(
           .where(
             and(
               eq(issues.id, due.id),
-              noActiveNativeMonitorRun(),
+              monitorBookingStillOwned(),
+              not(activeNativeMonitorRun()),
               sql`${issues.monitorNextCheckAt} is not null`,
               lte(issues.monitorNextCheckAt, now),
-              eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
+              eligibleDeferredMonitorCondition(now, monitorWakeHeld()),
               isNull(issues.assigneeUserId),
               sql`${issues.assigneeAgentId} is not null`,
               inArray(issues.status, ["in_progress", "in_review"]),
@@ -1236,10 +1228,10 @@ export function createHeartbeatScheduling(
 
   async function nextIssueMonitorAt(): Promise<number | null> {
     if ((await getSchedulingSuppression(true)).suppressed) return null;
-    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql(monitorWakeHeldByManualPause()) })
+    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql(monitorWakeHeld()) })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
-      .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
-        sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(monitorWakeHeldByManualPause()),
+      .where(and(eq(companies.status, "active"), monitorBookingStillOwned(), not(activeNativeMonitorRun()),
+        sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(monitorWakeHeld()),
         isNull(issues.assigneeUserId),
         sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));
 

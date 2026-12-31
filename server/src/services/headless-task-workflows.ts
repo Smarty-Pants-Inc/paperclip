@@ -205,6 +205,7 @@ export async function assignTask(
       : (issue.status as IssueStatus);
 
     if (clearingLease) {
+      if (issue.executionRunId && issue.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
     if (resolvedAgentId === null && nextStatus === "todo" && issue.channelId) {
