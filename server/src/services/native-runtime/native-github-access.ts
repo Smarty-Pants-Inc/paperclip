@@ -21,6 +21,8 @@ type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
 export type NativeGitHubAccessStep = "github_access_bridge" | "github_access_probe" | "github_access_launchers";
 export type NativeGitHubAccess = Awaited<ReturnType<typeof createNativeGitHubAccess>>;
 
+/** Fork: how long the removal of a bridge's folder in the sandbox waits for the bridge's own stop, at most. */
+const BRIDGE_STOP_MAX_MS = 5_000;
 const launcherOwners = new Map<string, symbol>();
 
 // A deferred check that fails is repeated while the session lives, so one slow
@@ -174,13 +176,17 @@ export async function createNativeGitHubAccess(input: {
     await verification?.catch(() => undefined);
     const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
     if (removeLaunchers) launcherOwners.delete(launcherDirectory);
-    const ownFolder = launcherLocation !== location;
+    // Fork: the stop finds the bridge's process by a file in the bridge's folder, so that folder goes after it. It goes too
+    // when the stop fails or does not end. Launchers in a folder of their own go at once.
+    const bridgeStop = stopBridge();
+    const bridgeStopped = Promise.race([bridgeStop.catch(() => undefined), delay(BRIDGE_STOP_MAX_MS, undefined, { ref: false })]);
+    const remove = (folder: typeof location) => folder === location
+      ? bridgeStopped.then(() => cleanupGitHubOperationLaunchers(folder)) : cleanupGitHubOperationLaunchers(folder);
     const results = await Promise.allSettled([
-      // Fork: the bridge's folder goes only after the bridge: its end reads there which program it is. Taken away beside
-      // that end, it could be gone first, and the bridge stayed in the sandbox for good, with its port.
-      stopBridge().finally(() => ownFolder || removeLaunchers ? cleanupGitHubOperationLaunchers(location) : undefined),
+      bridgeStop,
       new Promise<void>(resolve => server.close(() => resolve())),
-      ...(ownFolder && removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
+      ...(launcherLocation !== location ? [remove(location)] : []),
+      ...(removeLaunchers ? [remove(launcherLocation)] : []),
     ]);
     if (results.some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
