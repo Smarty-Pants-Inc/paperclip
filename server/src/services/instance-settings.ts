@@ -704,14 +704,16 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       );
       const switchesBefore = Object.hasOwn(patch, "primaryAgentLinksStopped") ? await readLinkSwitches(runner, true) : null;
       // Raising or removing a model limit can free a place without a run ending.
-      if (patch.runSlotsByModel && JSON.stringify(storedGeneral.runSlotsByModel ?? {}) !== JSON.stringify(nextGeneral.runSlotsByModel)) {
-        await notifyQueuedRunDispatch(runner);
-      }
+      const slotsChanged = patch.runSlotsByModel
+        && JSON.stringify(storedGeneral.runSlotsByModel ?? {}) !== JSON.stringify(nextGeneral.runSlotsByModel);
+      if (slotsChanged) await notifyQueuedRunDispatch(runner);
       const now = new Date();
+      // Storage only: keep the last effective change across clears, no-op patches and unrelated saves.
+      const runSlotsByModelChangedAt = slotsChanged ? now.getTime() : current.general.runSlotsByModelChangedAt;
       const [updated] = await runner
         .update(instanceSettings)
         .set({
-          general: { ...nextGeneral },
+          general: { ...nextGeneral, ...(typeof runSlotsByModelChangedAt === "number" ? { runSlotsByModelChangedAt } : {}) },
           // Written only by a save that names it: no other save, and no older build, touches the kill switch.
           ...(Object.hasOwn(patch, "primaryAgentLinksStopped") ? { primaryAgentLinksStopped: patch.primaryAgentLinksStopped === true } : {}),
           updatedAt: now,
