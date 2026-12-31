@@ -23,6 +23,7 @@ import {
 } from "@paperclipai/db";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, PRIMARY_AGENT_LINK_ORIGIN_KIND, isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
+import { pinnedColumn } from "../prepared-pins.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -844,10 +845,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)`;
     const liveRun = sql`exists (${live})`;
     const liveUnstalledRun = sql`exists (${live} and not ${queuedRunStalledSql(aliasedRun("r"), at)})`;
-    // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
-    const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
-      ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
-      : issues.id;
+    // Fork: planning the correlated checks costs more than reading a few tasks. Keep the point slot
+    // and pin only the two frequent batch widths, never arbitrary lists or paged scans.
+    let id: typeof issues.id | SQL<string> = issues.id;
+    if (scope.companyId && !scope.createdAfter && !scope.changed && !cursor) {
+      if (scope.issueId && !scope.issueIds) id = sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`;
+      else if (!scope.issueId && (scope.issueIds?.length === 2 || scope.issueIds?.length === 3)) {
+        id = pinnedColumn("recovery.assigned-batch", issues.id);
+      }
+    }
     return db.select({ id, companyId: issues.companyId, updatedAt: issues.updatedAt }).from(issues).where(and(
       scope.companyId ? eq(issues.companyId, scope.companyId) : undefined,
       scope.issueId ? eq(issues.id, scope.issueId) : undefined,

@@ -249,8 +249,9 @@ misplaced mark, changed result type, missing statement or duplicate name. A
 marked text takes its slot whatever the 1,000 hold; a pinned SELECT past its
 bounds competes for one of the 1,000 like any other text. The pools share
 these budgets. Demotion frees an ordinary slot but not a pinned or long slot. The
-assigned-work sweep uses the long slot for a company-and-issue lookup, not for
-a page of issues. Other long texts run unprepared. A transaction-mode pooler
+assigned-work sweep uses the long slot for a company-and-issue lookup and pins
+the two- and three-issue lookups separately. Longer lists and paged sweeps stay
+unmarked. Other long texts run unprepared. A transaction-mode pooler
 (PgBouncer 1.22 or later, Neon `-pooler` hosts) shares prepared statements by
 SQL text across clients, so after a migration changes a column type, the
 pooler's statement for an affected text keeps failing with `cached plan must
