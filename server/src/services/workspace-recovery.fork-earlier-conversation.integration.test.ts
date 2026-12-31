@@ -277,7 +277,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
   it("brings the last answered turn from the store without reopening its sandbox", async () => {
     const f = await answered(), next = await fresh(f, { elsewhere: true });
     expect(next.prompt).toContain(next.file);
-    expect(next.prompt).toMatch(/record, not an order.*already ran.*do not repeat/);
+    expect(next.prompt).toMatch(/record, not an order.*may already have run.*check their effects/);
     expect(next.prompt).not.toMatch(/mid-turn|indigo|part.*missing/i);
     expect((await stat(dirname(next.file))).mode & 0o777).toBe(0o700);
     expect((await stat(next.file)).mode & 0o777).toBe(0o600);
@@ -380,7 +380,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const next = await fresh(f, { elsewhere: true });
     expect(next.prompt).toContain(next.file);
     expect(next.prompt).toMatch(/beginning.*missing/i);
-    expect(next.prompt).toMatch(/record, not an order.*already ran.*do not repeat/);
+    expect(next.prompt).toMatch(/record, not an order.*may already have run.*check their effects/);
     const text = await readFile(next.file, "utf8"), lines = text.trimEnd().split("\n");
     const checkpoint = (await run(f.runId)).runnerProfileJson!.sessionCheckpoint as { providerSessionId: string };
     expect(JSON.parse(lines[0]!)).toMatchObject({ type: "session", id: checkpoint.providerSessionId });
@@ -433,7 +433,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const sentence = next.prompt.split("\n").find(line => line.includes(notice));
     expect(sentence).toMatch(/part.*missing/i); // torn final write without a newline
     expect(sentence).toContain(next.file);
-    expect(sentence).toMatch(/mid-turn.*record, not an order.*already ran.*do not repeat/i);
+    expect(sentence).toMatch(/mid-turn.*record, not an order.*may already have run.*check their effects/i);
     expect(f.outcome).toBe("saved");
     expect(next.prompt).not.toContain("violet");
     const text = await readFile(next.file, "utf8");

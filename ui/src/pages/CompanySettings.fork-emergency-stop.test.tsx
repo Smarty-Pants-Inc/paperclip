@@ -29,6 +29,7 @@ let host: HTMLDivElement, root: ReturnType<typeof createRoot>, client: QueryClie
 let proof: CompanyStopStatus | null, reads: number, resumeStatus: number;
 
 beforeEach(() => {
+  window.matchMedia = vi.fn(() => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })) as unknown as typeof window.matchMedia;
   vi.useFakeTimers();
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);

@@ -15,6 +15,7 @@ import { TooltipProvider } from "./ui/tooltip";
 
 let host: HTMLDivElement, root: ReturnType<typeof createRoot>, client: QueryClient;
 beforeEach(() => {
+  window.matchMedia = vi.fn(() => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })) as unknown as typeof window.matchMedia;
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
