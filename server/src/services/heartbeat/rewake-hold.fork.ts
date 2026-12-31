@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, type Db } from "@paperclipai/db";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
-import { isRewakeHeldSql, REWAKE_HOLD_KEY } from "../../lib/rewake-hold.js";
+import { isRewakeHeldSql, REWAKE_HOLD_KEY, REWAKE_HOLD_REASON } from "../../lib/rewake-hold.js";
 import { wakeDispatchOrder } from "../../modules/wake-queue/index.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
 import type { IssueRewakeThrottleDecision } from "../issue-rewake-throttle.js";
@@ -44,7 +44,7 @@ export async function holdCommentUntilRewake(
     await tx.update(agentWakeupRequests).set({ payload: saved, coalescedCount: held.coalescedCount + 1, updatedAt: new Date() })
       .where(and(eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.id, id)));
   } else {
-    await tx.insert(agentWakeupRequests).values({ ...request, id, reason: "issue_execution_deferred",
+    await tx.insert(agentWakeupRequests).values({ ...request, id, reason: REWAKE_HOLD_REASON,
       status: "deferred_issue_execution", payload: saved });
   }
   await notifyDeferredExecutionWork(tx, { companyId: wake.companyId, requestId: id });

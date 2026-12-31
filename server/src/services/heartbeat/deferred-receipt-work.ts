@@ -213,6 +213,7 @@ export function registerDeferredReceiptWork(
         let state: string | null = null;
         if (kind !== "task_chat") {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
+            reason: agentWakeupRequests.reason, requestedByActorType: agentWakeupRequests.requestedByActorType,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
             interruptedLegacy: kind === "deferred"
               ? sql<boolean>`${agentWakeupRequests.status} = 'deferred_issue_execution'
@@ -237,7 +238,7 @@ export function registerDeferredReceiptWork(
                 && (current.payload?.queuedCommentInterrupt
                   || (current.payload?.executionWait && !expeditedSinceLastUpdate(current.payload.executionWait, current.updatedAt)))
                 ? current.updatedAt.getTime() + 30_000 : null;
-          const heldUntil = kind === "deferred" && current.status === "deferred_issue_execution" ? rewakeHeldUntil(current.payload) : null;
+          const heldUntil = kind === "deferred" && current.status === "deferred_issue_execution" ? rewakeHeldUntil(current) : null;
           const due = Math.max(delayedDue ?? 0, chatRetryAt ?? 0, heldUntil ?? 0) || null;
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
           const mayStillWork = ([id, version, , pid, group]: LastRun) => version !== null

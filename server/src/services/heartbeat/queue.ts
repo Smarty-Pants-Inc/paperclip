@@ -178,6 +178,7 @@ import {
   lte,
   lt,
   ne,
+  not,
   notInArray,
   or,
   sql,
@@ -3963,7 +3964,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();
     for (const { wake } of strandedQueues) {
-      if ((rewakeHeldUntil(wake.payload) ?? 0) > Date.now()) continue;
+      if ((rewakeHeldUntil(wake) ?? 0) > Date.now()) continue;
       if (!wake.idempotencyKey?.startsWith("chat-inbound:") &&
           resolvedPersonQueues.has(`${wake.companyId}:${String(wake.payload?.issueId)}:${wake.agentId}`)) continue;
       // A wake that gave held messages back after their card was cancelled or withdrawn keeps the card's close when the person discards its last
@@ -8161,7 +8162,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                         ),
                         wakeCommentId && opts.requestedByActorType === "agent"
                           ? ne(activityLog.actorType, "agent")
-                          : undefined,
+                          // Another agent's comment has a wake of its own, which waits for the end of this rest. It is no news for a
+                          // wake that brings nothing itself: such a wake would start the reader early and take the comment along.
+                          // A person who starts the agent does not wait for the rest.
+                          : opts.requestedByActorType === "user" ? undefined : not(and(eq(activityLog.action, "issue.comment_added"), eq(activityLog.actorType, "agent"),
+                              ne(activityLog.actorId, agentId))!),
                       ),
                     )
                     .limit(1)
