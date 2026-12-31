@@ -427,7 +427,9 @@ async function readAcceptedReply(db: Db, binding: Binding, run: typeof heartbeat
 }
 
 /** The final carries the answer; a question asked only in the summary must not be lost. */
-const closingParts = (final: string, summary: string) => flat(final).includes(flat(summary)) ? [final] : [final, summary];
+const closingParts = (final: string, summary: string) =>
+  // Pad both ends after folding whitespace so "11:30 UTC?" cannot stand for "1:30 UTC?".
+  ` ${flat(final)} `.includes(` ${flat(summary)} `) ? [final] : [final, summary];
 
 async function readFinalMessage(db: Db, binding: Binding, sessionId: string | null, turnId: string | null) {
   const rows = await db.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload })

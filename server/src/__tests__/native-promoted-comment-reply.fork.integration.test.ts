@@ -1244,6 +1244,22 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       expect(outcomes).toEqual([["Done."], [], ["Which format?"], ["Done."], []]);
     }, 60_000);
 
+  it.each([
+    ["Send at 11:30 UTC?", "1:30 UTC?", "Send at 11:30 UTC?\n\n1:30 UTC?"],
+    ["Should I resend?", "send?", "Should I resend?\n\nsend?"],
+    ["Use shipping", "ship", "Use shipping\n\nship"],
+    ["Send 120", "12", "Send 120\n\n12"],
+    ["Send at 1:30 UTC?!", "1:30 UTC?", "Send at 1:30 UTC?!\n\n1:30 UTC?"],
+    ["11:30 UTC?\nOr 1:30   UTC? instead?", "1:30\nUTC?", "11:30 UTC?\nOr 1:30   UTC? instead?"],
+  ])("omits only a whole summary in the final '%s'", async (answer, question, body) => {
+    const issueId = await task();
+    final = answer;
+    summary = question;
+    const run = await wake(issueId, await write(issueId));
+    await quiet();
+    expect(await outcome(run!.id)).toEqual({ ...shown, replies: [body] });
+  });
+
   // The agent answers in its closing message and asks only in the closing summary. The person must see both, whether
   // the decision posts them (nothing in the way) or the run's presentation does.
   const inTheWay = { ...holds, "a newer message": { decision: "board_response_wait_superseded", hold: async (issueId: string) => {
@@ -1256,7 +1272,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       const commentId = await write(issueId);
       const outcomes = [];
       for (const turn of [["Done.", "Which format?"], ["Done.", "Shall I send it?"], ["Done.", "Shall I send it?"],
-        ["Two files.\n\nShall I zip them?", "Shall I\nzip them?"]] as const) {
+        ["Two files.\n\nShall I zip them?", "Shall I\nzip them?"], ["Send at 11:30 UTC?", "1:30 UTC?"]] as const) {
         [final, summary] = turn;
         const run = await wake(issueId, commentId);
         await quiet();
@@ -1272,7 +1288,8 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
         outcomes.push([...replies, (saved!.resultJson!.presentationDecision as { chosenSource: string }).chosenSource]);
       }
       expect(outcomes).toEqual([["Done.\n\nWhich format?", "final_agent_message"], ["Shall I send it?", "semantic_result_summary"],
-        ["none"], ["Two files.\n\nShall I zip them?", "final_agent_message"]]);
+        ["none"], ["Two files.\n\nShall I zip them?", "final_agent_message"],
+        ["Send at 11:30 UTC?\n\n1:30 UTC?", "final_agent_message"]]);
     }, 60_000);
 
   // The agent also posts a comment of its own in that run. It stands for the closing text only as far as it holds it.
