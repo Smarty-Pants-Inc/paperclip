@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   approvals, assets, companies, issueApprovals, issueAttachments, issueRecoveryActions, issueRelations, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
@@ -244,9 +244,19 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   const wakeOf = async (runId: string) =>
     (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, runId)))[0]!;
 
-  const quiet = () => waitForCondition("the runs to settle", async () => heartbeat.getTaskDrainStatus().quiescent &&
-    (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
-      .every(run => run.status !== "queued" && run.status !== "running"), 30_000);
+  /** Whether the runs have ended and no start is left that a status decision asked for, such as the attempt after a failed
+   * turn. The server's worker makes those starts (registerDeferredReceiptWork), up to 30 seconds later. Here they come at once. */
+  const settled = async () => {
+    const [asked] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+      inArray(agentWakeupRequests.status, ["queued", "claimed"]), isNull(agentWakeupRequests.runId))).limit(1);
+    const ended = heartbeat.getTaskDrainStatus().quiescent &&
+      (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+        .every(run => run.status !== "queued" && run.status !== "running");
+    if (ended && asked) await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    return ended && !asked;
+  };
+  const quiet = () => waitForCondition("the runs to settle", settled, 30_000);
 
   /** What a person and the board see of one run. */
   async function outcome(runId: string) {
@@ -982,15 +992,16 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
         await retry(issueId, (await latestRun(issueId)).id, colleague);
       } else {
         // The person stops the automatic attempt and then presses Retry.
-        const started = gate(), release = gate();
+        const release = gate();
+        let attempting = false;
         failures = ["error"];
         beforeReport = async runId => {
           if (failed.has(runId)) return;
-          started.open();
+          attempting = true;
           await release.opened;
         };
         await wake(issueId, await write(issueId));
-        await started.opened;
+        await waitForCondition("the automatic attempt to start", async () => { await settled(); return attempting; }, 30_000);
         const { id } = await latestRun(issueId);
         await heartbeat.cancelRun(id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
         release.open();
