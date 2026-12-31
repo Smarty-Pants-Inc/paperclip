@@ -304,6 +304,21 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     expect(await Promise.all(leases.map(lease => homeLeftOutHeld(t.db, lease)))).toEqual([true]);
   }, 300_000);
 
+  // The order seen in use has two conversations: the second start's one has answered since, and the task still names the first. That answer was over
+  // before the start that fell, so it's no reason to give the first one up. Nobody writes a second time here.
+  boxIt("goes on at the next start by itself when one upload of the save is refused, although another conversation of the task has answered since", async () => {
+    const { first, second } = await damagedFirstConversation();
+    let refused = false;
+    t.provider.refuse = async ({ direction, to }) => !refused && direction === "in" && (refused = to.includes(".save-for-"));
+    await t.say(WORDS);
+    const later = await untilHeard();
+    expect(refused, "one upload of the save was refused").toBe(true);
+    expect(later.map(run => [run.status, run.nativeSessionId]), story(later)).toEqual([["succeeded", second.nativeSessionId],
+      ["failed", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
+    expect((await t.turns()).map(turn => turn.before), story(later)).toEqual([0, 0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
   // No room for the save, or its transfer falls each time. Some of it is in the sandbox by then. The small files of a start fit.
   const lying = async () => (await readdir(disk(), { recursive: true })).filter(path => /\.(?:crashed-before|save-for)-[^/]*$/.test(path));
   const BROKEN = { "no room is left": "Boat command failed: tar: ./runner-state.json: Cannot write: No space left on device",

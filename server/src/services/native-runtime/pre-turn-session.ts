@@ -353,7 +353,8 @@ async function cancelledBeforeLaunch(db: AttemptReader, binding: Task, runId: st
 // starts. Check the whole interval, not just the failure nearest the press.
 async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<string, unknown>, receiverId?: string) {
   if (typeof pin.failedStartId !== "string" || !isUuidLike(pin.failedStartId)) return null;
-  const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, openedLater: openedAfterMade(pin.failedStartId),
+  const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, conversation: heartbeatRuns.nativeSessionId,
+    startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt, openedLater: openedAfterMade(pin.failedStartId),
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
     eq(boundRunIssueIdSql(), binding.issueId), receiverId ? ne(heartbeatRuns.id, receiverId) : undefined,
@@ -371,9 +372,19 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
         "retiredLeases" in follower && follower.inherited && follower.sessionId === pin.sessionId) writer = follower.inherited;
   }
   const attempts: typeof rows = [];
+  // Fork: another conversation of the task can have answered since this one's last turn, for example when the task got two starts at once.
+  // If that answer was over before the failed start began, that start chose this conversation all the same. So the answer is neither a
+  // failed start nor the writer. Whether the task still names this conversation is checked separately, against the pointer.
+  const failedStartedAt = rows.find(row => row.id === pin.failedStartId)?.startedAt;
+  let sinceOtherAnswer = Infinity;
   for (const row of rows) {
     if (row.status === "cancelled" && await cancelledBeforeLaunch(db, binding, row.id)) continue;
     if (row.openedLater) return null;
+    if (row.status === "succeeded" && row.id !== writer && row.conversation && row.conversation !== pin.sessionId
+      && row.finishedAt && failedStartedAt && row.finishedAt < failedStartedAt) {
+      sinceOtherAnswer = Math.min(sinceOtherAnswer, attempts.length);
+      continue;
+    }
     attempts.push(row);
     if (row.id === writer || row.status === "succeeded") break;
   }
@@ -383,11 +394,12 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
   if (receiverId && attempts[end]?.id !== writer) return null;
   if (end < 1 || attempts[0]?.id !== pin.failedStartId) return null;
   let earlierSignInMiss = false;
-  for (const { id } of attempts.slice(receiverId ? 0 : 1, end)) {
+  for (const [index, { id }] of attempts.slice(0, end).entries()) {
+    if (!index && !receiverId) continue;
     const failed = await preTurnFailure(db, { ...binding, runId: id, personRetry: pin.personRetry === true && id === pin.failedStartId });
     if (!failed || (failed.sessionId && failed.sessionId !== pin.sessionId)) return null;
-    // Fork: count a proved miss anywhere in this stretch, even after a transfer refusal.
-    if (id !== pin.failedStartId && failed.sessionId === pin.sessionId && failed.detail?.piSignInWait === "await_remote_stop" &&
+    // Fork: count a proved miss anywhere in this stretch, even after a transfer refusal. An answer in between shows that the box was reached.
+    if (index < sinceOtherAnswer && id !== pin.failedStartId && failed.sessionId === pin.sessionId && failed.detail?.piSignInWait === "await_remote_stop" &&
         "retiredLeases" in failed) earlierSignInMiss = true;
   }
   return { first: attempts[end - 1]!.id, earlierSignInMiss };
