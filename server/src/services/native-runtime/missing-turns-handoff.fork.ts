@@ -1,8 +1,8 @@
 // Fork: a conversation goes on without its last turns (last-saved-turn.fork.ts). The task still has what was said in them, and the
 // person reads it there. A new conversation gets such history handed over; one that goes on does not, and in a chat nothing else
 // names it. So the first turn after going back gets exactly that part, with the same masking, trust and limits.
-import { and, desc, eq, inArray, lt } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
+import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { lastSavedTurnNotice, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
@@ -47,14 +47,20 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
   const from = { companyId, runId: await wentBack(db, companyId, runId) }, pin = await readLastSavedTurnPin(db, from);
   if (!pin) return null;
   const [run] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
-    context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    delivered: sql<Record<string, string> | null>`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'`, context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   const runIds = pin.missingRunIds.filter(id => !pin.rememberedRunIds?.includes(id));
-  const missing = run?.issueId && runIds.length ? await db.select({ context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+  const missing = run?.issueId && runIds.length ? await db.select({ id: heartbeatRuns.id, context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.id, runIds))) : [];
+  // This run's own text can already hold the message of the turn that was cut, or of the start that fell behind it, whole. Such an order isn't told twice,
+  // unless it was changed since. The message of a turn that was answered stays beside its answer.
+  const unanswered = pin.sandbox === "restarted" ? missing.filter(turn => turn.id === pin.lostRunId || turn.id === pin.retry?.failedRunId).flatMap(turn => messagesOf(turn.context)) : [];
+  const ids = unanswered.filter(id => run?.delivered?.[id]), whole = run?.issueId && ids.length ? (await db.select({ id: issueComments.id, updatedAt: issueComments.updatedAt }).from(issueComments)
+    .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, run.issueId), inArray(issueComments.id, ids))))
+    .filter(message => run.delivered![message.id] === message.updatedAt.toISOString()).map(message => message.id) : [];
   const said = run?.issueId && missing.length ? await buildNativeSessionHandoff({ db, companyId: run.companyId, issueId: run.issueId, agentId: run.agentId, before: run.createdAt,
     // The messages of this run are in its own text.
-    excludeCommentIds: messagesOf(run.context),
+    excludeCommentIds: [...new Set([...messagesOf(run.context), ...whole])],
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: await replayThrough(run.context ?? {}),
     missing: { runIds, unfinished: pin.ended !== undefined, commentIds: missing.flatMap(turn => messagesOf(turn.context)),
