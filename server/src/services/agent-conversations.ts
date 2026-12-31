@@ -497,7 +497,9 @@ export async function settleConversationTurn(
     const [goesOn] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
       eq(heartbeatRuns.retryOfRunId, run.id), eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE),
       inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]))).limit(1);
-    let pending = Boolean(pendingFollowup ?? goesOn);
+    // Fork: nor after the turn for what a person did during a save, when their message behind it is still to come. That turn has no message of its own.
+    const followsAct = !wake && await (await import("./acts-during-save.fork.js")).messageFollowsAct(tx as unknown as Db, run, issueId);
+    let pending = Boolean(pendingFollowup ?? goesOn) || followsAct;
     for (const id of owedOpening?.commentIds ?? []) pending ||= !(await ownPendingCardHolds(tx, run.companyId, run.id, id));
     if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {

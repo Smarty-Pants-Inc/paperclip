@@ -1,17 +1,20 @@
-import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper, ne } from "drizzle-orm";
 import { latestPress, micros, stopPress } from "./person-stop-clock.js";
 import { alias } from "drizzle-orm/pg-core";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db, agents, statusDecisions } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-dependency-wakeups.js";
 import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { stoppedTurnNeverEnded } from "./native-runtime/ended-turn-unsaved.fork.js";
 import { effectivePersonStopPresses } from "./native-runtime/native-person-stop-delivery.js";
+import { committedResultSql, committedSupersededSavePredicate, saveHoldSql } from "./native-runtime/saved-work-under-way.fork.js";
+import { messageWaitForPersonDecision } from "./native-runtime/person-block.fork.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
@@ -90,13 +93,37 @@ export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promis
       eq(heartbeatRuns.companyId, wake.companyId), eq(boundRunIssueIdSql(), task.id),
       eq(heartbeatRuns.id, canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)),
     )).where(and(eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
-      sql`${issueRecoveryActions.id}::text = ${holdId}`, eq(issueRecoveryActions.status, "resolved"))).for("share", { of: issueRecoveryActions });
+      eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${holdId}::text`)),
+      or(eq(issueRecoveryActions.status, "resolved"), and(eq(heartbeatRuns.agentId, wake.agentId),
+        committedSupersededSavePredicate())))).for("share", { of: issueRecoveryActions });
   // A legacy comment can predate any run. Never treat a missing named
   // source, or a typed answer, as that legacy case.
   if (!source || (!source.finishedAt && (source.named || wake.payload?.interactionId || !wake.payload?.commentId))) return null;
   return { wakeId: wake.id, sourceRunId: source.id, kind: wake.payload?.interactionId ? "answer" : "comment", wait,
     originalReason: wake.reason, ...await returnedPersonRetry(tx, task.id, wake),
     status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
+}
+
+/**
+ * Fork: a person's message that waited behind the hold of a failed save, on a task that a run's own decision has closed since. The awaited result is
+ * committed; it was given without the message, and so was the answer of a turn for what a person did before it (acts-during-save.fork.ts). Somebody
+ * who closed the task before or afterwards, or a Stop, has the last word. An agent that nobody may wake on demand is not woken here either: the
+ * message stays saved, as in the ordinary admission, and goes on once that is allowed again. Behind any other hold a message waits as before.
+ */
+export async function waitedForCommittedResult(tx: Db, task: Task, wake: Wake, decision: SavedDecision): Promise<boolean> {
+  if (task.status !== "done" || decision.kind !== "comment" || !decision.sourceRunId || !task.lastStatusDecisionId ||
+      task.assigneeAgentId !== wake.agentId) return false;
+  const [hold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id), saveHoldSql, committedResultSql,
+    eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${decision.wait?.recoveryActionId ?? null}::text`))));
+  const [closed] = hold ? await tx.select({ id: statusDecisions.id }).from(statusDecisions).where(and(
+    eq(statusDecisions.companyId, task.companyId), eq(statusDecisions.issueId, task.id), eq(statusDecisions.id, task.lastStatusDecisionId),
+    eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.toStatus, "done"), ne(statusDecisions.fromStatus, "done"),
+    // A board reopen and close keeps the decision ID but advances the version, even if its clock is behind.
+    sql`${statusDecisions.decisionJson}->'projectedStatusVersion' = to_jsonb(${task.statusVersion}::int)`)) : [];
+  if (!closed) return false;
+  const [agent] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.companyId, task.companyId), eq(agents.id, wake.agentId)));
+  return !!agent && isHeartbeatWakeOnDemandEnabled(agent) && await savedInputFollowsStops(tx, task, wake.agentId, wake.requestedAt, decision.sourceRunId);
 }
 
 /** A returned wait is only a pointer. Verify the exact unstarted attempt and
@@ -200,6 +227,12 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
   }
   if (task.status !== "blocked") return true;
+  // Fork: a failed save blocks the task, and so can the result that was given without this message. Neither is an answer to it: only a person
+  // who blocked the task later holds it back.
+  if (decision.kind === "comment" && (await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id), saveHoldSql,
+    eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${decision.wait?.recoveryActionId ?? null}::text`))))).length)
+    return !await messageWaitForPersonDecision(tx, { companyId: task.companyId, issueId: task.id }, wake.requestedAt);
   return Boolean((decision.kind === "answer" && await agentBlockingQuestionState(tx, {
     companyId: task.companyId, issueId: task.id, agentId, context: wake.payload,
   })) || await hasCurrentDependencyBlock(tx, task.companyId, task.id));

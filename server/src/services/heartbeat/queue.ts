@@ -16,6 +16,7 @@ import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refus
 import { lastTurnRefused } from "../native-runtime/native-provider-failure-evidence.js";
 import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, saveHoldSql } from "../native-runtime/saved-work-under-way.fork.js";
 import { refusedStartKeepsSession } from "../native-runtime/native-turn-start-refusal.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -95,6 +96,7 @@ import { carrySavedStarts, isPersonsStart, refusedTaskAwaitsPerson, saveStartFor
 import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../run-cancellation.js";
+import { actDuringSave, isSavedAct, keepsPersonAct, savedActGoesFirst, savedActSql, settleKeptActs } from "../acts-during-save.fork.js";
 import { heldPersonDecision, noBlockedDecisionSql, noNewerTaskRunSql, personStopPressedAt, returnedPersonRetry, savedDecision, stoppersWordsAmong, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -190,6 +192,7 @@ import {
   lte,
   lt,
   ne,
+  not,
   notInArray,
   or,
   sql,
@@ -438,8 +441,9 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
   return db.select({ wake: agentWakeupRequests, action: issueRecoveryActions })
     .from(agentWakeupRequests).innerJoin(issueRecoveryActions, and(
       eq(issueRecoveryActions.companyId, agentWakeupRequests.companyId),
-      sql`${issueRecoveryActions.sourceIssueId}::text = ${agentWakeupRequests.payload}->>'issueId'`,
-      sql`(${issueRecoveryActions.id}::text = ${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' or ${waitedBehindFallenRunSql} or ${waitedBehindStoppedTurnSql})`,
+      eq(issueRecoveryActions.sourceIssueId, WAKEUP_PAYLOAD_ISSUE_UUID_SQL),
+      sql`(${issueRecoveryActions.id} = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}'`)}
+        or ${waitedBehindFallenRunSql} or ${waitedBehindStoppedTurnSql})`,
       sql`${issueRecoveryActions.status} = 'resolved'`))
     .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
       scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
@@ -457,6 +461,8 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
         and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup'))
         or (${unconfirmedStopHeldNothingSql} and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'process_identity_missing'))`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
+      // Fork: admission refuses these. The drains below take them, and pass over what is named here.
+      sql`not (${savedActSql} and ${saveHoldSql})`,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(...wakeDispatchOrder).limit(50);
 }
@@ -502,8 +508,8 @@ function settledHoldWakesQuery(db: Db, scope: HoldReadScope, cutoff: HoldReadCut
     .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
       scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
-      // A person's saved request has its own resumer above; a linked chat's, its own reauthorization.
-      sql`coalesce(${agentWakeupRequests.requestedByActorType}, '') <> 'user'`,
+      // A person's saved message has its own resumer above; a linked chat's, its own reauthorization.
+      sql`(coalesce(${agentWakeupRequests.requestedByActorType}, '') <> 'user' or (${savedActSql} and ${saveHoldSql}))`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
       sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
@@ -687,7 +693,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
         sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
         sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
         dependencyResolvedWakePayloadSql,
-        assignmentWakePayloadSql, systemWaitSql,
+        assignmentWakePayloadSql, savedActSql, systemWaitSql,
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
@@ -3951,12 +3957,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         && ["execution_settling", "remote_cleanup"].includes(waitReason));
       if (inSilence && (stoppedRunStillEnds(action) || Date.now() < hinted.requestedAt.getTime() + PUT_AWAY_MS)) continue;
       const pick = await resolvedHoldPersonPick(hinted, action);
+      const [task] = await db.select({ status: issues.status }).from(issues)
+        .where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId)));
+      // Fork: behind a save, a hint for a later message can find an earlier act, or a task that the saved result has closed. Admission starts
+      // neither. The drains below know both, and pass over what is named here.
+      if (pick && (isSavedAct(pick.wake) || task?.status === "done") && NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES.some(cause => cause === action.cause)) continue;
       if (inSilence && (!pick?.followsStop || pick.wake.id !== hinted.id)) continue;
       resolvedPersonQueues.add(key);
       if (!pick) continue;
       const { wake, predatesStop, followsStop, runnerRun, messageAt } = pick;
-      const [task] = await db.select({ status: issues.status }).from(issues)
-        .where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId)));
       if (action.outcome === "cancelled" && parseObject(wake.payload?.executionWait).reason === CRASH_START_WAIT
         && !await mayStartAfterStoppedStart(db, { companyId: hinted.companyId, issueId, runId: action.evidence.runId }, wake)) continue;
       try {
@@ -4041,6 +4050,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
     }
 
+    // Fork: a person can close or park the task after an act that waited for a save. Then nothing below starts it, and the task says so.
+    await settleKeptActs(db, scope, cutoff).catch(err => {
+      scope.onError?.(err);
+      logger.warn({ failure: err instanceof Error ? err.name : "unknown" }, "an act that the task's state keeps back could not be settled");
+    });
+
     // A hold that settles (resolved or cancelled) releases, once, the other saved wakes that waited behind it:
     // another agent's comment (its wait names the hold) and the task owner's own failed-turn retry (deferred behind
     // the run whose release then opened the hold). The stranded-queue drain never took them: the held run's
@@ -4107,7 +4122,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 sql`${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
               ), sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
-              dependencyResolvedWakePayloadSql, assignmentWakePayloadSql, systemWaitSql),
+              dependencyResolvedWakePayloadSql, assignmentWakePayloadSql, savedActSql, systemWaitSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
               noActiveRunOnDeferredTask(scope.companyId),
@@ -4119,7 +4134,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           resolvedPersonQueues.has(`${wake.companyId}:${String(wake.payload?.issueId)}:${wake.agentId}`)) continue;
       // A wake that gave held messages back after their card was cancelled or withdrawn keeps the card's close when the person discards its last
       // message: it owns that close, which is no answer the response reader names.
-      const ownerWake = (wake.requestedByActorType === "system" && [CHAT_COMPLETION_WAKE_REASON, "issue_monitor_due"]
+      const ownerWake = parseObject(wake.payload?.executionWait).personAct === true || (wake.requestedByActorType === "system" && [CHAT_COMPLETION_WAKE_REASON, "issue_monitor_due"]
         .includes(String(parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]).wakeReason)))
         || isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
         || wake.payload?.mutation === "annotation_reaction" || returnedWakeCardClose(wake.payload) !== null;
@@ -4256,7 +4271,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (!owner || ["paused", "terminated", "pending_approval"].includes(owner.status)) return null;
     // A later request hint is not permission to overtake an earlier person.
     // A Stop-held answer is not itself a request to resume after recovery.
-    const saved = await db.select().from(agentWakeupRequests).where(and(wakeOfNoUnknownAnswer,
+    const waiting = await db.select().from(agentWakeupRequests).where(and(wakeOfNoUnknownAnswer,
       notStopHeldAnswer,
       eq(agentWakeupRequests.companyId, hinted.companyId), eq(agentWakeupRequests.agentId, hinted.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -4264,6 +4279,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
       .orderBy(...wakeDispatchOrder);
+    // Fork: nor does an act that the task's state keeps back hold up what was written after it.
+    const [task] = waiting.some(isSavedAct) ? await db.select().from(issues).where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId))) : [];
+    const saved: typeof waiting = [];
+    for (const receipt of waiting) if (!task || !(await actDuringSave(db, task, receipt))?.keptBy) saved.push(receipt);
     const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
       hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
     const owed = saved.filter(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
@@ -7343,6 +7362,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const deferred = await recovery.defer({
               onReceiptSaved,
               existingRequestId: executionWaitRequestId,
+              // Fork: a Retry has a resumer of its own.
+              personAct: opts.requestedByActorType === "user" && !!opts.requestedByActorId && !wakeCommentId && !durableRequest
+                && !hasInteractionContinuationWakeContext(enrichedContextSnapshot) && !opts.taskRetryRequestId && !opts.failedRunId
+                && !isManualContextCompactionWake() && !!executionBlocker.recoveryActionId
+                && NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES.some(cause => cause === executionBlocker.cause)
+                && await keepsPersonAct(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, userId: opts.requestedByActorId,
+                  reason, approvalId: payload?.approvalId }),
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
               condition: { recoveryActionId: executionBlocker.recoveryActionId, ...(continuationWait ?? unnamedExecutionWait(executionBlocker.recoveryActionId)) },
@@ -8754,6 +8780,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return deferBlockedExecution(continuationHold());
           }
 
+          // Fork: a message may not pass an earlier act that waited for the same save.
+          if (opts.requestedByActorType === "user" && wakeCommentId) {
+            const receiptId = executionWaitRequestId ?? receiptRequest?.id;
+            if (await savedActGoesFirst(tx as unknown as Db, issue, agentId, receiptId
+              ? wakeDispatchesBefore(receiptId, issue.companyId) : wakeDispatchesBeforeNewReceipt(incomingRequestedAt))) {
+              continuationWait = { reason: "execution_recovery", message: "Something done on this task before your message comes first. Your message is saved." };
+              return deferBlockedExecution(continuationHold());
+            }
+          }
           // A just-finished run may have left older person input deferred.
           // Serialize this decision with admission, not with a later sweep: a
           // new comment must not create an old-session run ahead of /new.

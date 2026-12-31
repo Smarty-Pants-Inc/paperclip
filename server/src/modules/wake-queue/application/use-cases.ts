@@ -666,7 +666,7 @@ async function promoteDeferredWake(
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
     // Fork: a hand-over's start works for whoever answers for the task, not for whoever the former holder worked for last.
-    existingRunResponsibleUserId: workingCandidate.agentId !== run.agentId && ["issue_assigned", "issue_handed_off"].includes(String(workingCandidate.wakeReason))
+    existingRunResponsibleUserId: workingCandidate.waitedForRecovery || workingCandidate.agentId !== run.agentId && ["issue_assigned", "issue_handed_off"].includes(String(workingCandidate.wakeReason))
       ? null : run.responsibleUserId,
   });
   if (!responsibleUserId) {
