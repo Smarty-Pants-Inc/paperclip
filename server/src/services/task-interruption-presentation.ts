@@ -173,7 +173,10 @@ type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | nu
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
   /** When the user pressed Interrupt to deliver this queued message now. */
   queuedInterruptRequestedAt?: string | null;
-  queuedComment?: boolean };
+  queuedComment?: boolean;
+  /** A live run holds the task, or a run of the wake's agent that wrote in it ended after this message, under ten minutes ago.
+   * Left out for the sweep, which judges a task by what was so before these words. */
+  behindAgentWork?: boolean };
 type ProjectionState = {
   run?: ProjectionRun;
   claudeCodeRetryBlock?: string;
@@ -706,6 +709,15 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   const queuedDuringRun = Boolean(wait && run.status === "succeeded" && (["todo", "in_progress", "in_review"].includes(issue.status)
       || (issue.status === "blocked" && input.waitingOnOpenSubtasks && !wait.sourceRunId && wait.queuedComment)) && run.finishedAt && wait.requestedAt.getTime() <= run.finishedAt.getTime()
     && now - run.finishedAt.getTime() < QUEUED_INPUT_DISPATCH_GRACE_MS);
+  // Fork: a person's message that only waits behind its agent's other work has not failed: there is nothing to retry. A wait
+  // that names another reason, or one that outlives that work by ten minutes, is judged below.
+  if (wait?.queuedComment && wait.behindAgentWork !== undefined && !wait.sourceRunId && !system && run.status === "succeeded" && !run.confirmedPersonStop
+      && !run.nativeFinalizationRetry && run.errorCode !== NATIVE_SESSION_CLEANUP_QUARANTINED
+      && ["todo", "in_progress", "in_review"].includes(issue.status)
+      && (wait.behindAgentWork && [undefined, null, "execution_recovery", "wake_lost"].includes(wait.executionWaitReason)
+        || wait.executionWaitReason === "wake_lost" && wait.requestedAt.getTime() > now - 10 * 60_000))
+    return { ...base, state: "working",
+      retryWait: { reason: "agent_busy", message: "Waiting until your agent can pick this up. Your message is saved." } };
   if (wait && (wait.requestedAt.getTime() > now - 10_000 || queuedDuringRun) && system?.state !== "exhausted")
     return { ...base, state: "working" };
   if (run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED) {
@@ -1083,7 +1095,16 @@ export async function taskInterruptionPresentations(
       preparationUpdatedAt: chatActions.updatedAt,
       queuedComment: sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}->'commentId') = 'string'
         or jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
-          then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end) > 0, false)` })
+          then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end) > 0, false)`,
+      // A run that only writes a document takes the task without naming it in its context; its activity names the task.
+      // The sweep acts on what it reads here, so these words are for pages only.
+      ...(options?.setupWaits === false || options?.liftPause ? {} : { behindAgentWork: sql<boolean>`(exists (select 1 from issues held join heartbeat_runs holder on holder.id in (held.execution_run_id, held.checkout_run_id)
+          where held.id = ${canonicalExecutionUuid(wakeIssue)} and held.company_id = ${companyId} and holder.company_id = ${companyId}
+            and holder.status in ('queued', 'running', 'scheduled_retry'))
+        or exists (select 1 from activity_log wrote join heartbeat_runs ended on ended.id = wrote.run_id
+          where wrote.company_id = ${companyId} and wrote.entity_type = 'issue' and wrote.entity_id = ${wakeIssue}
+            and ended.company_id = ${companyId} and ended.agent_id = ${agentWakeupRequests.agentId}
+            and ended.finished_at > greatest(${agentWakeupRequests.requestedAt}, now() - interval '10 minutes')))` }) })
       .from(agentWakeupRequests).leftJoin(chatActions, and(eq(chatActions.companyId, agentWakeupRequests.companyId),
         eq(chatActions.id, canonicalExecutionUuid(sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}'`)),
         sql`${chatActions.kind} = 'failed_run_retry'`, sql`${chatActions.payload}->>'taskRetryIntentId' = ${agentWakeupRequests.id}::text`,
