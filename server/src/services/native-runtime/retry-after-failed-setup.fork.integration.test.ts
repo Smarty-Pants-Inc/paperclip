@@ -2,6 +2,7 @@
 // the task's folder cannot come along, the saved conversation cannot either: that run must answer in a new one. Real queue, worker, PostgreSQL,
 // executor and Runner; the provider is a stand-in at its plug-in's RPC edge.
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
@@ -10,6 +11,7 @@ import { afterEach, beforeEach, expect } from "vitest";
 import { agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -22,6 +24,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { retiredOpeningReset } from "../fresh-workspace-continuation.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { isAbandonedPreparedRemoteWorkspace } from "../remote-workspace-abandoned-preparation.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
@@ -61,29 +64,22 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   /** The provider's plug-in was not running for a moment. The server starts such a run again by itself. */
   const pluginRestarts = () => new PluginWorkerUnavailableError({ pluginId: "boat", workerStatus: "stopped", message: "Plugin worker unavailable" });
 
-  /** The server's own periodic work once five more minutes have passed. */
-  async function fiveMinutesLater() {
-    for (const table of ["agent_wakeup_requests", "heartbeat_runs", "issue_recovery_actions"]) {
-      const columns = await t.db.execute(sql`select column_name from information_schema.columns where table_name = ${table}
-        and table_schema = 'public' and data_type = 'timestamp with time zone'`) as unknown as Array<{ column_name: string }>;
-      await t.db.execute(sql`update ${sql.identifier(table)} set ${sql.join(columns.map(({ column_name: name }) =>
-        sql`${sql.identifier(name)} = ${sql.identifier(name)} - interval '5 minutes'`), sql`, `)}`);
-    }
-    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
-      .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+  /** Advance the warm close and release clocks on the lease and the file worker's next try in recovery evidence,
+   * not just the dates on runs. All workers see the same minute. */
+  async function oneMinuteLater() {
+    await advanceStoredTimeBesideWork(t.db, 60_000);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
     await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     await Promise.all(await reconcileRetainedWorkspaces(t.db, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }),
       t.heartbeat.resumeRemoteStopComments, true) ?? []);
     await t.heartbeat.drainActiveRunExecutions();
-    const later = new Date(Date.now() + 60 * 60_000);
-    await settleUnrecoverableExecutions(t.db, later);
+    await settleUnrecoverableExecutions(t.db);
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
     await t.heartbeat.reconcileStrandedAssignedIssues();
     await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
-    await t.heartbeat.promoteDueScheduledRetries(later);
+    await t.heartbeat.promoteDueScheduledRetries();
     return t.drain();
   }
 
@@ -221,7 +217,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     const failed = (await t.runs())[1]!;
     expect(failed).toMatchObject({ status: "failed", errorCode: "plugin_worker_unavailable", runtimeMode: "legacy" });
     working();
-    for (let n = 0; n < 5 && await waiting(); n++) await fiveMinutesLater();
+    for (let n = 0; n < 5 && await waiting(); n++) await oneMinuteLater();
     const next = (await t.runs()).find(run => run.retryOfRunId === failed.id);
     expect(next?.status, next?.error ?? "the server's own next run").toBe("succeeded");
     expect(next!.contextSnapshot?.preTurnRetrySession).toMatchObject({ receivingRunId: next!.id });
@@ -303,44 +299,72 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     await t.db.insert(agentTaskSessions).values(saved!);
   }
 
-  /** A second turn whose folder never leaves its box, and the message after it. */
-  async function unsavedFolder() {
+  const answer = "April is checked.";
+  /** The second turn answered but couldn't save. Only a later run can be the failed start of WORDS. */
+  async function unsavedFolder(retry: "automatic" | "button") {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     const working = refuse(transfers);
+    await t.writeMonthOnNextTurn();
     await t.say("The second turn, never saved.");
     await t.drain();
+    await t.finalAnswer(answer);
     await t.say(WORDS);
-    await t.drain();
-    return { first, working };
+    let runs = await t.drain();
+    // Leave the first scheduled retry for the server, or let it run out of tries before pressing Retry.
+    const firstMiss = () => runs.slice(2).find(run => run.status === "failed");
+    for (let n = 0; n < 12 && (!firstMiss() || (retry === "button" && await waiting())); n++) runs = await oneMinuteLater();
+    const second = runs[1]!;
+    expect(second).toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId });
+    const failed = retry === "automatic" ? firstMiss() : runs.slice(2).at(-1);
+    expect(failed, "setup failed before the message reached the conversation").toMatchObject({ status: "failed",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    expect(await t.heard(WORDS)).toBe(0);
+    expect(await t.answerCount()).toBe(2);
+    return { first: first!, second, failed: failed!, working };
+  }
+
+  async function answeredOnce(second: Run, answered: Run) {
+    // Give any duplicate delivery a chance to run, and check the reply the person actually sees.
+    const runs = await oneMinuteLater();
+    expect(runs.slice(2).filter(run => run.status === "succeeded").map(run => run.id)).toEqual([answered.id]);
+    expect(await waiting()).toBe(false);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.answerCount()).toBe(3);
+    const replies = await t.db.select({ run: issueComments.createdByRunId }).from(issueComments).where(and(
+      eq(issueComments.issueId, t.issueId), eq(issueComments.authorAgentId, t.agentId), eq(issueComments.body, answer)));
+    expect(replies).toEqual([{ run: answered.id }]);
+    const turns = await t.turns();
+    expect(turns.map(turn => turn.before)).toEqual([0, 1, 0]);
+    expect(turns[2]!.thread).not.toBe(turns[1]!.thread);
+    expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
+    expect(answered.nativeSessionId).toBeTruthy();
+    expect(answered.nativeSessionId).not.toBe(second.nativeSessionId);
+
+    const old = remoteWorkspaceRunReferenceSchema.parse(second.runnerProfileJson?.remoteWorkspace);
+    const fresh = remoteWorkspaceRunReferenceSchema.parse(answered.runnerProfileJson?.remoteWorkspace);
+    expect(fresh.remoteCwd).not.toBe(old.remoteCwd);
+    expect(await isAbandonedPreparedRemoteWorkspace(t.db, second)).toBe(true);
+    const month = (folder: typeof old) => readFile(join(t.boxes.get(folder.providerLeaseId)!.outside(folder.remoteCwd), "month.txt"), "utf8");
+    expect(await month(old)).toBe("March");
+    await expect(month(fresh)).rejects.toMatchObject({ code: "ENOENT" });
   }
 
   boxIt("the server's own next run answers in a new conversation when the unsaved folder stays behind", async () => {
-    const { first, working } = await unsavedFolder();
-    const failedStart = async () => (await t.runs()).find(run => run.status === "failed" && run.runtimeMode === "legacy");
-    for (let n = 0; n < 12 && !(await failedStart()); n++) await fiveMinutesLater();
-    const failed = await failedStart();
-    expect(failed?.errorCode).toBe("remote_workspace_restore_failed");
-    expect(await t.heard(WORDS)).toBe(0);
+    const { second, failed, working } = await unsavedFolder("automatic");
     working();
-    for (let n = 0; n < 5 && await waiting(); n++) await fiveMinutesLater();
-    const next = (await t.runs()).find(run => run.retryOfRunId === failed!.id);
+    for (let n = 0; n < 5 && await waiting(); n++) await oneMinuteLater();
+    const next = (await t.runs()).find(run => run.retryOfRunId === failed.id);
     // Its previousRunId names an older run than the start it follows.
-    expect(next?.contextSnapshot?.previousRunId).not.toBe(failed!.id);
+    expect(next?.contextSnapshot?.previousRunId).not.toBe(failed.id);
     expect(next?.status, next?.error ?? "the server's own next run").toBe("succeeded");
-    expect(next!.nativeSessionId).not.toBe(first!.nativeSessionId);
     expect(await newSessionNotes(next!)).toEqual([LOST]);
-    expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
-    expect(await t.heard(WORDS)).toBe(1);
+    await answeredOnce(second, next!);
   }, 240_000);
 
   boxIt.each(["the person", "another person"])("answers the first press of %s in a new conversation when the unsaved folder stays behind", async who => {
-    const { first, working } = await unsavedFolder();
-    let last = (await t.runs()).at(-1)!;
-    for (let n = 0; n < 12 && (last.errorCode !== "remote_workspace_restore_failed" || await waiting()); n++) last = (await fiveMinutesLater()).at(-1)!;
-    expect(last).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed", runtimeMode: "legacy" });
-    expect(await t.heard(WORDS)).toBe(0);
-    if (who === "the person") await onlyAnotherFolderLetsGo(first!, last);
+    const { first, second, failed, working } = await unsavedFolder("button");
+    if (who === "the person") await onlyAnotherFolderLetsGo(first, failed);
     working();
 
     let presser = t.owner;
@@ -352,10 +376,11 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     }
     const answered = await press(presser);
     expect(answered.status, answered.error ?? "first press").toBe("succeeded");
-    expect(answered.nativeSessionId).not.toBe(first!.nativeSessionId);
     expect(answered.contextSnapshot?.forceFreshSession).toBe(true);
+    const [receipt] = await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId),
+      eq(agentWakeupRequests.id, answered.contextSnapshot!.taskRetryRequestId as string)));
+    expect(receipt).toMatchObject({ requestedByActorId: presser, runId: answered.id, payload: { taskRetry: { sourceRunId: failed.id } } });
     if (who === "the person") expect(await newSessionNotes(answered)).toEqual([LOST]);
-    expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
-    expect(await t.heard(WORDS)).toBe(1);
+    await answeredOnce(second, answered);
   }, 240_000);
 });
