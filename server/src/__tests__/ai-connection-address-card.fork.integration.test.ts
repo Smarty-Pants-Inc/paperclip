@@ -7,7 +7,7 @@
 // - The second suite reads one task's cards through the real routes, on a real database: as the agents of two people, and as an
 //   agent that works for nobody.
 // An id stays hidden and unsent if it lies inside the connection's key, the address's path, an address that carries a credential,
-// or an address that is not one of this company's AI connections.
+// an address that is also saved as a secret, or an address that is not one of this company's AI connections.
 // Values are made up.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -286,6 +286,17 @@ describeEmbeddedPostgres("which cards named after an AI connection's address age
     await (await setup()).connect({});
     const { list } = await setup();
     expect(await list(WORD, [ADDRESS, KEY])).toEqual(NOBODY);
+  }, 60_000);
+
+  it("never-OK: a word of an address that is also saved as a secret stays hidden from every agent", async () => {
+    const { connect, list } = await setup();
+    await connect({});
+    expect(await list(WORD, [ADDRESS, KEY])).toEqual(EVERYONE);
+    // Another gateway's key is this very address. Nothing in what a run registered tells the two apart.
+    await connect({ name: "Second gateway", apiKey: ADDRESS, routing: { ...gateway().routing, baseUrl: "https://gateway.cornerlamp.example/api" } });
+    expect(await list(WORD, [ADDRESS, KEY])).toEqual(NOBODY);
+    // The other gateway's own address is no secret, so a word of its host name passes.
+    expect(await list("cornerlamp", ["https://gateway.cornerlamp.example/api", ADDRESS])).toEqual(EVERYONE);
   }, 60_000);
 
   it("never-OK: a saved address that carries a credential stays a secret", async () => {

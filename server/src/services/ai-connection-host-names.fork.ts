@@ -1,5 +1,6 @@
-import { and, eq, sql } from "drizzle-orm";
-import { toolConnections, type Db } from "@paperclipai/db";
+import { createHash } from "node:crypto";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { companySecrets, companySecretVersions, toolConnections, type Db } from "@paperclipai/db";
 import { aiConnectionMetadataSchema, aiRoutingBaseUrl } from "@paperclipai/shared";
 
 /**
@@ -21,6 +22,9 @@ const hostNames = new WeakMap<readonly string[], Map<string, { name: string; res
  * Finds which of these registered values are the address of one of the company's AI connections. The values are not
  * changed. A connection counts whatever its state: an earlier run can have registered the address of one that is switched
  * off now. With no web address among the values, nothing is read.
+ *
+ * What the runs registered does not say where a value came from. So an address that is also saved as a secret of the
+ * company, in whatever version, gets no exception: a run can have registered it as that secret.
  */
 export async function noteAiConnectionHostNames(db: Db, companyId: string, values: readonly string[]) {
   const addresses = values.flatMap(value => {
@@ -35,7 +39,14 @@ export async function noteAiConnectionHostNames(db: Db, companyId: string, value
     const routing = aiConnectionMetadataSchema.safeParse(ai).data?.routing;
     return routing ? ["claude_local", "pi_rpc"].map(harness => aiRoutingBaseUrl(routing, harness)) : [];
   }));
-  hostNames.set(values, new Map(addresses.filter(([value]) => own.has(value))));
+  const byHash = new Map(addresses.filter(([value]) => own.has(value))
+    .map(entry => [createHash("sha256").update(entry[0]).digest("hex"), entry] as const));
+  if (!byHash.size) return;
+  const secrets = await db.selectDistinct({ hash: companySecretVersions.valueSha256 }).from(companySecretVersions)
+    .innerJoin(companySecrets, eq(companySecrets.id, companySecretVersions.secretId))
+    .where(and(eq(companySecrets.companyId, companyId), inArray(companySecretVersions.valueSha256, [...byHash.keys()])));
+  for (const { hash } of secrets) byHash.delete(hash);
+  hostNames.set(values, new Map(byHash.values()));
 }
 
 /** The values to check an id against: an AI connection's address whose host name holds the whole id counts only with what
