@@ -736,6 +736,7 @@ export const queryKeys = {
     settings: ["instance", "settings"] as const,
     generalSettings: ["instance", "general-settings"] as const,
     experimentalSettings: ["instance", "experimental-settings"] as const,
+    primaryAgentLinkControls: ["instance", "primary-agent-link-controls"] as const,
   },
   health: ["health"] as const,
   cloud: {
