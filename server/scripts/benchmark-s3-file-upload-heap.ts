@@ -3,6 +3,7 @@
 //
 //   cd server && npx tsx scripts/benchmark-s3-file-upload-heap.ts
 //   HEAP_OBJECTS=3000000 FILE_MIB=256 ROUNDS=4 npx tsx scripts/benchmark-s3-file-upload-heap.ts
+//   SAVES=4 runs that many uploads at once in each round, as several agents saving together do.
 //
 // Run it on two checkouts to compare them. It needs the `openssl` command for a
 // throwaway certificate. Three processes:
@@ -13,7 +14,9 @@
 //   (the SDK's default transport, `requestChecksumCalculation: "WHEN_REQUIRED"`).
 //   It trusts the throwaway certificate through NODE_EXTRA_CA_CERTS only.
 // The uploading process reports one JSON line: processor seconds (user and system,
-// all threads) and V8 major collections per GiB uploaded, after one warm-up upload.
+// all threads), V8 major collections, wall seconds and S3 requests per GiB uploaded,
+// after one warm-up upload, and the highest RSS and Buffer memory seen while the
+// uploads ran (sampled every 20 ms) next to their values just before.
 import { S3Client } from "@aws-sdk/client-s3";
 import { execFileSync, fork, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -30,13 +33,14 @@ const self = fileURLToPath(import.meta.url);
 if (role === "peer") {
   const dir = process.argv[3]!;
   process.on("disconnect", () => process.exit(0));
-  let parts = 0, refused = 0;
+  let parts = 0, refused = 0, requests = 0;
   const server = createServer({ key: readFileSync(join(dir, "key.pem")), cert: readFileSync(join(dir, "cert.pem")) }, (req, res) => {
     const url = new URL(req.url ?? "/", "https://peer");
     const hash = createHash("md5");
     let bytes = 0;
     req.on("data", (chunk: Buffer) => { hash.update(chunk); bytes += chunk.length; });
     req.on("end", () => {
+      if (url.pathname !== "/counts") requests++;
       res.setHeader("content-type", "application/xml");
       if (req.method === "POST" && url.searchParams.has("uploads")) {
         res.end("<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>u</UploadId></InitiateMultipartUploadResult>");
@@ -49,7 +53,7 @@ if (role === "peer") {
       } else if (req.method === "POST" && url.searchParams.has("uploadId")) {
         res.end("<CompleteMultipartUploadResult><ETag>\"x\"</ETag></CompleteMultipartUploadResult>");
       } else if (req.method === "GET" && url.pathname === "/counts") {
-        res.end(JSON.stringify({ parts, refused }));
+        res.end(JSON.stringify({ parts, refused, requests }));
       } else { res.statusCode = 400; res.end(); }
     });
   });
@@ -61,6 +65,7 @@ if (role === "peer") {
   const heapObjects = Number(process.env.HEAP_OBJECTS ?? 0);
   const fileMib = Number(process.env.FILE_MIB ?? 256);
   const rounds = Number(process.env.ROUNDS ?? 4);
+  const saves = Number(process.env.SAVES ?? 1);
 
   // Live heap: small objects, like a server's caches and records.
   const live: unknown[] = [];
@@ -83,17 +88,36 @@ if (role === "peer") {
     for (const entry of list.getEntries())
       if ((entry as { detail?: { kind?: number } }).detail?.kind === constants.NODE_PERFORMANCE_GC_MAJOR) major++;
   }).observe({ entryTypes: ["gc"] });
-  await upload("warm-up");
+  const round = (name: string) => Promise.all(Array.from({ length: saves }, (_, save) => upload(`${name}-${save}`)));
+  await round("warm-up");
   major = 0;
+  const peerRequests = () => new Promise<number>((resolve, reject) => {
+    get({ host: "127.0.0.1", port, path: "/counts" }, response => {
+      let text = ""; response.setEncoding("utf8");
+      response.on("data", chunk => { text += chunk; }); response.on("end", () => resolve(JSON.parse(text).requests));
+    }).on("error", reject);
+  });
+  const requestsBefore = await peerRequests();
+  const before = process.memoryUsage();
+  let peakRss = before.rss, peakBuffers = before.arrayBuffers;
+  const sampler = setInterval(() => {
+    const now = process.memoryUsage();
+    peakRss = Math.max(peakRss, now.rss); peakBuffers = Math.max(peakBuffers, now.arrayBuffers);
+  }, 20);
   const cpu = process.cpuUsage(), started = performance.now();
-  for (let round = 0; round < rounds; round++) await upload(`round-${round}`);
+  for (let index = 0; index < rounds; index++) await round(`round-${index}`);
   const used = process.cpuUsage(cpu), wall = (performance.now() - started) / 1000;
+  clearInterval(sampler);
+  const requests = await peerRequests() - requestsBefore;
   await new Promise(resolve => setTimeout(resolve, 50));
-  const gib = rounds * size / 2 ** 30;
+  const gib = rounds * saves * size / 2 ** 30;
   const memory = process.memoryUsage();
-  process.send!({ heapObjects, liveHeapUsedMiB: Math.round(memory.heapUsed / 2 ** 20), gib,
+  const mib = (bytes: number) => Math.round(bytes / 2 ** 20);
+  process.send!({ heapObjects, liveHeapUsedMiB: mib(memory.heapUsed), saves, gib,
     cpuSecondsPerGiB: +(((used.user + used.system) / 1e6) / gib).toFixed(2), majorCollectionsPerGiB: +(major / gib).toFixed(1),
-    wallSecondsPerGiB: +(wall / gib).toFixed(2), rssMiB: Math.round(memory.rss / 2 ** 20), liveArrays: live.length }, () => process.exit(0));
+    wallSecondsPerGiB: +(wall / gib).toFixed(2), requestsPerGiB: +(requests / gib).toFixed(1),
+    rssBeforeMiB: mib(before.rss), peakRssMiB: mib(peakRss), buffersBeforeMiB: mib(before.arrayBuffers), peakBuffersMiB: mib(peakBuffers),
+    liveArrays: live.length }, () => process.exit(0));
 } else {
   const dir = mkdtempSync(join(tmpdir(), "s3-upload-heap-"));
   const children: ChildProcess[] = [];
