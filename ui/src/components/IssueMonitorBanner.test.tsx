@@ -334,7 +334,7 @@ it("hides IssueScheduledRetryCard for quiet infrastructure waits and tucks raw e
   }
 
   const toolLimit = renderCard("pi_tool_call_limit_reached", "internal limit notice");
-  expect(toolLimit.textContent).toContain("A new turn is planned.");
+  expect(toolLimit.textContent).toContain("The agent will continue.");
   expect(toolLimit.textContent).not.toMatch(/retry|internal limit notice/i);
   expect(findButton(toolLimit, "Continue now")).toBeDefined();
 
