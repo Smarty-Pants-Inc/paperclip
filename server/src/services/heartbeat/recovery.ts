@@ -1897,7 +1897,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     // A cancelled preparation can still be legacy: it never entered native dispatch.
     const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
-    if (!deferral && !borrowedClose && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
+    // Fork: its server is up, but the wait is over and it never put its release off. Files still to be saved have their own road.
+    const overdue = !deferral && !borrowedClose && await peerWarmCloseHoldEnds(db, lease, 0) !== null && !await nativeWorkspaceExportPendingForLease(db, lease);
+    if (!deferral && !borrowedClose && !overdue && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
     const [owner] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
     const heldUntil = Math.max(run.controllerLeaseExpiresAt?.getTime() ?? 0,
@@ -1908,7 +1910,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
       status: run.status, failureReason: run.error ?? undefined,
-      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : "destroy" });
+      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : overdue ? "stop_and_retain" : "destroy" });
     const [after] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(eq(environmentLeases.id, lease.id));
     if (after?.status !== "active") {
