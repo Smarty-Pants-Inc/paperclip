@@ -1,5 +1,6 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, NATIVE_TURN_START_REFUSED_ACTION, NATIVE_TURN_START_REFUSED_TITLE } from "../native-runtime/native-turn-start-refusal.js";
+import { sandboxResumeAccessDenied } from "../reusable-sandbox-resume-error.js";
 import { isAssignmentRefusal } from "../project-access-denial.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
@@ -77,13 +78,21 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   context_window_exhausted: "Context window full — session reset",
 };
 
+export const SANDBOX_ACCESS_FAILURE = {
+  code: "sandbox_access_denied",
+  title: "Access to the saved sandbox was denied",
+  detail: "The sandbox service denied access to the agent’s workspace. Ask your administrator to restore access, then retry here without resending your message.",
+};
+
 /** Public failure copy is classified, never a provider's diagnostic or URL. */
 export function classifiedRunFailure(run: {
   errorCode?: string | null;
+  error?: string | null;
   failedStage?: string | null;
   previousSessionUnconfirmed?: boolean;
   resultJson?: Record<string, unknown> | null;
 }): NonNullable<TaskInterruptionPresentation["failure"]> & { cause?: NativePromptRefusalCause } {
+  if (sandboxResumeAccessDenied(run)) return SANDBOX_ACCESS_FAILURE;
   let code = run.errorCode ?? "run_failed";
   if (code === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND) {
     const cause = nativePromptRefusalCause(run.resultJson?.nativeTurnPromptRefusalCause);
@@ -604,6 +613,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     agentId?: string | null;
     status: string;
     errorCode?: string | null;
+    error?: string | null;
     errorSummary?: string | null;
     failedStage?: string | null;
     previousSessionUnconfirmed?: boolean;
@@ -626,7 +636,9 @@ export function buildStrandedRecoveryEscalationNotice(input: {
       body: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       nextAction: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)), tone: "danger" as const }
     : null;
-  const seed = inputFailure ?? connectionFailure ?? (workspaceScan ? {
+  const accessFailure = failure?.code === SANDBOX_ACCESS_FAILURE.code
+    ? { title: failure.title, body: failure.detail, nextAction: failure.detail, tone: "danger" as const } : null;
+  const seed = inputFailure ?? connectionFailure ?? accessFailure ?? (workspaceScan ? {
     ...workspaceScan,
     body: retriesItself
       ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
