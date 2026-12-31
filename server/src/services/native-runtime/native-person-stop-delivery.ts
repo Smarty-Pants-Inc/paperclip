@@ -108,6 +108,19 @@ export async function lastPersonStopPressAt(db: Db, run: { companyId: string; id
   return Number.isFinite(last) ? new Date(last) : null;
 }
 
+/** Both forms of a live Stop: a local route's claim, or a routed press
+ * awaiting a turn or the answer to its interrupt. No wall-clock arithmetic. */
+export function personStopPending(run: Pick<Run, "id" | "resultJson">) {
+  const { mark, presses, attempts } = readRecords(run.resultJson, run.id);
+  return (Array.isArray(mark?.pending) && mark.pending.length > 0)
+    || attempts.some(attempt => attempt.state === "pending")
+    || presses.some(press => press.target === "hold" && !press.attemptId);
+}
+
+/** The owner could not confirm a Stop's interrupt and cancels the run itself. */
+export const personStopUnconfirmed = (run: Pick<Run, "id" | "resultJson">) =>
+  readRecords(run.resultJson, run.id).attempts.some(attempt => attempt.state === "unconfirmed");
+
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press
  * missed, it goes, as the route's unmark makes a missed Stop a no-op, unless it carries a receipt. */
 function keptMark(result: unknown, { mark, attempts, presses }: Records): Stop | null {
@@ -419,10 +432,20 @@ export async function deliverOwnedPersonStops(db: Db, runIds: string[], bootId: 
     const target = { companyId: row.companyId, runId: row.id, issueId: row.issueId, agentId: row.agentId,
       owner: { bootId, generation: row.generation } };
     if (row.held && await bindHeldPersonStop(db, row.companyId, row.id) === "waiting") again = true;
-    const read = async () => readRecords((await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
-      .where(scope(row.companyId, row.id)))[0]?.result, row.id).attempts;
-    for (const attempt of await read()) if (attempt.state === "pending") await deliverPersonStopInterrupt(db, target, attempt);
-    if (cancellation) for (const attempt of await read()) {
+    const read = async () => (await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(scope(row.companyId, row.id)))[0]?.result;
+    const current = await read();
+    const pause = object(current?.pauseTurnRequest), sender = object(pause.dispatchedBy);
+    for (const attempt of readRecords(current, row.id).attempts) if (attempt.state === "pending") {
+      // A local Stop joins the in-flight Pause on the session. A replacement
+      // cannot join (or resend) its predecessor's RPC. Honour a recorded ACK;
+      // otherwise the ordinary unconfirmed Stop owes cancellation.
+      if (pause.turnId === attempt.turnId && pause.dispatchedAt &&
+          (sender.bootId !== bootId || sender.generation !== row.generation)) {
+        await settlePersonStopAttempt(db, target, attempt, pause.state === "acknowledged" ? "acknowledged" : "unconfirmed");
+      } else await deliverPersonStopInterrupt(db, target, attempt);
+    }
+    if (cancellation) for (const attempt of readRecords(await read(), row.id).attempts) {
       if (attempt.fallback === "cancel_run" && !await payOwedCancellation(db, cancellation, target, attempt)) again = true;
     }
   }
