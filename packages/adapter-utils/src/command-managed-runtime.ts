@@ -86,6 +86,12 @@ export interface CommandManagedRuntimeRunner {
     /** Optional execution deadline for a session command, separate from an
      * individual provider observation timeout. Zero means no command deadline. */
     commandTimeoutMs?: number;
+    /**
+     * Fork: this command does no harm when it runs twice, late, or beside itself: it only reads, or it leaves the same behind each time.
+     * When no answer has come after so many milliseconds, a sandbox runner sends it once more, with its whole limit. Never set it for a
+     * command that starts a program, deletes what a later step makes, or shows its output while it runs.
+     */
+    repeatAfterMs?: number;
     onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
     onSpawn?: (meta: { pid: number; startedAt: string }) => Promise<void>;
     /**

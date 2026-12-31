@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { unprocessable } from "../errors.js";
 import { runAdapterExecutionTargetShellCommand, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError } from "./remote-workspace-transport.js";
+import { runPreparationSignal } from "./adapter-execution-control.js";
+import { sandboxGaveNoAnswer } from "./repeatable-sandbox-command.fork.js";
 
 export const MAX_INSTRUCTION_BYTES = 1024 * 1024;
 export function isBinaryInstructionBuffer(bytes: Buffer | null): boolean {
@@ -211,7 +213,12 @@ export async function excludeRuntimeFromRemoteGit(runId: string, target: Exclude
   for (let attempt = 1; ; attempt++) {
     const result = await runAdapterExecutionTargetShellCommand(runId, target,
       `node -e ${quote(instructionGitExcludeProgram)} ${quote(target.remoteCwd)}`,
-      { cwd: target.remoteCwd, env: {}, timeoutSec: REMOTE_GIT_EXCLUDE_TIMEOUT_SEC });
+      { cwd: target.remoteCwd, env: {}, timeoutSec: REMOTE_GIT_EXCLUDE_TIMEOUT_SEC }).catch((error: unknown) => {
+      // Fork: no answer is worth another try as well. Each try writes the same file.
+      if (attempt === REMOTE_GIT_EXCLUDE_ATTEMPTS || runPreparationSignal(runId)?.aborted || !sandboxGaveNoAnswer(error)) throw error;
+      return null;
+    });
+    if (!result) continue;
     if (result.exitCode === 0 && !result.timedOut) return;
     const message = `${failure} (reason=${instructionGitExcludeFailureReason(result)})`;
     if (!result.timedOut) throw new Error(message);
