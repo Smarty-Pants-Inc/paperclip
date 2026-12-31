@@ -8,7 +8,7 @@ import path from "node:path";
 
 // The shared local board is always an admin. Use the built UI and the suite's
 // server with a private database so a second, non-admin viewer can sign in.
-export async function authenticatedServer() {
+export async function authenticatedServer(env: NodeJS.ProcessEnv = {}) {
   const socket = createServer().listen(0, "127.0.0.1");
   await once(socket, "listening");
   const address = socket.address();
@@ -23,7 +23,7 @@ export async function authenticatedServer() {
   ], {
     stdio: ["ignore", "ignore", "inherit", "ipc"],
     env: {
-      ...process.env, NODE_ENV: "test", PORT: String(address.port), PAPERCLIP_HOME: home,
+      ...process.env, ...env, NODE_ENV: "test", PORT: String(address.port), PAPERCLIP_HOME: home,
       PAPERCLIP_CONFIG: path.join(home, "config.json"), PAPERCLIP_API_URL: origin,
       PAPERCLIP_BIND: "loopback", PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
       PAPERCLIP_DEPLOYMENT_EXPOSURE: "private", PAPERCLIP_AUTH_DISABLE_SIGN_UP: "false",
