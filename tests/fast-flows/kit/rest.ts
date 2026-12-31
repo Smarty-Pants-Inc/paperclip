@@ -14,18 +14,24 @@ export const watch = () => {
     open.set(me, performance.now());
     return fetch0.apply(w, a).then((r: Response) => { setTimeout(() => open.delete(me)); return r; }, (e: unknown) => { open.delete(me); throw e; });
   };
+  // What the page draws by lot (a colour) is the same in every run: each place in its code gets the same row of numbers.
+  const drawn = new Map<string, number>();
+  Math.random = () => { const place = new Error().stack!.split('\n')[2] ?? '', n = (drawn.get(place) ?? 0) + 1; drawn.set(place, n); return (n * 0.6180339887) % 1; };
   w.__changed = 0;
   new MutationObserver(() => { w.__changed = performance.now(); }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
 };
 export const atRest = (rest: Rest) => new Promise<string>((done) => {
   const w = window as any, t0 = performance.now(), loading = new RegExp(rest.loading);
   const shown = (e: Element) => (e as HTMLElement).offsetParent !== null;
+  // an image further down is only loaded when somebody scrolls there
+  const inWindow = (e: Element) => { const b = e.getBoundingClientRect(); return b.bottom > 0 && b.top < innerHeight && b.right > 0 && b.left < innerWidth; };
   const why = () => {
     const now = performance.now(), bare = new RegExp(rest.bare).test(location.href), main = document.querySelector<HTMLElement>(rest.main) ?? (bare ? document.body : null);
     if (!main) return 'no main part';
     if ([...(w.__open?.values() ?? [])].some((t: any) => now - t < 5000)) return 'a request is under way';
     if (now - (w.__changed ?? 0) < 80) return 'the page is changing';
-    if (loading.test(main.innerText)) return 'Loading';
+    if (loading.test(document.body.innerText)) return 'Loading';
+    if ([...document.images].some((i) => !i.complete && shown(i) && inWindow(i))) return 'an image is on its way';
     if ([...document.querySelectorAll(rest.placeholders)].some(shown)) return 'a placeholder';
     if (!bare && innerWidth > 500 && ![...document.querySelectorAll(rest.menu)].some(shown)) return 'no menu yet';
     if (document.getAnimations().some((a) => a.playState === 'running' && a.effect?.getTiming().iterations !== Infinity)) return 'a fade';

@@ -47,7 +47,9 @@ export async function main({ dir, product, flows: where, sources, times: timesFi
     if (!modules) throw Error('the test tool is not installed');
     // The browser reaches this machine and nothing else: everything else would go through a proxy that isn't there.
     const nowhere = 'http://127.0.0.1:9', alone = { http_proxy: nowhere, https_proxy: nowhere, no_proxy: '127.0.0.1,localhost' };
-    const tool = launch([path.join(modules, 'node_modules/.bin/e2e'), 'run', '--output', output], dir, log, { ...process.env, ...alone, E2E_TELEMETRY_DISABLED: '1', DO_NOT_TRACK: '1', FLOWS_GIVEN: path.resolve(given), FLOWS_WORKERS: String(n) });
+    // letters in grey: with coloured edges they come out a little different whenever the browser paints only a part of the page anew
+    const letters = { FONTCONFIG_FILE: path.join(dir, 'kit/fonts.conf') };
+    const tool = launch([path.join(modules, 'node_modules/.bin/e2e'), 'run', '--output', output], dir, log, { ...process.env, ...alone, ...letters, E2E_TELEMETRY_DISABLED: '1', DO_NOT_TRACK: '1', FLOWS_GIVEN: path.resolve(given), FLOWS_WORKERS: String(n) });
     end = tool.stop;
     const code = await tool.done;
     end = () => {};

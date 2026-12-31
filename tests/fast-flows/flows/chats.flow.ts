@@ -47,7 +47,8 @@ const waits = async (x: X, text: string) => { await field(x).fill(text); await b
 const stopIt = async (x: X) => { await button(x.main, NAME.stop).last().click(); await expect(button(x.main, NAME.stop)).toHaveCount(0); await expect.poll(async () => (await runs(x)).filter((r) => ['queued', 'running'].includes(r.status)).length).toBe(0); };
 
 const reload: Steps = async (x) => {
-  const until = path.join(os.tmpdir(), `flow-${x.prefix}-${Date.now()}`), first = 'Turn started before feature disable.', last = 'Active turn settled after feature disable.', mine = tell('delayed', { until });
+  const until = path.join(os.tmpdir(), `flow-${x.prefix}`), first = 'Turn started before feature disable.', last = 'Active turn settled after feature disable.', mine = tell('delayed', { until });
+  fs.rmSync(until, { force: true });
   await x.go(`/chats/${x.agent.id}`);
   await x.step('the answer has begun', async () => { await send(x, mine); await x.see(first); });
   await x.step('reloaded, each once', async () => { await x.browser.reload(); await expect(says(x, first)).toHaveCount(1); await expect(says(x, mine)).toHaveCount(1); });

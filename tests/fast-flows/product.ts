@@ -213,7 +213,7 @@ export async function connectApp(by: Api, companyId: string, how: { askFirst?: s
 
 // ---- two made-up plug-ins for the whole server: one with a page and settings, one with nothing to set
 export const PLUGINS = { leaflets: 'fast-flows.leaflets', plain: 'fast-flows.plain' };
-const install = (admin: Api) => Promise.all(Object.keys(PLUGINS).map((name) => admin.post('/api/plugins/install', { packageName: path.join(import.meta.dirname, 'plugins', name), isLocalPath: true })));
+const install = async (admin: Api) => { for (const name of Object.keys(PLUGINS)) await admin.post('/api/plugins/install', { packageName: path.join(import.meta.dirname, 'plugins', name), isLocalPath: true }); };
 export const pluginId = async (admin: Api, key: string): Promise<string> => (await admin.get('/api/plugins')).find((p: any) => p.pluginKey === key).id;
 
 // ---- the server
@@ -299,9 +299,9 @@ async function administrator(state: string): Promise<Api> {
 // The first agent belongs to whoever hires it, and nobody else may give it work: in an owner's company the owner makes it.
 async function fill(by: Api, w: World) {
   const c = w.company, X = c.issuePrefix;
-  [w.agent, w.project] = await Promise.all([
-    by.post(`/api/companies/${c.id}/agents`, { name: `Alpha ${X}`, appearance: { schemaVersion: 1, characterVersion: 'cap-v1', paletteId: 'lime-lagoon' }, adapterType: 'process', adapterConfig: { command: process.execPath, args: [path.join(root, 'tests/e2e/fixtures/agent-chat.mjs')], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }),
-    by.post(`/api/companies/${c.id}/projects`, { name: `Onboarding ${X}` })]);
+  // one after the other: the company's history shows them in the order they were made
+  w.agent = await by.post(`/api/companies/${c.id}/agents`, { name: `Alpha ${X}`, appearance: { schemaVersion: 1, characterVersion: 'cap-v1', paletteId: 'lime-lagoon' }, adapterType: 'process', adapterConfig: { command: process.execPath, args: [path.join(root, 'tests/e2e/fixtures/agent-chat.mjs')], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+  w.project = await by.post(`/api/companies/${c.id}/projects`, { name: `Onboarding ${X}` });
   w.task = await by.post(`/api/companies/${c.id}/issues`, { title: `Review the welcome email ${X}`, projectId: w.project.id, status: 'todo' });
   w.other = await by.post(`/api/companies/${c.id}/issues`, { title: `Call the printer ${X}`, status: 'todo' });
 }
@@ -309,11 +309,24 @@ async function fill(by: Api, w: World) {
 const members = async (admin: Api, w: World): Promise<any[]> => (await admin.get(`/api/companies/${w.company.id}/members`)).members;
 const memberOf = async (admin: Api, w: World, person: string) => (await members(admin, w)).find((m) => m.user?.email === email(person));
 
+// What an invitation for each role gives: one real one for each, in a company of its own. Everybody else gets the same by the
+// administrator's own route, because the server takes only a few invitations in a short time.
+async function invitations(admin: Api): Promise<Record<string, any[]>> {
+  const rights: Record<string, any[]> = {}, w = { company: await admin.post('/api/companies', { name: 'QQQ invitations' }) } as World;
+  for (const role of new Set(Object.values(MEMBER))) {
+    const guest = await signUp(`${role}-invited`), made = await admin.post(`/api/companies/${w.company.id}/invites`, { allowedJoinTypes: 'human', humanRole: role });
+    await guest.post(`/api/invites/${made.token ?? new URL(made.inviteUrl ?? made.url, base).pathname.split('/').at(-1)}/accept`, { requestType: 'human' });
+    rights[role] = ((await memberOf(admin, w, `${role}-invited`)).grants ?? []).map((g: any) => ({ permissionKey: g.permissionKey, scope: g.scope ?? null }));
+  }
+  return rights;
+}
+
 async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlow>, before?: Made<World>): Promise<Made<World>> {
   const admin = before ? new Api(before.people.admin) : await administrator(state), people: Record<string, Api> = {};
   const worlds: Record<string, World> = { ...before?.worlds };
   // two parts of the app are switched off on a new server: work folders and chat with Slack
   if (!before) { await install(admin); await admin.patch('/api/instance/settings/experimental', { enableIsolatedWorkspaces: true, enableChatConnectors: true }); }
+  const rights: Record<string, any[]> = before?.shared ?? await invitations(admin);
   // Companies one after another, so that every list of them has the same order in each run; what is in them side by side.
   const signing = sideBySide([...new Set(jobs.map((j) => j.person))], 4, async (p) => { people[p] = await signUp(p); });
   signing.catch(() => {});
@@ -324,20 +337,10 @@ async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlo
     if (MEMBER[j.role] !== 'owner') await fill(admin, w);
   });
   await signing;
-  // One real invitation for each role shows which rights it comes with; everybody else gets the same by the administrator's own
-  // route, because the server takes only a few invitations in a short time.
-  const rights = new Map<string, Promise<any[]>>(), invited = new Set<string>();
-  const invite = async (person: string, w: World) => {
-    invited.add(person);
-    const made = await admin.post(`/api/companies/${w.company.id}/invites`, { allowedJoinTypes: 'human', humanRole: MEMBER[w.role] });
-    await people[person].post(`/api/invites/${made.token ?? new URL(made.inviteUrl ?? made.url, base).pathname.split('/').at(-1)}/accept`, { requestType: 'human' });
-    return ((await memberOf(admin, w, person)).grants ?? []).map((g: any) => ({ permissionKey: g.permissionKey, scope: g.scope ?? null }));
-  };
   await sideBySide(Object.entries(people), 6, async ([person, api]) => {
     const mine = jobs.filter((j) => j.person === person).map((j) => worlds[j.id]), role = MEMBER[mine[0].role];
-    if (!rights.has(role)) rights.set(role, invite(person, mine[0]));
-    const grants = await rights.get(role)!, id = (await api.get('/api/auth/get-session')).user.id;
-    if (mine.length > 1 || !invited.has(person)) await admin.put(`/api/admin/users/${id}/company-access`, { companyIds: mine.map((w) => w.company.id) });
+    const grants = rights[role], id = (await api.get('/api/auth/get-session')).user.id;
+    await admin.put(`/api/admin/users/${id}/company-access`, { companyIds: mine.map((w) => w.company.id) });
     for (const w of mine) {
       const m = await memberOf(admin, w, person), same = (a: any[]) => JSON.stringify(a.map((g) => g.permissionKey).sort());
       w.me = { id, name: m.user.name, email: m.user.email };
@@ -356,7 +359,7 @@ async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlo
     const atWork = async () => (await admin.get(`/api/companies/${world.company.id}/heartbeat-runs`)).some((r: any) => ['queued', 'scheduled_retry', 'running'].includes(r.status));
     for (const t0 = Date.now(); await atWork(); await pause(200)) if (Date.now() - t0 > 120_000) throw new Error(`an agent does not come to an end while "${j.id}" is prepared`);
   });
-  return { base, worlds, people: { ...before?.people, admin: admin.cookies, ...Object.fromEntries(Object.entries(people).map(([p, a]) => [p, a.cookies])) } };
+  return { base, worlds, shared: rights, people: { ...before?.people, admin: admin.cookies, ...Object.fromEntries(Object.entries(people).map(([p, a]) => [p, a.cookies])) } };
 }
 
 // ---- in the page
@@ -386,12 +389,16 @@ const otherLook = () => new Promise<null>((done) => {
 export const product: Product<World, X> = {
   root, base, start, make,
   sizes: { computer: { width: 1280, height: 800 }, phone: { width: 390, height: 844 } },
-  rest: { main: 'main', loading: '\\bLoading\\b', placeholders: '[data-slot=skeleton],.animate-pulse,[aria-busy=true]', menu: 'nav:not([aria-label=breadcrumb]) a[href]', window: '[role=dialog],[role=alertdialog],[role=menu]', closeNote: 'button[aria-label="Dismiss notification"]', bare: `^${ASSISTANT}/|^${base}/(auth|cli-auth|mcp-connect|mcp-device|assistant-connections|chat-identity|board-claim)\\b` },
+  rest: { main: 'main', loading: '\\bLoading\\b', placeholders: '[data-slot=avatar]:empty,[data-slot=skeleton],.animate-pulse,[aria-busy=true]', menu: 'nav:not([aria-label=breadcrumb]) a[href]', window: '[role=dialog],[role=alertdialog],[role=menu]', closeNote: 'button[aria-label="Dismiss notification"]', bare: `^${ASSISTANT}/|^${base}/(auth|cli-auth|mcp-connect|mcp-device|assistant-connections|chat-identity|board-claim)\\b` },
   arrived: (w, to) => [switched, to.startsWith(`/${w.company.issuePrefix}/`) ? w.company.issuePrefix : ''],
   other: otherLook,
   moving: [
-    ['[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', '11111111-2222-4333-8444-555555555555'],
+    ['[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'abcdefab-abcd-4bcd-8bcd-abcdefabcdef'],
+    ['(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])', 'abcdefabcdefabcdefabcdefabcdefab'],
     ['\\b(?=[a-f]*\\d)[0-9a-f]{8}\\b', '1a2b3c4d'],
+    // a code to compare, and the port a service got
+    ['\\b[A-Z0-9]{4}-[A-Z0-9]{4}\\b', 'ABCD-1234'],
+    ['\\b[3-6]\\d{4}\\b', '40000'],
     // Dec 31, 2026 | Thursday, December 31 | 12/31/2026 | 12/31 | 2026-12-31
     ['\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \\d{1,2}(?:, \\d{4})?\\b', 'Jan 5'],
     ['\\b\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?\\b|\\b20\\d\\d-\\d\\d-\\d\\d(?:T[\\d:.]+Z)?', '1/5'],

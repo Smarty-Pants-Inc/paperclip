@@ -32,8 +32,8 @@ export interface Share { units: Unit[]; seconds: number; work: number }
 // Seconds measured by earlier runs: to open the page, and for each flow after that.
 export interface Times { open: number; flows: Record<string, number> }
 
-// What the product has made: `worlds` by the unit's id, `people` with their sign-in.
-export interface Made<World = any> { base: string; people: Record<string, { name: string; value: string }[]>; worlds: Record<string, World> }
+// What the product has made: `worlds` by the unit's id, `people` with their sign-in, `shared` what it wants to keep for the next call.
+export interface Made<World = any> { base: string; people: Record<string, { name: string; value: string }[]>; worlds: Record<string, World>; shared?: any }
 
 // How to tell that a page is at rest, in the product's own markup.
 // `bare` is a pattern for the addresses of pages that stand alone, without a main part and a menu.
