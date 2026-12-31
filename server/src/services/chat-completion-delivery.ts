@@ -276,6 +276,8 @@ async function earlierCompletionReply(tx: Connection, row: NonNullable<Awaited<R
       and handoff_read.created_at <= ${issueComments.createdAt}
       -- A failed turn's text reports nothing, however it reads: a note can link the task it is still checking.
       and answer_run.status not in ('failed', 'timed_out')
+      -- A failed turn's text reports nothing, however it reads: a note can link the task it is still checking.
+      and answer_run.status not in ('failed', 'timed_out')
       -- A progress link is not a report. A later reply from the same run can still report the task.
       and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
         then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
@@ -476,7 +478,9 @@ export async function acknowledgeChatCompletionReply(tx: Connection, runId: stri
   await setReopenedReportsAside(tx, mine);
   const reopened = await reopenedTasksForReader(tx, run.companyId, mine);
   await tx.update(deliveries).set({ status: "delivered", responseCommentId: commentId, error: null })
-    .where(and(mine, eq(deliveries.status, "queued")));
+    .where(and(mine, eq(deliveries.status, "queued"),
+      // A failed turn's text, a first note for example, reports nothing: the delivery's own repeat does.
+      sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.status} in ('failed', 'timed_out'))`));
   // A report that was set aside stays so. It only keeps the answer that told of it, which is posted once.
   await tx.update(deliveries).set({ responseCommentId: commentId }).where(and(mine, eq(deliveries.status, "superseded")));
   return reopened;

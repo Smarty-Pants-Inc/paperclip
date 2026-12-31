@@ -1024,6 +1024,13 @@ async function materializeDecisionEffect(input: {
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
+      // A finished task's report is tried again by its own delivery, which tells that turn what to report. A second
+      // try from here would not be told.
+      if (run?.contextSnapshot?.wakeReason === "chat_task_completed" && Array.isArray(run.contextSnapshot.chatCompletionDeliveryIds) &&
+          run.contextSnapshot.chatCompletionDeliveryIds.length > 0) {
+        return { effectKind: effect.kind, targetType: "agent_wakeup_request", targetId: null, deliveryState: "skipped" as const,
+          payload: { cause: effect.cause, summary: effect.summary } };
+      }
       if (run && executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0) capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the

@@ -4,7 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, assets, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships,
   heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
-import { acknowledgeChatCompletionReply } from "../services/chat-completion-delivery.js";
+import { acknowledgeChatCompletionReply, chatCompletionDeliveryService, recordCompletedHandoffRead } from "../services/chat-completion-delivery.js";
 import { findCommentaryBeforeOwnCard } from "../services/chat-prose-beside-card.js";
 import { issueService } from "../services/issues.js";
 import { resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
@@ -169,6 +169,22 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
         .toMatchObject({ commentId: expect.any(String) });
     } finally { tool.close(); }
   };
+  it.each(["failed", "timed_out"] as const)("the text of a report turn that %s settles no report", async status => {
+    const f = await chatWithQueuedReport();
+    const [task] = await db.update(issues).set({ completedAt: new Date() })
+      .where(and(eq(issues.companyId, f.companyId), eq(issues.id, f.taskId))).returning();
+    // The turn read the finished task, noted that it was checking it, and then ended badly.
+    await recordCompletedHandoffRead(db, { companyId: f.companyId, agentId: f.agentId, runId: f.reportRunId,
+      task: { id: f.taskId, status: "done", statusVersion: 1 } });
+    await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(reportScope(f));
+    await reply(f, `I am checking ${task!.identifier}.`);
+    const delivery = () => db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, f.deliveryId)).then(rows => rows[0]!);
+    expect(await delivery()).toMatchObject({ status: "queued", responseCommentId: null });
+    // The delivery's next passes try it again; they don't take the note for the report either.
+    await chatCompletionDeliveryService(db, { wakeup: async () => null }).deliver(f.deliveryId);
+    expect(await delivery()).toMatchObject({ status: "pending", responseCommentId: null });
+  }, 60_000);
+
   const supersede = async (f: Chat) => {
     const svc = issueService(db);
     await svc.update(f.taskId, { status: "todo" });
