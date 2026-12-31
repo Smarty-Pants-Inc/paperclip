@@ -32,7 +32,7 @@ import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 
 type Kind = "chat" | "task";
 /** What the cases put into the database to hold or refuse one write. */
-const TEST_FUNCTIONS = ["refuse_count", "hold_first_count", "refuse_decision", "hold_commit", "refuse_report", "stall_failure", "slow_refusal"];
+const TEST_FUNCTIONS = ["refuse_count", "hold_first_count", "refuse_decision", "hold_commit", "refuse_report", "stall_failure", "slow_refusal", "hold_first_run_note"];
 /** The recovery takes a few seconds until it stops the box. Without an end of its own, a wait for it would outlast its case. */
 const GAP_MS = 150_000;
 
@@ -1352,13 +1352,14 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     expect(await deliveryFor(taskId)).toMatchObject({ status: "pending", attempts: 2 });
   }), 300_000);
 
+  async function dailyRuns(maxDailyRuns: number | null) {
+    const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
+    await t.db.update(agents).set({ runtimeConfig: { ...agent!.runtimeConfig, heartbeat: { ...agent!.runtimeConfig?.heartbeat as object, maxDailyRuns } } }).where(eq(agents.id, t.agentId));
+  }
+
   boxIt.each(["the wake", "the run before its start"] as const)("a report whose fifth try meets the agent's daily limit at %s goes out the next day, also when a person's turn holds it first", at => onTask("chat", async () => {
     await t.wake();
     const taskId = await reportOwed(4);
-    const dailyRuns = async (maxDailyRuns: number | null) => {
-      const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
-      await t.db.update(agents).set({ runtimeConfig: { ...agent!.runtimeConfig, heartbeat: { ...agent!.runtimeConfig?.heartbeat as object, maxDailyRuns } } }).where(eq(agents.id, t.agentId));
-    };
     if (at === "the wake") {
       await dailyRuns(1);
       await sweep("chat"); // It is refused here, and the next pass reads that.
@@ -1383,5 +1384,58 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     resetProcessRunAdmissionForTests();
     await passes("chat", 3);
     expect(await deliveryFor(taskId), await report()).toMatchObject({ status: "delivered", attempts: 4 });
+  }), 240_000);
+
+  boxIt.each(["meets the daily limit", "starts"] as const)("a server that lost a report while it woke the turn writes nothing on it, when the run %s", how => onTask("chat", async () => {
+    await t.wake();
+    const taskId = await reportOwed();
+    closeProcessRunAdmission();
+    // Server A wakes the turn and then hangs where it writes the run on the report. Only the first such write waits.
+    await t.db.execute(sql`create or replace function hold_first_run_note() returns trigger language plpgsql as $$ begin
+      if pg_try_advisory_xact_lock(4103) then perform pg_advisory_xact_lock(4104); end if; return null; end $$`);
+    await t.db.execute(sql`create trigger hold_first_run_note before update of target_run_id on chat_completion_deliveries
+      for each statement execute function hold_first_run_note()`);
+    let late: Promise<void> | undefined;
+    let taken!: Awaited<ReturnType<typeof deliveryFor>>;
+    try {
+      await t.db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(4104)`);
+        late = sweep("chat");
+        await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks where locktype = 'advisory'
+          and not granted and objid = 4104`)).length, { timeout: 60_000 }).toBe(1);
+        if (how === "meets the daily limit") {
+          await dailyRuns(1);
+          resetProcessRunAdmissionForTests();
+          await t.drain();
+          expect((await t.runs())[1], await report()).toMatchObject({ status: "cancelled", startedAt: null, errorCode: "heartbeat.daily_run_limit" });
+        }
+        // A's lease is over and server B takes the report.
+        await sweep("chat");
+        taken = await deliveryFor(taskId);
+        expect(taken).toMatchObject({ status: "pending", attempts: 0, targetRunId: null });
+      });
+      await late;
+    } finally {
+      await late;
+      await t.db.execute(sql`drop trigger hold_first_run_note on chat_completion_deliveries`);
+    }
+    expect.soft(await deliveryFor(taskId)).toEqual(taken);
+    if (how === "meets the daily limit") {
+      expect.soft(taken.nextAttemptAt, "it waits for the next day").toEqual(new Date(new Date().setUTCHours(24, 0, 0, 0)));
+      await dailyRuns(null);
+    } else {
+      resetProcessRunAdmissionForTests();
+      await t.heartbeat.resumeQueuedRuns();
+      await t.drain();
+    }
+    // One pass is enough: the report goes out now, not a day later.
+    await passes("chat", 1);
+    const delivered = await deliveryFor(taskId);
+    expect(delivered, await report()).toMatchObject({ status: "delivered", attempts: 0 });
+    await passes("chat", 2);
+    const runs = await t.runs();
+    expect.soft(runs, await report()).toHaveLength(how === "starts" ? 2 : 3);
+    expect.soft(delivered.targetRunId).toBe(runs.at(-1)!.id);
+    expect(await t.turns(), "the report went out once").toHaveLength(2);
   }), 240_000);
 });

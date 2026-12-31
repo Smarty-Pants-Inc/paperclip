@@ -681,8 +681,9 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           .where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
         if (!receipts.length) throw new Error("Completion wake returned no run or durable receipt");
       }
-      if (run) await db.update(deliveries).set({ targetRunId: run.id, status: "queued" })
-        .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), sql`${deliveries.targetRunId} is null`));
+      // Fork: only while this server still holds the report. A later holder may have read this run as refused already; it then
+      // waits for the next day without a run. A run that starts writes itself on the report (prepareChatCompletionTurn).
+      if (run) await db.update(deliveries).set({ targetRunId: run.id, status: "queued" }).where(ownClaim);
     } catch (error) {
       const receipts = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
