@@ -22,6 +22,7 @@ import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js"
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider-hq.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { keptPredecessorStop } from "../environment-run-orchestrator.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -47,7 +48,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; Object.assign(keptPredecessorStop, usualWait); await t?.close(); });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  // In five parts: the files with ".part-2" to ".part-5" in their names play the other cases. All of them in one process fill
+  // the stand-in store, and the sessions that earlier cases left open slow the later ones down until they run out of time.
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 5);
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
 
   /** One finished turn, its session held warm and its conversation saved. */
