@@ -1,6 +1,6 @@
 // The documents' process stays within its 512 MB, and everybody still gets their document and their words.
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { Person, TestServer, until, Window } from "./helpers/smarts-server.js";
+import { Person, TestServer, Window } from "./helpers/smarts-server.js";
 
 let server: TestServer, ada: Person, task = "";
 beforeAll(async () => {
@@ -31,9 +31,9 @@ it("twelve large documents opened at once by three windows each, with their hist
   }
   const small = await newSmart("Small");
   // Nothing is in memory any more: the process is a new one.
-  process.kill(server.process()!.pid, "SIGKILL");
-  await until("a new process", () => server.process());
-  await server.smartsAre("ready");
+  const old = server.process()!.pid;
+  process.kill(old, "SIGKILL");
+  await server.readyAfter(old);
 
   const { pid } = server.process()!;
   let looking = true;
