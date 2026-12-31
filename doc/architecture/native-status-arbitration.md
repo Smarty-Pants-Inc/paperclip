@@ -514,10 +514,19 @@ when the same agent still owns a valid ordinary task monitor and the completed
 run has a server-recorded `set_task_monitor` receipt for the task. The current
 monitor can have a later deadline; finalization does not restore an older timer.
 
+After workspace recovery, an ordinary task can also keep a check booked
+by an earlier turn or a person. The latest monitor event must be a unique
+booking for the current time, no later than the accepted result. Even the
+run's own receipt cannot replace that check when lifting a block.
+
 The server rechecks the accepted source, current monitor, empty execution and
-checkout slots, and governance under the coordinator and task locks. The
-`scheduled_monitor_preserved` decision keeps task status and has no task effects.
-It records the completed result without dispatching another provider turn.
+checkout slots, and governance under the coordinator and task locks.
+`scheduled_monitor_preserved` keeps the current status unless the repaired
+run still owns the exact workspace block. Only then can it restore the
+recorded prior status (`in_progress` or `in_review`), with no newer block,
+unblock note, open prerequisite, pause or Stop. This does not apply to chats.
+Settlement closes only the lost-monitor notice created by that run's decision.
+It does not dispatch a provider turn.
 The existing monitor scheduler receives a transaction-aware notification when
 this finalization blocker clears. Replaying the committed decision sends no
 second notification.
