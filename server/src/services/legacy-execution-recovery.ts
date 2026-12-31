@@ -221,6 +221,37 @@ function decisionOwner(task: typeof issues.$inferSelect, run: Run, retainedLease
   return { owns, isCurrentReviewer };
 }
 
+/** Under the reassignment's task lock. Stopping a process can open a watchdog for the old owner
+ * between the tool's two checks. The new assignment supersedes that request to retry the old run,
+ * not a file hold, an unconfirmed Stop or another run's recovery. */
+export async function retireReassignmentWatchdog(tx: Db, input: { companyId: string; issueId: string; agentId: string; runId: string }) {
+  const { companyId, issueId, agentId, runId } = input;
+  const fingerprint = `legacy-execution:${runId}`;
+  const [hold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      eq(heartbeatRuns.issueId, issueRecoveryActions.sourceIssueId), eq(heartbeatRuns.agentId, issueRecoveryActions.returnOwnerAgentId)))
+    .where(and(
+      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.runtimeMode, "legacy"),
+      eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
+      sql`${heartbeatRuns.resultJson}->'reassignmentStopConfirmed' = 'true'::jsonb`,
+      sql`${heartbeatRuns.resultJson}#>>'{cancellation,source}' = 'control_plane'`,
+      sql`${heartbeatRuns.resultJson}#>>'{executionCancellation,state}' = 'acknowledged'`,
+      sql`not (${heartbeatRuns.resultJson} ?| array['personStop', 'pauseTurnStop', 'treeHoldTurnStop', 'workspaceRestoreFailure', 'workspaceRestoreRecovery'])`,
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.ownerType, "board"),
+      eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      eq(issueRecoveryActions.cause, LEGACY_RECOVERY_CAUSE), eq(issueRecoveryActions.fingerprint, fingerprint),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
+      sql`${issueRecoveryActions.evidence}->>'originalFailureCode' = 'issue_reassigned'`,
+      sql`not (${issueRecoveryActions.evidence} ?| array['workspaceRestoreFailure', 'workspaceRestoreRecovery',
+        'workspaceRecovery', 'systemRecovery', 'automaticRecovery', 'executionReconciliation'])`,
+    )).for("update");
+  if (!hold) return null;
+  return issueRecoveryActionService(tx).resolveActiveForIssue({ companyId, sourceIssueId: issueId, actionId: hold.id,
+    cause: LEGACY_RECOVERY_CAUSE, fingerprint, status: "cancelled", outcome: "cancelled",
+    resolutionNote: "The previous run stopped for reassignment and the task now has a new owner." });
+}
+
 /** Persist the failed legacy run, owned lock release and operator decision together. */
 export async function terminalizeLegacyExecution(input: {
   db: Db;

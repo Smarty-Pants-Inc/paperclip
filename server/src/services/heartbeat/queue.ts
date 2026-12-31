@@ -6234,8 +6234,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // A plain paused answer uses the existing keyed path below. Keep the same identity for batches too.
               if (wakeCommentId || opts.queuedCommentRequestId || !pending.idempotencyKey?.startsWith("question-response:")) transferredId = pending.id;
             }
-            // Fork: the answer keeps its own wake, with its key: another pause or a Stop before its run begins finds it by that key.
-            if (!savedPerson && !savedResultAnswerId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !wakeCommentId &&
+            // The answer can name the comment that prompted the question. Resume still promotes the keyed
+            // wake itself, so a second Pause or Stop can find it before the run begins.
+            if (!savedPerson && !savedResultAnswerId && !transferredId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId &&
                 pending.idempotencyKey?.startsWith("question-response:")) pausedAnswerId = pending.id;
             // Fork: by-id workers can race the task-wide drain. Only the
             // reauthorized live review may take this reserved dispatch slot.

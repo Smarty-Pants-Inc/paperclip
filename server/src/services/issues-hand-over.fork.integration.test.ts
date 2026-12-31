@@ -8,7 +8,7 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
@@ -172,7 +172,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     await expect.poll(async () => { await s.work(); return (await s.runs()).some(run => run.status === "running" && run.processPid); }, { timeout: 15_000 }).toBe(true);
     const said = s.say;
     /** Says it, and waits until it stands in line behind his turn. */
-    const write = async (body: string, who: string) => {
+    const write = async (body: string, who: string = MARA) => {
       const id = await said(body, who);
       await expect.poll(async () => (await s.wakes()).some(wake => wake.status === "deferred_issue_execution" && JSON.stringify(wake.payload).includes(id)), { timeout: 15_000 }).toBe(true);
       return id;
@@ -189,9 +189,19 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
   describe("the clerk is at work, Mara answers for the task, Cleo writes, Ben hands it on", () => {
     it.each(["the page", "an agent's tool"])("the colleague starts for Mara, then hears Cleo once on her own access, through %s", async way => {
       const s = await atWork(), hers = await s.write("Please add May.", CLEO);
+      const [outgoing] = await s.runs();
       await ways[way]!(s);
+      if (way === "an agent's tool") {
+        // Inspect the hand-over before the worker loops: a skipped assignment leaves the message waiting forever.
+        const wakes = (await s.wakes()).filter(w => w.agentId === s.colleague);
+        const holds = await s.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, s.task));
+        expect({ holds, assignment: wakes.filter(w => w.source === "assignment"), message: wakes.filter(w => w.payload?.commentId === hers) })
+          .toMatchObject({ holds: [{ cause: "legacy_execution_requires_reconciliation", evidence: { runId: outgoing!.id }, status: "cancelled" }],
+            assignment: [{ reason: "issue_assigned", runId: expect.any(String) }], message: [{ requestedByActorId: CLEO }] });
+      }
       await settled(s);
       expect([await s.access(), await s.started()]).toEqual([[[MARA], [CLEO, hers]], [MARA]]);
+      expect(await s.turns()).toEqual([["clerk"], ["colleague"], ["colleague", hers]]);
     }, 90_000);
 
     it("the colleague starts for Mara although the clerk was at work on earlier words of Cleo's", async () => {
@@ -271,6 +281,22 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     }, 90_000);
   });
 
+  it("the tool leaves recovery in charge when the clerk's cancellation has no acknowledgement", async () => {
+    const s = await scene(), runId = randomUUID();
+    await s.db.insert(heartbeatRuns).values({ id: runId, companyId: s.company, issueId: s.task, agentId: s.clerk,
+      invocationSource: "assignment", runtimeMode: "legacy", status: "cancelled", startedAt: new Date(), finishedAt: new Date(),
+      contextSnapshot: { issueId: s.task }, errorCode: "issue_reassigned", resultJson: { reassignmentStopConfirmed: true,
+        executionCancellation: { state: "requested" }, cancellation: { source: "control_plane", expected: true } } });
+    await s.db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, s.task));
+    await s.db.insert(issueRecoveryActions).values({ companyId: s.company, sourceIssueId: s.task, returnOwnerAgentId: s.clerk,
+      ownerType: "board", kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${runId}`,
+      evidence: { runId, originalFailureCode: "issue_reassigned", adapterRecovery: "unsupported_or_unknown" }, nextAction: "Check what stopped." });
+    await ways["an agent's tool"]!(s);
+    expect(await s.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, s.task))).toMatchObject([{ status: "active" }]);
+    expect(await s.wakes()).toMatchObject([{ agentId: s.colleague, reason: "execution_reconciliation_required", status: "skipped", runId: null }]);
+    expect(await s.runs()).toMatchObject([{ id: runId, status: "cancelled" }]);
+  }, 30_000);
+
   it.each([...Object.keys(ways)])("the clerk has no place: the colleague starts for Mara, then hears Cleo once on her own access, through %s", async way => {
     const s = await scene(WORKS, 2), hers = await s.write("Please add May.", CLEO);
     await Promise.all([ways[way]!(s), settled(s, 2)]);
@@ -312,8 +338,13 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
         expect([await s.turns(), await s.waiting(s.clerk)]).toEqual([[], [0, 0]]);
         await s.page({ assigneeAgentId: s.colleague });
       }
+      // issue-responsible-user.test.ts: assigning an unassigned task claims responsibility; a direct reassignment preserves it.
+      const responsible = first ? BEN : MARA;
+      const [task] = await s.db.select({ responsible: issues.responsibleUserId }).from(issues).where(eq(issues.id, s.task));
+      expect(task?.responsible).toBe(responsible);
       await settled(s);
-      expect(await s.access()).toEqual([[MARA], [CLEO, hers]]);
+      expect(await s.started()).toEqual([responsible]);
+      expect(await s.access()).toEqual([[responsible], [CLEO, hers]]);
       expect((await s.runs()).filter(run => run.agentId === s.clerk)).toEqual([]);
     }, 90_000);
 
@@ -660,6 +691,9 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     const card = await answers(s);
     const key = `question-response:${card}`;
     const saved = (await s.wakes()).find(w => w.idempotencyKey === key)!;
+    expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { interactionId: card, sourceCommentId: expect.any(String), executionWait: { trigger: "pause_lifted" } } });
+    expect(saved.payload?.commentId).toBe(saved.payload?.sourceCommentId);
     await s.free(s.clerk);
     await s.db.update(agents).set({ status: "idle" }).where(eq(agents.id, s.clerk));
     await expect.poll(async () => { await s.work(); await outbox.sweepPending(); return s.turns(); }, { timeout: 45_000, interval: 200 }).toEqual([["clerk"], ["clerk", card]]);
@@ -668,8 +702,10 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     await settled(s, 2);
     expect(await s.turns()).toEqual([["clerk"], ["clerk", card]]);
     const answer = (await s.begun()).find(r => r.contextSnapshot?.interactionId === card)!;
+    // Count unkeyed copies too: one hearing can hide a new primary wake beside a coalesced saved one.
+    expect((await s.wakes()).filter(w => w.payload?.interactionId === card || w.idempotencyKey === key))
+      .toMatchObject([{ id: saved.id, idempotencyKey: key, runId: answer.id, payload: { interactionId: card } }]);
     expect(answer.wakeupRequestId).toBe(saved.id);
-    expect((await s.wakes()).filter(w => w.idempotencyKey === key)).toMatchObject([{ id: saved.id, runId: answer.id }]);
   }, 90_000);
 
   it.each(["nothing", "only the server's own start"])("control: one start for the colleague if %s waited", async what => {

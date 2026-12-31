@@ -4317,6 +4317,11 @@ export class PaperclipRunnerToolAuthority {
         statusVersion: target.statusVersion + 1, actorAgentId: this.binding.agentId,
       }, tx) : target;
       if (!updated) throw new Error("paperclip_runner_task_not_found");
+      // As on the board, retire the old owner's stale recovery before asking for the new start.
+      const retired = changed && assigneeAgentId && updated.status === "todo" && prepared?.executionRunId && prepared.assigneeAgentId
+        ? await (await import("../legacy-execution-recovery.js")).retireReassignmentWatchdog(tx, {
+            companyId: this.binding.companyId, issueId: taskId, agentId: prepared.assigneeAgentId, runId: prepared.executionRunId,
+          }) : null;
       const receipt = {
         commandId: `reassign-task:${taskId}:${updated.statusVersion}`, disposition: changed ? "applied" : "duplicate",
         stateRevision: updated.statusVersion, entityRefs: [taskId],
@@ -4328,6 +4333,7 @@ export class PaperclipRunnerToolAuthority {
         agentId: this.binding.agentId, runId: this.binding.runId, issueId: taskId,
         action: "issue.reassigned", entityType: "issue", entityId: taskId,
         details: { source: "paperclip_runner_protocol", reassignmentKey: durableKey, inputFingerprint: fingerprint,
+          ...(retired ? { cancelledRecoveryActionId: retired.id } : {}),
           previousAssigneeAgentId: target.assigneeAgentId, previousAssigneeUserId: target.assigneeUserId,
           // Fork: the history says who chose the task's model, as for an edit of the task.
           ...(changed && assigneeAgentId && reassignOverrides ? { assigneeAdapterOverrides: reassignOverrides } : {}),
