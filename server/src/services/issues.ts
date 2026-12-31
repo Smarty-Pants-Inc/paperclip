@@ -15089,6 +15089,8 @@ export function issueService(db: Db) {
                 eq(executionWorkspaces.companyId, existing.companyId),
               ),
             )
+            // Fork: the whole record is written back, and another task's start may be changing it right now.
+            .for("no key update")
             .then(
               (rows: Array<{ id: string; metadata: unknown }>) =>
                 rows[0] ?? null,

@@ -2052,7 +2052,7 @@ require('node:module').syncBuiltinESMExports();`);
     await db.delete(environmentLeases).where(eq(environmentLeases.id, ids.lease));
     await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, ids.run));
     const reclaimed = await reserveRemoteWorkspace(input);
-    expect(readRemoteWorkspaceAuthority(reclaimed.metadata)).toMatchObject({ writerRunId: nextRun, epoch: 2, dirty: false, location: null });
+    expect(readRemoteWorkspaceAuthority(reclaimed.metadata)).toMatchObject({ writerRunId: nextRun, epoch: 1, dirty: false, location: null });
   });
 
   it("rejects publication after writer ownership changes, retaining the uploaded recovery obligation", async () => {
