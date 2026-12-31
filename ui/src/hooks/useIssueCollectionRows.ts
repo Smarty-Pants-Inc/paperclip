@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { Issue } from "@paperclipai/shared";
 import { issueCollectionNeed, type WholeIssueCollection } from "../lib/issue-collection-need";
 
@@ -29,31 +29,31 @@ export function useIssueCollectionRows(
   pages: IssuePages,
   whole: WholeIssueCollection | undefined,
 ) {
-  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
-  const need = issueCollectionNeed(view, { ...options, filterMenuOpen });
-  const onNeedChange = whole?.onNeedChange;
-  useEffect(() => {
-    onNeedChange?.(need);
-  }, [onNeedChange, need]);
-
-  // The pages can refresh ahead of the whole list. The menu deduplicates by creator.
+  const need = issueCollectionNeed(view, options);
+  // Lookups are independent of the rows drawn. Keep both snapshots when a
+  // refresh of one finishes first; the newer copy of a task wins by ID.
   const wholeIssues = whole?.issues;
-  const filterOptionIssues = useMemo(
-    () => wholeIssues && wholeIssues !== pages.issues ? wholeIssues.concat(pages.issues) : pages.issues,
-    [wholeIssues, pages.issues],
-  );
+  const lookupIssues = useMemo(() => {
+    if (!wholeIssues || wholeIssues === pages.issues) return pages.issues;
+    const byId = new Map(wholeIssues.map((issue) => [issue.id, issue]));
+    for (const issue of pages.issues) {
+      const known = byId.get(issue.id);
+      if (!known || known.updatedAt <= issue.updatedAt) byId.set(issue.id, issue);
+    }
+    return [...byId.values()];
+  }, [wholeIssues, pages.issues]);
   const rowsMissing = whole !== undefined && wholeIssues === undefined;
   const drawsWhole = whole !== undefined && (need === "every_row" || need === "every_row_first");
   return {
     issues: (drawsWhole ? wholeIssues : undefined) ?? pages.issues,
     tieBreak: drawsWhole && view.sortField === "updated" && view.sortDir === "desc" ? newestFirstTieBreak : undefined,
-    filterOptionIssues,
+    lookupIssues,
+    detailsFailure: !drawsWhole && whole?.error ? whole : undefined,
     creatorsPending: whole && (rowsMissing || whole.error) ? { error: whole.error, retry: whole.retry } : undefined,
     /** A later row can belong first, so no row may show yet. */
     waitingForOrder: rowsMissing && need === "every_row_first",
     /** A later row can match, so no match yet is not "no match". */
     waitingForMatch: rowsMissing && need === "every_row",
-    setFilterMenuOpen,
     ...(drawsWhole ? {
       hasMoreIssues: false,
       // A refresh of rows already on screen is not worth a line; a retry is.

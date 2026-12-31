@@ -123,7 +123,6 @@ export function IssueFiltersPopover({
   iconOnly = false,
   creators,
   creatorsPending,
-  onOpenChange,
   presentation = "legacy",
   inboxScopeFilters,
 }: {
@@ -143,7 +142,6 @@ export function IssueFiltersPopover({
   creators?: CreatorOption[];
   /** Set while `creators` does not hold every creator yet: they are being read, or that read failed. */
   creatorsPending?: { error: unknown; retry: () => void };
-  onOpenChange?: (open: boolean) => void;
   presentation?: "legacy" | "streamlined" | "refreshed";
   inboxScopeFilters?: InboxScopeFilters;
 }) {
@@ -203,7 +201,7 @@ export function IssueFiltersPopover({
   };
 
   const popover = (
-    <Popover onOpenChange={onOpenChange}>
+    <Popover>
       <PopoverTrigger asChild>
         <Button
           aria-label={activeFilterCount > 0 ? `Filter, ${activeFilterCount} active` : "Filter"}

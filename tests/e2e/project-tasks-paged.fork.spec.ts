@@ -25,8 +25,9 @@ async function createProject(request: APIRequestContext) {
   return { company, project, movingTask, route: `/${company.issuePrefix}/projects/${project.id}/issues` };
 }
 
-test("a large project's Tasks tab draws from its first page and still finds its oldest task", async ({ page, request }) => {
-  test.setTimeout(180_000);
+test("a large project's Tasks tab draws from its first page and still finds its oldest task", async ({ browser, page, request }) => {
+  // This journey creates each of the 620 tasks through the server.
+  test.setTimeout(300_000);
   const { company, project, movingTask, route } = await createProject(request);
   const rows = page.locator("[data-issue-row-id]");
   const oldest = page.getByText("Aardvark, the oldest task", { exact: true }).first();
@@ -37,10 +38,12 @@ test("a large project's Tasks tab draws from its first page and still finds its 
   const hold = () => { released = new Promise<void>((resolve) => { release = resolve; }); };
   hold();
   let disconnect = false;
+  let firstVisit = true;
   const isLaterPage = (url: URL) => url.pathname === `/api/companies/${company.id}/issues`
     && url.searchParams.get("projectId") === project.id
-    && (url.searchParams.has("afterId") || Number(url.searchParams.get("offset") ?? 0) > 0);
-  const nextRead = () => page.waitForRequest((read) => isLaterPage(new URL(read.url())));
+    && ((firstVisit && url.searchParams.get("sortField") === "id")
+      || url.searchParams.has("afterId") || Number(url.searchParams.get("offset") ?? 0) > 0);
+  const nextRead = (target = page) => target.waitForRequest((read) => isLaterPage(new URL(read.url())));
   await page.route(isLaterPage, async (held) => {
     await released;
     if (disconnect) return held.abort("connectionreset");
@@ -48,7 +51,9 @@ test("a large project's Tasks tab draws from its first page and still finds its 
   });
   await page.goto(route);
   await expect(rows.first()).toBeVisible();
+  await expect(rows).toHaveCount(100);
   await expect(oldest).toHaveCount(0);
+  firstVisit = false;
   release();
 
   await test.step("scrolling reaches the last task", async () => {
@@ -59,24 +64,27 @@ test("a large project's Tasks tab draws from its first page and still finds its 
     await expect(rows).toHaveCount(TASK_COUNT);
   });
 
-  const sortByTitle = async () => {
+  const sortByTitle = async (target = page, styleReady?: Promise<unknown>) => {
+    const targetRows = target.locator("[data-issue-row-id]");
     hold();
-    const laterRead = nextRead();
-    await page.goto(route);
-    await expect(rows.first()).toBeVisible();
-    await page.getByTitle("Sort", { exact: true }).click();
-    await page.getByRole("button", { name: "Title", exact: true }).click();
+    const laterRead = nextRead(target);
+    await target.goto(route);
+    await styleReady;
+    await expect(targetRows.first()).toBeVisible();
+    await target.getByTitle("Sort", { exact: true }).click();
+    await target.getByRole("button", { name: "Title", exact: true }).click();
     await laterRead;
-    await expect(page.locator('[data-slot="skeleton"]').first()).toBeVisible();
+    await expect(target.locator('[data-slot="skeleton"]').first()).toBeVisible();
   };
-  const newestFirst = async () => {
-    await page.keyboard.press("Escape");
-    await page.getByTitle("Sort", { exact: true }).click();
-    const updated = page.getByRole("button", { name: /^Updated( ↑| ↓)?$/ });
+  const newestFirst = async (target = page) => {
+    const targetRows = target.locator("[data-issue-row-id]");
+    await target.keyboard.press("Escape");
+    await target.getByTitle("Sort", { exact: true }).click();
+    const updated = target.getByRole("button", { name: /^Updated( ↑| ↓)?$/ });
     await updated.click();
     await updated.click();
-    await page.keyboard.press("Escape");
-    await expect(rows.first()).not.toContainText("Aardvark, the oldest task");
+    await target.keyboard.press("Escape");
+    await expect(targetRows.first()).not.toContainText("Aardvark, the oldest task");
   };
 
   await test.step("the legacy list never shows a partial Title sort", async () => {
@@ -86,20 +94,25 @@ test("a large project's Tasks tab draws from its first page and still finds its 
       await json(await request.patch(settings, { data: { enableStreamlinedUi } }));
       expect((await json(await request.get(settings))).enableStreamlinedUi).toBe(enableStreamlinedUi);
     };
+    // An existing browser keeps its instance settings across reloads. Open a
+    // fresh one for the other style rather than racing that saved setting.
+    const legacy = await browser.newPage();
+    await legacy.route(isLaterPage, async (read) => { await released; await read.continue(); });
+    const legacyRows = legacy.locator("[data-issue-row-id]");
     try {
       await setStreamlined(false);
-      const legacyRead = page.waitForResponse((res) => {
+      const legacyRead = legacy.waitForResponse((res) => {
         const params = new URL(res.url()).searchParams;
         return params.get("projectId") === project.id && params.get("view") === "compact";
       });
-      await sortByTitle();
-      await legacyRead;
-      expect.soft(await rows.count(), "rows while the legacy Title sort is loading").toBe(0);
+      await sortByTitle(legacy, legacyRead);
+      expect.soft(await legacyRows.count(), "rows while the legacy Title sort is loading").toBe(0);
       release();
-      await expect(rows.first()).toContainText("Aardvark, the oldest task");
-      await newestFirst();
+      await expect(legacyRows.first()).toContainText("Aardvark, the oldest task");
+      await newestFirst(legacy);
     } finally {
       release();
+      await legacy.close();
       await setStreamlined(original.enableStreamlinedUi);
     }
   });
@@ -163,3 +176,17 @@ test("a large project's Tasks tab draws from its first page and still finds its 
     await expect(rows).toHaveCount(1);
   });
 });
+
+for (const [device, width] of [["computer", 1440], ["phone", 390]] as const) {
+  test(`a project with no tasks is empty on a ${device}`, async ({ page, request }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const company = await json(await request.post("/api/companies", { data: { name: "Empty project tasks" } }));
+    const project = await json(await request.post(`/api/companies/${company.id}/projects`, {
+      data: { name: "Empty project", status: "in_progress" },
+    }));
+    await page.goto(`/${company.issuePrefix}/projects/${project.id}/issues`);
+    await expect(page.getByText("No tasks match the current filters or search.")).toBeVisible();
+    await expect(page.locator("[data-issue-row-id]")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Load more tasks" })).toHaveCount(0);
+  });
+}

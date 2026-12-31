@@ -974,7 +974,7 @@ function StreamlinedIssuesList({
   const readsOwnRows = !pagedIssuesProvided && !searchWithinLoadedIssues
     && (viewState.viewMode === "board" || normalizedIssueSearch.length > 0);
   const {
-    issues, tieBreak, filterOptionIssues, creatorsPending, waitingForOrder, waitingForMatch, setFilterMenuOpen,
+    issues, tieBreak, lookupIssues, creatorsPending, waitingForOrder, waitingForMatch, detailsFailure,
     hasMoreIssues, isLoadingMoreIssues, loadMoreIssuesError, onRetryLoadMoreIssues,
   } = useIssueCollectionRows(viewState, {
     readsOwnRows, agentCreatedVisibilityFilter: enableAgentCreatedVisibilityFilter,
@@ -1178,7 +1178,7 @@ function StreamlinedIssuesList({
       });
     }
 
-    for (const issue of filterOptionIssues) {
+    for (const issue of lookupIssues) {
       if (issue.createdByUserId) {
         const id = `user:${issue.createdByUserId}`;
         if (!options.has(id)) {
@@ -1205,7 +1205,7 @@ function StreamlinedIssuesList({
       }
     }
 
-    for (const issue of filterOptionIssues) {
+    for (const issue of lookupIssues) {
       if (issue.createdByAgentId && !knownAgentIds.has(issue.createdByAgentId)) {
         const id = `agent:${issue.createdByAgentId}`;
         if (!options.has(id)) {
@@ -1223,7 +1223,7 @@ function StreamlinedIssuesList({
       if (a.kind !== b.kind) return a.kind === "user" ? -1 : 1;
       return a.label.localeCompare(b.label);
     });
-  }, [agents, currentUserId, filterOptionIssues]);
+  }, [agents, currentUserId, lookupIssues]);
 
   const visibleIssueColumnSet = useMemo(() => new Set(visibleIssueColumns), [visibleIssueColumns]);
   const availableIssueColumns = useMemo(
@@ -1233,8 +1233,8 @@ function StreamlinedIssuesList({
   const availableIssueColumnSet = useMemo(() => new Set(availableIssueColumns), [availableIssueColumns]);
   const subtreeLiveCounts = useMemo(
     // The row chip counts only started sub-tasks; waiting ones are not running below.
-    () => collectSubtreeLiveCounts(issues, liveIssueIds ?? new Set<string>(), { startedOnly: true }),
-    [issues, liveIssueIds],
+    () => collectSubtreeLiveCounts(lookupIssues, liveIssueIds ?? new Set<string>(), { startedOnly: true }),
+    [lookupIssues, liveIssueIds],
   );
   const visibleTrailingIssueColumns = useMemo(
     () => issueTrailingColumns.filter((column) =>
@@ -1247,19 +1247,19 @@ function StreamlinedIssuesList({
 
   const issueById = useMemo(() => {
     const map = new Map<string, Issue>();
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       map.set(issue.id, issue);
     }
     return map;
-  }, [issues]);
+  }, [lookupIssues]);
 
   const issueTitleMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const issue of issues) {
+    for (const issue of lookupIssues) {
       map.set(issue.id, issue.identifier ? `${issue.identifier}: ${issue.title}` : issue.title);
     }
     return map;
-  }, [issues]);
+  }, [lookupIssues]);
 
   const boardColumnLimitReached = useMemo(
     () =>
@@ -1522,7 +1522,7 @@ function StreamlinedIssuesList({
         })
         .map((key) => ({
           key,
-          label: key === "__no_parent" ? "No Parent" : (issueTitleMap.get(key) ?? key.slice(0, 8)),
+          label: key === "__no_parent" ? "No Parent" : (issueTitleMap.get(key) ?? "Parent task"),
           items: groups[key]!,
         }));
     }
@@ -1896,7 +1896,7 @@ function StreamlinedIssuesList({
       else if (viewState.groupBy === "parent" && groupKey !== "__no_parent") {
         const parentIssue = issueById.get(groupKey);
         if (parentIssue) Object.assign(defaults, buildSubIssueDefaultsForViewer(parentIssue, currentUserId));
-        else defaults.parentId = groupKey;
+        else Object.assign(defaults, { parentId: groupKey, parentIdentifier: "Parent task" });
       }
     }
     return defaults;
@@ -1954,7 +1954,11 @@ function StreamlinedIssuesList({
 
   return (
     <div ref={rootRef} className="space-y-4">
-      <IssueRowDetailsNotice error={rowDetailsError} onRetry={() => void retryRowDetails()} />
+      {detailsFailure ? (
+        <IssueRowDetailsNotice error={detailsFailure.error} onRetry={detailsFailure.retry} retryLabel="Retry task details" />
+      ) : (
+        <IssueRowDetailsNotice error={rowDetailsError} onRetry={() => void retryRowDetails()} />
+      )}
       {progressSummary ? (
         <SubIssueProgressSummaryStrip
           summary={progressSummary}
@@ -2125,7 +2129,6 @@ function StreamlinedIssuesList({
             agents={agents}
             creators={creatorOptions}
             creatorsPending={creatorsPending}
-            onOpenChange={setFilterMenuOpen}
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
             labels={labels}
             currentUserId={currentUserId}

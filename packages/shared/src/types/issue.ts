@@ -1113,6 +1113,7 @@ export type CompactIssue = Pick<
   | "executionLockedAt"
   | "createdByAgentId"
   | "createdByUserId"
+  | "responsibleUserId"
   | "issueNumber"
   | "identifier"
   | "originKind"

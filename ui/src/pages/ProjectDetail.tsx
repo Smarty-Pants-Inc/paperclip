@@ -266,13 +266,13 @@ function ProjectIssuesList({ projectId, companyId, tasks }: {
   tasks: ReturnType<typeof useProjectTasks>;
 }) {
   const { agents, projects, liveRuns } = useProjectCollectionSupport(companyId);
-  const { issuesQuery, everyTaskQuery, wholeCollection, issues, loadMoreIssues, onlyPage } = tasks;
+  const { issuesQuery, everyTaskQuery, wholeCollection, issues, loadMoreIssues, loadingMore } = tasks;
   const everyTask = wholeCollection.issues;
   const issuesView = useQueryView(issuesQuery);
   const { refetch: refetchPages, isFetchNextPageError } = issuesQuery;
   const { refetch: refetchEveryTask } = everyTaskQuery;
   const viewStateKey = "paperclip:project-issues-view";
-  const { searchWithinLoadedIssues, onSearchChange, onClickCapture } = useProjectBoardSearchScope(viewStateKey, companyId, onlyPage);
+  const { searchWithinLoadedIssues, onSearchChange, onClickCapture } = useProjectBoardSearchScope(viewStateKey, companyId, everyTask);
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, everyTask ? [...everyTask, ...issues] : issues),
     [everyTask, issues, liveRuns],
@@ -304,12 +304,12 @@ function ProjectIssuesList({ projectId, companyId, tasks }: {
   return (
     <div onClickCapture={onClickCapture}>
       <IssuesList
-        searchWithinLoadedIssues={Boolean(onlyPage) && searchWithinLoadedIssues}
+        searchWithinLoadedIssues={everyTask !== undefined && searchWithinLoadedIssues}
         onSearchChange={onSearchChange}
         issues={issues}
         wholeCollection={wholeCollection}
         isLoading={!hasRows}
-        isLoadingMoreIssues={issuesQuery.isFetchingNextPage || (issuesQuery.isError && issuesQuery.isFetching)}
+        isLoadingMoreIssues={loadingMore || (issuesQuery.isError && issuesQuery.isFetching)}
         hasMoreIssues={issuesQuery.hasNextPage && !issuesQuery.isError}
         onLoadMoreIssues={loadMoreIssues}
         loadMoreIssuesError={issuesQuery.error}
@@ -436,7 +436,6 @@ function ProjectDetailContent() {
   const resolvedProjectId = project?.id ?? (isUuidLike(routeProjectRef) ? routeProjectRef : null);
   const projectTasks = useProjectTasks(
     resolvedCompanyId, resolvedProjectId, showAgentCreatedTasks, activeTab === "list",
-    isolatedWorkspacesEnabled && showAgentCreatedTasks && !hasIntrinsicWorkspaceTab(project) && Boolean(project?.workspaces?.length),
   );
   const projectIssuesView = useQueryView(projectTasks.issuesQuery);
   const managedPluginOriginPrefix = project?.managedByPlugin ? `plugin:${project.managedByPlugin.pluginKey}` : "__none__";
@@ -481,7 +480,7 @@ function ProjectDetailContent() {
   });
   const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
   const workspaceTabIssuesView = useQueryView(workspaceTabIssuesQuery);
-  const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues
+  const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues || !showAgentCreatedTasks
     ? workspaceTabIssues
     : (projectTasks.wholeCollection.issues ?? EMPTY_PROJECT_ISSUES);
   const workspaceSummaries = useMemo(() => {

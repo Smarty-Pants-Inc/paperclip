@@ -3373,6 +3373,7 @@ function toCompactIssue(
     executionLockedAt: issue.executionLockedAt,
     createdByAgentId: issue.createdByAgentId,
     createdByUserId: issue.createdByUserId,
+    responsibleUserId: issue.responsibleUserId,
     issueNumber: issue.issueNumber,
     identifier: issue.identifier,
     originKind: issue.originKind,

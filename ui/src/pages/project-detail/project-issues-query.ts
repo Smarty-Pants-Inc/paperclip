@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { useStreamlinedUiEnabled } from "../../hooks/useStreamlinedUiEnabled";
-import type { IssueCollectionNeed } from "../../lib/issue-collection-need";
 import { getNextIssuesPageOffset, mergeIssuePagesStable } from "../../lib/issue-pages";
 import { issuesApi } from "../../api/issues";
 import type { ProjectWorkspaceLinkedIssue } from "../../lib/project-workspaces-tab";
@@ -23,7 +22,6 @@ export function useProjectTasks(
   projectId: string | null,
   showAgentCreatedTasks: boolean,
   active: boolean,
-  workspaceProbe: boolean,
 ) {
   const enabled = Boolean(active && companyId && projectId);
   const queryClient = useQueryClient();
@@ -31,8 +29,9 @@ export function useProjectTasks(
   const projection = streamlinedUiEnabled ? "index" as const : undefined;
   const projectTasksKey = [...queryKeys.issues.listByProject(companyId ?? "__none__", projectId ?? "__none__"), showAgentCreatedTasks, projection ?? "compact"];
   const filters = { projectId: projectId!, projection, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks };
+  const pageKey = [...projectTasksKey, "paged"];
   const issuesQuery = useInfiniteQuery({
-    queryKey: [...projectTasksKey, "paged"],
+    queryKey: pageKey,
     queryFn: ({ pageParam, signal }) => issuesApi.listCompact(companyId!, {
       ...filters,
       limit: projectTasksPageSize(pageParam),
@@ -43,9 +42,25 @@ export function useProjectTasks(
     initialPageParam: 0,
     getNextPageParam: (lastPage, _pages, offset) => getNextIssuesPageOffset(lastPage.length, offset, projectTasksPageSize(offset)),
     enabled,
+    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
-  const { fetchNextPage } = issuesQuery;
-  const loadMoreIssues = useCallback(() => { void fetchNextPage({ cancelRefetch: false }); }, [fetchNextPage]);
+  // fetchNextPage with cancelRefetch: false joins an in-flight refresh instead of
+  // advancing. Keep one request for this collection until its refresh settles.
+  const { fetchNextPage, hasNextPage, isFetching, isFetchingNextPage, isRefetchError } = issuesQuery;
+  const scope = hashKey(pageKey);
+  const [pending, setPending] = useState<string | null>(null);
+  const loadMoreIssues = useCallback(() => {
+    if (!isFetchingNextPage) setPending(scope);
+  }, [isFetchingNextPage, scope]);
+  useEffect(() => {
+    if (pending === null) return;
+    if (enabled && pending === scope && isFetching) return;
+    setPending(null);
+    if (enabled && pending === scope && hasNextPage && !isRefetchError) {
+      void fetchNextPage({ cancelRefetch: false });
+    }
+  }, [pending, scope, enabled, isFetching, hasNextPage, isRefetchError, fetchNextPage]);
 
   // Offsets by last update are fine for scrolling, but an edit can move an unread task ahead of the
   // offset, so a scroll to the end does not prove that every task is in. A single short page does.
@@ -54,33 +69,32 @@ export function useProjectTasks(
     // In the order of the whole read, which decides between equal sort values.
     ? [...firstPage].sort((a, b) => (a.id < b.id ? -1 : 1)) as Issue[]
     : undefined, [firstPage]);
-  const [collectionNeed, setCollectionNeed] = useState<IssueCollectionNeed>("page");
-  // Sorts, groupings, filters and the filter menu work on every task. One query reads them all, so the
-  // rows on screen stay until a refresh has every new one, however many pages that takes or if it fails.
+  // Start after the first page commits. Even an unfiltered list needs later
+  // parents and live descendants. Never publish an intermediate ID page.
   const everyTaskQuery = useQuery({
     queryKey: [...projectTasksKey, "every-task"],
     queryFn: ({ signal }) => issuesApi.listAllCompact(companyId!, filters, { signal }) as Promise<Issue[]>,
-    // Once read, it follows live changes, so a later sort or filter does not start from an old list.
-    enabled: (query) => enabled && (workspaceProbe || collectionNeed !== "page" || query.state.data !== undefined),
-    initialData: () => onlyPage,
-    initialDataUpdatedAt: issuesQuery.dataUpdatedAt,
+    enabled: enabled && firstPage !== undefined && onlyPage === undefined,
+    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
-  const everyTask = everyTaskQuery.data ?? onlyPage;
+  const everyTask = onlyPage ?? everyTaskQuery.data;
   const { refetch: refetchEveryTask } = everyTaskQuery;
   const wholeCollection = useMemo(() => ({
     issues: everyTask,
     isFetching: everyTaskQuery.isFetching,
-    error: everyTaskQuery.error,
+    error: onlyPage ? null : everyTaskQuery.error,
     retry: () => { void refetchEveryTask(); },
-    onNeedChange: setCollectionNeed,
-  }), [everyTask, everyTaskQuery.isFetching, everyTaskQuery.error, refetchEveryTask]);
+  }), [everyTask, onlyPage, everyTaskQuery.isFetching, everyTaskQuery.error, refetchEveryTask]);
 
-  const issues = useMemo(
-    () => (issuesQuery.data ? mergeIssuePagesStable(issuesQuery.data.pages) as Issue[] : everyTask ?? []),
-    [issuesQuery.data, everyTask],
+  // Finishing an auxiliary read must not replace the rows being scrolled.
+  const pageRows = useMemo(
+    () => issuesQuery.data && mergeIssuePagesStable(issuesQuery.data.pages) as Issue[],
+    [issuesQuery.data],
   );
+  const issues = pageRows ?? everyTask ?? [];
   // The workspace index is unfiltered and must never contain an offset page.
-  const updatedAt = everyTaskQuery.data ? everyTaskQuery.dataUpdatedAt : issuesQuery.dataUpdatedAt;
+  const updatedAt = onlyPage ? issuesQuery.dataUpdatedAt : everyTaskQuery.dataUpdatedAt;
   useEffect(() => {
     if (!enabled || !showAgentCreatedTasks || !everyTask) return;
     const { queryKey } = projectWorkspaceIssuesQueryOptions(companyId, projectId);
@@ -89,7 +103,7 @@ export function useProjectTasks(
     }
   }, [companyId, projectId, enabled, showAgentCreatedTasks, everyTask, updatedAt, queryClient]);
 
-  return { issuesQuery, everyTaskQuery, wholeCollection, issues, loadMoreIssues, onlyPage };
+  return { issuesQuery, everyTaskQuery, wholeCollection, issues, loadMoreIssues, loadingMore: pending === scope || isFetchingNextPage };
 }
 
 export function projectWorkspaceIssuesQueryOptions(

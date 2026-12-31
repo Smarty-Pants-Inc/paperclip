@@ -79,6 +79,59 @@ async function placeOf(page: Page, row: Locator) {
   return place;
 }
 
+
+function taskRow(page: Page, title: string) {
+  return page.locator("[data-issue-row-id]").filter({ hasText: title });
+}
+
+async function showColumn(page: Page, name: string) {
+  await page.getByTitle("Columns", { exact: true }).click();
+  const option = page.getByRole("menuitemcheckbox", { name: new RegExp(name, "i") });
+  if (await option.getAttribute("aria-checked") !== "true") await option.click();
+  await page.keyboard.press("Escape");
+}
+
+async function createAgent(request: APIRequestContext, companyId: string) {
+  return json(await request.post(`/api/companies/${companyId}/agents`, { data: {
+    name: "Test agent", role: "engineer", adapterType: "process", adapterConfig: { command: "/usr/bin/true" },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+  } }));
+}
+
+async function withOldParent(request: APIRequestContext) {
+  const fixture = await createProject(request);
+  const sql = testDatabase();
+  try {
+    // Beyond the first 100, but within the full list's initial 250 rendered rows.
+    const [parent] = await sql`select id, identifier from issues where project_id = ${fixture.project.id} and title = 'Task 150'`;
+    await sql`update issues set parent_id = ${parent.id}, title = 'Needle child'
+      where project_id = ${fixture.project.id} and title = 'Task 001'`;
+    return { ...fixture, identifier: parent.identifier as string, parentId: parent.id as string };
+  } finally { await sql.end(); }
+}
+
+
+test("compact and index keep the full list's responsible users and exclude another user's dashboard", async ({ request }) => {
+  const { company, project } = await createProject(request);
+  const sql = testDatabase();
+  try {
+    await sql`update issues set responsible_user_id = 'local-board' where project_id = ${project.id} and title = 'Task 001'`;
+    await sql`update issues set project_id = null, origin_kind = 'responsibility_dashboard',
+      responsible_user_id = 'other-person', origin_id = 'other-person'
+      where project_id = ${project.id} and title = 'Task 002'`;
+  } finally { await sql.end(); }
+  const path = `/api/companies/${company.id}/issues?limit=500`;
+  const owners = async (view: string) => {
+    const rows: { id: string; title: string; responsibleUserId: string | null }[] = await json(await request.get(path + view));
+    expect(rows.some((row) => row.title === "Task 002")).toBe(false);
+    expect(rows.find((row) => row.title === "Task 001")?.responsibleUserId).toBe("local-board");
+    return new Map(rows.map((row) => [row.id, row.responsibleUserId]));
+  };
+  const full = await owners("");
+  expect(await owners("&view=compact")).toEqual(full);
+  expect(await owners("&view=index")).toEqual(full);
+});
+
 for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", false]] as const) {
   test.describe(`the ${style} task list`, () => {
     let original: boolean;
@@ -89,6 +142,200 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
     });
     test.afterEach(async ({ request }) => {
       await json(await request.patch(settings, { data: { enableStreamlinedUi: original } }));
+    });
+
+
+    // The first paint can use the default style until the settings request
+    // completes. Open controls in the style under test, not its predecessor.
+    async function openProject(page: Page, route: string, live = false) {
+      const styleReady = page.waitForResponse((response) => new URL(response.url()).pathname === settings)
+        .then((response) => response.json());
+      const subscribed = live
+        ? page.waitForEvent("websocket", (ws) => new URL(ws.url()).pathname.endsWith("/events/ws"))
+          .then((ws) => ws.waitForEvent("framereceived"))
+        : undefined;
+      await page.goto(route);
+      expect((await styleReady).enableStreamlinedUi).toBe(enableStreamlinedUi);
+      await subscribed;
+      await nextPaint(page);
+    }
+
+    test("Kicked off by shows the person represented by the creating agent", async ({ page, request }) => {
+      const { company, project, route } = await createProject(request);
+      const agent = await createAgent(request, company.id);
+      const sql = testDatabase();
+      try {
+        await sql`update issues set created_by_user_id = null, created_by_agent_id = ${agent.id},
+          responsible_user_id = 'local-board' where project_id = ${project.id} and title = 'Task 001'`;
+      } finally { await sql.end(); }
+      await openProject(page, route);
+      const row = taskRow(page, "Task 001");
+      await expect(row).toBeVisible();
+      await showColumn(page, "Kicked off by");
+      await expect(row).toContainText("Local user");
+      await expect(row).not.toContainText(agent.name);
+    });
+
+    test("the default list counts a live child beyond the newest page", async ({ page, request }) => {
+      const { company, project, route } = await createProject(request);
+      const agent = await createAgent(request, company.id);
+      const sql = testDatabase();
+      try {
+        const [child] = await sql`update issues set assignee_agent_id = ${agent.id},
+          parent_id = (select id from issues where project_id = ${project.id} and title = 'Task 001')
+          where project_id = ${project.id} and title = 'Task 150' returning id`;
+        await sql`insert into heartbeat_runs ${sql({
+          id: randomUUID(), company_id: company.id, agent_id: agent.id, issue_id: child.id,
+          scope_kind: "issue", status: "running", started_at: new Date(), context_snapshot: sql.json({ issueId: child.id }),
+        })}`;
+      } finally { await sql.end(); }
+      await openProject(page, route);
+      await expect(taskRow(page, "Task 001")).toContainText("1 live below");
+    });
+
+    test("Parent task identifies a later parent before and during a search", async ({ page, request }) => {
+      const { route, identifier } = await withOldParent(request);
+      await openProject(page, route);
+      // The legacy whole list renders just 100 rows. Unnest to see the child
+      // without scrolling to (and potentially fetching) the parent's page.
+      if (!enableStreamlinedUi) await page.getByTitle("Disable parent-child nesting").click();
+      const child = taskRow(page, "Needle child");
+      await expect(child).toBeVisible();
+      await showColumn(page, "Parent task");
+      await expect.soft(child).toContainText(identifier);
+      await page.getByLabel("Search tasks", { exact: true }).fill("Needle");
+      await expect(page.locator("[data-issue-row-id]")).toHaveCount(1);
+      await expect(child).toContainText(identifier);
+    });
+
+    test("the Parent group and its new sub-task dialog keep the parent during search", async ({ page, request }) => {
+      const { route, identifier } = await withOldParent(request);
+      await openProject(page, route);
+      await expect(taskRow(page, "Task 000")).toBeVisible();
+      await page.getByTitle("Group", { exact: true }).click();
+      await page.getByRole("button", { name: "Parent Task", exact: true }).click();
+      await page.keyboard.press("Escape");
+      const label = `${identifier}: Task 150`;
+      await expect(page.getByText(label, { exact: true })).toBeVisible();
+      await page.getByLabel("Search tasks", { exact: true }).fill("Needle");
+      await expect(page.locator("[data-issue-row-id]")).toHaveCount(1);
+      await expect(page.getByText(label, { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: `New task in ${label}`, exact: true }).click();
+      const dialog = page.getByRole("dialog").filter({ hasText: "Sub-task of" });
+      await expect(dialog).toContainText(identifier);
+      await expect(dialog).toContainText("Task 150");
+    });
+
+    test("Tags includes a key=value pair", async ({ page, request }) => {
+      const { project, route } = await createProject(request);
+      const sql = testDatabase();
+      try {
+        await sql`update issues set kv_labels = ${sql.json({ area: "ui" })}
+          where project_id = ${project.id} and title = 'Task 001'`;
+      } finally { await sql.end(); }
+      await openProject(page, route);
+      const row = taskRow(page, "Task 001");
+      await expect(row).toBeVisible();
+      await showColumn(page, "Tags");
+      await expect(row).toContainText(/area\s*=\s*ui/);
+    });
+
+    test("Workspaces appears for a link beyond the first page and opens with the linked task", async ({ page, request }) => {
+      const { company, project, route } = await createProject(request);
+      const wasEnabled = (await json(await request.get(settings))).enableIsolatedWorkspaces;
+      await json(await request.patch(settings, { data: { enableIsolatedWorkspaces: true } }));
+      try {
+        const sql = testDatabase();
+        try {
+          // Neither workspace surfaces on its own. Only the last task links the second one.
+          const older = randomUUID(), newer = randomUUID();
+          await sql`insert into project_workspaces (id, company_id, project_id, name, created_at)
+            values (${older}, ${company.id}, ${project.id}, 'First workspace', now() - interval '1 day'),
+                   (${newer}, ${company.id}, ${project.id}, 'Linked workspace', now())`;
+          await sql`update issues set project_workspace_id = ${newer} where project_id = ${project.id} and title = ${OLDEST}`;
+        } finally { await sql.end(); }
+        await openProject(page, route);
+        await expect(taskRow(page, "Task 001")).toBeVisible();
+        await page.getByText("Workspaces", { exact: true }).click();
+        await expect(page.getByText("Linked workspace", { exact: true })).toBeVisible();
+        await expect(page.getByRole("link", { name: `${company.issuePrefix}-1`, exact: true })).toBeVisible();
+      } finally {
+        await json(await request.patch(settings, { data: { enableIsolatedWorkspaces: wasEnabled } }));
+      }
+    });
+
+    test("a request for more rows during a live refresh survives that refresh", async ({ page, request }) => {
+      const { project, route } = await createProject(request);
+      await openProject(page, route, true);
+      const rows = page.locator("[data-issue-row-id]");
+      await expect(taskRow(page, "Task 001")).toBeVisible();
+      const previousCount = await rows.count();
+      const newestId = await taskRow(page, "Task 000").getAttribute("data-issue-row-id");
+      // The unpaged list refreshes by ID. Once paged, hold the newest-first
+      // request specifically, not the independent background read.
+      const first: ReadFilter = (params) => !params.has("afterId") && !Number(params.get("offset"))
+        && (!params.has("view") || params.get("sortField") === "updated");
+      const release = await holdReads(page, project.id, first);
+      try {
+        const refresh = page.waitForRequest((r) => isListRead(project.id, first)(new URL(r.url())));
+        // Edit the first task in place: changing the order can reset the rendered row limit.
+        await json(await request.patch(`/api/issues/${newestId}`, { data: { title: "Edited at the top" } }));
+        await refresh;
+        await rows.last().scrollIntoViewIfNeeded();
+        await nextPaint(page);
+      } finally { release(); }
+      await expect(taskRow(page, "Edited at the top")).toBeAttached();
+      await expect.poll(() => rows.count(), { timeout: 30_000 }).toBeGreaterThan(previousCount);
+    });
+
+    test("board and search find an older task before the background read finishes", async ({ page, request }) => {
+      const { project, route } = await createProject(request);
+      const sql = testDatabase();
+      try {
+        await sql`update issues set status = 'in_review' where project_id = ${project.id} and title = ${OLDEST}`;
+      } finally { await sql.end(); }
+      const release = await holdReads(page, project.id, (params) => params.get("sortField") === "id" && params.has("view"));
+      try {
+        await openProject(page, route);
+        await expect(taskRow(page, "Task 001")).toBeVisible();
+        const search = page.getByLabel("Search tasks", { exact: true });
+        await search.fill("Aardvark");
+        await expect(taskRow(page, OLDEST)).toBeVisible();
+        await search.fill("");
+        await expect(taskRow(page, "Task 001")).toBeVisible();
+        await page.getByRole("button", { name: "Board view" }).click();
+        await expect(page.getByText(OLDEST, { exact: true })).toBeVisible();
+        await search.fill("Aardvark");
+        await expect(page.getByText("Task 001", { exact: true })).toHaveCount(0);
+        await expect(page.getByText(OLDEST, { exact: true })).toBeVisible();
+      } finally { release(); }
+    });
+
+
+    test("on a phone, retry restores a missing parent without replacing the search results", async ({ page, request }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      const { route, project, identifier, parentId } = await withOldParent(request);
+      const wholeRead = isListRead(project.id, (params) => params.get("sortField") === "id");
+      await page.route(wholeRead, (read) => read.abort("connectionreset"));
+      await openProject(page, route);
+      const child = taskRow(page, "Needle child");
+      await expect(child).toBeVisible();
+      await page.getByLabel("Search tasks", { exact: true }).fill("Needle");
+      await expect(page.locator("[data-issue-row-id]")).toHaveCount(1);
+      await page.getByTitle("Group", { exact: true }).click();
+      await page.getByRole("button", { name: "Parent Task", exact: true }).click();
+      await page.keyboard.press("Escape");
+      const group = page.locator(`[data-issues-group-key="${parentId}"]`);
+      const retry = page.getByRole("button", { name: "Retry task details" });
+      await expect(retry).toBeVisible({ timeout: 60_000 });
+      await expect(child).toBeVisible();
+      await expect(group).toBeVisible();
+      await expect(group).not.toContainText(parentId.slice(0, 8));
+      await page.unroute(wholeRead);
+      await retry.click();
+      await expect(group).toContainText(`${identifier}: Task 150`);
+      await expect(retry).toHaveCount(0);
+      await expect(page.locator("[data-issue-row-id]")).toHaveCount(1);
     });
 
     test("a menu opened before the project's short name is drawn in place of its id stays open", async ({ page, request }) => {
@@ -118,11 +365,10 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
     test("the Creator filter offers a person whose only task is on a later page", async ({ page, request }) => {
       const { project, route } = await createProject(request);
       const rows = page.locator("[data-issue-row-id]");
-      await page.goto(route);
+      const releaseWholeRead = await holdReads(page, project.id, (params) => params.get("sortField") === "id");
+      await openProject(page, route);
       await expect(rows).toHaveCount(100);
       const newestFirst = await rowIds(page);
-
-      const releaseWholeRead = await holdReads(page, project.id, (params) => params.get("sortField") === "id");
       await page.getByTitle("Filter", { exact: true }).click();
       const menu = page.getByRole("dialog", { name: "Filters" });
       // Until every task is read, the menu says that people can still be missing.
@@ -150,7 +396,7 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
       } finally { await sql.end(); }
 
       const rows = page.locator("[data-issue-row-id]");
-      await page.goto(route);
+      await openProject(page, route, true);
       await expect(rows).toHaveCount(100);
       const filter = page.getByTitle("Filter", { exact: true });
       const menu = page.getByRole("dialog", { name: "Filters" });
@@ -197,7 +443,7 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
 
     test("a matching status filter preserves newest-first order for tied times", async ({ page, request }) => {
       const { route } = await createProject(request, { tieNewest: true });
-      await page.goto(route);
+      await openProject(page, route);
       await expect(page.locator("[data-issue-row-id]")).toHaveCount(100);
       const firstPair = async () => (await rowIds(page)).slice(0, 2);
       const newest = await firstPair();
@@ -220,7 +466,7 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
     test("a sorted, scrolled list keeps its rows and place while a new task needs one more read", async ({ page, request }) => {
       const { company, project, route } = await createProject(request);
       const rows = page.locator("[data-issue-row-id]");
-      await page.goto(route);
+      await openProject(page, route, true);
       await expect(rows).toHaveCount(100);
       await page.getByTitle("Sort", { exact: true }).click();
       await page.getByRole("button", { name: "Title", exact: true }).click();
