@@ -98,6 +98,18 @@ describeEmbeddedPostgres("a person's answer to a card on a task whose provider e
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume]);
   }, 180_000);
 
+  realProcessIt("is heard once after a second start ended at the opening as well", async () => {
+    const t = await waitingTask(false);
+    await writeFile(t.mode, "timeout");
+    await t.press("comments", { body: "Please go on." });
+    expect((await t.pass()).at(-1)).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    expect(await t.status()).toBe("blocked");
+    await writeFile(t.mode, "ok");
+    await t.answer();
+    for (let n = 0; n < 2; n++) await t.pass();
+    expect(await t.heard()).toBe(1);
+  }, 180_000);
+
   realProcessIt("begins a new conversation when another person answers", async () => {
     const t = await waitingTask(false), another = randomUUID();
     await t.db.insert(authUsers).values({ id: another, name: "Colleague", email: `${another}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });

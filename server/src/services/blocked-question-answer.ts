@@ -77,8 +77,8 @@ export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: 
   return row ? { lastStatusDecisionId: row.lastStatusDecisionId, statusVersion: Number(row.statusVersion) } : personAnswerContinues(db, input);
 }
 
-/** Fork: whether the system itself blocked the task, when it gave up resuming a conversation whose provider had ended, and
- * nobody has decided anything since. The hold names the status version it set. */
+/** Fork: whether the system itself blocked the task because a provider had ended, at once or when it gave up resuming the
+ * conversation, and nobody has decided anything since. The hold names the status version it set. */
 async function crashHandoffBlocks(db: Pick<Db, "select">, task: Pick<typeof issues.$inferSelect,
   "id" | "companyId" | "status" | "assigneeAgentId" | "conversationAgentId" | "statusVersion">): Promise<boolean> {
   if (task.status !== "blocked" || task.conversationAgentId || !task.assigneeAgentId) return false;
@@ -87,8 +87,6 @@ async function crashHandoffBlocks(db: Pick<Db, "select">, task: Pick<typeof issu
     eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
     eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.ownerType, "board"),
     eq(issueRecoveryActions.returnOwnerAgentId, task.assigneeAgentId),
-    // Only a first crash with a saved conversation has these: the system held it, and handed it over later.
-    sql`${issueRecoveryActions.evidence} ? 'crashSession'`,
     sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${issueRecoveryActions.evidence}->>'runId'`,
     sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,statusVersion}' = ${String(task.statusVersion)}`,
     // A task it waits for can be added without a new status version.
