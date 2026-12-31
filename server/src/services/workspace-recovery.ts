@@ -356,6 +356,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
     const due = Math.max(now, initial.providerCooldownAt ?? 0);
     if (!receipt || !await updateSystemRecovery(db, input, initial, { ...initial, revision: initial.revision + 1, nextAttemptAt: due })) return;
     if (due > now) return;
+    // The row now carries this pass's own revision; without it the save below refuses its own change and waits another pass.
+    initial = { ...initial, revision: initial.revision + 1, nextAttemptAt: due };
   }
   // One physical save per source run: a newer hold of the same run whose own
   // generation is still to run or running owns the save; this one waits (R53).

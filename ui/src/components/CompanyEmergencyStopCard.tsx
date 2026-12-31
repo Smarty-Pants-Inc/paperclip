@@ -182,7 +182,7 @@ export function CompanyEmergencyStopCard({
                       : isDraining
                         ? "Stopping..."
                         : isVerified
-                          ? "Verified stopped"
+                          ? (olderRequests > 0 ? "Stopped; check provider" : "Verified stopped")
                           : `Stopped (${unconfirmedLeaseCount} unconfirmed)`}
                 </Badge>
               </div>
