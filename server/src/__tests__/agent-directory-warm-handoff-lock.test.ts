@@ -175,8 +175,9 @@ describe.skipIf(!support.supported)("warm agent directory handoff shared-lock se
       },
     );
 
-    // Deterministically wait until PostgreSQL reports the canonical writer blocked
-    // on the `agents` tuple/transaction lock held FOR SHARE by the warm handoff.
+    // Deterministically wait until PostgreSQL reports the canonical writer blocked:
+    // at the gate in front of the agent's row (lib/agent-start-gate.ts), which the
+    // warm handoff shares, or on the `agents` lock it holds FOR SHARE.
     const deadline = Date.now() + 5_000;
     let writerBlockedInPg = false;
     while (Date.now() < deadline) {
@@ -186,10 +187,11 @@ describe.skipIf(!support.supported)("warm agent directory handoff shared-lock se
         join pg_stat_activity a on a.pid = l.pid
         where not l.granted
           and a.datname = current_database()
-          and a.query ilike '%from "agents"%'
           and (
-            (l.relation = 'agents'::regclass and l.database = (select oid from pg_database where datname = current_database()))
-            or l.locktype = 'transactionid'
+            (l.locktype = 'advisory' and a.query like '%pg_advisory_xact_lock(hashtext(''paperclip:agent-start''%')
+            or (a.query ilike '%from "agents"%' and (
+              (l.relation = 'agents'::regclass and l.database = (select oid from pg_database where datname = current_database()))
+              or l.locktype = 'transactionid'))
           )
       `);
       if (Number(row?.waiting ?? 0) > 0) {
