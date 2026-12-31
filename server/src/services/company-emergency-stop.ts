@@ -204,6 +204,27 @@ function retryStopTransaction<T>(transaction: () => Promise<T>): Promise<T> {
   return retryTransientLockContention(transaction, 6);
 }
 
+/**
+ * A start admitted in the instant of the press may still have been writing its run or sandbox. The harder lock waits until each of those is
+ * written and nothing new can follow. It only reads while it holds the lock, so nobody can wait for it in a circle.
+ */
+async function lateStarts(db: Db, companyId: string, stoppedAt: Date, known: ReadonlySet<string>) {
+  const read = async (tx: Pick<Db, "select">) => {
+    const runs = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"])));
+    const leases = await tx.select({ id: environmentLeases.id, providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.status, "active")));
+    return { runs: runs.filter(({ id }) => !known.has(id)), leases: leases.filter(({ id }) => !known.has(id)) };
+  };
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`set local lock_timeout = '5s'`);
+    const [company] = await tx.select({ pauseReason: companies.pauseReason, stoppedAt: companies.stoppedAt })
+      .from(companies).where(eq(companies.id, companyId)).for("update");
+    // Somebody has resumed already: what runs now is meant to.
+    return company?.pauseReason === "emergency_stop" && company.stoppedAt?.getTime() === stoppedAt.getTime() ? read(tx) : null;
+  });
+}
+
 export async function emergencyStopCompany(
   db: Db,
   companyId: string,
@@ -226,7 +247,8 @@ export async function emergencyStopCompany(
       .select({ id: companies.id, status: companies.status })
       .from(companies)
       .where(eq(companies.id, companyId))
-      .for("update");
+      // Not the harder lock: every comment and event refers to the company, so it would wait for each one being written and make each wait.
+      .for("no key update");
     if (!existing) throw notFound("Company not found");
     if (input.refuseIfArchived && existing.status === "archived") {
       throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
@@ -403,8 +425,9 @@ export async function emergencyStopCompany(
   }));
 
   // Post-commit external cancellation & lease teardown (never hold DB locks across provider I/O).
-  if (deps.cancelRun) {
-    for (const run of captured.runsToCancel) {
+  const cancelRuns = async (runs: { id: string }[]) => {
+    if (!deps.cancelRun) return;
+    for (const run of runs) {
       try {
         await deps.cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop" });
       } catch (error) {
@@ -428,25 +451,36 @@ export async function emergencyStopCompany(
           .catch((err: unknown) => logger.warn({ err, companyId, runId: run.id }, "Emergency STOP direct run cancellation failed"));
       }
     }
-  }
+  };
 
   const releaseLease = deps.releaseLease ?? environmentService(db).releaseLease;
-  for (const lease of captured.activeLeases) {
-    try {
-      if (lease.providerLeaseId) {
-        await releaseLease(lease.id, "pending_cleanup", {
-          failureReason: "company_emergency_stop",
-          cleanupStatus: "pending",
-        });
-      } else {
-        await releaseLease(lease.id, "released", {
-          failureReason: "company_emergency_stop",
-          cleanupStatus: "success",
-        });
+  const releaseLeases = async (leases: { id: string; providerLeaseId: string | null }[]) => {
+    for (const lease of leases) {
+      try {
+        if (lease.providerLeaseId) {
+          await releaseLease(lease.id, "pending_cleanup", {
+            failureReason: "company_emergency_stop",
+            cleanupStatus: "pending",
+          });
+        } else {
+          await releaseLease(lease.id, "released", {
+            failureReason: "company_emergency_stop",
+            cleanupStatus: "success",
+          });
+        }
+      } catch (error) {
+        logger.warn({ err: error, companyId, leaseId: lease.id }, "Emergency STOP environment lease release failed");
       }
-    } catch (error) {
-      logger.warn({ err: error, companyId, leaseId: lease.id }, "Emergency STOP environment lease release failed");
     }
+  };
+  await cancelRuns(captured.runsToCancel);
+  await releaseLeases(captured.activeLeases);
+
+  const late = await lateStarts(db, companyId, now, new Set([...captured.runsToCancel, ...captured.activeLeases].map(({ id }) => id)))
+    .catch((err: unknown) => logger.warn({ err, companyId }, "Emergency STOP could not look for starts written while it was pressed"));
+  if (late) {
+    await cancelRuns(late.runs);
+    await releaseLeases(late.leases);
   }
 
   return getCompanyStopStatus(db, companyId);

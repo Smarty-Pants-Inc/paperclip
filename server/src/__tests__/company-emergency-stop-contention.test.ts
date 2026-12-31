@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agentWakeupRequests, agents, companies, createDb } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { emergencyResumeCompany, emergencyStopCompany } from "../services/company-emergency-stop.js";
 
@@ -56,5 +56,35 @@ describe.skipIf(!support.supported)("Emergency STOP while agents write", () => {
     const entries = await db.select({ id: activityLog.id }).from(activityLog).where(sql`${activityLog.companyId} = ${companyId} and ${activityLog.action} = 'company.emergency_stopped'`);
     expect(entries).toHaveLength(1);
     expect(await emergencyResumeCompany(db, companyId, { actor })).toMatchObject({ emergencyStopped: false });
+  }, 30_000);
+
+  it("isn't held up by writes that only refer to the company, and still ends the start one of them was making", async () => {
+    const { companyId } = await company("SCB");
+    const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+    const runId = randomUUID(), cancelled: string[] = [];
+    let written!: () => void;
+    const inserted = new Promise<void>(resolve => { written = resolve; });
+    // Admitted while the company was still at work, and not committed when the STOP is pressed.
+    const start = db.transaction(async tx => {
+      await tx.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent!.id, status: "queued", contextSnapshot: {} });
+      written();
+      await new Promise(resolve => setTimeout(resolve, 1_500));
+    });
+    await inserted;
+    const pressed = Date.now(), stop = emergencyStopCompany(db, companyId, { reason: null, actor }, { cancelRun: async id => {
+      cancelled.push(id);
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
+    } });
+    let stoppedAfter = 0;
+    while (!stoppedAfter && Date.now() - pressed < 5_000) {
+      const [row] = await db.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
+      if (row?.status === "paused") stoppedAfter = Date.now() - pressed;
+      else await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    expect(stoppedAfter).toBeGreaterThan(0);
+    expect(stoppedAfter).toBeLessThan(1_200);
+    await expect(stop).resolves.toMatchObject({ emergencyStopped: true, activeRuns: 0, queuedRuns: 0 });
+    await start;
+    expect(cancelled).toEqual([runId]);
   }, 30_000);
 });
