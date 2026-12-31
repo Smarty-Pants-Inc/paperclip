@@ -10,6 +10,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { WORKSPACE_SAVE_EVENT_TYPE } from "./native-runtime/workspace-save-event.fork.js";
 import { preparedStatement } from "./prepared-statements.js";
 
 /**
@@ -535,8 +536,8 @@ const livenessEventStatsForRunsStatement = preparedStatement((db: Db) =>
   db
     .select({
       runId: heartbeatRunEvents.runId,
-      count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-      latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+      count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error', ${WORKSPACE_SAVE_EVENT_TYPE}))::int`,
+      latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error', ${WORKSPACE_SAVE_EVENT_TYPE}))`,
     })
     .from(heartbeatRunEvents)
     .where(
@@ -596,8 +597,8 @@ export async function queryActivityLivenessEventStatsForRuns(
   for (const runId of runIds) {
     const [stats] = await db
       .select({
-        count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))::int`,
-        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error'))`,
+        count: sql<number>`count(*) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error', ${WORKSPACE_SAVE_EVENT_TYPE}))::int`,
+        latestAt: sql<Date | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} not in ('lifecycle', 'adapter.invoke', 'error', ${WORKSPACE_SAVE_EVENT_TYPE}))`,
       })
       .from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId)));

@@ -80,7 +80,7 @@ const SAVE_WORK_SCHEMA = "paperclip.remote-workspace-save-work.v1";
 const SAVE_TIMING_SCHEMA = "paperclip.remote-workspace-save-timing.v1";
 
 /** Per-phase durations of the latest settled save invocation, kept in the operation's local metadata. */
-type RemoteWorkspaceSaveTiming = RemoteWorkspaceSavePhaseTiming & {
+export type RemoteWorkspaceSaveTiming = RemoteWorkspaceSavePhaseTiming & {
   /** Encrypt, hash, and store the archive (zero work when a prior upload is reused). */
   uploadMs?: number;
   /** Read the archive manifest and commit the saved authority. */
@@ -1219,6 +1219,8 @@ export async function saveRemoteWorkspace(input: {
    * format, as a recovery's and a stopped writer's always do.
    */
   ordinaryRunEnd?: boolean;
+  /** Receives what the save measures, also when it fails. */
+  timing?: RemoteWorkspaceSaveTiming;
 }) {
   const saveStarted = performance.now();
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
@@ -1361,7 +1363,7 @@ export async function saveRemoteWorkspace(input: {
   let captured: Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>> | null = null;
   let publicationScratch: string | undefined;
   let failure: { code: string; cause?: string } | undefined;
-  const timing: RemoteWorkspaceSaveTiming & { startedAt: number } = { startedAt: saveStarted };
+  const timing: RemoteWorkspaceSaveTiming & { startedAt: number } = Object.assign(input.timing ?? {}, { startedAt: saveStarted });
   // A replay of an already-committed save measures no phase; it keeps the
   // original save's timing instead of overwriting it with an empty record.
   let replayedCommittedSave = false;
