@@ -5,9 +5,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeHarnessBackups } from "@paperclipai/db";
+import { agentWakeupRequests, authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeHarnessBackups } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -73,8 +73,9 @@ describeEmbeddedPostgres("another person's message after a start that failed bef
     t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && !refused && (refused = true);
   }
 
-  /** Her start falls in its preparation, her next try waits, somebody writes or not, and that try's upload is refused. */
-  async function herTryFallsToo(writer: string | null = him) {
+  /** Her start falls in its preparation, her next try waits, somebody writes or not, and that try's upload is refused.
+   * The server then saves the files by itself. It gives them up when no record says that her first start never had a turn. */
+  async function herTryFallsToo(writer: string | null, files: "saved" | "given up") {
     const lease = eq(environmentLeases.issueId, t.issueId);
     await expect.poll(async () => {
       await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(lease);
@@ -105,8 +106,18 @@ describeEmbeddedPostgres("another person's message after a start that failed bef
       await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
       return (await t.drain())[3]!.status;
     }, { timeout: 30_000 }).toBe("failed");
-    expect((await t.runs())[3], await seen()).toMatchObject({ responsibleUserId: t.owner });
+    const [, , first, second] = await t.runs();
+    expect(second, await seen()).toMatchObject({ responsibleUserId: t.owner });
+    if (files === "given up") await t.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'executionRecovery'` }).where(eq(heartbeatRuns.id, first!.id));
     return message;
+  }
+
+  /** The one run that went well with this message. */
+  async function runOf(body: string) {
+    const [message] = await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.body, body)));
+    const runs = (await t.runs()).filter(run => run.status === "succeeded" && ids(run).includes(message!.id));
+    expect(runs, `${body}\n${await seen()}`).toHaveLength(1);
+    return runs[0]!;
   }
 
   /** The server's periodic work, a minute of stored time each pass, until the last message was heard and nothing runs. */
@@ -126,7 +137,8 @@ describeEmbeddedPostgres("another person's message after a start that failed bef
       await t.heartbeat.reconcileStrandedAssignedIssues();
       await t.heartbeat.promoteDueScheduledRetries(new Date());
       const runs = await t.drain();
-      if (await t.heard(HIS) > 0 && runs.every(run => ["succeeded", "failed", "cancelled"].includes(run.status))) return runs.at(-1)!;
+      // Her own message can still get a run of hers after his.
+      if (await t.heard(HIS) > 0 && runs.every(run => ["succeeded", "failed", "cancelled"].includes(run.status))) return await runOf(HIS);
       await advanceStoredTime(t.db, 60_000);
     }
     throw new Error(`Not heard\n${await seen()}`);
@@ -135,21 +147,30 @@ describeEmbeddedPostgres("another person's message after a start that failed bef
   const notices = async () => (await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId),
     sql`${issueComments.metadata}->>'kind' = 'unrecovered_files_notice'`)));
 
-  async function expectTaskFolder(last: Run, saved: Run, his: string) {
+  async function expectTaskFolder(last: Run, saved: Run, his: string, conversation: "his own" | "any" = "his own") {
     const report = await seen();
-    expect.soft(last, report).toMatchObject({ status: "succeeded" });
+    expect.soft(last, report).toMatchObject({ status: "succeeded", responsibleUserId: him });
     expect.soft(ids(last), report).toEqual([his]);
     expect.soft(folder(last).workspaceId, report).toBe(folder(saved).workspaceId);
     expect.soft(await readFile(join(outside(last), "month.txt"), "utf8").catch(() => "missing"), "the file of the first turn").toBe("march 41");
-    expect.soft(last.nativeSessionId, "a conversation of his own").not.toBe(saved.nativeSessionId);
-    expect.soft((await t.turns()).at(-1)!.before, "it knows none of her turns").toBe(0);
+    if (conversation === "his own") {
+      expect.soft(last.nativeSessionId, "a conversation of his own").not.toBe(saved.nativeSessionId);
+      expect.soft((await t.turns()).find(turn => turn.text!.includes(HIS))!.before, "it knows none of her turns").toBe(0);
+    }
     expect.soft(await t.heard(HIS)).toBe(1);
     expect(await notices(), "nothing was left behind").toEqual([]);
   }
 
-  boxIt("goes on in the task's folder when her waiting try falls too", async () => {
-    const saved = await twoTurns(), his = await herTryFallsToo();
-    await expectTaskFolder(await untilHeard(), saved, his);
+  boxIt.each(["saved", "given up"] as const)("goes on in the task's folder when her waiting try falls too, its files %s", async files => {
+    const saved = await twoTurns(), his = await herTryFallsToo(him, files);
+    // With the files saved, her conversation is whole as well. Then his message can go on in it, as on a healthy task.
+    const last = await untilHeard();
+    await expectTaskFolder(last, saved, his, files === "saved" ? "any" : "his own");
+    // Her message doesn't stay behind: it joins his turn while that one still works, or it gets a run of hers after it.
+    const waiting = await t.db.select().from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${t.issueId}`));
+    expect(waiting, `nothing waits\n${await seen()}`).toEqual([]);
+    for (const run of (await t.runs()).filter(run => run.createdAt > last.createdAt)) expect(run, await seen()).toMatchObject({ status: "succeeded", responsibleUserId: t.owner });
   }, 240_000);
 
   const saveIsGivenUp = async () => (await t.holds()).some(hold => (hold.evidence.systemRecovery as { state?: string } | undefined)?.state === "exhausted");
@@ -186,7 +207,7 @@ describeEmbeddedPostgres("another person's message after a start that failed bef
 
   boxIt("still tells the same person once that files were not recovered", async () => {
     const saved = await twoTurns();
-    await herTryFallsToo(null);
+    await herTryFallsToo(null, "given up");
     let hers: string | undefined;
     const last = await untilHeard(async () => {
       await forgetTheFiles(saved);
@@ -219,7 +240,7 @@ describeEmbeddedPostgres("another person's message after a start that failed bef
   }, 560_000);
 
   boxIt("says so when the task's folder cannot be proven unchanged", async () => {
-    const saved = await twoTurns(), his = await herTryFallsToo();
+    const saved = await twoTurns(), his = await herTryFallsToo(him, "given up");
     const last = await untilHeard(() => forgetTheFiles(saved));
     const report = await seen();
     expect.soft(ids(last), report).toEqual([his]);
