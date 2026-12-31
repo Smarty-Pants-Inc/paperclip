@@ -35,10 +35,13 @@ function providerWork(input: Source) {
 
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
-export async function preTurnFailure(db: Reader, input: Source & { personRetry?: boolean }, purpose: Purpose = "resume") {
+export async function preTurnFailure(db: Reader, input: Source & { personRetry?: boolean }, purpose: Purpose = "resume"): Promise<Proved | null> {
   const source = await inspectPreTurnFailure(db, input, purpose);
   return source && "stopPending" in source ? null : source;
 }
+
+/** Named, so that a proof with its retired leases stays a type of its own. */
+type Proved = Exclude<NonNullable<Awaited<ReturnType<typeof inspectPreTurnFailure>>>, { stopPending: true }>;
 
 async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?: boolean }, purpose: Purpose | "settle") {
   const [row] = await db.select({
