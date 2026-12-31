@@ -37,6 +37,10 @@ import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
+import {
+  earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_SESSION_EXPIRED_MESSAGE,
+  remoteCallNeverSent, type RemoteCallPhase,
+} from "./tool-failed-replay.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
 import { notifyToolReviewChange, writeToolReviewChange } from "./tool-review-work-notifications.js";
@@ -10366,6 +10370,8 @@ export function createToolGatewayService(
     let headers = builtHeaders.headers;
     let headerSummary = builtHeaders.summary;
     const requestId = `paperclip-tool-${randomUUID()}`;
+    // Fork: only a call that surely was not sent may run again when the agent repeats it (tool-failed-replay.fork.ts).
+    let callPhase: RemoteCallPhase = "other";
     const execution: RemoteHttpExecutionAudit = {
       transport: "mcp_remote",
       request: {
@@ -10557,6 +10563,7 @@ export function createToolGatewayService(
         // declares form questions; it is kept apart from sessions that only
         // read (resources, prompts, listing), which declare none. Mutating
         // tool calls also stay on a separate session without MCP Apps UI.
+        callPhase = "opening_session";
         const scope = `${connection.id}:grant:${grant.id}:actor:${session.agentId}:elicit-form:${appsScope}:${endpoint}`;
         const openSession = () => getMcpHttpSession({
           scope,
@@ -10580,6 +10587,7 @@ export function createToolGatewayService(
         if (sessionId) mcpSession = { scope, headers, sessionId };
         const negotiated = mcpProtocolVersionOf(requestHeaders);
         if (isModernMcpProtocolVersion(negotiated)) await persistMcpProtocolVersion(connection, negotiated);
+        callPhase = "other";
       }
       // The server's "try again" state from the previous identical call, if any.
       // Tied to the server that issued the state: a changed URL starts fresh.
@@ -10749,7 +10757,9 @@ export function createToolGatewayService(
         // endpoint changed): report it rather than start the work again.
         throw mcpTaskExpiredError();
       }
+      callPhase = "sending_call";
       let response = await dispatchRemote(endpoint, toolCallInit());
+      callPhase = "other";
       // A stateless server rejects a request it cannot accept before running
       // anything (wrong version, or legacy request shape), so one retry with a
       // supported version is safe.
@@ -10949,7 +10959,7 @@ export function createToolGatewayService(
         }
         throw new ToolGatewayHttpError(
           502,
-          sessionExpired ? "Remote MCP session expired. Retry the action explicitly to start a new session." : "Remote MCP server returned an HTTP error",
+          sessionExpired ? REMOTE_SESSION_EXPIRED_MESSAGE : "Remote MCP server returned an HTTP error",
           "mcp_remote_status",
           {
             status: response.status,
@@ -11214,7 +11224,7 @@ export function createToolGatewayService(
       if (mcpSession) forgetMcpHttpSession(mcpSession);
       throw new ToolGatewayHttpError(
         502,
-        "Remote MCP tool call failed",
+        remoteCallNeverSent(callPhase, error) ? REMOTE_CALL_NOT_SENT_MESSAGE : "Remote MCP tool call failed",
         "mcp_remote_fetch_failed",
         {
           connectionId: connection.id,
@@ -17024,6 +17034,16 @@ export function createToolGatewayService(
           // to reach the app.
           && await elicitationRetryMatches(session.companyId, recorded.invocation.id, tool.name, effectiveParameters);
         const retryingMcpTask = Boolean(retryingMcpTaskRecordId) || retryingElicitation;
+        // Fork: the same write again after a try that surely never ran. The claim lets one of two repeats at the same moment run.
+        const retryingUnsentCall = retryCandidate && accessDecision.allowed && !retryingSlackRateLimit && !gitHubPublicationReplay && !retryingMcpTask
+          && recorded.invocation.agentId === session.agentId && recorded.invocation.runId === session.runId
+          // An explicit key may name a different request: only the same tool and arguments run.
+          && recorded.invocation.toolName === tool.name
+          && recorded.invocation.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret)
+          && earlierCallNeverRan(recorded.invocation)
+          && (await db.update(toolInvocations).set({ status: "authorized", errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
+            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, "failed")))
+            .returning({ id: toolInvocations.id })).length > 0;
         if (retryingGitHubPublication) {
           // Invocation hashes describe shortened audit previews. The durable
           // publication checks the complete saved request and current authority.
@@ -17048,9 +17068,11 @@ export function createToolGatewayService(
               throw new ToolGatewayHttpError(409, "The saved GitHub publication is not available yet", "github_publication_unavailable");
           }
         }
-        if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask) {
+        if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask && !retryingUnsentCall) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          // Fork: a failed call has no result to replay. Say so, never hand back an empty one.
+          const notRepeated = failedCallNotRepeatedMessage(recorded.invocation);
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -17061,12 +17083,17 @@ export function createToolGatewayService(
             details: {
               invocationId,
               decision: "allow",
-              reasonCode: "idempotent_replay",
+              reasonCode: notRepeated ? FAILED_CALL_NOT_REPEATED : "idempotent_replay",
               tool: tool.name,
               ...toolAuditMetadata(tool),
               replayed: true,
             },
           });
+          if (notRepeated) {
+            throw new ToolGatewayHttpError(409, notRepeated, FAILED_CALL_NOT_REPEATED, {
+              invocationId, tool: tool.name, earlierStatus: recorded.invocation.status, earlierReasonCode: recorded.invocation.errorCode,
+            });
+          }
           return {
             invocationId,
             status: "replayed" as const,
