@@ -1537,6 +1537,8 @@ fn goal_control_event_payload(
 
 #[path = "provider_event_coalescing.rs"]
 mod coalescing;
+#[path = "provider_tool_progress.rs"]
+mod tool_progress;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1659,6 +1661,10 @@ struct CodexProviderState {
     next_provider_event_seq: u64,
     #[serde(skip)]
     delta_stream: coalescing::DeltaStream,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    waiting_tool_progress: std::collections::BTreeMap<String, Value>,
+    #[serde(skip)]
+    tool_progress: tool_progress::ToolProgress,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1754,6 +1760,8 @@ impl CodexProviderState {
             queued_events: VecDeque::new(),
             next_provider_event_seq: initial_provider_event_seq(),
             delta_stream: Default::default(),
+            waiting_tool_progress: Default::default(),
+            tool_progress: Default::default(),
         }
     }
 
@@ -2045,6 +2053,10 @@ impl CodexProviderState {
             || self.pending_events.len() > MAX_EVENTS_PER_POLL + 3
             || self.queued_events.len() > MAX_QUEUED_PROVIDER_EVENTS
             || self
+                .waiting_tool_progress
+                .iter()
+                .any(|(id, payload)| payload["executionId"] != id.as_str())
+            || self
                 .pending_events
                 .iter()
                 .chain(self.queued_events.iter())
@@ -2072,7 +2084,10 @@ impl CodexProviderState {
     ) -> Result<(), DurableRunnerError> {
         let queue_event =
             !self.queued_events.is_empty() || self.pending_events.len() >= MAX_EVENTS_PER_POLL;
-        if queue_event && self.queued_events.len() >= max_queued_events {
+        // A checkpointed snapshot will need one regular slot even if a terminal arrives next.
+        if queue_event
+            && self.queued_events.len() + self.waiting_tool_progress.len() >= max_queued_events
+        {
             return Err(DurableRunnerError::invalid(
                 "Codex provider event backlog exceeds its durable limit",
             ));
@@ -2162,6 +2177,7 @@ impl CodexProviderState {
         &mut self,
         event: NormalizedProviderEvent,
     ) -> Result<(), DurableRunnerError> {
+        self.send_progress(true)?;
         self.push_event_with_limit(event, MAX_QUEUED_PROVIDER_EVENTS)
     }
 
@@ -3311,6 +3327,12 @@ impl CodexCommandExecutor {
             )
             .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
+        // No previous clock or trace handle survives restart. Number saved snapshots
+        // before recovery can append anything or offer the restored FIFO.
+        if state.send_progress(true)? {
+            // Terminal reconciliation can return without ever polling or resuming.
+            self.persist_state(&state)?;
+        }
         self.state = Some(state);
         Ok(())
     }
@@ -3943,7 +3965,21 @@ impl CodexCommandExecutor {
     }
 
     fn record_saved_trace_interpretations(&mut self) {
-        let traces = std::mem::take(&mut self.unsaved_trace_interpretations);
+        let mut traces = std::mem::take(&mut self.unsaved_trace_interpretations);
+        if let Some(state) = &mut self.state {
+            for (frame_id, event_id) in state.tool_progress.settled.drain(..) {
+                traces.push(NormalizationTrace {
+                    frame_id,
+                    rule_id: "codex.normalize.item.updated".to_owned(),
+                    mapped: event_id.is_some(),
+                    emitted_event_ids: event_id
+                        .zip(self.event_identity.as_ref())
+                        .map(|(id, identity)| identity.source_event_id(&id))
+                        .into_iter()
+                        .collect(),
+                });
+            }
+        }
         let Some(provider) = self.provider.as_mut() else {
             return;
         };
@@ -6351,6 +6387,7 @@ impl CodexCommandExecutor {
         if let Some(error) = &self.startup_evidence_error {
             return Err(error.clone());
         }
+        self.save_progress(false)?;
         self.save_before_provider_writes(false)?;
         self.save_acknowledged_events()?;
         Ok(self
@@ -6705,6 +6742,9 @@ impl CodexCommandExecutor {
                         None
                     };
                     let terminal_event_type = normalized_terminal_type.map(str::to_owned);
+                    if terminal_event_type.is_some() || receipt_limit_terminal_poll {
+                        self.save_progress(true)?;
+                    }
                     let goal_reconciliation = if terminal_event_type.is_some()
                         && self
                             .state
@@ -6913,6 +6953,8 @@ impl CodexCommandExecutor {
                             }
                         }
                     }
+                    let waiting = !receipt_limit_terminal_poll
+                        && state.hold_progress(&method, params, &mut normalized, trace_frame_id)?;
                     let trace_first_event_sequence = state.next_provider_event_seq;
                     let mut merged_into = None;
                     if restart_lost_turn_id.is_some()
@@ -6990,7 +7032,7 @@ impl CodexCommandExecutor {
                     {
                         let _ = provider.acknowledge_cursor_cloud_terminal(delivery);
                     }
-                    if let Some(frame_id) = trace_frame_id {
+                    if let Some(frame_id) = trace_frame_id.filter(|_| !waiting) {
                         self.unsaved_trace_interpretations.push(NormalizationTrace {
                             frame_id,
                             rule_id: format!("codex.normalize.{}", method.replace('/', ".")),
@@ -7066,6 +7108,7 @@ impl CodexCommandExecutor {
                     process_generation,
                     completed_turn_process_generation,
                 } => {
+                    self.save_progress(true)?;
                     self.save_unsaved_frame_state()?;
                     self.record_saved_trace_interpretations();
                     let last_output_age_ms = self
@@ -7151,6 +7194,10 @@ impl CodexCommandExecutor {
 }
 
 impl CommandExecutor for CodexCommandExecutor {
+    fn has_retained_progress(&self) -> bool {
+        self.progress_pending()
+    }
+
     fn watch_for_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.stop_signal = Some(stop);
     }
@@ -7248,6 +7295,19 @@ impl CommandExecutor for CodexCommandExecutor {
             // even if it never emits an event of its own.
             if let Some(state) = self.state.as_mut() {
                 state.delta_stream = Default::default();
+                state.tool_progress.disconnected = false;
+            }
+            if !matches!(
+                command.command_type.as_str(),
+                "semantic_tool.result"
+                    | "turn.steer"
+                    | "request.resolve"
+                    | "session.goal.get"
+                    | "session.goal.set"
+                    | "session.goal.clear"
+                    | "session.snapshot"
+            ) {
+                self.save_progress(true)?;
             }
             if self.awaiting_new_run_attach
                 && !matches!(
@@ -7394,6 +7454,9 @@ impl CommandExecutor for CodexCommandExecutor {
     }
 
     fn poll_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
+        if let Some(state) = &mut self.state {
+            state.tool_progress.disconnected = false;
+        }
         self.poll_provider()?;
         self.ready_events()
     }
@@ -7418,12 +7481,19 @@ impl CommandExecutor for CodexCommandExecutor {
         if let Some(state) = self.state.as_mut() {
             state.delta_stream = Default::default();
         }
+        self.save_progress(true)?;
         self.ready_events()
     }
 
     fn maintain_disconnected_provider(
         &mut self,
     ) -> Result<Option<std::time::Instant>, DurableRunnerError> {
+        // Publish once on controller departure, not on every disconnected maintenance tick.
+        let departing = self
+            .state
+            .as_mut()
+            .is_some_and(|state| !std::mem::replace(&mut state.tool_progress.disconnected, true));
+        self.save_progress(departing)?;
         // Local process ownership cannot prove termination of a remote facade.
         // Never restore a provider merely to service its cleanup deadline.
         if self.provider.is_none()
@@ -7468,8 +7538,14 @@ impl CommandExecutor for CodexCommandExecutor {
         }
         self.provider.as_ref().map(|provider| {
             let mut source = provider.event_source();
-            if let Some(state) = self.state.as_ref().filter(|s| !s.pending_events.is_empty()) {
-                source.wake_at = state.delta_stream.until;
+            if let Some(state) = self.state.as_ref() {
+                source.wake_at = state
+                    .delta_stream
+                    .until
+                    .filter(|_| !state.pending_events.is_empty())
+                    .into_iter()
+                    .chain(state.next_progress())
+                    .min();
                 source = source.with_buffered(state.ready_event_count() > 0);
             }
             source
@@ -7484,6 +7560,7 @@ impl CommandExecutor for CodexCommandExecutor {
     }
 
     fn maintain_backpressured_provider(&mut self) -> Result<(), DurableRunnerError> {
+        self.save_progress(false)?;
         if self.state.as_ref().is_some_and(|state| {
             state.receipt_limit_interrupt_pending && state.active_provider_turn_id.is_some()
         }) {
@@ -7546,7 +7623,9 @@ impl CommandExecutor for CodexCommandExecutor {
         self.restore()?;
         // A failed save of the trimmed queue must not leave the provider
         // running: stop it first, then report the save.
-        let saved = self.save_acknowledged_events();
+        let saved = self
+            .save_progress(true)
+            .and_then(|()| self.save_acknowledged_events());
         self.stop_owned_provider()?;
         saved
     }
@@ -7557,7 +7636,9 @@ impl CommandExecutor for CodexCommandExecutor {
         // A fresh terminal-delivery process has no provider handle. Validate
         // its retained state without starting a provider merely to stop it.
         // If this process already owns a handle, stop only that exact handle.
-        let saved = self.save_acknowledged_events();
+        let saved = self
+            .save_progress(true)
+            .and_then(|()| self.save_acknowledged_events());
         self.stop_owned_provider()?;
         saved?;
         if self.state.is_none() {
@@ -10078,6 +10159,8 @@ done
             queued_events: VecDeque::new(),
             next_provider_event_seq: initial_provider_event_seq(),
             delta_stream: Default::default(),
+            waiting_tool_progress: Default::default(),
+            tool_progress: Default::default(),
         };
         assert!(state.validate().is_err());
     }

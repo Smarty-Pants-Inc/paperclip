@@ -383,6 +383,11 @@ pub trait CommandExecutor {
         Ok(None)
     }
 
+    // Only a locally held progress report warrants a pre-command FIFO handoff.
+    fn has_retained_progress(&self) -> bool {
+        false
+    }
+
     fn retained_runner_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
         Ok(Vec::new())
     }
@@ -1015,6 +1020,27 @@ fn run_durable_runner_session<E: CommandExecutor>(
             )?;
             #[cfg(unix)]
             admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
+            // Disconnected intake may already have moved the last snapshot
+            // to the replay outbox. Send that prefix before a welcome RPC too.
+            let pending = executor.has_retained_progress();
+            if pending {
+                drain_retained_events(&mut state, &store, &config, &mut executor)?;
+            }
+            let replay = state.outbox.iter().any(|e| {
+                e.source_seq > sent_source_seq && e.event_type == "tool.execution.progressed"
+            });
+            if (pending || replay)
+                && send_outbox(
+                    &mut transport,
+                    &state,
+                    &mut sent_source_seq,
+                    protocol_version,
+                )
+                .is_err()
+            {
+                disconnected = true;
+                break;
+            }
             // Fork: see process_command_watching_for_stop.
             let (result, lifecycle) = process_command_watching_for_stop(
                 &mut transport,
@@ -1387,6 +1413,22 @@ fn run_durable_runner_session<E: CommandExecutor>(
                     )?;
                     #[cfg(unix)]
                     admit_host_claim(host_control.as_ref(), &command, next_authority.as_ref())?;
+                    // A synchronous provider call can stop this loop indefinitely.
+                    // Hand off only already-read work; never poll or launch here.
+                    if executor.has_retained_progress() {
+                        drain_retained_events(&mut state, &store, &config, &mut executor)?;
+                        if let Err(error) = send_outbox(
+                            &mut transport,
+                            &state,
+                            &mut sent_source_seq,
+                            connection.protocol_version,
+                        ) {
+                            state.record_diagnostic(error.to_string());
+                            state.reconnect_count = state.reconnect_count.saturating_add(1);
+                            store.save(&state)?;
+                            break;
+                        }
+                    }
                     // Fork: see process_command_watching_for_stop.
                     let (result, lifecycle) = process_command_watching_for_stop(
                         &mut transport,

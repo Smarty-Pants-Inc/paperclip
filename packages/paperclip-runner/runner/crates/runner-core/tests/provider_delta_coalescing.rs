@@ -112,6 +112,7 @@ fn coalescing_off_matches_base_event_stream_golden() {
                 ])
                 .env("STREAM_FIXTURE_ARM", interval)
                 .env(SETTING, interval)
+                .env("PAPERCLIP_TOOL_PROGRESS_INTERVAL_MS", "0")
                 .status()
                 .unwrap();
             assert!(status.success(), "stream fixture at {interval} ms");

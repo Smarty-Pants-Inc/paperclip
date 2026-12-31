@@ -18,15 +18,25 @@ pub(super) struct DeltaStream {
     // Every field except text, including item, method, kind and channel.
     key: Option<Value>,
     pub(super) until: Option<Instant>,
+    // A timer may append progress in either queue. Refilling the pending
+    // prefix moves that suffix; only this exact, still-held delta may grow.
+    held_id: Option<String>,
 }
 
 impl CodexProviderState {
     pub(super) fn ready_event_count(&self) -> usize {
-        let held = self
+        if self
             .delta_stream
             .until
-            .is_some_and(|until| Instant::now() < until);
-        self.pending_events.len().saturating_sub(usize::from(held))
+            .is_some_and(|until| Instant::now() < until)
+        {
+            if let Some(index) = self.pending_events.iter().rposition(|event| {
+                Some(&event.executor_event_id) == self.delta_stream.held_id.as_ref()
+            }) {
+                return index;
+            }
+        }
+        self.pending_events.len()
     }
 
     /// Map a merged provider frame to the existing executor id for tracing.
@@ -63,18 +73,25 @@ impl CodexProviderState {
         {
             let held = self
                 .pending_events
-                .back_mut()
-                .expect("held delta is pending");
-            if let Value::String(prefix) = &mut held.payload["text"] {
-                if prefix.len() + text.len() <= MAX_TEXT_BYTES {
-                    prefix.push_str(text);
-                    // Individually innocuous fragments can form a credential.
-                    // The FIFO is persisted before the outbox's own scrub.
-                    *prefix = redact_sensitive_text_values(prefix);
-                    if prefix.len() >= MAX_TEXT_BYTES {
-                        self.delta_stream.until = None;
+                .iter_mut()
+                .chain(&mut self.queued_events)
+                .rev()
+                .find(|row| {
+                    Some(&row.executor_event_id) == self.delta_stream.held_id.as_ref()
+                        && row.event_type == "item.delta"
+                });
+            if let Some(held) = held {
+                if let Some(Value::String(prefix)) = held.payload.get_mut("text") {
+                    if prefix.len() + text.len() <= MAX_TEXT_BYTES {
+                        prefix.push_str(text);
+                        // Individually innocuous fragments can form a credential.
+                        // The FIFO is persisted before the outbox's own scrub.
+                        *prefix = redact_sensitive_text_values(prefix);
+                        if prefix.len() >= MAX_TEXT_BYTES {
+                            self.delta_stream.until = None;
+                        }
+                        return Ok(Some(held.executor_event_id.clone()));
                     }
-                    return Ok(Some(held.executor_event_id.clone()));
                 }
             }
         }
@@ -86,6 +103,11 @@ impl CodexProviderState {
         self.push_event(event)?;
         self.delta_stream = DeltaStream {
             key: Some(key),
+            held_id: self
+                .pending_events
+                .back()
+                .filter(|_| hold)
+                .map(|e| e.executor_event_id.clone()),
             until: hold.then(|| now + Duration::from_millis(hold_ms)),
         };
         Ok(None)

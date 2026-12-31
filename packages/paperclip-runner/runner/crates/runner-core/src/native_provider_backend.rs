@@ -420,6 +420,10 @@ impl NativeProviderCommandExecutor {
 }
 
 impl CommandExecutor for NativeProviderCommandExecutor {
+    fn has_retained_progress(&self) -> bool {
+        matches!(&self.selected, Some(SelectedExecutor::LocalFacade(e)) if e.has_retained_progress())
+    }
+
     fn watch_for_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.stop_signal = Some(stop); // Fork: handed on once the executor is known.
     }
