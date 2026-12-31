@@ -167,4 +167,23 @@ describe("a person writes on a task", () => {
     await heartbeatService(db).drainActiveRunExecutions();
     expect(await t.runs(id)).toHaveLength(0);
   });
+
+  it("does not cancel the person's message when today's run count is full", async () => {
+    const t = await setup(1, { maxDailyRuns: 0 });
+    const { id } = await t.issue();
+    await t.comment(id);
+    await expect.poll(async () => (await t.runs(id)).some(r => r.startedAt), { timeout: 10_000 }).toBe(true);
+  }, 15_000);
+
+  it("leaves today's one automatic run available after a person writes", async () => {
+    const t = await setup(1, { maxDailyRuns: 1 });
+    const { id } = await t.issue();
+    await t.comment(id);
+    await expect.poll(async () => (await t.runs(id)).some(r => r.status === "succeeded"), { timeout: 10_000 }).toBe(true);
+    const second = await t.issue();
+    const heartbeat = heartbeatService(db);
+    await heartbeat.wakeup(t.work.agentId, { source: "assignment", reason: "issue_assigned",
+      requestedByActorType: "system", payload: { issueId: second.id }, contextSnapshot: { issueId: second.id } });
+    await expect.poll(async () => (await t.runs(second.id)).some(r => r.startedAt), { timeout: 10_000 }).toBe(true);
+  }, 30_000);
 });

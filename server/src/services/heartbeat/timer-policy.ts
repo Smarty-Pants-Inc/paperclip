@@ -3,6 +3,7 @@ import { AGENT_DEFAULT_MAX_CONCURRENT_RUNS, compareCents } from "@paperclipai/sh
 import { and, eq, gte, lt, notInArray, sql, isNull, inArray, type SQL } from "drizzle-orm";
 import { asBoolean, asNumber, parseObject } from "../../adapters/utils.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
+import { personTaskRunIds, personTaskRunSql, isPersonTaskInput } from "../person-task-input.js";
 import { nonIdleSlackIssueCondition } from "../slack-conversation-state.js";
 
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
@@ -127,7 +128,7 @@ const timerKey = (companyId: string, agentId: string) => JSON.stringify([company
 function dailyRunConditions(scope: SQL, now: Date) {
   const { start, end } = currentUtcDayWindow(now);
   return and(scope, gte(heartbeatRuns.startedAt, start), lt(heartbeatRuns.startedAt, end),
-    notInArray(heartbeatRuns.status, ["queued", "scheduled_retry"]));
+    notInArray(heartbeatRuns.status, ["queued", "scheduled_retry"]), sql`not (${personTaskRunSql()})`);
 }
 function dailyCostConditions(scope: SQL, now: Date) {
   const { start, end } = currentUtcDayWindow(now);
@@ -167,7 +168,7 @@ export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
         .where(dailyRunConditions(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
           options.excludeRunId ? sql`${heartbeatRuns.id} <> ${options.excludeRunId}` : undefined)!, now));
       const cap = heartbeatDailyCapFromTotals(policy, { runs: Number(row?.total ?? 0) }, { checkCostCap: false });
-      if (cap) return cap;
+      if (cap && (!options.excludeRunId || !(await personTaskRunIds(client, [options.excludeRunId])).has(options.excludeRunId))) return cap;
     }
     if (options.checkCostCap !== false && policy.maxDailyCostCents !== null) {
       const [row] = await client.select({ total: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text` }).from(costEvents)
@@ -175,6 +176,12 @@ export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
       return heartbeatDailyCapFromTotals(policy, { cost: String(row?.total ?? 0) }, { checkRunCap: false });
     }
     return null;
+  }
+  async function taskDailyCap(agent: TimerAgent, policy: TimerPolicy, tx: Pick<Db, "select" | "execute">,
+    issueId: string, userId: string | null | undefined, comment: unknown, card: unknown) {
+    const direct = policy.maxDailyRuns !== null && userId &&
+      await isPersonTaskInput(tx, agent.companyId, issueId, userId, comment, card);
+    return getHeartbeatDailyCapBlock(agent, policy, { checkRunCap: !direct }, tx);
   }
   async function hasActionableTimerWork(agent: TimerAgent) {
     const rows = await db.select({ id: issues.id }).from(issues)
@@ -262,6 +269,6 @@ export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
   async function nextTimerHeartbeatAt(agent: TimerAgent, now = new Date()): Promise<number | null> {
     return (await readTimerHeartbeatSchedule(agent, now)).deadline;
   }
-  return { parseHeartbeatPolicy, getHeartbeatDailyCapBlock, hasActionableTimerWork, nextTimerHeartbeatAt,
+  return { parseHeartbeatPolicy, taskDailyCap, getHeartbeatDailyCapBlock, hasActionableTimerWork, nextTimerHeartbeatAt,
     readTimerHeartbeatSchedule, readTimerHeartbeatSchedules };
 }

@@ -1152,7 +1152,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   const isRunAdmissionClosed = (agentId?: string) => isStartAdmissionClosed() || isReattachHolding(agentId)
     || (localDispatch !== undefined && !isRunControllerReady());
 
-  const { parseHeartbeatPolicy, getHeartbeatDailyCapBlock, hasActionableTimerWork, nextTimerHeartbeatAt } = createHeartbeatTimerPolicy(db);
+  const { parseHeartbeatPolicy, taskDailyCap, getHeartbeatDailyCapBlock, hasActionableTimerWork, nextTimerHeartbeatAt } = createHeartbeatTimerPolicy(db);
 
   // claimQueuedRun works from the caller's copy of a queued run. Another
   // dispatcher (an overlapping server during a swap) may have started and even
@@ -7777,12 +7777,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
-          const dailyCapBlock = await getHeartbeatDailyCapBlock(
-            agent,
-            policy,
-            {},
-            tx,
-          );
+          const dailyCapBlock = await taskDailyCap(agent, policy, tx, issue.id,
+            opts.requestedByActorType === "user" ? opts.requestedByActorId : null, wakeCommentId, payload?.interactionId);
           if (dailyCapBlock) {
             if (executionWaitRequestId && executionBlocker) {
               continuationWait = { reason: dailyCapBlock.reason,
