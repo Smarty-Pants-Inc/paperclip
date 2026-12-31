@@ -4,7 +4,7 @@ import { PgTransaction } from "drizzle-orm/pg-core";
 import { agents, issues, type Db } from "@paperclipai/db";
 import { forbidden, type HttpError } from "../errors.js";
 import { logActivityAfterCommit } from "./activity-log.js";
-import { authorizationService, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
+import { authorizationService, primaryAgentProtectionOwners, type AuthorizationActor } from "./authorization.js";
 import { PI_TASK_LEVEL_KEYS } from "./native-runtime/provider-profile.js";
 
 type Task = typeof issues.$inferSelect;
@@ -54,8 +54,9 @@ async function awaitChoiceOfMainAgent(db: DbOrTx, companyId: string, agentId: st
   await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("key share");
 }
 
+/** Counts the owners that the protection counts: settings must not wait for a suspended or pending person to come back. */
 async function isMainAgent(db: DbOrTx, companyId: string, agentId: string) {
-  return (await primaryAgentOwners(db, companyId, agentId)).length > 0;
+  return (await primaryAgentProtectionOwners(db, companyId, agentId)).length > 0;
 }
 
 /** Whoever may change a main agent's own settings may also choose any setting of its tasks. */
