@@ -974,7 +974,15 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
       if (state.codexUsageBaseline) state.codexUsageBaseline.accounted = { ...state.codexUsageBaseline.latest };
       state.emit(
         "item.completed",
-        { kind: "usage", usage: state.usageSnapshot },
+        {
+          kind: "usage",
+          usage: state.usageSnapshot,
+          // Only Pi's proxy reports the answering model here. Keep it on this
+          // receipt, not in the accounting snapshot or the session defaults.
+          ...(state.driverKind === "pi_rpc" && params.provider === "pi_rpc"
+            && typeof params.model === "string" && params.model.trim()
+            ? { provider: params.provider, model: params.model } : {}),
+        },
         {
           turnId,
           itemId: `${turnId}:usage:${state.sourceSequence + 1}`,
