@@ -8,6 +8,9 @@ import {
   type ExternalAdmissionTransaction,
 } from "../../modules/external-agents/index.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
+import { askedByPersonSql } from "./queued-run-line.js";
+import { runModelMakerSql } from "./run-model.js";
+import { modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { serverRunLimit } from "./server-run-limit.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
@@ -21,6 +24,7 @@ export class AgentRunSlotsFull extends Error {
 }
 
 export class ServerRunSlotsFull extends Error {}
+export class ModelRunSlotsFull extends ServerRunSlotsFull {}
 
 /** Somebody else holds the agent's row, for example to change or copy its files. The run stays in line, as for an agent
  * that is full, and the queue asks for it again shortly. Only this agent's runs wait. */
@@ -81,6 +85,19 @@ export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<bool
   return row.at_capacity;
 }
 
+function recentRunsSql(since: Date) {
+  const r = heartbeatRuns, at = sql`${since.toISOString()}::timestamptz`;
+  const ownAgent = memberOwnAgentSql(r.companyId, r.agentId);
+  return sql`select spans.* from ${companies} cross join lateral (
+      (select ${r.id}, ${r.startedAt} as began, null::timestamptz as ended from ${r}
+        where ${r.companyId} = ${companies.id} and ${r.status} = 'running' and not ${ownAgent})
+      union all (select ${r.id}, ${r.startedAt}, ${r.finishedAt} from ${r} where ${r.companyId} = ${companies.id}
+        and ${r.finishedAt} > ${at} and ${r.startedAt} is not null and ${r.status} <> 'running' and not ${ownAgent})
+      union all (select ${r.id}, ${r.startedAt}, ${r.updatedAt} from ${r} where ${r.companyId} = ${companies.id}
+        and ${r.status} in ('queued', 'scheduled_retry') and ${r.startedAt} is not null
+        and ${r.finishedAt} is null and ${r.updatedAt} > ${at} and not ${ownAgent})) as spans`;
+}
+
 /** The queued-run watchdog's view of the limit, read in one statement: full as
  * admission counts it, and `contended`: at some moment since `since` at least
  * `limit` runs were running at once. Each run counts from its start to its
@@ -90,18 +107,9 @@ export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<bool
 export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
   const limit = serverRunLimit();
   if (limit === null) return null;
-  const r = heartbeatRuns, at = sql`${since.toISOString()}::timestamptz`;
-  // A member's own agent's runs do not count toward the limit (memberOwnAgentSql).
-  const ownAgent = memberOwnAgentSql(r.companyId, r.agentId);
+  const at = sql`${since.toISOString()}::timestamptz`;
   const [row] = await db.execute<{ at_capacity: boolean; contended: boolean }>(sql`
-    with recent as (select spans.* from ${companies} cross join lateral (
-      (select ${r.startedAt} as began, null::timestamptz as ended from ${r}
-        where ${r.companyId} = ${companies.id} and ${r.status} = 'running' and not ${ownAgent})
-      union all (select ${r.startedAt}, ${r.finishedAt} from ${r} where ${r.companyId} = ${companies.id}
-        and ${r.finishedAt} > ${at} and ${r.startedAt} is not null and ${r.status} <> 'running' and not ${ownAgent})
-      union all (select ${r.startedAt}, ${r.updatedAt} from ${r} where ${r.companyId} = ${companies.id}
-        and ${r.status} in ('queued', 'scheduled_retry') and ${r.startedAt} is not null
-        and ${r.finishedAt} is null and ${r.updatedAt} > ${at} and not ${ownAgent})) as spans)
+    with recent as (${recentRunsSql(since)})
     select not ${serverRunHasRoomSql(limit)} as at_capacity,
       (select coalesce(max(sweep.running), 0) >= ${limit}::bigint from (
         select sum(edge.delta) over (order by edge.moment, edge.delta) as running from (
@@ -118,6 +126,11 @@ export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
 // one agent (issues_conversation_identity_idx), assigned to that agent, so this lets through at most that agent's
 // own concurrency per live conversation, never any other issue's run.
 export function reservedRunSql() {
+  return sql<boolean>`(${heartbeatRuns.status} = 'queued' and ${reservedWorkSql()})`;
+}
+
+// The same exemptions count on the other side of a claim for the model limit.
+function reservedWorkSql() {
   const r = heartbeatRuns, i = issues;
   // Keep the indexed issue ID typed. Older snapshots may have a malformed
   // issueId, and all populated bindings must still agree exactly below.
@@ -126,14 +139,13 @@ export function reservedRunSql() {
   // A member's own agent's run parked for a configuration change and re-queued as the same run (state 'ready',
   // configuration-supersession.ts) stays reserved; a receipt in any other state does not.
   const readyAgain = sql`${r.resultJson} #>> '{configurationSupersession,state}' = 'ready'`;
-  return sql<boolean>`(${r.status} = 'queued'
-    and ((${memberOwnAgentSql(r.companyId, r.agentId)} and (${notSuperseded} or ${readyAgain}))
+  return sql<boolean>`((${memberOwnAgentSql(r.companyId, r.agentId)} and (${notSuperseded} or ${readyAgain}))
       or (${notSuperseded} and exists (select 1 from ${i}
       where ${i.companyId} = ${r.companyId} and ${i.conversationAgentId} = ${r.agentId} and ${i.assigneeAgentId} = ${r.agentId}
         and ${i.conversationUserId} is not null
         and ${i.id} = coalesce(${r.issueId}, ${r.nativeIssueId}, ${contextId})
         and (${r.issueId} is null or ${r.issueId} = ${i.id}) and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${i.id})
-        and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text)))))`;
+        and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text))))`;
 }
 
 export async function readReservedRunIds(db: Pick<Db, "select">, runIds: string[]) {
@@ -141,6 +153,63 @@ export async function readReservedRunIds(db: Pick<Db, "select">, runIds: string[
   const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .where(and(inArray(heartbeatRuns.id, runIds), reservedRunSql()));
   return new Set(rows.map(({ id }) => id));
+}
+
+export const runTaskSql = () => and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.id, sql`coalesce(${heartbeatRuns.issueId},
+  ${heartbeatRuns.nativeIssueId}, ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)})`));
+
+const modelJoins = () => sql`join ${agents} on ${agents.id} = ${heartbeatRuns.agentId} and ${agents.companyId} = ${heartbeatRuns.companyId}
+  left join ${issues} on ${runTaskSql()}`;
+const ordinaryRunSql = () => sql`${reservedWorkSql()} is not true and not (${askedByPersonSql(sql`${heartbeatRuns.companyId}`, sql`${heartbeatRuns.id}`)})`;
+
+/** One uncorrelated count per statement, never per waiter. Null room means no limit for that maker.
+ * The watchdog also needs the least room over the re-drive interval, using the same spans as the server limit. */
+export function modelRoomSql(since?: Date, onlyMaker?: SQL) {
+  const r = heartbeatRuns;
+  const source = since ? sql`(${recentRunsSql(since)}) spans join ${r} on ${r.id} = spans.id` : sql`${r}`;
+  // Materialize the small live set before following a person's requests. At claim time only the maker
+  // of this one start matters. CASE also keeps PostgreSQL from evaluating the expensive test first.
+  const work = sql`with candidates as materialized (
+      select ${r.id} as run_id, ${r.companyId} as company_id, ${runModelMakerSql()} as maker
+        ${since ? sql`, spans.began, spans.ended` : sql.empty()}
+      from ${source} ${modelJoins()}
+      where ${since ? sql.empty() : sql`${r.status} = 'running' and`} ${reservedWorkSql()} is not true),
+    work as (select * from candidates where case when limits ? maker ${onlyMaker ? sql`and maker = ${onlyMaker}` : sql.empty()}
+      then not (${askedByPersonSql(sql`candidates.company_id`, sql`candidates.run_id`)}) else false end)`;
+  const counts = since ? sql`select maker, sum(delta) over (partition by maker order by moment, delta) as busy from (
+      select maker, greatest(began, ${since.toISOString()}::timestamptz) as moment, 1 as delta from work
+      union all select maker, ended, -1 from work where ended is not null) edges`
+    : sql`select maker, count(*) as busy from work group by maker`;
+  // Keep the count behind CASE: PostgreSQL need not read any running models when the setting is absent.
+  const needed = onlyMaker ? sql`limits ? ${onlyMaker}` : sql`limits is not null`;
+  return sql<ModelSlots | null>`(select case when ${needed} then (select jsonb_build_object(
+      'claude', (limits->>'claude')::bigint - coalesce(max(busy) filter (where maker = 'claude'), 0),
+      'gpt', (limits->>'gpt')::bigint - coalesce(max(busy) filter (where maker = 'gpt'), 0))
+    from (${work} ${counts}) usage_by_maker) end from (select ${modelLimitsSql()} as limits offset 0) settings)`;
+}
+
+/** As for the server limit, later starts aren't proof a place was offered to a run subject to a maker limit. */
+export function modelLimitedRunsSql() {
+  const r = heartbeatRuns;
+  return sql`select ${r.id} from ${r} ${modelJoins()} where ${r.status} = 'queued' and ${modelLimitsSql()} is not null
+    and ${modelLimitsSql()} ? ${runModelMakerSql()} and ${ordinaryRunSql()}`;
+}
+
+/** All the cards or one page of the watchdog in one read. Only the latter needs recent contention. */
+export async function readModelWaits(db: Db, runIds: string[], since?: Date) {
+  const waiting = new Map<string, ModelMaker>(), r = heartbeatRuns;
+  const rows = await db.select({ id: r.id, maker: runModelMakerSql(), room: modelRoomSql(),
+    recent: since ? modelRoomSql(since) : sql<null>`null` }).from(r)
+    .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
+    .leftJoin(issues, runTaskSql())
+    .where(and(inArray(r.id, runIds), sql`${r.status} = 'queued'`, ordinaryRunSql()));
+  let settling = false;
+  for (const { id, maker, room, recent } of rows) {
+    if (!maker) continue;
+    if ((room?.[maker] ?? Infinity) <= 0) waiting.set(id, maker);
+    else if ((recent?.[maker] ?? Infinity) <= 0) { waiting.set(id, maker); settling = true; }
+  }
+  return { waiting, settling };
 }
 
 type ClaimingRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "retryOfRunId" | "contextSnapshot">;
@@ -161,19 +230,23 @@ function runningCountWhereSql(run: ClaimingRun) {
   );
 }
 
-export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun): Promise<boolean> {
+// Read the switch with the agent check, so even an owned-only controller takes no extra lock or read when off.
+const checkModelsSql = () => runSlotShare() === null ? sql<boolean>`false` : sql<boolean>`${modelLimitsSql()} is not null`;
+
+export async function assertAgentLocalRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun) {
   const [row] = await tx
     .select({
+      checkModels: checkModelsSql(),
       limit: maxConcurrentRunsSql(),
       count: sql<number>`(SELECT count(*)::int FROM ${heartbeatRuns} WHERE ${runningCountWhereSql(run)})`,
     })
     .from(agents)
     .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
-  if (!row) return false;
+  if (!row) return null;
   const count = Number(row.count ?? 0);
   const limit = Number(row.limit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
-  return true;
+  return row;
 }
 
 export async function assertNoExternalOverlapAndRunSlotFree(
@@ -181,6 +254,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   run: ClaimingRun,
 ): Promise<void> {
   const rows = await tx.execute<{
+    checkModels: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
@@ -190,6 +264,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   }>(sql`
     SELECT
       ${externalOverlapSubqueriesSql(run.companyId, run.agentId)},
+      ${checkModelsSql()} AS "checkModels",
       (
         SELECT count(*)::int FROM ${heartbeatRuns}
         WHERE ${runningCountWhereSql(run)}
@@ -200,6 +275,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
       ) AS "agentLimit"
   `);
   const row = extractSingleSqlRow<{
+    checkModels: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
@@ -218,24 +294,34 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   const limit = Number(row.agentLimit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
   // The combined read cannot see claims committed while waiting for the server lock.
-  await assertServerRunSlotFree(tx, run);
+  await assertServerRunSlotFree(tx, run, row.checkModels);
 }
 
 export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">, run: ClaimingRun) {
-  if (await assertAgentLocalRunSlotFree(tx, run)) await assertServerRunSlotFree(tx, run);
+  const agent = await assertAgentLocalRunSlotFree(tx, run);
+  if (agent) await assertServerRunSlotFree(tx, run, agent.checkModels);
 }
 
-export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id" | "agentId">) {
+export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id" | "agentId">,
+  checkModels = runSlotShare() !== null) {
   const limit = serverRunLimit();
-  if (limit === null) return;
+  if (limit === null && !checkModels) return;
   // A reserved run passes whether or not there is room, so it does not wait for the admission lock.
   if ((await readReservedRunIds(tx, [run.id])).has(run.id)) return;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
   // A separate READ COMMITTED statement sees claims committed while we waited.
   // Every server's next claim waits for this lock until this transaction ends, and the writes of a claim refer to the
   // agent, for which the database locks its row. Take that now or let go: nobody may wait for one agent under this lock.
-  const [slot] = await tx.execute<{ at_capacity: boolean; agent_id: string | null }>(sql`select not ${serverRunHasRoomSql(limit)} as at_capacity,
+  const full = limit === null ? sql`false` : sql`not ${serverRunHasRoomSql(limit)}`;
+  const [slot] = await tx.execute<{ at_capacity: boolean; agent_id: string | null }>(sql`select ${full} as at_capacity,
     (select ${agents.id} from ${agents} where ${agents.id} = ${run.agentId} for key share skip locked) as agent_id`);
   if (slot.at_capacity) throw new ServerRunSlotsFull("The server has no free run slots.");
   if (!slot.agent_id) throw new AgentRowHeld(run.agentId);
+  if (!checkModels) return;
+  const r = heartbeatRuns;
+  const [held] = await tx.execute(sql`select 1 from (
+      select ${runModelMakerSql()} as maker from ${r} ${modelJoins()} where ${r.id} = ${run.id}
+        and not (${askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`)}) offset 0
+    ) wanted where (${modelRoomSql(undefined, sql`wanted.maker`)} ->> wanted.maker)::bigint <= 0`);
+  if (held) throw new ModelRunSlotsFull("This model has no free run slots.");
 }
