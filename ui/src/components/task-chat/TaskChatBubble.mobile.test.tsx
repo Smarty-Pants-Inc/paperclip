@@ -1,4 +1,4 @@
-// @vitest-environment node
+// @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -7,6 +7,8 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { IssueOutputSection } from "../issue-output/IssueOutputSection";
 import { IssueAttachmentsSection } from "../IssueAttachmentsSection";
 import { TaskChatBubble } from "./TaskChatBubble";
+
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
 
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children, ...props }: { to: string; children: React.ReactNode } & React.ComponentProps<"a">) => (
@@ -135,7 +137,7 @@ describe("Responsive media grids and chat bubble table containment", () => {
     );
 
     expect(html).toContain("flex w-full min-w-0 flex-col gap-1");
-    expect(html).toContain("min-w-0 max-w-full break-words py-2 text-sm");
+    expect(html).toContain("min-w-0 max-w-full break-words py-2 text-copy");
     expect(html).toContain("paperclip-markdown-table-scroll max-w-full overflow-x-auto");
     expect(html).toContain("grid grid-cols-2 gap-2 sm:grid-cols-4");
   });

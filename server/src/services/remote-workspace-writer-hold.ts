@@ -5,6 +5,7 @@ import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type R
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE } from "./remote-workspace-transport.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
@@ -189,7 +190,9 @@ export async function agentTaskWorkspaceHoldRefusesStart(tx: Db, input: {
   companyId: string; issueId: string; agentId: string;
 }, now = Date.now()): Promise<boolean> {
   const [latest] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, errorCode: heartbeatRuns.errorCode,
-    error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    error: heartbeatRuns.error,
+    // Every key failedRunWorkspaceHoldRefusesStart reads.
+    contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "taskId"]) }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`))
     .orderBy(desc(heartbeatRuns.createdAt)).limit(1);

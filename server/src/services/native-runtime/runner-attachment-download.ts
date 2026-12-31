@@ -4,6 +4,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import { assets, heartbeatRuns, issueAttachments, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { runTokenSecret, runTokenVerificationSecrets } from "../../run-token-secret.fork.js"; // Fork: secret replacement
 import type { StorageService } from "../../storage/types.js";
 import { authorizeHistoricalRunnerAttachment } from "./chat-attachment-read.js";
 import type { ChatReuseBinding } from "./chat-attachment-reuse.js";
@@ -28,16 +29,12 @@ const claimsSchema = z.object({
   expiresAt: z.number().int(),
 }).strict().refine((claims) => claims.kind === "wake" || claims.sourceCommentId !== null);
 
-function signingSecret(env: NodeJS.ProcessEnv) {
-  return env.PAPERCLIP_AGENT_JWT_SECRET?.trim() || env.BETTER_AUTH_SECRET?.trim();
-}
-
 function sign(secret: string, body: Buffer) {
   return createHmac("sha256", secret).update("paperclip.runner.attachment.v1\0").update(body).digest();
 }
 
 export function runnerAttachmentDownloadUrl(env: NodeJS.ProcessEnv = process.env) {
-  if (!signingSecret(env)) return null;
+  if (!runTokenSecret(env)) return null;
   const configured = env.PAPERCLIP_PUBLIC_URL || env.PAPERCLIP_AUTH_PUBLIC_BASE_URL || env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL;
   if (!configured) return null;
   try {
@@ -57,7 +54,7 @@ export function createRunnerAttachmentGrant(
   env: NodeJS.ProcessEnv = process.env,
   now = Date.now(),
 ) {
-  const secret = signingSecret(env);
+  const secret = runTokenSecret(env);
   const claims = claimsSchema.parse({
     companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, agentId: binding.agentId,
     ...source, turnId, sha256: source.sha256.toLowerCase(), expiresAt: now + ttlMs,
@@ -70,12 +67,12 @@ export function createRunnerAttachmentGrant(
 }
 
 export function verifyRunnerAttachmentGrant(token: string, env: NodeJS.ProcessEnv = process.env, now = Date.now()) {
-  const secret = signingSecret(env);
-  if (!secret || !/^[A-Za-z0-9_-]{44,1024}$/.test(token)) return null;
+  if (!/^[A-Za-z0-9_-]{44,1024}$/.test(token)) return null;
   const bytes = Buffer.from(token, "base64url");
   if (bytes.length <= 32 || bytes.toString("base64url") !== token) return null;
   const body = bytes.subarray(32);
-  if (!timingSafeEqual(bytes.subarray(0, 32), sign(secret, body))) return null;
+  // Fork: a controller that has not got the replaced secret yet still signs grants with the earlier one.
+  if (!runTokenVerificationSecrets(env, now).some(secret => timingSafeEqual(bytes.subarray(0, 32), sign(secret, body)))) return null;
   try {
     const parsed = claimsSchema.safeParse(JSON.parse(body.toString("utf8")));
     return parsed.success && parsed.data.expiresAt > now ? parsed.data : null;

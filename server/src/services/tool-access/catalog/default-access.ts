@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { connectionActorUserId } from "../actor.js";
 import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "../assignment-locks.js";
-import { deleteOrphanedConnectionIntentPolicies } from "../connection-intent-policies.js";
+import { CONNECTION_INTENT_POLICY_TYPES, deleteOrphanedConnectionIntentPolicies } from "../connection-intent-policies.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -252,13 +252,13 @@ export function createCatalogDefaultAccess(db: Db) {
       .where(
         and(
           eq(toolPolicies.companyId, input.companyId),
-          eq(toolPolicies.policyType, "require_approval"),
+          inArray(toolPolicies.policyType, CONNECTION_INTENT_POLICY_TYPES),
           sql`${toolPolicies.config}->>'source' in ('app_gallery_finish', 'connection_intent')`,
           sql`${toolPolicies.config}->>'connectionId' = ${input.connection.id}`,
         ),
       );
     const managedPolicies = connectionPolicies.filter(
-      (policy) => asRecord(policy.config).source === "app_gallery_finish",
+      (policy) => policy.policyType === "require_approval" && asRecord(policy.config).source === "app_gallery_finish",
     );
     const connectionIntentPolicies = connectionPolicies.filter(
       (policy) => asRecord(policy.config).source === "connection_intent",

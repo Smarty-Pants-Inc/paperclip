@@ -1,6 +1,8 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useMemo } from "react";
 import { NavLink, useLocation } from "@/lib/router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { Lock, Loader2, LogOut, MoreHorizontal, Star } from "lucide-react";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
@@ -25,6 +27,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import type { Project } from "@paperclipai/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 
 // Sidebar star reveals with the row's own group, not the shared unnamed group.
 const STAR_ROW_REVEAL =
@@ -38,13 +41,21 @@ const STAR_ROW_REVEAL =
  * server-side, so a stale star never resurrects a hidden project.
  */
 export function SidebarStarredProjects() {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-starred-projects");
+  if (holdSavedPaint) return null;
+  return <SidebarStarredProjectsContent />;
+}
+
+function SidebarStarredProjectsContent() {
   const { selectedCompanyId } = useCompany();
   const { isMobile, setSidebarOpen } = useSidebar();
   const location = useLocation();
+  const chatChromeReady = useChatInitialLoadSettled();
 
   const { data: projects } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
   });
   const membershipsQuery = useResourceMemberships(selectedCompanyId);
   const membershipMutation = useResourceMembershipMutation(selectedCompanyId);
@@ -176,7 +187,7 @@ export function SidebarStarredProjects() {
                     {unstarPending ? (
                       <Loader2 className="size-4 motion-safe:animate-spin" />
                     ) : (
-                      <Star className="size-4 fill-amber-500 text-amber-500" />
+                      <Star className={uiStyle("size-4 fill-amber-500 text-amber-500", "size-4 fill-current text-warning")} />
                     )}
                     <span>Remove from starred</span>
                   </DropdownMenuItem>

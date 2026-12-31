@@ -14,6 +14,7 @@ const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "time
  * - it is the row already stamped, or not exactly one tip exists;
  * - it belongs to another company, sandbox or execution workspace;
  * - its run is still live (only a settled tip may name this copy);
+ * - Fork: its run has another conversation (the tip names the save of that one);
  * - provider work for the session was recorded after the copy completed (the copy would rewind it).
  */
 export async function nativeBackupTipLease(db: Db, input: {
@@ -28,9 +29,10 @@ export async function nativeBackupTipLease(db: Db, input: {
   if (tip.id === input.stampedLeaseId || tip.companyId !== input.companyId || tip.providerLeaseId !== input.providerLeaseId
     || !input.executionWorkspaceId || tip.executionWorkspaceId !== input.executionWorkspaceId) return null;
   if (tip.heartbeatRunId && tip.heartbeatRunId !== input.currentRunId) {
-    const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+    const [run] = await db.select({ status: heartbeatRuns.status, nativeSessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, tip.heartbeatRunId))).limit(1);
     if (!run || !TERMINAL_RUN_STATUSES.has(run.status)) return null;
+    if (run.nativeSessionId && run.nativeSessionId !== input.normalizedSessionId) return null;
   }
   const completedAt = new Date(input.completedAt);
   if (!Number.isFinite(completedAt.getTime())) return null;

@@ -3,6 +3,7 @@ import { executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipa
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { notifyScheduledRetryDispatch } from "../../../services/run-dispatch-notifications.js";
 import { parkScheduledRetryInTx } from "./scheduled-retry-park.js";
+import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { readRemoteWorkspaceWriterHold, runOwnerFenceHeldSql } from "../../../services/remote-workspace-writer-hold.js";
 import {
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
@@ -50,6 +51,10 @@ export async function parkWorkspaceBusyRetryInTx(tx: Db, run: HeartbeatRun, now:
   // sandbox release settle (a run stopped by reassignment, for example).
   // Reservation defers on that hold, so the wait stays parked through it too.
   const settlingSince = holder && holder.status !== "running" ? await settlingWriterActivityAt(tx, run, wait) : null;
+  // Fork: the ended run's save holds the task itself. Such a wait is not for the folder: dispatch gives the message back to that hold, whose
+  // end answers it, also when the files are given up. Parked here it would wait for the cutoff, up to an hour.
+  const issueId = typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null;
+  if (settlingSince && issueId && run.contextSnapshot?.explicitUserContinuation && await getExecutionBlocker(tx, run.companyId, issueId)) return false;
   const holderStaleAt = holder?.status === "running"
     ? Math.max(new Date(holder.lastActivityAt).getTime() + WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
       holder.ownerFenceHeld === true ? now.getTime() + WORKSPACE_BUSY_PARKED_RECHECK_MS : 0)

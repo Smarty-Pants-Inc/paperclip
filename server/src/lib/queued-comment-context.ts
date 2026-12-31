@@ -1,5 +1,7 @@
 export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
+/** Fork: why a message waits while the server still owes the task a start after a crash (native-runtime/crash-start-owed.fork.ts). */
+export const CRASH_START_WAIT = "crash_continuation_pending";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
@@ -29,6 +31,22 @@ export function queuedCommentIdsFromWakePayload(payloadValue: unknown): string[]
   const payload = parseObject(payloadValue);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
   return uniqueIds(context[WAKE_COMMENT_IDS_KEY]);
+}
+
+/**
+ * The card's close that a returned wake carries: the wake that gave a person's held messages back after their card was cancelled or withdrawn
+ * (`restoredFromCard`, the same card, 'cancelled'), marked as a close's own wake (`mutation: "interaction"`). Its close is not one of its
+ * messages: a path that moves or drops the messages keeps it. Returns the close's context fields (a question card's marked as run preparation
+ * marks it), or null.
+ */
+export function returnedWakeCardClose(payloadValue: unknown): Record<string, unknown> | null {
+  const payload = parseObject(payloadValue);
+  const card = typeof payload.restoredFromCard === "string" && payload.restoredFromCard.trim().length > 0 ? payload.restoredFromCard : null;
+  if (!card || typeof payload.mutation !== "string" || payload.mutation.trim() !== "interaction" || payload.interactionId !== card ||
+    payload.interactionStatus !== "cancelled") return null;
+  return { interactionId: card, interactionKind: payload.interactionKind ?? null, interactionStatus: "cancelled",
+    sourceCommentId: payload.sourceCommentId ?? null, sourceRunId: payload.sourceRunId ?? null,
+    ...(payload.interactionKind === "ask_user_questions" ? { mutation: "interaction" } : {}) };
 }
 
 export function queuedCommentIdsFromRunContext(contextValue: unknown): string[] {
@@ -91,6 +109,7 @@ export function withQueuedCommentIdsInRunContext(
   delete context.paperclipTaskMarkdownCompact;
   delete context.paperclipTaskMarkdownAssignment;
   delete context.paperclipTaskMarkdownAssignmentCompact;
+  delete context.paperclipTaskBriefSha256;
   delete context.paperclipTurnContext;
   return context;
 }

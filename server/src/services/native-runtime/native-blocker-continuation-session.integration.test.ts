@@ -43,6 +43,7 @@ describe("native blocker continuation keeps the task session (fork)", () => {
     extra: Record<string, unknown> = {}) {
     const { issueId, runId } = await settledRun(driverKind, extra);
     const retryId = await db.transaction(tx => materialize({ tx: tx as unknown as Db, companyId, issueId, runId, agentId }));
+    if (!retryId) throw new Error("Expected a blocker continuation");
     const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retryId));
     return { retry, context: retry.contextSnapshot as Record<string, unknown> };
   }

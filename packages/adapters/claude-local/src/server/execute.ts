@@ -1,4 +1,6 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
+import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
@@ -18,9 +20,11 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
+  filterRuntimeMcpServersForExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
   adapterExecutionTargetDuplexObservabilityRecorder,
   adapterExecutionTargetEnablesSandboxDuplexBridge,
@@ -80,6 +84,8 @@ import {
   isClaudeTransientUpstreamError,
   isClaudeUnknownSessionError,
   isClaudePoisonedPreviousMessageIdError,
+  isClaudeContextWindowExhaustedError,
+  claudeStreamHasToolUse,
   isClaudeImageProcessingError,
   isClaudeModelNotFoundError,
 } from "./parse.js";
@@ -107,6 +113,7 @@ import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
 } from "./acp.js";
+import { resolveManagedApiKeyBilling } from "./acp-billing.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeClaudeAcp = createClaudeAcpExecutor();
@@ -326,11 +333,13 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     }
   }
   // The controller's own provider settings are a fallback only for a local target.
-  const providerFallbackEnv: NodeJS.ProcessEnv = executionTargetIsRemote ? {} : process.env;
+  const providerFallbackEnv: NodeJS.ProcessEnv = executionTargetIsRemote ? {} : await serverEnvironmentForRuns();
   if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? providerFallbackEnv.ANTHROPIC_BASE_URL)) {
     env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? providerFallbackEnv.ANTHROPIC_CUSTOM_HEADERS);
   }
-  if (authToken) {
+  const remoteUsesPaperclipBridge =
+    executionTargetIsRemote && adapterExecutionTargetUsesPaperclipBridge(executionTarget);
+  if (authToken && !remoteUsesPaperclipBridge) {
     env.PAPERCLIP_API_KEY = authToken;
     if (executionTargetIsRemote) commandPrepEnv.PAPERCLIP_API_KEY = authToken;
   }
@@ -345,19 +354,19 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     asNumber(config.timeoutSec, 0),
   );
   const graceSec = asNumber(config.graceSec, 20);
+  const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, commandPrepEnv, runtimeEnv);
   await ensureAdapterExecutionTargetRuntimeCommandInstalled({
     runId,
     target: executionTarget,
     installCommand: runtimeCommandSpec?.installCommand,
     detectCommand: runtimeCommandSpec?.detectCommand,
     cwd,
-    env: commandPrepEnv,
+    env: setupEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
-    localEnv: runtimeEnv,
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });
@@ -425,6 +434,8 @@ export async function runClaudeLogin(input: {
     loginUrl: loginMeta.loginUrl,
   });
 }
+
+export { filterRuntimeMcpServersForExecutionTarget };
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
@@ -526,7 +537,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   );
   const modelEnv = executionTargetIsRemote ? env : effectiveEnv;
   const model = resolveClaudeModel(config.model, modelEnv);
-  const billingType = resolveClaudeBillingType(effectiveEnv);
+  const managedBilling = resolveManagedApiKeyBilling(config);
+  const billingProvider = managedBilling?.provider ?? "anthropic";
+  const billingBiller = managedBilling?.biller ?? (isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic");
+  const billingType = managedBilling?.billingType ?? resolveClaudeBillingType(effectiveEnv);
   const claudeSkillEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
   const desiredSkillNames = new Set(resolveClaudeDesiredSkillNames(config, claudeSkillEntries));
   // Keep per-run working-copy paths out of the content-addressed system prompt.
@@ -535,7 +549,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   let instructionsPathDirective = "";
   if (instructionsFilePath) {
     try {
-      const instructionsContent = await fs.readFile(instructionsFilePath, "utf-8");
+      const instructionsContent = await readInstructionsFile(ctx, instructionsFilePath);
       instructionsPathDirective =
         `Agent instructions for this run were loaded from ${instructionsFilePath}. ` +
         `Resolve any relative file references from ${instructionsFileDir}. ` +
@@ -585,7 +599,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     instructionsContents: combinedInstructionsContents,
     onLog,
   });
-  const runtimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const rawRuntimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const runtimeMcpServers = filterRuntimeMcpServersForExecutionTarget(
+    rawRuntimeMcpServers,
+    executionTarget,
+    authToken,
+  );
   const runtimeMcpIdentity = JSON.stringify(
     runtimeMcpServers.map(({ name, url, connectionId }) => ({ name, url, connectionId })),
   );
@@ -793,7 +812,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         runtimeRootDir: preparedExecutionTargetRuntime?.runtimeRootDir,
         adapterKey: "claude",
         timeoutSec,
-        hostApiToken: env.PAPERCLIP_API_KEY,
+        hostApiToken: authToken ?? env.PAPERCLIP_API_KEY,
         onLog,
       });
       if (paperclipBridge) {
@@ -1014,10 +1033,48 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
         const parsed = consumeAccounting(stdout);
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
-          provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: billingProvider, biller: billingBiller,
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
             usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
       });
+      // Track tool_use on the live raw stdout stream before any 4 MiB tail
+      // truncation or usage-checkpoint field projection can discard it.
+      const MAX_LIVE_TOOL_USE_LINE_BYTES = 512 * 1024;
+      let liveSawToolUse = false;
+      let liveStdoutLineOverflow = false;
+      let sawLiveStdout = false;
+      let liveStdoutRemainder = "";
+      const observeLiveToolUseLine = (line: string) => {
+        if (liveSawToolUse || liveStdoutLineOverflow) return;
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{") || !trimmed.includes("tool_use")) return;
+        if (claudeStreamHasToolUse(trimmed)) liveSawToolUse = true;
+      };
+      const trackedOnLog: typeof onLog = async (stream, chunk) => {
+        if (stream === "stdout" && chunk && !liveSawToolUse && !liveStdoutLineOverflow) {
+          sawLiveStdout = true;
+          const combined = liveStdoutRemainder + chunk;
+          const lines = combined.split(/\r?\n/);
+          liveStdoutRemainder = lines.pop() ?? "";
+          for (const line of lines) {
+            if (Buffer.byteLength(line, "utf8") > MAX_LIVE_TOOL_USE_LINE_BYTES) {
+              liveStdoutLineOverflow = true;
+              liveStdoutRemainder = "";
+              break;
+            }
+            observeLiveToolUseLine(line);
+            if (liveSawToolUse) {
+              liveStdoutRemainder = "";
+              break;
+            }
+          }
+          if (!liveSawToolUse && !liveStdoutLineOverflow && Buffer.byteLength(liveStdoutRemainder, "utf8") > MAX_LIVE_TOOL_USE_LINE_BYTES) {
+            liveStdoutLineOverflow = true;
+            liveStdoutRemainder = "";
+          }
+        }
+        await accountingLog(stream, chunk);
+      };
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
         cwd,
@@ -1027,7 +1084,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         graceSec,
         onSpawn,
         onRuntimeProgress: ctx.onRuntimeProgress,
-        onLog: accountingLog,
+        onLog: trackedOnLog,
         runLogTail: paperclipBridge?.runLogTail,
         settleRunDisposition: paperclipBridge?.settleRunDisposition,
         terminalResultCleanup: {
@@ -1037,10 +1094,21 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         localProcessSandbox,
       });
       await accountingLog.flush();
+      if (liveStdoutRemainder) observeLiveToolUseLine(liveStdoutRemainder);
 
       const parsedStream = parseClaudeStreamJson(proc.stdout);
       const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
-      return { proc, parsedStream, parsed };
+      // Local/SSH runners cap returned proc.stdout to ~4 MiB; if live streaming
+      // did not observe the full run and the returned buffer looks truncated,
+      // treat tool history as incomplete so we never replay earlier writes.
+      const stdoutHistoryIncomplete =
+        !sawLiveStdout && (
+          Buffer.byteLength(proc.stdout, "utf8") >= 3_500_000
+          || proc.stdout.includes("... [output truncated")
+        );
+      const hadToolUseOrIncompleteHistory =
+        liveSawToolUse || liveStdoutLineOverflow || parsedStream.sawToolUse || claudeStreamHasToolUse(proc.stdout) || stdoutHistoryIncomplete;
+      return { proc, parsedStream, parsed, hadToolUseOrIncompleteHistory };
     };
 
     const toAdapterResult = (
@@ -1072,8 +1140,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           usageComplete: parsedStream.resultJson !== null,
           usage: parsedStream.usage ?? undefined,
           usageBasis: "per_run",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: billingProvider,
+          biller: billingBiller,
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
@@ -1142,8 +1210,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           usageComplete: parsedStream.resultJson !== null,
           usage: parsedStream.usage ?? undefined,
           usageBasis: "per_run",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: billingProvider,
+          biller: billingBiller,
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
@@ -1195,6 +1263,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         (asString(parsed.session_id, opts.fallbackSessionId ?? "") || opts.fallbackSessionId);
       const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);
       const poisonedPreviousMessageId = isClaudePoisonedPreviousMessageIdError(parsed);
+      const contextWindowExhausted = isClaudeContextWindowExhaustedError(parsed);
       // Fable 5 policy refusals exit cleanly (exitCode=0, is_error=false), so this
       // is intentionally independent of `failed` — otherwise a refusal looks like a
       // successful run to Paperclip and the heartbeat stalls silently. See RY-604.
@@ -1211,7 +1280,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // /v1/messages and the issue is permanently unrecoverable until the
       // sessionId is dropped server-side. Drop here so resolveNextSessionState
       // calls clearTaskSessions on the next heartbeat. See RED-978 / RED-976.
-      const shouldDropSessionForPoison = poisonedPreviousMessageId;
+      const shouldDropSessionForPoison = poisonedPreviousMessageId || (failed && contextWindowExhausted);
       const resolvedSessionId = shouldDropSessionForPoison ? null : rawResolvedSessionId;
       const resolvedSessionParams = resolvedSessionId
         ? ({
@@ -1280,7 +1349,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // error_max_turns run that merely *mentions* the phrase would otherwise
         // be sealed as model_not_found. Same guard the providerQuota and
         // transientUpstream branches above already apply.
-        : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && isClaudeModelNotFoundError({
+        : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && !contextWindowExhausted && isClaudeModelNotFoundError({
           parsed,
           stdout: proc.stdout,
           stderr: proc.stderr,
@@ -1291,6 +1360,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? "max_turns_exhausted"
         : failed && poisonedPreviousMessageId
         ? "claude_poisoned_previous_message_id"
+        : failed && contextWindowExhausted
+        ? "context_window_exhausted"
         : providerQuota
         ? "provider_quota"
         : transientUpstream
@@ -1313,6 +1384,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? { sessionReset: { code: "claude_ssh_session_state_unavailable" } } : {}),
         ...(failed && clearSessionForMaxTurns ? { stopReason: "max_turns_exhausted" } : {}),
         ...(failed && poisonedPreviousMessageId ? { stopReason: "claude_poisoned_previous_message_id" } : {}),
+        ...(failed && contextWindowExhausted ? { stopReason: "context_window_exhausted" } : {}),
         ...(claudeRefusal ? { stopReason: "refusal", errorFamily: "model_refusal" } : {}),
         ...(promptBlockedReason ? { result: null, stopReason: "prompt_blocked_by_hook" } : {}),
         ...(errorFamily ? { errorFamily } : {}),
@@ -1338,8 +1410,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
-        provider: "anthropic",
-        biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+        provider: billingProvider,
+        biller: billingBiller,
         model: Object.keys(parseObject(parsed.modelUsage)).length > 1 ? "mixed" : parsedStream.model || asString(parsed.model, model),
         billingType,
         costUsd: parsedStream.costUsd,
@@ -1351,6 +1423,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           // state error. Force the server to drop persisted session state for
           // this issue so the next continuation starts from a clean slate.
           poisonedPreviousMessageId ||
+          (failed && contextWindowExhausted) ||
           Boolean(opts.clearSessionOnMissingSession && !resolvedSessionId),
       };
     };
@@ -1397,8 +1470,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           timedOut: false,
           errorMessage,
           errorCode: "claude_cli_version_incompatible",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: billingProvider,
+          biller: billingBiller,
           model,
           billingType,
           resultJson: {
@@ -1442,6 +1515,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "poisoned"
           : isClaudeImageProcessingError(initial.parsed)
           ? "image"
+          : isClaudeContextWindowExhaustedError(initial.parsed) && !initial.hadToolUseOrIncompleteHistory
+          ? "context_exhausted"
           : null
         : null;
 
@@ -1451,6 +1526,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "returned a poisoned message-id"
           : sessionErrorKind === "image"
           ? "contains an unprocessable image"
+          : sessionErrorKind === "context_exhausted"
+          ? "exhausted its context window before tool work"
           : "is unavailable";
       await onLog(
         "stdout",

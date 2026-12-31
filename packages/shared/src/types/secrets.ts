@@ -130,6 +130,8 @@ export interface SecretProviderDescriptor {
   supportsManagedValues?: boolean;
   supportsExternalReferences?: boolean;
   supportsExternalValueWrites?: boolean;
+  /** Whether the provider lists a vault's entries for import. Read this rather than testing for one provider. */
+  listsRemoteSecrets?: boolean;
   configured?: boolean;
 }
 
@@ -160,17 +162,40 @@ export interface VaultProviderConfig {
   secretPathPrefix?: string | null;
 }
 
+/** A 1Password provider vault: the 26-character id of the one vault this company is mapped to on the server. */
+export interface OnePasswordProviderConfig {
+  vaultId: string;
+}
+
 export type SecretProviderConfigPayload =
   | LocalEncryptedProviderConfig
   | AwsSecretsManagerProviderConfig
   | GcpSecretManagerProviderConfig
-  | VaultProviderConfig;
+  | VaultProviderConfig
+  | OnePasswordProviderConfig;
 
 export interface SecretProviderConfigHealthDetails {
   code: string;
   message: string;
   missingFields?: string[];
   guidance?: string[];
+  /** A 1Password provider vault's health. It holds no value and no token, only facts about them. */
+  onePassword?: OnePasswordProviderHealthFacts;
+}
+
+export interface OnePasswordProviderHealthFacts {
+  tokenPresent: boolean;
+  allowedVaultsParse: boolean;
+  deniedItemsPresent: boolean;
+  deniedItemCount: number;
+  /** Whether this company is mapped to this provider vault's vault on the server. */
+  vaultMapped: boolean;
+  /** Whether the mapped vault is visible to the provider's token (one read). */
+  vaultVisible: boolean;
+  /** For each 1Password connection of the company: whether its credential is the provider's token, compared by SHA-256. Null when it could not be read. */
+  connections: Array<{ connectionId: string; name: string; credentialIsProviderToken: boolean | null }>;
+  /** This company's 1Password resolutions in the last 24 hours, counted by outcome code. */
+  accessCodeCounts: Record<string, number>;
 }
 
 export interface CompanySecretProviderConfig {

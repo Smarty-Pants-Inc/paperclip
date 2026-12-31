@@ -1,3 +1,5 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { brandChipBadge } from "@/lib/status-colors";
 import { ProjectGitAuthorizationRequestCard } from "./ProjectGitAuthorizationRequestCard";
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@paperclipai/shared";
@@ -17,7 +19,6 @@ import {
   countSuggestedTaskNodes,
   getCheckboxConfirmationSelectedLabels,
   getItemVerdictProgress,
-  getQuestionAnswerLabels,
   shouldHideInteractionCard,
   normalizeRequestConfirmationTargetHref,
   type AskUserQuestionsAnswer,
@@ -26,6 +27,7 @@ import {
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
   type RequestConfirmationTarget,
+  type RequestDecisionViewInteraction,
   type RequestItemVerdictsInteraction,
   type RequestItemVerdictsItem,
   type RequestItemVerdictsResultItem,
@@ -40,6 +42,8 @@ import { cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { InteractionPreparationNotice } from "./InteractionPreparationNotice";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
+import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
+import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { PromptText } from "./PromptText";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
@@ -57,6 +61,11 @@ import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
+import { issuesApi } from "@/api/issues";
+import { TaskChatRichInput } from "./task-chat/TaskChatRichInput";
+import { questionImages } from "./task-chat/question-images";
+import { QuestionAnswerValue } from "./task-chat/QuestionAnswerValue";
+import { hasTextConstraints } from "@/lib/question-card";
 import { interactionQuestionDraftKey, retireQuestionDraft, useQuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { InteractionQuestionForm } from "./task-chat/InteractionQuestionForm";
 import { isOnboardingWelcomeChoice } from "@/lib/onboarding-chat";
@@ -65,10 +74,16 @@ import { useAttachmentReceiptHref } from "@/hooks/useAttachmentReceiptHref";
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
 
 import { DecisionCardFooter } from "./DecisionCardFooter";
+import { DecisionViewCard } from "./decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
+import { formatBoundedJsonText } from "@/lib/transcriptPresentation";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { claimReviseDraftWork, clearReviseDraft, releaseReviseDraftWork, reviseDraftKey, useReviseDraft, type ReviseDraftWork } from "@/lib/revise-draft-store";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import {
+  SuggestedTaskDetailDialog,
+  findSuggestedTaskTreeNode,
+} from "./SuggestedTaskDetailDialog";
 
 const OTHER_ANSWER_ID = "__paperclip_other__";
 
@@ -152,7 +167,7 @@ interface IssueThreadInteractionCardProps {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** Render confirmation CTAs with the primary action rightmost (task-chat grammar). */
   primaryActionOnRight?: boolean;
@@ -162,6 +177,10 @@ interface IssueThreadInteractionCardProps {
   onSubmitInteractionVerdicts?: (
     interaction: RequestItemVerdictsInteraction,
     verdicts: { id: string; verdict: RequestItemVerdictValue; reason?: string }[],
+  ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
   ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   externalReferences?: MarkdownExternalReferenceMap;
@@ -243,13 +262,18 @@ function compactDecisionNote(interaction: IssueThreadInteraction, prompts: Reado
 }
 
 /**
- * Whether two lines of a decision card ask the same thing, so the card draws it once: compared trimmed, without a
- * leading "Decision:", "Question:" or "Q:" label, case-folded, with whitespace collapsed and trailing ?.! dropped.
+ * Ignore a leading decision label. For plain prose also ignore case, spacing and trailing ?.! marks.
  */
 function sameAsk(a: string | null | undefined, b: string | null | undefined): boolean {
   if (a == null || b == null) return false;
-  const key = (text: string) => text.trim().replace(/^(?:decision|question|q)\s*:\s*/i, "")
-    .replace(/\s+/g, " ").replace(/[?.!]+$/, "").trim().toLowerCase();
+  const key = (text: string) => {
+    const ask = text.trim().replace(/^(?:decision|question|q)\s*:\s*/i, "");
+    // Fold prose only. From the first possible link, path or code span onward, case,
+    // spacing and punctuation can change the destination or the quoted value.
+    const literal = ask.search(/[\[`<:/\\@#]|\.\S/);
+    if (literal !== -1) return ask.slice(0, literal).toLowerCase() + ask.slice(literal);
+    return ask.replace(/\s+/g, " ").replace(/[?.!]+$/, "").trim().toLowerCase();
+  };
   const left = key(a);
   return left.length > 0 && left === key(b);
 }
@@ -259,8 +283,8 @@ function CompactDecisionNote({ note }: { note: string | null }) {
 }
 
 /** The ask on a compact decision: the largest text on the card (UI1). */
-function CompactDecisionAsk({ children }: { children: ReactNode }) {
-  return <div role="heading" aria-level={2} data-decision-prompt className="text-base font-medium text-foreground">{children}</div>;
+function CompactDecisionAsk({ children, id }: { children: ReactNode; id?: string }) {
+  return <div id={id} role="heading" aria-level={2} data-decision-prompt className="text-base font-medium text-foreground">{children}</div>;
 }
 
 /** The Needs You page's ready-made artifact row ("Plan · Open in sidebar ↗"). */
@@ -309,6 +333,8 @@ function interactionKindLabel(kind: IssueThreadInteraction["kind"]) {
       return "Checkbox confirmation";
     case "request_item_verdicts":
       return "Item verdicts";
+    case "request_decision_view":
+      return "Interactive review";
     case "connection_intent":
       return "Connection request";
     default:
@@ -337,25 +363,25 @@ function statusClasses(status: IssueThreadInteraction["status"]) {
     case "accepted":
     case "answered":
       return {
-        shell: "border-emerald-400/70 bg-transparent",
-        badge: "border-emerald-500/60 bg-emerald-500/10 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-100",
+        shell: uiStyle("border-emerald-400/70 bg-transparent", "border-success/40 bg-transparent"),
+        badge: uiStyle("border-emerald-500/60 bg-emerald-500/10 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-100", brandChipBadge.green),
       };
     case "rejected":
     case "cancelled":
       return {
-        shell: "border-rose-400/70 bg-transparent",
-        badge: "border-rose-500/60 bg-rose-500/10 text-rose-900 dark:bg-rose-500/15 dark:text-rose-100",
+        shell: uiStyle("border-rose-400/70 bg-transparent", "border-destructive/40 bg-transparent"),
+        badge: uiStyle("border-rose-500/60 bg-rose-500/10 text-rose-900 dark:bg-rose-500/15 dark:text-rose-100", brandChipBadge.red),
       };
     case "failed":
     case "expired":
       return {
-        shell: "border-amber-400/70 bg-transparent",
-        badge: "border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100",
+        shell: uiStyle("border-amber-400/70 bg-transparent", "border-warning/40 bg-transparent"),
+        badge: uiStyle("border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100", brandChipBadge.amber),
       };
     default:
       return {
-        shell: "border-sky-500/70 bg-transparent",
-        badge: "border-sky-500/70 bg-sky-500/10 text-sky-900 dark:bg-sky-500/15 dark:text-sky-100",
+        shell: uiStyle("border-sky-500/70 bg-transparent", "border-border bg-transparent"),
+        badge: uiStyle("border-sky-500/70 bg-sky-500/10 text-sky-900 dark:bg-sky-500/15 dark:text-sky-100", brandChipBadge.blue),
       };
   }
 }
@@ -387,38 +413,38 @@ function planStatusClasses(
     case "answered":
       if (resumeFailure) {
         return {
-          shell: "border-2 border-amber-500/70 bg-transparent",
-          badge: "border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100",
+          shell: uiStyle("border-2 border-amber-500/70 bg-transparent", "border-2 border-warning/40 bg-transparent"),
+          badge: uiStyle("border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100", brandChipBadge.amber),
           label: "Approved — agent resume failed",
           Icon: AlertTriangle,
         };
       }
       return {
-        shell: "border-2 border-green-500/80 bg-transparent",
-        badge: "border-green-500/60 bg-green-500/10 text-green-900 dark:bg-green-500/15 dark:text-green-100",
+        shell: uiStyle("border-2 border-green-500/80 bg-transparent", "border-2 border-success/40 bg-transparent"),
+        badge: uiStyle("border-green-500/60 bg-green-500/10 text-green-900 dark:bg-green-500/15 dark:text-green-100", brandChipBadge.green),
         label: "Approved",
         Icon: CheckCircle2,
       };
     case "rejected":
     case "cancelled":
       return {
-        shell: "border-2 border-red-500/80 bg-transparent",
-        badge: "border-red-500/60 bg-red-500/10 text-red-900 dark:bg-red-500/15 dark:text-red-100",
+        shell: uiStyle("border-2 border-red-500/80 bg-transparent", "border-2 border-destructive/40 bg-transparent"),
+        badge: uiStyle("border-red-500/60 bg-red-500/10 text-red-900 dark:bg-red-500/15 dark:text-red-100", brandChipBadge.red),
         label: outcome === "withdrawn" ? "Withdrawn" : "Changes requested",
         Icon: XCircle,
       };
     case "failed":
     case "expired":
       return {
-        shell: "border-2 border-amber-500/70 bg-transparent",
-        badge: "border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100",
+        shell: uiStyle("border-2 border-amber-500/70 bg-transparent", "border-2 border-warning/40 bg-transparent"),
+        badge: uiStyle("border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100", brandChipBadge.amber),
         label: "Expired",
         Icon: AlertTriangle,
       };
     default:
       return {
-        shell: "border-2 border-violet-500/80 bg-transparent",
-        badge: "border-violet-500/60 bg-violet-500/10 text-violet-900 dark:bg-violet-500/15 dark:text-violet-100",
+        shell: uiStyle("border-2 border-violet-500/80 bg-transparent", "border-2 border-review/40 bg-transparent"),
+        badge: uiStyle("border-violet-500/60 bg-violet-500/10 text-violet-900 dark:bg-violet-500/15 dark:text-violet-100", brandChipBadge.violet),
         label: "In review",
         Icon: FileText,
       };
@@ -584,30 +610,30 @@ function toolActionStatusClasses(state: ToolActionCardState): {
         label: "Sign-in needed", Icon: Clock };
     case "running":
       return {
-        shell: "border-2 border-amber-500/70 bg-transparent",
-        badge: "border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100",
+        shell: uiStyle("border-2 border-amber-500/70 bg-transparent", "border-2 border-warning/40 bg-transparent"),
+        badge: uiStyle("border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100", brandChipBadge.amber),
         label: "Running…",
         Icon: Loader2,
         spin: true,
       };
     case "executed":
       return {
-        shell: "border-2 border-green-500/80 bg-transparent",
-        badge: "border-green-500/60 bg-green-500/10 text-green-900 dark:bg-green-500/15 dark:text-green-100",
+        shell: uiStyle("border-2 border-green-500/80 bg-transparent", "border-2 border-success/40 bg-transparent"),
+        badge: uiStyle("border-green-500/60 bg-green-500/10 text-green-900 dark:bg-green-500/15 dark:text-green-100", brandChipBadge.green),
         label: "Executed",
         Icon: CheckCircle2,
       };
     case "failed":
       return {
-        shell: "border-2 border-amber-500/70 bg-transparent",
-        badge: "border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100",
+        shell: uiStyle("border-2 border-amber-500/70 bg-transparent", "border-2 border-warning/40 bg-transparent"),
+        badge: uiStyle("border-amber-500/60 bg-amber-500/10 text-amber-900 dark:bg-amber-500/15 dark:text-amber-100", brandChipBadge.amber),
         label: "Failed",
         Icon: XCircle,
       };
     case "declined":
       return {
-        shell: "border-2 border-red-500/80 bg-transparent",
-        badge: "border-red-500/60 bg-red-500/10 text-red-900 dark:bg-red-500/15 dark:text-red-100",
+        shell: uiStyle("border-2 border-red-500/80 bg-transparent", "border-2 border-destructive/40 bg-transparent"),
+        badge: uiStyle("border-red-500/60 bg-red-500/10 text-red-900 dark:bg-red-500/15 dark:text-red-100", brandChipBadge.red),
         label: "Declined",
         Icon: XCircle,
         dimmed: true,
@@ -624,8 +650,8 @@ function toolActionStatusClasses(state: ToolActionCardState): {
       };
     default:
       return {
-        shell: "border-2 border-violet-500/80 bg-transparent",
-        badge: "border-violet-500/60 bg-violet-500/10 text-violet-900 dark:bg-violet-500/15 dark:text-violet-100",
+        shell: uiStyle("border-2 border-violet-500/80 bg-transparent", "border-2 border-review/40 bg-transparent"),
+        badge: uiStyle("border-violet-500/60 bg-violet-500/10 text-violet-900 dark:bg-violet-500/15 dark:text-violet-100", brandChipBadge.violet),
         label: "Awaiting approval",
         Icon: ShieldAlert,
       };
@@ -674,6 +700,7 @@ function TaskTreeNode({
   skippedClientKeys,
   showSelection,
   onToggleSelection,
+  onInspect,
 }: {
   node: SuggestedTaskTreeNode;
   createdByClientKey: ReadonlyMap<string, SuggestTasksResultCreatedTask>;
@@ -685,6 +712,7 @@ function TaskTreeNode({
   skippedClientKeys?: ReadonlySet<string>;
   showSelection?: boolean;
   onToggleSelection?: (node: SuggestedTaskTreeNode, checked: boolean) => void;
+  onInspect?: (node: SuggestedTaskTreeNode) => void;
 }) {
   const visibleChildren = node.children.filter((child) => !child.task.hiddenInPreview);
   const hiddenChildCount = node.children
@@ -729,7 +757,11 @@ function TaskTreeNode({
                   className="mt-0.5"
                 />
               ) : null}
-              <div className="min-w-0 flex-1">
+              <button
+                type="button"
+                onClick={() => onInspect?.(node)}
+                className="min-w-0 flex-1 cursor-pointer rounded-xs text-left transition-colors hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
                 <div className="flex min-w-0 items-center gap-1.5">
                   {/* PAP-411: priority UI hidden behind SHOW_TASK_PRIORITY_UI. */}
                   {SHOW_TASK_PRIORITY_UI && node.task.priority ? (
@@ -752,20 +784,20 @@ function TaskTreeNode({
                     {node.task.description}
                   </p>
                 ) : null}
-              </div>
+              </button>
             </div>
           </div>
 
           {createdTask?.issueId ? (
             <Link
               to={`/issues/${createdTask.identifier ?? createdTask.issueId}`}
-              className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-emerald-500/50 bg-emerald-500/10 px-2.5 py-1 text-(length:--text-micro) font-medium text-emerald-900 transition-colors hover:bg-emerald-500/15 dark:text-emerald-100"
+              className={`inline-flex shrink-0 items-center gap-1 rounded-sm border ${uiStyle("border-emerald-500/50 bg-emerald-500/10 px-2.5 py-1 text-(length:--text-micro) font-medium text-emerald-900 transition-colors hover:bg-emerald-500/15 dark:text-emerald-100", "border-success/40 bg-success-surface px-2.5 py-1 text-(length:--text-micro) font-medium text-success transition-colors hover:bg-success/15")}`}
             >
               {createdTask.identifier ?? createdTask.issueId.slice(0, 8)}
               <ChevronRight className="h-3 w-3" />
             </Link>
           ) : isSkipped ? (
-            <span className="inline-flex shrink-0 items-center rounded-sm border border-amber-500/60 bg-amber-500/10 px-2.5 py-1 text-(length:--text-micro) font-medium text-amber-900 dark:text-amber-100">
+            <span className={`inline-flex shrink-0 items-center rounded-sm border ${uiStyle("border-amber-500/60 bg-amber-500/10 px-2.5 py-1 text-(length:--text-micro) font-medium text-amber-900 dark:text-amber-100", "border-warning/40 bg-warning-surface px-2.5 py-1 text-(length:--text-micro) font-medium text-warning")}`}>
               Skipped
             </span>
           ) : null}
@@ -789,7 +821,7 @@ function TaskTreeNode({
         ) : null}
 
         {hiddenChildCount > 0 ? (
-          <div className="mt-2 flex items-center gap-2 rounded-sm border border-amber-500/60 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100">
+          <div className={`mt-2 flex items-center gap-2 rounded-sm border ${uiStyle("border-amber-500/60 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100", "border-warning/40 bg-warning-surface px-3 py-2 text-xs text-warning")}`}>
             <GitBranch className="h-3.5 w-3.5 shrink-0" />
             <span>
               {hiddenChildCount === 1
@@ -815,6 +847,7 @@ function TaskTreeNode({
               skippedClientKeys={skippedClientKeys}
               showSelection={showSelection}
               onToggleSelection={onToggleSelection}
+              onInspect={onInspect}
             />
           ))}
         </>
@@ -830,6 +863,7 @@ function SuggestTasksCard({
   agentMap,
   currentUserId,
   userLabelMap,
+  externalReferences,
   onAcceptInteraction,
   onRejectInteraction,
 }: {
@@ -839,6 +873,7 @@ function SuggestTasksCard({
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  externalReferences?: MarkdownExternalReferenceMap;
   onAcceptInteraction?: (
     interaction: SuggestTasksInteraction,
     selectedClientKeys?: string[],
@@ -850,6 +885,9 @@ function SuggestTasksCard({
 }) {
   const [rejecting, setRejecting] = useState(false);
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
+  const [inspectedClientKey, setInspectedClientKey] = useState<string | null>(
+    null,
+  );
   const [rejectReason, setRejectReason] = useState(
     interaction.result?.rejectionReason ?? "",
   );
@@ -862,12 +900,13 @@ function SuggestTasksCard({
     }
   }, [interaction.result?.rejectionReason, interaction.status]);
 
-  const roots = useMemo(
-    () =>
-      buildSuggestedTaskTree(interaction.payload.tasks).filter(
-        (node) => !node.task.hiddenInPreview,
-      ),
+  const allRoots = useMemo(
+    () => buildSuggestedTaskTree(interaction.payload.tasks),
     [interaction.payload.tasks],
+  );
+  const roots = useMemo(
+    () => allRoots.filter((node) => !node.task.hiddenInPreview),
+    [allRoots],
   );
   const createdByClientKey = useMemo(
     () => createdTaskMap(interaction.result?.createdTasks),
@@ -893,6 +932,34 @@ function SuggestTasksCard({
   const taskByClientKey = useMemo(
     () => new Map(interaction.payload.tasks.map((task) => [task.clientKey, task] as const)),
     [interaction.payload.tasks],
+  );
+  const inspectedNode = useMemo(
+    () => findSuggestedTaskTreeNode(allRoots, inspectedClientKey),
+    [allRoots, inspectedClientKey],
+  );
+  const inspectedParentTitle = inspectedNode?.task.parentClientKey
+    ? (taskByClientKey.get(inspectedNode.task.parentClientKey)?.title ?? null)
+    : null;
+  const detailDialog = (
+    <SuggestedTaskDetailDialog
+      node={inspectedNode}
+      parentTitle={inspectedParentTitle}
+      onOpenChange={(open) => {
+        if (!open) setInspectedClientKey(null);
+      }}
+      onInspectNode={(target) => setInspectedClientKey(target.task.clientKey)}
+      selected={
+        inspectedNode ? selectedClientKeys.has(inspectedNode.task.clientKey) : false
+      }
+      onToggleSelection={
+        interaction.status === "pending" ? handleToggleSelection : undefined
+      }
+      selectionDisabled={working !== null}
+      agentMap={agentMap}
+      currentUserId={currentUserId}
+      userLabelMap={userLabelMap}
+      externalReferences={externalReferences}
+    />
   );
   const selectedCount = selectedClientKeys.size;
   const [actionError, setActionError] = useState<string | null>(null);
@@ -980,10 +1047,14 @@ function SuggestTasksCard({
                     aria-label={`Include ${task.title}`}
                     className="mt-0.5"
                   />
-                  <span className="flex min-w-0 flex-col gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setInspectedClientKey(task.clientKey)}
+                    className="-mx-1.5 -my-0.5 flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-sm px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
                     <span className="text-(length:--text-compact) font-medium leading-5 text-foreground">{task.title}</span>
                     {meta ? <span className="text-xs leading-4.5 text-muted-foreground">{meta}</span> : null}
-                  </span>
+                  </button>
                 </div>
               );
             })}
@@ -994,6 +1065,7 @@ function SuggestTasksCard({
             {ownersShown ? " · Creates tasks with the owners shown" : ""}
           </NeedsYouPanelNote>
         </DecisionPanel>
+        {detailDialog}
         <DecisionCardFooter leading={footerSlot}>
           <Button size="sm" variant="ghost" disabled={!onRejectInteraction || working !== null} onClick={() => void handleReject()}>
             {working === "reject" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />Declining…</> : "Decline all"}
@@ -1029,13 +1101,15 @@ function SuggestTasksCard({
             skippedClientKeys={skippedClientKeys}
             showSelection={interaction.status === "pending"}
             onToggleSelection={handleToggleSelection}
+            onInspect={(target) => setInspectedClientKey(target.task.clientKey)}
           />
         ))}
       </div>
+      {detailDialog}
 
       {interaction.status === "accepted" ? (
-        <div className="rounded-sm border border-emerald-500/60 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-100">
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-emerald-700">
+        <div className={uiStyle("rounded-sm border border-emerald-500/60 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-100", "rounded-sm border border-success/40 bg-success-surface px-4 py-3 text-sm text-success")}>
+          <div className={`text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-emerald-700", "text-success")}`}>
             Resolution summary
           </div>
           <p className="mt-1 leading-6">
@@ -1047,13 +1121,13 @@ function SuggestTasksCard({
       ) : null}
 
       {interaction.status === "rejected" ? (
-        <div className="rounded-sm border border-rose-500/60 bg-rose-500/10 px-4 py-3 text-sm text-rose-900 dark:text-rose-100">
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-rose-700">
+        <div className={uiStyle("rounded-sm border border-rose-500/60 bg-rose-500/10 px-4 py-3 text-sm text-rose-900 dark:text-rose-100", "rounded-sm border border-destructive/40 bg-danger-surface px-4 py-3 text-sm text-destructive")}>
+          <div className={`text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-rose-700", "text-destructive")}`}>
             Rejection reason
           </div>
           <p className={cn(
             "mt-1 leading-6",
-            !interaction.result?.rejectionReason && "text-rose-900/75",
+            !interaction.result?.rejectionReason && uiStyle("text-rose-900/75", "text-destructive"),
           )}>
             {interaction.result?.rejectionReason || "No reason provided."}
           </p>
@@ -1150,6 +1224,17 @@ function SuggestTasksCard({
   );
 }
 
+function isInteractiveQuestionOptionChild(
+  target: EventTarget | null,
+  container: HTMLElement,
+): boolean {
+  if (!(target instanceof Element)) return false;
+  const interactive = target.closest(
+    "a, button, [data-markdown-image], input, textarea, [contenteditable='true']",
+  );
+  return Boolean(interactive && interactive !== container && container.contains(interactive));
+}
+
 function QuestionOptionButton({
   id,
   compact = false,
@@ -1158,6 +1243,7 @@ function QuestionOptionButton({
   selected,
   selectionMode,
   onClick,
+  onImageClick,
 }: {
   id: string;
   compact?: boolean;
@@ -1166,47 +1252,77 @@ function QuestionOptionButton({
   selected: boolean;
   selectionMode: "single" | "multi";
   onClick: () => void;
+  onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
   return (
-    <button
-      type="button"
+    <div
       role={selectionMode === "single" ? "radio" : "checkbox"}
       aria-checked={selected}
+      tabIndex={0}
       className={cn(
-        compact ? "flex w-full items-start gap-2.5 rounded-sm px-1 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring" : "w-full rounded-sm border px-4 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-(length:--rad-3) focus-visible:ring-ring/50",
-        compact ? (selected ? "text-foreground" : "text-muted-foreground hover:text-foreground") : selected
-          ? "border-sky-500/80 bg-sky-500/10 text-sky-950 dark:border-sky-400/80 dark:bg-sky-400/15 dark:text-sky-50"
-          : "border-border/70 bg-transparent text-foreground hover:border-sky-500/70 hover:bg-sky-500/10 dark:hover:border-sky-400/70 dark:hover:bg-sky-400/10",
+        compact
+          ? "flex w-full cursor-pointer items-start gap-2.5 rounded-sm px-1 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          : "w-full cursor-pointer rounded-sm border px-4 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-(length:--rad-3) focus-visible:ring-ring/50",
+        compact
+          ? selected
+            ? uiStyle("text-foreground", "bg-selected text-foreground")
+            : uiStyle("text-muted-foreground hover:text-foreground", "text-foreground hover:bg-muted-highlight")
+          : selected
+            ? uiStyle("border-sky-500/80 bg-sky-500/10 text-sky-950 dark:border-sky-400/80 dark:bg-sky-400/15 dark:text-sky-50", "border-input bg-selected text-foreground")
+            : uiStyle("border-border/70 bg-transparent text-foreground hover:border-sky-500/70 hover:bg-sky-500/10 dark:hover:border-sky-400/70 dark:hover:bg-sky-400/10", "border-border bg-transparent text-foreground hover:border-input hover:bg-muted"),
       )}
       id={id}
-      onClick={onClick}
+      onClick={(event) => {
+        if (isInteractiveQuestionOptionChild(event.target, event.currentTarget)) return;
+        onClick();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        if (isInteractiveQuestionOptionChild(event.target, event.currentTarget)) return;
+        event.preventDefault();
+        onClick();
+      }}
     >
-      {compact ? <span aria-hidden="true" className={cn("mt-0.5 flex size-4 shrink-0 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? "border-foreground" : "border-muted-foreground/50")}>
-        {selected ? <span className={cn("size-2 bg-foreground", selectionMode === "single" ? "rounded-full" : "rounded-xs")} /> : null}
+      {compact ? <span aria-hidden="true" className={cn("mt-0.5 flex size-4 shrink-0 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))}>
+        {selected ? <span className={cn("size-2", uiStyle("bg-foreground", "bg-interactive"), selectionMode === "single" ? "rounded-full" : "rounded-xs")} /> : null}
       </span> : null}
       <div className={compact ? "min-w-0" : "contents"}>
       <div
         className={cn(
           compact ? "text-(length:--text-compact) leading-5" : "text-sm font-medium",
-          compact ? undefined : selected ? "text-sky-950 dark:text-sky-50" : "text-foreground",
+          compact ? undefined : selected ? uiStyle("text-sky-950 dark:text-sky-50", "text-foreground") : "text-foreground",
         )}
       >
-        {label}
+        <MarkdownBody
+          mediaMode="render"
+          linkIssueReferences={true}
+          onImageClick={onImageClick}
+          className="tc-question-markdown-inline"
+        >
+          {label}
+        </MarkdownBody>
       </div>
       {description ? (
         <div
           className={cn(
             compact ? "text-xs leading-4.5" : "mt-1 text-sm leading-6",
             selected && !compact
-              ? "text-sky-900/80 dark:text-sky-100/80"
+              ? uiStyle("text-sky-900/80 dark:text-sky-100/80", "text-muted-foreground")
               : "text-muted-foreground",
           )}
         >
-          {description}
+          <MarkdownBody
+            mediaMode="render"
+            linkIssueReferences={true}
+            onImageClick={onImageClick}
+            className="tc-question-markdown"
+          >
+            {description}
+          </MarkdownBody>
         </div>
       ) : null}
       </div>
-    </button>
+    </div>
   );
 }
 
@@ -1217,6 +1333,7 @@ function AskUserQuestionsCard({
   questionView,
   compact = false,
   onSubmitInteractionAnswers,
+  onUploadImage,
   onCancelInteraction,
   externalReferences,
 }: {
@@ -1225,6 +1342,7 @@ function AskUserQuestionsCard({
   draftKey?: string;
   questionView?: QuestionView;
   compact?: boolean;
+  onUploadImage?: (file: File) => Promise<string>;
   onSubmitInteractionAnswers?: (
     interaction: AskUserQuestionsInteraction,
     answers: AskUserQuestionsAnswer[],
@@ -1235,7 +1353,7 @@ function AskUserQuestionsCard({
   externalReferences?: MarkdownExternalReferenceMap;
 }) {
   const legacyKey = !interaction.payload.questionSet && !isOnboardingWelcomeChoice(interaction) && interaction.status === "pending" ? draftKey : undefined;
-  const { draft, update } = useQuestionDraft(legacyKey, questionView, interaction.payload.questions.length, () => ({
+  const { draft, latestDraft, update } = useQuestionDraft(legacyKey, questionView, interaction.payload.questions.length, () => ({
     page: 0,
     answers: Object.fromEntries((interaction.result?.answers ?? []).map(answer => [answer.questionId, {
       selectedOptionIds: answer.optionIds,
@@ -1260,6 +1378,19 @@ function AskUserQuestionsCard({
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
+  const openGallery = useContext(IssueGalleryContext);
+  const [lightboxImage, setLightboxImage] = useState<GalleryMediaItem | null>(null);
+  const lightboxTriggerRef = useRef<HTMLImageElement | null>(null);
+  function handleImageClick(src: string, element: HTMLImageElement) {
+    if (openGallery?.(src)) return;
+    lightboxTriggerRef.current = element;
+    setLightboxImage({
+      id: src,
+      contentPath: src,
+      contentType: "image/*",
+      originalFilename: element.alt || "Image",
+    });
+  }
 
   useEffect(() => {
     if (interaction.status !== "pending") retireQuestionDraft(draftKey);
@@ -1267,7 +1398,31 @@ function AskUserQuestionsCard({
 
   const questions = interaction.payload.questions;
   const requiredQuestions = questions.filter((question) => question.required);
-  const canSubmit = requiredQuestions.every(
+  const [uploadingQuestions, setUploadingQuestions] = useState<ReadonlySet<string>>(new Set());
+  const imageKey = draftKey ?? interaction.id;
+  const images = useMemo(() => questionImages(imageKey), [imageKey]);
+  const uploadImage = onSubmitInteractionAnswers ? onUploadImage ?? (async (file: File) =>
+    (await issuesApi.uploadAttachment(interaction.companyId, interaction.issueId, file, null)).contentPath
+  ) : undefined;
+  function writtenField(question: typeof questions[number]) {
+    return <TaskChatRichInput
+      questionAnswer
+      ariaLabelledBy={`${interaction.id}-${question.id}-prompt`}
+      value={draft.answers[question.id]?.customText ?? ""}
+      placeholder="Type your answer"
+      disabled={!onSubmitInteractionAnswers || working || cancelling}
+      onChange={value => editOther(question.id, value)}
+      imageUploadHandler={uploadImage && images.stage}
+      imagePreviewHandler={images.preview}
+      onUploadingChange={uploading => setUploadingQuestions(current => {
+        const next = new Set(current);
+        if (uploading) next.add(question.id);
+        else next.delete(question.id);
+        return next;
+      })}
+    />;
+  }
+  const canSubmit = uploadingQuestions.size === 0 && requiredQuestions.every(
     (question) =>
       (draft.answers[question.id]?.selectedOptionIds ?? []).length > 0
       || (
@@ -1282,6 +1437,7 @@ function AskUserQuestionsCard({
     selectionMode: "single" | "multi",
     isFreeText = false,
   ) {
+    if (uploadingQuestions.has(questionId) || !onSubmitInteractionAnswers || working || cancelling) return;
     const page = questions.findIndex(q => q.id === questionId);
     update(current => {
       const answer = current.answers[questionId] ?? {};
@@ -1306,20 +1462,21 @@ function AskUserQuestionsCard({
     setWorking(true);
     setActionError(null);
     try {
-      await onSubmitInteractionAnswers(
-        interaction,
-        questions.map((question) => {
-          const otherText = otherActiveQuestions[question.id] === true
-            ? draft.answers[question.id]?.customText?.trim() ?? ""
-            : "";
-          return {
+      await images.send(async () => {
+        const { answers: currentAnswers, customActive } = latestDraft();
+        const answers: AskUserQuestionsAnswer[] = [];
+        for (const question of questions) {
+          const text = customActive[question.id] && currentAnswers[question.id]?.customText?.trim();
+          answers.push({
             questionId: question.id,
-            optionIds: draft.answers[question.id]?.selectedOptionIds ?? [],
-            ...(otherText ? { otherText } : {}),
-          };
-        }),
-      );
+            optionIds: currentAnswers[question.id]?.selectedOptionIds ?? [],
+            ...(text ? { otherText: await images.prepare(text, uploadImage) } : {}),
+          });
+        }
+        return answers;
+      }, answers => onSubmitInteractionAnswers(interaction, answers));
       retireQuestionDraft(draftKey);
+      await images.clear();
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       setActionError(resolutionErrorMessage(error));
@@ -1335,6 +1492,7 @@ function AskUserQuestionsCard({
     try {
       await onCancelInteraction(interaction);
       retireQuestionDraft(draftKey);
+      await images.clear();
     } catch (error) {
       setActionError(resolutionErrorMessage(error));
     } finally {
@@ -1345,9 +1503,9 @@ function AskUserQuestionsCard({
   // A compact card asks once (its title, or the only question) and lists the
   // questions in its panel, numbered when there are several (PAP-775).
   const questionSet = interaction.payload.questionSet;
-  const onlyPrompt = (questionSet ? questionSet.questions : questions).length === 1
-    ? (questionSet ? questionSet.questions[0]?.prompt : questions[0]?.prompt)?.trim() || null
-    : null;
+  const displayedQuestions = questionSet?.questions ?? questions;
+  const onlyQuestion = displayedQuestions.length === 1 ? displayedQuestions[0] : undefined;
+  const onlyPrompt = onlyQuestion?.prompt?.trim() || null;
   // With one question whose title is the same ask, the question is the heading and the panel does not repeat it. A
   // title that differs in any word or symbol ("€500" against "$500") heads the card above the question, as does the
   // title of a card with several questions: no word comparison can prove that a different title adds nothing.
@@ -1372,7 +1530,13 @@ function AskUserQuestionsCard({
             : `${questions.length} questions`}
         </span>
       </div> : interaction.status === "pending" ? <div className="space-y-3">
-        <CompactDecisionAsk><PromptText>{compactAsk}</PromptText></CompactDecisionAsk>
+        <CompactDecisionAsk id={promptStated && onlyQuestion ? `${interaction.id}-${onlyQuestion.id}-prompt` : undefined}>
+          {promptStated && questionSet ? (
+            <MarkdownBody mediaMode="render" onImageClick={handleImageClick} className="tc-question-markdown">
+              {compactAsk}
+            </MarkdownBody>
+          ) : <PromptText>{compactAsk}</PromptText>}
+        </CompactDecisionAsk>
         <CompactDecisionNote note={compactDecisionNote(interaction, [compactAsk, ...drawnTexts])} />
       </div> : null}
 
@@ -1387,18 +1551,34 @@ function AskUserQuestionsCard({
           errorMessage={resolutionErrorMessage}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
           onCancelInteraction={onCancelInteraction}
+          onUploadImage={uploadImage}
         />
       ) : interaction.status === "pending" ? (
         <div ref={legacyPanel} className="space-y-4">
           {compact ? <DecisionPanel>{questions.map((question, index) => (
             <div key={question.id} data-question-index={index} className="flex flex-col gap-1.5">
-              <div className="text-(length:--text-compact) leading-5">
-                <div id={`${interaction.id}-${question.id}-prompt`} className={cn("font-medium text-foreground", promptStated && "sr-only")}>
-                  {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
-                </div>
-                <span aria-hidden className="text-muted-foreground">{promptStated ? "" : " · "}{question.required ? "Required" : "Optional"}</span>
+              <div className={cn("text-(length:--text-compact) leading-5", uiRefresh && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
+                {!promptStated ? (
+                  <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
+                    {questions.length > 1 ? `${index + 1}. ` : ""}<PromptText>{question.prompt}</PromptText>
+                  </div>
+                ) : null}
+                <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
+                  {uiRefresh || promptStated ? null : " · "}{question.required ? "Required" : "Optional"}
+                </span>
               </div>
-              {question.helpText ? <span className="text-xs leading-4.5 text-muted-foreground">{question.helpText}</span> : null}
+              {question.helpText ? (
+                <div className="text-xs leading-4.5 text-muted-foreground">
+                  <MarkdownBody
+                    mediaMode="render"
+                    linkIssueReferences={true}
+                    onImageClick={handleImageClick}
+                    className="tc-question-markdown"
+                  >
+                    {question.helpText}
+                  </MarkdownBody>
+                </div>
+              ) : null}
               <span className="sr-only" id={`${interaction.id}-${question.id}-requirements`}>
                 {question.selectionMode === "single" ? "Choose one answer." : "Choose one or more answers."} {question.required ? "Required." : "Optional."}
               </span>
@@ -1424,6 +1604,7 @@ function AskUserQuestionsCard({
                       selected={optionSelected}
                       selectionMode={question.selectionMode}
                       onClick={() => toggleOption(question.id, option.id, question.selectionMode, isFreeText)}
+                      onImageClick={handleImageClick}
                     />
                   );
                 })}
@@ -1438,16 +1619,7 @@ function AskUserQuestionsCard({
                   />
                 )}
               </div>
-              {otherActiveQuestions[question.id] ? (
-                <Textarea
-                  aria-label={`Describe your answer for ${question.prompt}`}
-                  value={draft.answers[question.id]?.customText ?? ""}
-                  onChange={(event) =>
-                    editOther(question.id, event.target.value)}
-                  placeholder="Add context for the agent…"
-                  className="min-h-16 bg-card text-(length:--text-compact)"
-                />
-              ) : null}
+              {otherActiveQuestions[question.id] ? writtenField(question) : null}
             </div>
           ))}</DecisionPanel> : questions.map((question, index) => {
             const hasFreeTextOption = question.options.some(
@@ -1457,7 +1629,7 @@ function AskUserQuestionsCard({
             <div
               key={question.id}
               data-question-index={index}
-              className="rounded-2xl border border-border/70 bg-background/82 p-4 shadow-(--shadow-extract-9)"
+              className={`rounded-2xl border border-border/70 ${uiStyle("bg-background/82", "bg-card")} p-4 shadow-(--shadow-extract-9)`}
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1 basis-40">
@@ -1471,9 +1643,16 @@ function AskUserQuestionsCard({
                     <PromptText>{question.prompt}</PromptText>
                   </div>
                   {question.helpText ? (
-                    <p className="mt-1 text-sm leading-6 text-muted-foreground">
-                      {question.helpText}
-                    </p>
+                    <div className="mt-1 text-sm leading-6 text-muted-foreground">
+                      <MarkdownBody
+                        mediaMode="render"
+                        linkIssueReferences={true}
+                        onImageClick={handleImageClick}
+                        className="tc-question-markdown"
+                      >
+                        {question.helpText}
+                      </MarkdownBody>
+                    </div>
                   ) : null}
                 </div>
                 <TaskField
@@ -1505,18 +1684,9 @@ function AskUserQuestionsCard({
                           selectionMode={question.selectionMode}
                           onClick={() =>
                             toggleOption(question.id, option.id, question.selectionMode, isFreeText)}
+                          onImageClick={handleImageClick}
                         />
-                        {isFreeText && optionSelected ? (
-                          <Textarea
-                            aria-label={`Describe your answer for ${question.prompt}`}
-                            value={draft.answers[question.id]?.customText ?? ""}
-                            onChange={(event) =>
-                              editOther(question.id, event.target.value)}
-                            placeholder="Type your answer"
-                            className="min-h-24 bg-background text-sm"
-                            autoFocus
-                          />
-                        ) : null}
+                        {isFreeText && optionSelected ? writtenField(question) : null}
                       </div>
                     );
                   })}
@@ -1536,16 +1706,7 @@ function AskUserQuestionsCard({
                       onClick={() =>
                         toggleOption(question.id, OTHER_ANSWER_ID, question.selectionMode)}
                     />
-                    {otherActiveQuestions[question.id] ? (
-                      <Textarea
-                        aria-label={`Other answer for ${question.prompt}`}
-                        value={draft.answers[question.id]?.customText ?? ""}
-                        onChange={(event) =>
-                          editOther(question.id, event.target.value)}
-                        placeholder="Type your answer"
-                        className="min-h-24 bg-background text-sm"
-                      />
-                    ) : null}
+                    {otherActiveQuestions[question.id] ? writtenField(question) : null}
                   </div>
                 )}
                 </div>
@@ -1599,7 +1760,7 @@ function AskUserQuestionsCard({
           <InteractionActionError message={actionError} />
         </div>
       ) : interaction.status === "cancelled" ? (
-        <div className="rounded-2xl border border-rose-300/60 bg-rose-50/85 p-4 text-sm leading-6 text-rose-950 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-100">
+        <div className={uiStyle("rounded-2xl border border-rose-300/60 bg-rose-50/85 p-4 text-sm leading-6 text-rose-950 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-100", "rounded-2xl border border-destructive/40 bg-danger-surface p-4 text-sm leading-6 text-destructive")}>
           <div className="font-semibold">
             {interaction.result?.outcome === "withdrawn"
               ? questions.length === 1 ? "Question withdrawn" : "Questions withdrawn"
@@ -1614,7 +1775,7 @@ function AskUserQuestionsCard({
           )}
         </div>
       ) : interaction.status === "expired" ? (
-        <div className="rounded-2xl border border-amber-300/70 bg-amber-50/85 p-4 text-sm leading-6 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100">
+        <div className={uiStyle("rounded-2xl border border-amber-300/70 bg-amber-50/85 p-4 text-sm leading-6 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "rounded-2xl border border-warning/40 bg-warning-surface p-4 text-sm leading-6 text-warning")}>
           <div className="flex items-center gap-2 font-semibold">
             <AlertTriangle className="h-4 w-4" />
             {interaction.result?.outcome === "issue_closed"
@@ -1642,26 +1803,19 @@ function AskUserQuestionsCard({
       ) : (
         <div className="space-y-3">
           {questions.map((question) => {
-            const labels = getQuestionAnswerLabels({
-              question,
-              answers: interaction.result?.answers ?? [],
-            });
+            const answer = interaction.result?.answers.find(item => item.questionId === question.id);
+            const labels = answer?.optionIds.flatMap(id => question.options.find(option => option.id === id && !option.freeText)?.label ?? []) ?? [];
+            const canonical = questionSet?.questions.find(item => item.id === question.id);
             return (
               <div
                 key={question.id}
-                className="rounded-2xl border border-border/70 bg-background/82 p-4"
+                className={uiStyle("rounded-2xl border border-border/70 bg-background/82 p-4", "rounded-2xl border border-border/70 bg-card p-4")}
               >
                 <div className="text-sm font-semibold text-foreground">
                   {question.prompt}
                 </div>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {labels.length > 0 ? (
-                    labels.map((label) => (
-                      <TaskField key={label} label="Answer" value={label} />
-                    ))
-                  ) : (
-                    <span className="text-sm text-muted-foreground">No answer recorded.</span>
-                  )}
+                <div className="mt-2 text-sm text-foreground">
+                  <QuestionAnswerValue choices={labels} written={answer?.otherText} plain={canonical && hasTextConstraints(canonical)} />
                 </div>
               </div>
             );
@@ -1674,8 +1828,8 @@ function AskUserQuestionsCard({
           ) : null}
 
           {interaction.result?.summaryMarkdown ? (
-            <div className="rounded-2xl border border-emerald-300/60 bg-emerald-50/85 p-4">
-              <div className="mb-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-emerald-700">
+            <div className={`rounded-2xl border ${uiStyle("border-emerald-300/60 bg-emerald-50/85", "border-success/40 bg-success-surface")} p-4`}>
+              <div className={`mb-2 text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-emerald-700", "text-success")}`}>
                 Submitted summary
               </div>
               <MarkdownBody externalReferences={externalReferences}>{interaction.result.summaryMarkdown}</MarkdownBody>
@@ -1683,6 +1837,17 @@ function AskUserQuestionsCard({
           ) : null}
         </div>
       )}
+      {lightboxImage ? (
+        <ImageGalleryModal
+          items={[lightboxImage]}
+          initialIndex={0}
+          open
+          returnFocusRef={lightboxTriggerRef}
+          onOpenChange={(open) => {
+            if (!open) setLightboxImage(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -1746,7 +1911,7 @@ function RequestConfirmationTargetChip({
     tone === "default"
       ? "border-border/70 bg-transparent text-foreground"
       : "border-border/60 bg-transparent text-muted-foreground",
-    href && "transition-colors hover:border-sky-500/70 hover:bg-sky-500/10",
+    href && uiStyle("transition-colors hover:border-sky-500/70 hover:bg-sky-500/10", "transition-colors hover:border-input hover:bg-selected"),
   );
   const content = (
     <>
@@ -1788,8 +1953,8 @@ function RequestConfirmationResolution({
             <span className="font-medium">Confirmed</span>
             <RequestConfirmationTargetChip interaction={interaction} target={target} />
           </div>
-          <div className="rounded-sm border border-amber-500/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100">
-            <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-700">
+          <div className={uiStyle("rounded-sm border border-amber-500/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100", "rounded-sm border border-warning/40 bg-warning-surface px-4 py-3 text-sm text-warning")}>
+            <div className={`text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-amber-700", "text-warning")}`}>
               Agent resume failed
             </div>
             <p className="mt-1 leading-6">
@@ -1822,7 +1987,7 @@ function RequestConfirmationResolution({
           <RequestConfirmationTargetChip interaction={interaction} target={target} />
         </div>
         {interaction.result?.reason ? (
-          <div className="rounded-sm border-l-2 border-rose-500/70 bg-rose-500/10 px-3 py-2 text-sm leading-6 text-rose-900 dark:text-rose-100">
+          <div className={uiStyle("rounded-sm border-l-2 border-rose-500/70 bg-rose-500/10 px-3 py-2 text-sm leading-6 text-rose-900 dark:text-rose-100", "rounded-md border border-destructive/40 bg-danger-surface px-3 py-2 text-sm leading-6 text-destructive")}>
             <MarkdownBody>{interaction.result.reason}</MarkdownBody>
           </div>
         ) : null}
@@ -1848,7 +2013,7 @@ function RequestConfirmationResolution({
     const expiredByIssueClosed = outcome === "issue_closed";
     const expiredByTargetChange = outcome === "stale_target";
     return (
-      <div className="space-y-3 rounded-sm border border-amber-500/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100">
+      <div className={`space-y-3 rounded-sm border ${uiStyle("border-amber-500/60 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100", "border-warning/40 bg-warning-surface px-4 py-3 text-sm text-warning")}`}>
         {/*
          * issue_closed already carries its label in the header status badge
          * ("Expired · issue closed"), so this eyebrow would duplicate it
@@ -1856,7 +2021,7 @@ function RequestConfirmationResolution({
          * generically as "Expired".
          */}
         {expiredByIssueClosed ? null : (
-          <div className="text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-700">
+          <div className={`text-(length:--text-micro) font-semibold uppercase tracking-(--tracking-eyebrow) ${uiStyle("text-amber-700", "text-warning")}`}>
             {expiredByComment ? "Expired by comment" : "Expired by target change"}
           </div>
         )}
@@ -1868,7 +2033,7 @@ function RequestConfirmationResolution({
               : "The requested target changed before this confirmation was resolved."}
         </p>
         {expiredByComment && interaction.result?.commentId ? (
-          <Button asChild size="sm" variant="ghost" className="h-7 px-2 text-amber-950 hover:bg-amber-500/15 dark:text-amber-50">
+          <Button asChild size="sm" variant="ghost" className={uiStyle("h-7 px-2 text-amber-950 hover:bg-amber-500/15 dark:text-amber-50", "h-7 px-2 text-warning hover:bg-warning/15")}>
             <a href={`#comment-${interaction.result.commentId}`}>Jump to comment</a>
           </Button>
         ) : null}
@@ -1881,7 +2046,7 @@ function RequestConfirmationResolution({
             />
             {isDisplayableRequestConfirmationTarget(staleTarget)
             && isDisplayableRequestConfirmationTarget(target) ? (
-              <ChevronRight className="h-3.5 w-3.5 text-amber-700" />
+              <ChevronRight className={uiStyle("h-3.5 w-3.5 text-amber-700", "h-3.5 w-3.5 text-warning")} />
             ) : null}
             <RequestConfirmationTargetChip interaction={interaction} target={target} />
           </div>
@@ -2027,12 +2192,16 @@ function RequestToolActionCard({
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
   const isPending = state === "pending";
-  const variant = payload.risk === "destructive" ? "destructive" : "cta";
+  const isDestructive = payload.risk === "destructive";
+  const canRememberAction = !isDestructive && Boolean(payload.rememberActionScope);
+  const variant = isDestructive ? "destructive" : "cta";
   // This server projection is already redacted and bounded by the interaction schema.
   const inspectableArguments = typeof payload.argumentsSummaryJson === "string"
     && payload.argumentsSummaryJson.length <= 20_000 && payload.argumentsSummaryJson.trim().length > 0
     && typeof payload.argumentsHash === "string" && payload.argumentsHash.length <= 255
-    && payload.argumentsHash.trim().length > 0;
+    && payload.argumentsHash.trim().length > 0
+    ? payload.argumentsSummaryJson
+    : null;
 
 
   useEffect(() => {
@@ -2067,10 +2236,17 @@ function RequestToolActionCard({
           <CompactDecisionNote note={compactDecisionNote(interaction, [ask, payload.previewMarkdown])} />
           <DecisionPanel>
             <NeedsYouPanelRow icon={<Lock />} title={appName ? `${appName} · ${payload.toolDisplayName}` : payload.toolDisplayName} meta={previewIsLine ? preview.replace(/[*_`]/g, "") : toolArgumentsLine(payload.argumentsSummaryJson)} />
-            {preview && !previewIsLine ? <DecisionPanelMarkdown markdown={preview} lead={false} externalReferences={externalReferences} /> : null}
+            {preview && !previewIsLine ? (
+              <div
+                data-testid="tool-action-preview"
+                className="max-h-(--tc-tool-action-preview-max-h) overflow-auto overscroll-y-contain border-t border-border/60 pt-2 text-sm text-foreground"
+              >
+                <MarkdownBody className="paperclip-markdown-on-accent" externalReferences={externalReferences}>{preview}</MarkdownBody>
+              </div>
+            ) : null}
             {isPending ? inspectableArguments ? <details>
               <summary className="cursor-pointer text-xs font-medium text-muted-foreground">Arguments</summary>
-              <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{payload.argumentsSummaryJson}</pre>
+              <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{formatBoundedJsonText(inspectableArguments)}</pre>
               <ToolActionAuditHashCopy hash={payload.argumentsHash} />
             </details> : <p className="text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
             {isPending ? (
@@ -2086,13 +2262,13 @@ function RequestToolActionCard({
               {working === "reject" ? "Denying…" : "Deny"}
             </Button>
             <div className="inline-flex" role="group" aria-label="Approve request">
-              <Button size="sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
+              <Button size="sm" variant={isDestructive ? "destructive" : "default"} className={canRememberAction ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
                 {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Allowing…"}</> : "Allow once"}
               </Button>
-              {payload.rememberActionScope ? (
+              {canRememberAction ? (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button size="icon-sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
+                    <Button size="icon-sm" variant={isDestructive ? "destructive" : "default"} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
                       <ChevronDown className="h-4 w-4" />
                     </Button>
                   </DropdownMenuTrigger>
@@ -2117,8 +2293,10 @@ function RequestToolActionCard({
         <span role="img" aria-label={payload.appDisplayName || payload.toolDisplayName}>
           <AppLogo name={payload.appDisplayName || payload.toolDisplayName} size={36} />
         </span>
-        <div className="min-w-0 flex-1 space-y-1 text-sm">
-          <MarkdownBody externalReferences={externalReferences}>{payload.previewMarkdown || payload.toolDisplayName}</MarkdownBody>
+        <div className="min-w-0 flex-1 space-y-2 text-sm">
+          <div data-testid="tool-action-preview" className="max-h-(--tc-tool-action-preview-max-h) overflow-auto overscroll-y-contain">
+            <MarkdownBody externalReferences={externalReferences}>{payload.previewMarkdown || payload.toolDisplayName}</MarkdownBody>
+          </div>
           {!isPending ? <ToolActionResolution state={state} interaction={interaction} /> : null}
         </div>
       </div>
@@ -2127,8 +2305,8 @@ function RequestToolActionCard({
           <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
             Arguments
           </summary>
-          <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
-            {payload.argumentsSummaryJson}
+          <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
+            {formatBoundedJsonText(inspectableArguments)}
           </pre>
           <ToolActionAuditHashCopy hash={payload.argumentsHash} />
         </details>
@@ -2140,10 +2318,10 @@ function RequestToolActionCard({
             {working === "reject" ? "Declining…" : "Decline"}
           </Button>
           <div className="inline-flex" role="group" aria-label="Approve request">
-            <Button size="sm" variant={variant} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
+            <Button size="sm" variant={variant} className={canRememberAction ? "rounded-r-none" : undefined} aria-description={isDestructive ? "Destructive action — runs once immediately when approved." : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
               {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Approving…"}</> : "Approve & run"}
             </Button>
-            {payload.rememberActionScope ? (
+            {canRememberAction ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button size="icon-sm" variant={variant} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
@@ -2161,7 +2339,9 @@ function RequestToolActionCard({
           </div>
         </DecisionCardFooter>
       ) : <DecisionCardFooter leading={footerSlot} className="mt-3" />}
-      <InteractionActionError message={actionError} />
+      <div className={actionError ? "mt-2.5" : undefined}>
+        <InteractionActionError message={actionError} />
+      </div>
     </div>
   );
 }
@@ -2190,8 +2370,8 @@ function secretProposalCardState(
 function secretProposalStatusClasses(state: SecretProposalCardState) {
   if (state === "failed") {
     return {
-      shell: "border-2 border-red-500/80 bg-transparent",
-      badge: "border-red-500/60 bg-red-500/10 text-red-900 dark:bg-red-500/15 dark:text-red-100",
+      shell: uiStyle("border-2 border-red-500/80 bg-transparent", "border-2 border-destructive/40 bg-transparent"),
+      badge: uiStyle("border-red-500/60 bg-red-500/10 text-red-900 dark:bg-red-500/15 dark:text-red-100", brandChipBadge.red),
       label: "FAILED",
       Icon: XCircle,
     };
@@ -2270,11 +2450,11 @@ function SecretProposalResolution({
 
   if (state === "running") {
     return (
-      <div aria-live="polite" className="flex items-start gap-2 rounded-sm border border-amber-500/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100">
+      <div aria-live="polite" className={`flex items-start gap-2 rounded-sm border ${uiStyle("border-amber-500/50 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-100", "border-warning/40 bg-warning-surface px-4 py-3 text-sm text-warning")}`}>
         <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />
         <div>
           <div className="font-medium">Approved by {who} — creating the binding</div>
-          <p className="mt-1 text-amber-900/80 dark:text-amber-100/80">
+          <p className={uiStyle("mt-1 text-amber-900/80 dark:text-amber-100/80", "mt-1 text-warning")}>
             Paperclip is re-checking authority and the proposal snapshot before writing.
           </p>
         </div>
@@ -2284,11 +2464,11 @@ function SecretProposalResolution({
 
   if (state === "executed") {
     return (
-      <div aria-live="polite" className="flex items-start gap-2 rounded-sm border border-green-500/50 bg-green-500/10 px-4 py-3 text-sm text-green-900 dark:text-green-100">
+      <div aria-live="polite" className={`flex items-start gap-2 rounded-sm border ${uiStyle("border-green-500/50 bg-green-500/10 px-4 py-3 text-sm text-green-900 dark:text-green-100", "border-success/40 bg-success-surface px-4 py-3 text-sm text-success")}`}>
         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
         <div>
           <div className="font-medium">Binding created · approved by {who}</div>
-          <p className="mt-1 text-green-900/80 dark:text-green-100/80">
+          <p className={uiStyle("mt-1 text-green-900/80 dark:text-green-100/80", "mt-1 text-success")}>
             The target agent can now use the proposed config path{when ? ` · ${when}` : ""}.
           </p>
         </div>
@@ -2299,20 +2479,20 @@ function SecretProposalResolution({
   if (state === "failed") {
     const errorCode = result?.errorCode?.trim();
     return (
-      <div aria-live="assertive" className="space-y-2 rounded-sm border border-red-500/60 bg-red-500/10 px-4 py-3 text-sm text-red-900 dark:text-red-100">
+      <div aria-live="assertive" className={`space-y-2 rounded-sm border ${uiStyle("border-red-500/60 bg-red-500/10 px-4 py-3 text-sm text-red-900 dark:text-red-100", "border-destructive/40 bg-danger-surface px-4 py-3 text-sm text-destructive")}`}>
         <div className="flex items-start gap-2">
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
             <div className="font-semibold uppercase tracking-(--tracking-eyebrow)">
               FAILED · binding was not created
             </div>
-            <p className="mt-1 text-red-900/80 dark:text-red-100/80">
+            <p className={uiStyle("mt-1 text-red-900/80 dark:text-red-100/80", "mt-1 text-destructive")}>
               The request was accepted, but execution failed closed. No secret value was exposed.
             </p>
           </div>
         </div>
         {errorCode ? (
-          <div className="rounded-sm border border-red-500/50 bg-background/60 px-3 py-2">
+          <div className={`rounded-sm border ${uiStyle("border-red-500/50", "border-destructive/40")} bg-background/60 px-3 py-2`}>
             <span className="text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow)">
               Error code
             </span>{" "}
@@ -2326,16 +2506,16 @@ function SecretProposalResolution({
   if (state === "declined") {
     const reason = interaction.result?.reason?.trim();
     return (
-      <div className="space-y-2 rounded-sm border border-red-500/50 bg-red-500/10 px-4 py-3 text-sm text-red-900 dark:text-red-100">
+      <div className={`space-y-2 rounded-sm border ${uiStyle("border-red-500/50 bg-red-500/10 px-4 py-3 text-sm text-red-900 dark:text-red-100", "border-destructive/40 bg-danger-surface px-4 py-3 text-sm text-destructive")}`}>
         <div className="flex items-start gap-2">
           <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
             <div className="font-medium">Rejected by {who}</div>
-            <p className="mt-1 text-red-900/80 dark:text-red-100/80">The binding was not created.</p>
+            <p className={uiStyle("mt-1 text-red-900/80 dark:text-red-100/80", "mt-1 text-destructive")}>The binding was not created.</p>
           </div>
         </div>
         {reason ? (
-          <div className="rounded-sm border border-red-500/40 bg-background/60 px-3 py-2 text-foreground">
+          <div className={`rounded-sm border ${uiStyle("border-red-500/40", "border-destructive/40")} bg-background/60 px-3 py-2 text-foreground`}>
             <MarkdownBody>{reason}</MarkdownBody>
           </div>
         ) : null}
@@ -2683,7 +2863,7 @@ function ConfirmationActionRow({
             className={cn(
               "min-h-24 text-sm",
               compact ? "bg-card" : "bg-background",
-              attempted && reasonMissing && "border-rose-500 focus-visible:ring-rose-500/25",
+              attempted && reasonMissing && uiStyle("border-rose-500 focus-visible:ring-rose-500/25", "border-destructive/40 focus-visible:ring-destructive/25"),
             )}
           />
           {attempted && reasonMissing ? (
@@ -2743,8 +2923,8 @@ function connectionAuthorizationStatusClasses(
   switch (state) {
     case "actionable":
       return {
-        shell: "border-2 border-sky-500/70 bg-transparent",
-        badge: "border-sky-500/60 bg-sky-500/10 text-sky-900 dark:bg-sky-500/15 dark:text-sky-100",
+        shell: uiStyle("border-2 border-sky-500/70 bg-transparent", "border-2 border-info/40 bg-transparent"),
+        badge: uiStyle("border-sky-500/60 bg-sky-500/10 text-sky-900 dark:bg-sky-500/15 dark:text-sky-100", brandChipBadge.blue),
         label: "Action required",
         Icon: KeyRound,
       };
@@ -2759,8 +2939,8 @@ function connectionAuthorizationStatusClasses(
       };
     case "connected":
       return {
-        shell: "border-2 border-green-500/80 bg-transparent",
-        badge: "border-green-500/60 bg-green-500/10 text-green-900 dark:bg-green-500/15 dark:text-green-100",
+        shell: uiStyle("border-2 border-green-500/80 bg-transparent", "border-2 border-success/40 bg-transparent"),
+        badge: uiStyle("border-green-500/60 bg-green-500/10 text-green-900 dark:bg-green-500/15 dark:text-green-100", brandChipBadge.green),
         label: `${copy.providerName} connected`,
         Icon: CheckCircle2,
       };
@@ -3405,7 +3585,7 @@ function CheckboxOptionRow({
       htmlFor={id}
       className={cn(
         "flex cursor-pointer items-start gap-2.5 border-b border-border/60 px-3 py-2 last:border-b-0 transition-colors",
-        checked ? "bg-sky-500/10" : "hover:bg-sky-500/5",
+        checked ? uiStyle("bg-sky-500/10", "bg-selected") : uiStyle("hover:bg-sky-500/5", "hover:bg-muted"),
         disabled && "cursor-not-allowed opacity-60",
       )}
     >
@@ -3752,9 +3932,9 @@ const VERDICT_RESOLVED_LABEL: Record<RequestItemVerdictValue, string> = {
 function verdictChipClasses(verdict: RequestItemVerdictValue) {
   switch (verdict) {
     case "approve":
-      return "border-emerald-500/60 bg-emerald-500/10 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-100";
+      return uiStyle("border-emerald-500/60 bg-emerald-500/10 text-emerald-900 dark:bg-emerald-500/15 dark:text-emerald-100", brandChipBadge.green);
     case "reject":
-      return "border-rose-500/60 bg-rose-500/10 text-rose-900 dark:bg-rose-500/15 dark:text-rose-100";
+      return uiStyle("border-rose-500/60 bg-rose-500/10 text-rose-900 dark:bg-rose-500/15 dark:text-rose-100", brandChipBadge.red);
     default:
       return "border-border/70 bg-muted/40 text-muted-foreground";
   }
@@ -4040,7 +4220,7 @@ function RequestItemVerdictsCard({
                         onChange={(event) => setDraftReason(item.id, event.target.value)}
                         placeholder="Give the agent a reason so it can act on this item."
                         aria-invalid={attempted && invalidDraftIds.has(item.id)}
-                        className={cn("min-h-16 bg-card text-sm", attempted && invalidDraftIds.has(item.id) && "border-rose-500 focus-visible:ring-rose-500/25")}
+                        className={cn("min-h-16 bg-card text-sm", attempted && invalidDraftIds.has(item.id) && uiStyle("border-rose-500 focus-visible:ring-rose-500/25", "border-destructive/40 focus-visible:ring-destructive/25"))}
                       />
                       {attempted && invalidDraftIds.has(item.id) ? (
                         <span className="text-xs text-destructive">A reason is required to {VERDICT_LABEL[draft.verdict].toLowerCase()} this item.</span>
@@ -4092,7 +4272,7 @@ function RequestItemVerdictsCard({
 
       {/* Stale / superseded notice (S6) */}
       {isExpired ? (
-        <div className="rounded-sm border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100">
+        <div className={uiStyle("rounded-sm border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100", "rounded-sm border border-warning/40 bg-warning-surface px-3 py-2 text-sm text-warning")}>
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4" aria-hidden />
             {interaction.result?.outcome === "superseded_by_comment"
@@ -4190,7 +4370,7 @@ function RequestItemVerdictsCard({
                     aria-invalid={attempted && invalidDraftIds.has(item.id)}
                     className={cn(
                       "min-h-16 bg-background text-sm",
-                      attempted && invalidDraftIds.has(item.id) && "border-rose-500 focus-visible:ring-rose-500/25",
+                      attempted && invalidDraftIds.has(item.id) && uiStyle("border-rose-500 focus-visible:ring-rose-500/25", "border-destructive/40 focus-visible:ring-destructive/25"),
                     )}
                   />
                   {attempted && invalidDraftIds.has(item.id) ? (
@@ -4205,7 +4385,7 @@ function RequestItemVerdictsCard({
 
       {/* Complete summary (S5) */}
       {isComplete && !isExpired ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-sm border border-emerald-500/50 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-900 dark:text-emerald-100">
+        <div className={`flex flex-wrap items-center gap-2 rounded-sm border ${uiStyle("border-emerald-500/50 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-900 dark:text-emerald-100", "border-success/40 bg-success-surface px-3 py-2 text-sm text-success")}`}>
           <CheckCircle2 className="h-4 w-4" aria-hidden />
           <span className="font-medium">
             {progress.decided} decided · {progress.approved} approved · {progress.rejected} rejected
@@ -4275,7 +4455,7 @@ function VerdictProgressBadge({
     <div className="flex items-center gap-2">
       {/* Von Restorff accent when a draft reject is missing its reason */}
       {pendingReason ? (
-        <span className="inline-flex items-center gap-1 rounded-sm border border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-900 dark:text-amber-100">
+        <span className={`inline-flex items-center gap-1 rounded-sm border ${uiStyle("border-amber-500/60 bg-amber-500/10 px-1.5 py-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-amber-900 dark:text-amber-100", "border-warning/40 bg-warning-surface px-1.5 py-0.5 text-(length:--text-nano) font-semibold uppercase tracking-(--tracking-eyebrow) text-warning")}`}>
           <AlertTriangle className="h-3 w-3" aria-hidden />
           Reason needed
         </span>
@@ -4319,6 +4499,7 @@ export function IssueThreadInteractionCard({
   primaryActionOnRight,
   shareReviseDraft = false,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   onUploadImage,
   externalReferences,
 }: IssueThreadInteractionCardProps) {
@@ -4442,7 +4623,8 @@ export function IssueThreadInteractionCard({
         <div className={cn("p-4 space-y-3", ANALYTICS_MASK_CLASS)}>
           {interaction.status === "pending" ? <InteractionAudienceLine audience={audience} /> : null}
           <SuggestTasksCard interaction={interaction} agentMap={agentMap} currentUserId={currentUserId}
-            userLabelMap={userLabelMap} onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction} />
+            userLabelMap={userLabelMap} externalReferences={externalReferences}
+            onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction} />
         </div>
       </CoordinatorTaskCommitment>
     </InteractionAudienceContext.Provider>;
@@ -4521,13 +4703,15 @@ export function IssueThreadInteractionCard({
         ? "Tool approval requested"
         : interaction.kind === "request_item_verdicts"
           ? "Review these items"
-          : isPlan
-            ? "Plan review"
-            : "Confirmation requested";
+          : interaction.kind === "request_decision_view"
+            ? "Interactive review"
+            : isPlan
+              ? "Plan review"
+              : "Confirmation requested";
   // A Needs You card's ask says what to decide, not what kind of record it is.
   const compactTitle = interaction.title ?? (
     interaction.kind === "suggest_tasks" ? "Choose tasks to create"
-      : interaction.kind === "request_checkbox_confirmation" || interaction.kind === "request_item_verdicts" ? interaction.payload.prompt
+      : interaction.kind === "request_checkbox_confirmation" || interaction.kind === "request_item_verdicts" || interaction.kind === "request_decision_view" ? interaction.payload.prompt
       : interaction.kind === "connection_intent" ? interaction.payload.accessRequest
         ? `Grant ${interaction.payload.requestingAgentName} access to “${interaction.payload.accessRequest.connectionName}”?`
         : `Connect ${interaction.payload.serviceName}`
@@ -4635,11 +4819,13 @@ export function IssueThreadInteractionCard({
               agentMap={agentMap}
               currentUserId={currentUserId}
               userLabelMap={userLabelMap}
+              externalReferences={externalReferences}
               onAcceptInteraction={onAcceptInteraction}
               onRejectInteraction={onRejectInteraction}
             />
           ) : interaction.kind === "ask_user_questions" ? (
             <AskUserQuestionsCard
+              onUploadImage={onUploadImage}
               key={JSON.stringify([interaction.id, currentUserId, interaction.status])}
               draftKey={interactionQuestionDraftKey(interaction, currentUserId)}
               questionView={questionView}
@@ -4717,6 +4903,12 @@ export function IssueThreadInteractionCard({
               compact={compactDecision}
               onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
               externalReferences={externalReferences}
+            />
+          ) : interaction.kind === "request_decision_view" ? (
+            <DecisionViewCard
+              interaction={interaction}
+              onSubmitDecision={onSubmitInteractionDecision}
+              onCancelDecision={onCancelInteraction}
             />
           ) : (
             <RequestConfirmationCard

@@ -375,14 +375,17 @@ export function readCompletedAssistantMessageCandidate(input: {
   };
 }
 
-function readAcceptedSemanticSummary(resultJson: Record<string, unknown>, taskCancelled = false) {
+function readAcceptedSemanticSummary(
+  resultJson: Record<string, unknown>,
+  allowYielded = false,
+) {
   const candidates = semanticResultCandidates(resultJson);
   for (const candidate of candidates) {
     if (candidate.schema !== "paperclip.run_result.v1") continue;
     // A yielded result is a control-plane liveness fact, not a final assistant
     // response. Its summary belongs in diagnostics/system state while the
     // durable interaction card remains the user-facing surface.
-    if (candidate.reportedWorkDisposition === "yielded" && !taskCancelled) continue;
+    if (candidate.reportedWorkDisposition === "yielded" && !allowYielded) continue;
     const summary = readCommentText(candidate.summary);
     if (summary) return summary;
   }
@@ -555,6 +558,8 @@ function chooseHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
+  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  boardResponseTurnFinished?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
@@ -613,7 +618,10 @@ function chooseHeartbeatRunResponse(input: {
   const explicitProviderFinal = input.finalAgentMessage?.channel === "final";
   const compatibleTerminalAssistant =
     input.finalAgentMessage?.channel === "unknown";
-  const resolveCompletedUpstreamResponse = (allowCompatibility = true) => {
+  const resolveCompletedUpstreamResponse = (
+    allowCompatibility = true,
+    allowYieldedSemanticSummary = false,
+  ) => {
     if (
       explicitProviderFinal &&
       finalAgentText &&
@@ -661,7 +669,10 @@ function chooseHeartbeatRunResponse(input: {
       } satisfies ResolvedHeartbeatRunResponse;
     }
 
-    const semanticSummary = readAcceptedSemanticSummary(resultJson, input.taskCancelled);
+    const semanticSummary = readAcceptedSemanticSummary(
+      resultJson,
+      allowYieldedSemanticSummary || input.taskCancelled === true,
+    );
     if (semanticSummary) {
       return {
         text: semanticSummary,
@@ -732,7 +743,10 @@ function chooseHeartbeatRunResponse(input: {
         }),
       };
     }
-    const upstream = resolveCompletedUpstreamResponse();
+    const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
     if (upstream) {
       return {
         ...upstream,
@@ -791,6 +805,10 @@ function chooseHeartbeatRunResponse(input: {
   const nativeAnswer = input.taskCancelled && hasYieldedSemanticResult(resultJson) ? resolveCompletedUpstreamResponse()?.text
     : explicitProviderFinal && finalAgentText && !isStructuredSemanticResultText(finalAgentText) && !waitOwnsAnswer ? finalAgentText : null;
   const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && !!nativeAnswer && !holdsWholeLines(existingText, nativeAnswer);
+  // Only this resolver proves that a saved comment holds the final. Keep the exact event
+  // on reuse so a later input handback need not repeat that comparison on stored text.
+  const existingHoldsFinal = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
+    !isStructuredSemanticResultText(finalAgentText) && holdsWholeLines(existingText, finalAgentText);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
     .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", nativeAnswer!)), input.resultJson) : null;
@@ -805,6 +823,7 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("existing_issue_comment", {
         commentAction: "reuse",
         commentId: answerComment.id,
+        sourceEventId: input.finalAgentMessage?.sourceEventId,
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
       }),
       ...heldFinal(answerComment.id, answerText),
@@ -816,6 +835,7 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("existing_issue_comment", {
         commentAction: "reuse",
         commentId: input.existingComment.id,
+        sourceEventId: existingHoldsFinal ? input.finalAgentMessage?.sourceEventId : null,
         reasonCodes: ["explicit_non_progress_comment_precedence"],
       }),
       ...heldFinal(input.existingComment.id, existingText),
@@ -826,7 +846,7 @@ function chooseHeartbeatRunResponse(input: {
   // still emit terminal-looking prose while the control plane is yielding for
   // an interaction; keep that prose in activity and let the durable
   // interaction own the visible waiting state.
-  if (waitOwnsAnswer) {
+  if (waitOwnsAnswer && !input.boardResponseTurnFinished) {
     return {
       text: null,
       decision: decision("none", {
@@ -836,7 +856,10 @@ function chooseHeartbeatRunResponse(input: {
     };
   }
 
-  const upstream = resolveCompletedUpstreamResponse();
+  const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
   if (upstream) return upstream;
 
   const legacyText =

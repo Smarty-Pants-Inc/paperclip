@@ -15,6 +15,8 @@ import { HttpError, unprocessable } from "../errors.js";
  */
 export type ModelPolicyPoint = "hire" | "task_create" | "task_reassign";
 type Pick = { model: string; thinking: string; provider_family: string };
+/** The AI connection providers a pick may name: a Google (Gemini) connection's picks are its own, like the other two. */
+const MODEL_POLICY_PROVIDER_FAMILIES: readonly string[] = ["openai", "anthropic", "google"];
 type Row = { class: string; v1_roles: string[]; v2_roles: string[]; v2_agents: string[]; v2_points: string[]; allowed: Pick[] };
 type PolicyException = { seat_or_role: string; model: string; thinking: string; reason: string; recorded_by: string; until: string; link: string };
 export type ModelPolicy = { version: number; sha256: string; rows: Row[]; floors: Record<string, string>; exceptions: unknown[] };
@@ -72,7 +74,7 @@ function validate(raw: Record<string, unknown>): ModelPolicy {
     rowSeats.forEach(seat => v2Seats.add(seat));
     for (const pick of row.allowed as Record<string, unknown>[]) {
       if (!pick || !named(pick.model) || !MODEL_POLICY_LEVELS.includes(pick.thinking as string)
-        || !["openai", "anthropic"].includes(pick.provider_family as string)) {
+        || !MODEL_POLICY_PROVIDER_FAMILIES.includes(pick.provider_family as string)) {
         throw new Error(`invalid allowed pair in ${row.class as string}`);
       }
     }
@@ -173,7 +175,7 @@ export function assertModelPolicy(policy: ModelPolicy, request: {
 }): void {
   const role = named(request.role) ? request.role.trim() : "";
   const agentId = named(request.agentId) ? request.agentId.trim() : "";
-  const family = ["openai", "anthropic"].includes(request.providerFamily ?? "") ? request.providerFamily : null;
+  const family = MODEL_POLICY_PROVIDER_FAMILIES.includes(request.providerFamily ?? "") ? request.providerFamily : null;
   const subject = named(request.packageKey) ? `import:${request.packageKey}` : "";
   const packageKey = subject && !policy.rows.some(entry => [entry.class, ...entry.v1_roles, ...entry.v2_roles].includes(subject)) ? subject : "";
   // The agent first (an existing agent named in v2_agents), then its role at this point.

@@ -1,0 +1,1 @@
+ALTER TABLE "user_company_preferences" ADD COLUMN "primary_agent_listed" boolean DEFAULT true NOT NULL;

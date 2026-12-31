@@ -1,3 +1,4 @@
+import { textAsUuid } from "../../database-id-filter.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
@@ -41,6 +42,7 @@ import { RECOVERY_ORIGIN_KINDS } from "../recovery/index.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../recovery/review-path-recovery.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
+import { closedPlace } from "../new-private-root.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   normalizeIssueExecutionPolicy,
@@ -56,6 +58,8 @@ import {
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
 import { logger } from "../../middleware/logger.js";
+import { REFUSED_TEXT_STANDS_REASON } from "../issue-dependency-wakeups.js";
+import { refusedTextStandsForAgents } from "../native-runtime/refused-conversation.fork.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
@@ -161,6 +165,7 @@ export function createHeartbeatScheduling(
     priority: issues.priority,
     assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId,
+    conversationAgentId: issues.conversationAgentId, // Fork
     billingCode: issues.billingCode,
     executionPolicy: issues.executionPolicy,
     executionState: issues.executionState,
@@ -182,6 +187,7 @@ export function createHeartbeatScheduling(
     status: string;
     priority: string;
     assigneeAgentId: string | null;
+    conversationAgentId: string | null; // Fork
     assigneeUserId: string | null;
     billingCode: string | null;
     executionPolicy: Record<string, unknown> | null;
@@ -738,6 +744,13 @@ export function createHeartbeatScheduling(
     if (!targetAgentId) {
       throw conflict("Issue monitor has no agent target");
     }
+    // Fork: a due check of its own accord does not put a refused text to the model again. The check stays due, and is asked again
+    // later and later; a person's press goes on at once.
+    if (input.actorType === "system" && targetAgentId === claimed.assigneeAgentId && (!clearReason || recoveryPolicy === "wake_owner") &&
+        await refusedTextStandsForAgents(db, claimed)) {
+      await releaseIssueMonitorWithDiagnostic(claimed, input, { action: "issue.monitor_deferred", reason: REFUSED_TEXT_STANDS_REASON });
+      return { outcome: "skipped" as const, reason: REFUSED_TEXT_STANDS_REASON };
+    }
     const wakeReason = isProviderQuotaReviewMonitor
       ? EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON
       : input.wakeReason;
@@ -752,13 +765,16 @@ export function createHeartbeatScheduling(
       : {};
 
     if (clearReason) {
+      // A closed project takes no recovery task, so the owner is woken on the task itself.
+      const closed = recoveryPolicy === "create_recovery_issue"
+        && await closedPlace(db, claimed.companyId, { taskIds: [claimed.id] });
       return clearIssueMonitorAndRecover({
         claimed,
         policy,
         scheduledAtIso,
         nextAttemptCount,
         clearReason,
-        recoveryPolicy,
+        recoveryPolicy: closed ? "wake_owner" : recoveryPolicy,
         monitor,
         now: input.now,
         actorType: input.actorType,
@@ -1016,7 +1032,9 @@ export function createHeartbeatScheduling(
           or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
             where monitor_finalization.company_id = monitor_run.company_id
               and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure'))))`;
+              and monitor_finalization.phase not in ('committed', 'terminal_failure')
+              and not (monitor_finalization.result_id is null
+                and coalesce(monitor_finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
   }
 
   async function triggerIssueMonitor(
@@ -1238,7 +1256,7 @@ export function createHeartbeatScheduling(
       .innerJoin(
         issues,
         and(
-          sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
           eq(issues.companyId, agentTaskSessions.companyId),
           eq(issues.assigneeAgentId, agentTaskSessions.agentId),
         ),
@@ -1293,7 +1311,7 @@ export function createHeartbeatScheduling(
       .innerJoin(
         issues,
         and(
-          sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
           eq(issues.companyId, agentTaskSessions.companyId),
           eq(issues.assigneeAgentId, agentTaskSessions.agentId),
         ),

@@ -8,6 +8,7 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE } from "./native-agent-blocker.j
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE } from "./native-environment-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
 import { NATIVE_RUN_FAILED_RETRY_CAUSE, type NativeStatusDecision } from "./status-arbiter.js";
 
 function inputFreeRetry(issueId: string, excludedIds: string[]) {
@@ -27,7 +28,7 @@ function inputFreeRetry(issueId: string, excludedIds: string[]) {
  * certified retry of an applied status decision for one of these runs is retired, and only while it is
  * unstarted and carries no other input; a wake that has a run, or absorbed other input, is untouched. */
 export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
-  companyId: string; issueId: string; agentId: string; sourceRunIds: string[];
+  companyId: string; issueId: string; agentId: string; sourceRunIds: string[]; claimedToo?: true;
 }) {
   const pending = await unstartedNativeStatusRetryWhere(db, input);
   if (!pending) return;
@@ -39,11 +40,11 @@ export async function retireNativeStatusRetriesContinuedBy(db: Db, input: {
     finishedAt: new Date(), updatedAt: new Date() }).where(pending);
 }
 
-export async function unstartedNativeStatusRetryWhere(db: Pick<Db, "select">, input: {
+export function nativeStatusRetryIntents(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; sourceRunIds: string[];
 }) {
-  if (!input.sourceRunIds.length) return null;
-  const intents = await db.select({ id: agentWakeupRequests.id, key: agentWakeupRequests.idempotencyKey })
+  return db.select({ id: agentWakeupRequests.id, key: agentWakeupRequests.idempotencyKey,
+    status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
     .from(statusDecisions)
     .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.companyId, statusDecisions.companyId),
       eq(statusDecisionEffects.issueId, statusDecisions.issueId), eq(statusDecisionEffects.decisionId, statusDecisions.id)))
@@ -57,16 +58,32 @@ export async function unstartedNativeStatusRetryWhere(db: Pick<Db, "select">, in
       eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       sql`${agentWakeupRequests.idempotencyKey} = 'native-status:' || ${statusDecisions.id}::text || ':retry'`));
+}
+
+export async function unstartedNativeStatusRetryWhere(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; sourceRunIds: string[];
+  /** Fork: also a retry that a server has claimed and not sent yet. Admission asks again under the task's lock (nativeStatusRetryRetired). */
+  claimedToo?: true;
+}) {
+  if (!input.sourceRunIds.length) return null;
+  const intents = await nativeStatusRetryIntents(db, input);
   if (!intents.length) return null;
   return and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`, isNull(agentWakeupRequests.runId),
     eq(agentWakeupRequests.source, "automation"), eq(agentWakeupRequests.requestedByActorType, "system"),
     or(...intents.map(intent => and(eq(agentWakeupRequests.idempotencyKey, intent.key!), or(
-      and(eq(agentWakeupRequests.id, intent.id), eq(agentWakeupRequests.status, "queued"),
+      and(eq(agentWakeupRequests.id, intent.id), input.claimedToo ? inArray(agentWakeupRequests.status, ["queued", "claimed"]) : eq(agentWakeupRequests.status, "queued"),
         eq(agentWakeupRequests.requestedByActorId, "native-status-committer")),
       and(eq(agentWakeupRequests.requestedByActorId, `native-status-wake-dispatch:${intent.id}`),
         inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued"])))))),
     inputFreeRetry(input.issueId, intents.map(intent => intent.id)));
+}
+
+/** Fork: a later decision on the task retired this retry while a server was about to send it. */
+export async function nativeStatusRetryRetired(db: Db, input: { companyId: string; intentId: string }) {
+  const [intent] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
+    eq(agentWakeupRequests.id, input.intentId), eq(agentWakeupRequests.status, "cancelled"), eq(agentWakeupRequests.error, "native_status_retry_superseded"))).limit(1);
+  return Boolean(intent);
 }
 
 export async function nativeStatusRetryTakenOver(db: Db, input: {
@@ -147,7 +164,7 @@ export async function retireStoppedNativeStatusRetry(db: Db, wake: typeof agentW
 }
 
 const STOP_HELD_RETRY_CAUSES = [NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_ENVIRONMENT_BLOCKER_CODE,
-  NATIVE_AGENT_BLOCKER_CONTINUATION_CODE];
+  NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_TOOL_CALL_LIMIT_CODE];
 
 export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
   const held = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);

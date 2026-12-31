@@ -50,6 +50,8 @@ export interface RunnerExecutionDriver {
   ) => Promise<{
     connectUrl?: string;
     connection?: RunnerProcessConnection;
+    /** Optional read-only prefetch of the next ingress endpoint before activate(). */
+    prefetchEndpoint?: () => void;
     activate?: () => Promise<void> | void;
     ready?: () => Promise<void>;
     failure?: Promise<never>;
@@ -111,6 +113,7 @@ export interface RunnerExecutionDriver {
     processGroupId: number | null;
     startedAt: string | null;
     isAlive: () => Promise<boolean> | boolean;
+    readExitError?: () => Promise<Error | null> | Error | null;
     signal?: (signal: NodeJS.Signals) => Promise<boolean> | boolean;
   };
 }

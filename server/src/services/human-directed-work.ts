@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
+import { textAsUuid } from "../database-id-filter.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 
 /**
@@ -20,14 +21,24 @@ export async function withHumanDirectedWork(
   // Reassignment cancels the old request records in the assignment transaction.
   // Neither those records nor cancelled executions can lend authority to retries.
   // UNION ends a malformed retry cycle without a cap; LIMIT 1 keeps each retry link a primary-key lookup.
+  // Fork: a run's saved context can be megabytes. Read its task id once: OFFSET 0 keeps the read from being
+  // inlined into the comparison, which a generic plan may repeat for every task the agent holds.
+  const wakeIssueId = sql`coalesce(w.payload->>'issueId', w.payload->>'taskId',
+    w.payload->'_paperclipWakeContext'->>'issueId', w.payload->'_paperclipWakeContext'->>'taskId')`;
   const [issue] = await db.execute<{ id: string }>(sql`
-    WITH RECURSIVE current_task AS (
-      SELECT i.id, i.conversation_agent_id, i.conversation_user_id, r.id AS run_id
+    WITH RECURSIVE current_run AS MATERIALIZED (
+      SELECT r.id AS run_id, r.company_id, r.agent_id, ${textAsUuid(sql`run_snapshot.task_id`)} AS task_id
       FROM heartbeat_runs r
-      JOIN issues i ON i.id::text = coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')
-        AND i.company_id = r.company_id AND i.assignee_agent_id = r.agent_id
+      CROSS JOIN LATERAL (
+        SELECT coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') AS task_id OFFSET 0
+      ) run_snapshot
       WHERE r.id = ${input.runId}::uuid AND r.company_id = ${input.companyId}::uuid
         AND r.agent_id = ${input.agentId}::uuid AND r.status = 'running'
+    ), current_task AS MATERIALIZED (
+      SELECT i.id, i.conversation_agent_id, i.conversation_user_id, cr.run_id
+      FROM current_run cr
+      JOIN issues i ON i.id = cr.task_id
+        AND i.company_id = cr.company_id AND i.assignee_agent_id = cr.agent_id
     ), task_runs AS (
       SELECT r.id, r.retry_of_run_id
       FROM heartbeat_runs r JOIN current_task t ON t.run_id = r.id
@@ -41,10 +52,19 @@ export async function withHumanDirectedWork(
     SELECT t.id FROM current_task t
     WHERE (t.conversation_agent_id = ${input.agentId}::uuid AND t.conversation_user_id IS NOT NULL)
       OR EXISTS (
-        SELECT 1 FROM agent_wakeup_requests w
-        WHERE (w.run_id IN (SELECT id FROM task_runs) OR
-            (w.run_id IS NULL AND w.reason = 'issue_human_assignment' AND w.status = 'completed'))
-        AND w.company_id = ${input.companyId}::uuid AND w.agent_id = ${input.agentId}::uuid
+        -- Disjoint probes: run history by run_id, retained assignments by task.
+        -- Keep all authority checks common to both kinds of request.
+        SELECT 1 FROM (
+          (SELECT * FROM agent_wakeup_requests
+          WHERE run_id = ANY (ARRAY(SELECT id FROM task_runs)) AND company_id = ${input.companyId}::uuid
+          OFFSET 0)
+          UNION ALL
+          SELECT * FROM agent_wakeup_requests w
+          WHERE run_id IS NULL AND reason = 'issue_human_assignment' AND status = 'completed'
+            -- Bounded index key only. The full task id must still match below.
+            AND left(${wakeIssueId}, 36) = t.id::text
+        ) w
+        WHERE w.company_id = ${input.companyId}::uuid AND w.agent_id = ${input.agentId}::uuid
           AND w.requested_by_actor_type = 'user' AND nullif(trim(w.requested_by_actor_id), '') IS NOT NULL
           AND w.status NOT IN ('skipped', 'cancelled')
           -- The source is copied from server-owned context at admission, never
@@ -56,11 +76,12 @@ export async function withHumanDirectedWork(
             -- automation wakes. External connector receipts are excluded below.
             OR (NOT (w.payload ? '_paperclipWakeContext')
               AND w.source = 'assignment' AND w.reason = 'issue_assigned'))
-          AND coalesce(w.payload->>'issueId', w.payload->>'taskId',
-            w.payload->'_paperclipWakeContext'->>'issueId', w.payload->'_paperclipWakeContext'->>'taskId') = t.id::text
+          AND ${wakeIssueId} = t.id::text
           -- Connector sender attribution can also use a user id. Its durable
           -- inbound receipts are not authenticated board instructions.
           AND (w.idempotency_key IS NULL OR w.idempotency_key NOT LIKE 'chat-inbound:%')
+        -- Keep the probe correlated to this task, not a hash of every task's receipts.
+        OFFSET 0
       )
   `);
   return issue ? { ...resolution, humanDirectedIssueId: issue.id } : resolution;
