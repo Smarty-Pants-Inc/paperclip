@@ -48,6 +48,7 @@ import {
   type RetrySandboxPolicy,
   refusedForExportCleanup,
   oldConversationForRetry,
+  oldConversationOfTask,
   type OldConversation,
   jitteredResumeRetryDelayMs,
   nextResumeRetryBaseDelayMs,
@@ -2782,7 +2783,7 @@ function createSandboxEnvironmentDriver(
         // Why the conversation there could not be asked for. The start waits on that, not on a failed resume.
         let unreadHere: { error: unknown } | null = null;
         const oldConversation = input.retry?.mayGiveUpConversation && input.adapterType === "paperclip_runner" && reusableLease && canStop(reusableLease)
-          ? async () => conversation ??= await oldConversationForRetry({ db, lease: reusableLease, companyId: input.companyId,
+          ? async () => conversation ??= await oldConversationOfTask({ db, lease: reusableLease, companyId: input.companyId, issueId: input.issueId,
             tied: input.retry!.tied, onUnread: error => { unreadHere = { error }; } }) : undefined;
         const waitWhenUnread = () => {
           const failure = unreadHere as { error: unknown } | null;

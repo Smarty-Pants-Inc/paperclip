@@ -70,8 +70,9 @@ export interface RetrySandboxPolicy {
 
 /** `readable`: its backup is whole, holds the last turn of the sandbox's writer, and its key record opens. `given_up`: this
  * Retry goes on without it. `key_closed`: the backup is whole, but its key record does not open. `unread`: there is no answer
- * about the backup, because the store or the database did not give one. */
-export type OldConversation = "readable" | "given_up" | "key_closed" | "unread";
+ * about the backup, because the store or the database did not give one. `left_open`: this sandbox decides nothing about it
+ * (`oldConversationOfTask`). The start goes on elsewhere, reads the save itself, and waits for it if need be. */
+export type OldConversation = "readable" | "given_up" | "key_closed" | "unread" | "left_open";
 
 /**
  * What a person's Retry does about the conversation on a sandbox that has to be replaced. It is given up only when the check
@@ -79,10 +80,11 @@ export type OldConversation = "readable" | "given_up" | "key_closed" | "unread";
  * any other start. That holds for a Retry that starts a new conversation anyway too. `onUnread` gets the failure to wait on.
  */
 export async function oldConversationForRetry(input: { db: Db; lease: EnvironmentLease; companyId: string; tied: boolean;
-  onUnread?: (error: unknown) => void }): Promise<OldConversation> {
+  onUnread?: (error: unknown) => void; /** Fork: the start reads a save itself that the store does not give out now. */ startReads?: true }): Promise<OldConversation> {
   const { db, lease, companyId, tied } = input;
   try {
     const state = await reusableSandboxBackupState(db, lease, readReplaceBeforeReuseMarker(lease.metadata)?.predecessorRunId);
+    if (state === "unread" && input.startReads) return "left_open";
     if (state !== "current") return "given_up";
     const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!)!;
     return await nativeHarnessBackupKeyOpens({ db, companyId, scopeDigest: stamp.sessionScopeSha256, manifestSha256: stamp.manifestSha256 })
@@ -93,6 +95,15 @@ export async function oldConversationForRetry(input: { db: Db; lease: Environmen
     input.onUnread?.(error);
     return "unread";
   }
+}
+
+/**
+ * Fork: the same for the sandbox that this Retry would go on in. Two answers there are no "no". The store does not give the save out at the
+ * moment. Or the sandbox was used last by another task that shares the folder: its unsaved turn says nothing about this task's conversation.
+ */
+export async function oldConversationOfTask(input: Omit<Parameters<typeof oldConversationForRetry>[0], "startReads"> & { issueId: string | null }): Promise<OldConversation> {
+  const answer = await oldConversationForRetry({ ...input, startReads: true });
+  return answer === "given_up" && input.tied && input.lease.issueId !== input.issueId ? "left_open" : answer;
 }
 
 /** The stopped run was refused on this sandbox because the clean-up of a saved export kept failing there. */

@@ -372,8 +372,45 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
     await expectAnswerInOldConversation(first);
   }, 300_000);
 
+  // The provider calls the old sandbox expired, and does not say that it is gone.
+  const sandboxOutOfReach = () => {
+    const [old] = [...t.boxes.keys()];
+    t.provider.resume = id => id === old ? "expired" : undefined;
+    t.provider.inspect = () => "unknown";
+    return old!;
+  };
+
+  // The store has every turn, and only gives none out at the moment. That is no "no".
+  boxIt.each(["has a copy too", "has no copy"])("goes on in the saved conversation when the store does not give it out while she presses, and this server %s", async copy => {
+    const [first] = await t.wake();
+    await t.say(SECOND);
+    await ended();
+    expect((await t.runs()).map(run => run.status), await seen()).toEqual(["succeeded", "succeeded"]);
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).filter(row => row.status === "current").map(row => row.runId),
+      { timeout: 60_000 }).toEqual([(await t.runs()).at(-1)!.id]);
+    await closeSession();
+    await fallenStart();
+    if (copy === "has no copy") for (const session of readdirSync(t.controller)) rmSync(join(t.controller, session, "failover-backups"), { recursive: true, force: true });
+    const old = sandboxOutOfReach();
+    store.refuse = (_method, path) => path.includes("native-harness-backups") && 403;
+    await press();
+    await new Promise(resolve => setTimeout(resolve, 500));
+    await ended();
+    store.refuse = undefined;
+    // Without a copy that start has waited for the store, and the server's own next one goes on.
+    if (copy === "has no copy") expect(await t.heard(WORDS), await seen()).toBe(0);
+    await meanwhile();
+    expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+    expect(folder((await t.runs()).at(-1)!), "the task's own folder").toBe(folder(first!));
+    expect((await t.turns()).map(turn => turn.before), "it knows both turns before").toEqual([0, 1, 2]);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(ledger().at(-1)).toBe("turn 1\nturn 2\nturn 3\n");
+    expect(await said()).toEqual([]);
+    expect(t.boxes.has(old), "the old sandbox is kept").toBe(true);
+  }, 300_000);
+
   // Tasks of a project can share a folder, and so a sandbox. Its entry is then the last task's.
-  boxIt("goes on in the task's saved conversation when another task's turn from that sandbox is only on this server", async () => {
+  boxIt.each(["is gone", "is not seen destroyed"])("goes on in the task's saved conversation when another task's turn from that sandbox is only on this server, and the sandbox %s", async sandbox => {
     const remote = "https://git.example.invalid/team/", directory = await mkdtemp(join(fixture.current.runtimeRoot, "shared-")), projectId = randomUUID(), other = randomUUID();
     await mkdir(join(directory, "bin")); await mkdir(join(directory, "ledger.git"));
     await writeFile(join(directory, "bin/git"), `#!/bin/sh
@@ -406,9 +443,12 @@ exec /usr/bin/git -c 'url.file://${directory}/.insteadOf=${remote}' -c protocol.
       await expect.poll(() => copies().map(copy => copy.runId), { timeout: 60_000 }).toContain(theirs.heartbeatRunId);
       await markUnsaved(theirs);
       await fallenStart();
-      await loseSandbox();
+      const old = sandbox === "is gone" ? null : sandboxOutOfReach();
+      if (!old) await loseSandbox();
       await expectAnswerInOldConversation(first!);
-      expect(ledger()).toEqual(["turn 1\nturn 2\nturn 1\nturn 3\n"]);
+      expect(ledger().at(-1)).toBe("turn 1\nturn 2\nturn 1\nturn 3\n");
+      // It can hold the only copy of the other task's turn.
+      if (old) expect(t.boxes.has(old), "the old sandbox is kept").toBe(true);
     } finally { vi.stubEnv("PATH", path); }
   }, 300_000);
 
