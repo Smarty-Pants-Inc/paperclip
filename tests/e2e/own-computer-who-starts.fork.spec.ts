@@ -148,6 +148,30 @@ test("only she answers a question that her agent asks in the middle of its work"
   } finally { await worker.stop(); }
 });
 
+test("a teammate with a key of her other agent starts nothing, also while that agent works for her; what the agent itself asks for arrives", async () => {
+  const { company, anna, bob, agentId, worker, task, times, done, stillNothing } = await bakery();
+  try {
+    const finished = await task(anna), busyWith = { adapterType: "process", adapterConfig: { command: process.execPath, graceSec: 1, args: ["-e", "setTimeout(() => {}, 45_000)"] } };
+    await done(finished);
+    const helper = (await anna.ok("POST", `/companies/${company.id}/agents`, { name: "Anna's helper", role: "general", ...busyWith })).id as string;
+    const key = (await bob.ok("POST", `/agents/${helper}/keys`, { name: "Bob's program" })).token as string, before = times(finished);
+    const busy = await task(anna, { assigneeAgentId: helper });
+    // Every teammate can read which run is at work. With the key he can name it as his own.
+    let run: Json | undefined;
+    await expect.poll(async () => run = ((await bob.ok("GET", `/issues/${busy}/runs`)) as unknown as Json[]).find(run => run.status === "running"), { timeout: 60_000 }).toBeTruthy();
+    const answer = await call(`/issues/${finished}`, { method: "PATCH", headers: { authorization: `Bearer ${key}`, "x-paperclip-run-id": run!.runId ?? run!.id }, body: { status: "todo" } });
+    expect(answer.status, JSON.stringify(answer.json).slice(0, 300)).toBeLessThan(300);
+    await stillNothing(finished, before, "Bob reopened her task as her helper, while that worked for her");
+
+    // Nobody else holds a key of this one. What it asks for in her turn arrives.
+    const alone = (await anna.ok("POST", `/companies/${company.id}/agents`, { name: "Anna's second helper", role: "general", ...handsOn(company.id, agentId) })).id as string;
+    await task(anna, { assigneeAgentId: alone });
+    await expect.poll(async () => (await handedOn(anna, company.id, alone)).length, { timeout: 90_000 }).toBeGreaterThan(0);
+    const handed = (await handedOn(anna, company.id, alone))[0]!;
+    await expect.poll(() => times(handed), { timeout: 90_000 }).toBe(1);
+  } finally { await worker.stop(); }
+});
+
 test("a turn that nobody started doesn't count as hers, although she is the one the organization names for such turns", async () => {
   const { company, anna, worker, task, times, stillNothing } = await bakery();
   try {

@@ -2,7 +2,7 @@ import { isMuseWireProvider, isUuidLike, OWN_COMPUTER_PROVIDER, type InstanceSet
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import {
   activityLog, agentApiKeys, agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns,
-  issueComments, issueThreadInteractions, museAgentBindings, runIdentityContexts, userCompanyPreferences, type Db,
+  dotAgentBindings, issueComments, issueRequirementLinks, issueThreadInteractions, museAgentBindings, museRunnerAssignments, recordRequirements, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { forbidden } from "../../errors.js";
 import { nativeQuestionInteractionKey } from "../../services/native-runtime/native-question-key.js";
@@ -147,7 +147,7 @@ export const FROM_OUTSIDE = "messageFromOutside";
  */
 const ASKS_FOR_NOTHING = "^issue\\.(read_|inbox_|file_resource_|attachment|work_product_|comment|queued_comment(_edited|_discarded|s_reordered)|"
   + "document_annotation_|thread_interaction_created|feedback_|kv_labels_|break_glass_read|tree_control_previewed|cross_issue_influence_|attribution_spoof_)";
-const CHANGES_THAT_ASK_FOR_NOTHING = ["priority", "labels", "labelIds", "goalId", "projectId", "statusVersion", "updatedAt"];
+const CHANGES_THAT_ASK_FOR_NOTHING = ["priority", "labels", "labelIds", "goalId", "statusVersion", "updatedAt"];
 /** Of the owner and of the computer's own agent only a clear request counts, so that nobody else's step hides behind a small one of theirs. */
 const REQUESTS_BY_ACTION = ["issue.monitor_scheduled", "issue.recovery_action_resolved", "issue.retry_requested"];
 const CHANGES_THAT_REQUEST = ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "title", "description"];
@@ -192,6 +192,12 @@ async function lastRequest(db: Reader, scope: Request, before?: Date) {
   const latest = !wake || (move && move.askedAt > wake.askedAt) ? move : wake;
   if (!latest || latest === wake && wake.outside || [wake, concurrent, move, otherMove].some(row => row?.askedAt.getTime() === latest.askedAt.getTime()
     && (row.actorType !== latest.actorType || row.actorId !== latest.actorId))) return null;
+  // The task waited for a record, and somebody's change let it go on after that request. Only the owner's own yes is known.
+  const link = issueRequirementLinks, needed = recordRequirements;
+  const [letGo] = await db.select({ id: needed.id }).from(link).innerJoin(needed, eq(needed.id, link.recordRequirementId)).where(and(
+    eq(link.companyId, scope.companyId), eq(link.issueId, scope.issueId!), eq(link.role, "blocked_by"), gt(needed.resolvedAt, latest.askedAt),
+    before ? lt(needed.resolvedAt, before) : undefined, ne(sql`coalesce(${needed.resolvedByUserId}, '')`, scope.ownerId))).limit(1);
+  if (letGo) return null;
   return latest;
 }
 
@@ -201,7 +207,7 @@ const idsIn = (value: Record<string, unknown>) => [value.commentId, value.wakeCo
 
 /** The messages a start was made for. A retry of a run also carries what others wrote meanwhile, and that starts nothing. */
 function messagesOf({ payload, contextSnapshot, actorId }: Start): string[] {
-  // The server's own notice that a part of the task was stopped. It is the next step of the task, like a finished part.
+  // The server's own notice that a part of the task was stopped. It counts for whoever stopped it, not for its writer.
   if (actorId === "issue_stop_relay") return [];
   const wake = record(payload), context = { ...record(wake._paperclipWakeContext), ...record(contextSnapshot) };
   const ids = [...idsIn(wake), ...(context.retryOfRunId ? [] : idsIn(context))];
@@ -221,10 +227,17 @@ export const isFromOutside = async (db: Reader, companyId: string, start: Start)
  * What the server starts by itself for a message, an answer or a plugin counts for whoever that came from, not for
  * the last person who asked. The server names the owner as responsible for all of these.
  */
-async function refusalForCause(db: Reader, input: Request, start: Start): Promise<OwnComputerRefusal | null> {
+async function refusalForCause(db: Reader, input: Request, start: Start, way: Way): Promise<OwnComputerRefusal | null> {
   const wake = record(start.payload), context = record(start.contextSnapshot);
   // The server signs its own starts with a word or with nothing. An id is a plugin or somebody in a chat channel.
   if (wake.pluginId || context.pluginId || input.actorId && isUuidLike(input.actorId)) return "starter_unknown";
+  if (input.actorId === "issue_stop_relay") {
+    // The notice that a part of the task was stopped counts for whoever stopped it.
+    const by = record(wake.stoppedBy);
+    if (by.actorType === "system") return null;
+    if (by.actorType !== "user" && by.actorType !== "agent" || typeof by.actorId !== "string") return "starter_unknown";
+    return refusalForRequester(db, { ...input, actorType: by.actorType, actorId: by.actorId }, {}, way);
+  }
   const ids = messagesOf(start);
   if (ids.length) {
     const authors = await db.select({ userId: issueComments.authorUserId, agentId: issueComments.authorAgentId }).from(issueComments)
@@ -242,12 +255,43 @@ async function refusalForCause(db: Reader, input: Request, start: Start): Promis
   return null;
 }
 
+/** The turns that one question about a start has looked at, on its way back to the person who began it. True once a turn is known to be the owner's. */
+type Way = { back: boolean; turns: Map<string, boolean> };
+const newWay = (): Way => ({ back: false, turns: new Map() });
+/** Long work hands on many times. Whoever needs more turns than this to find the beginning gets a no. */
+const MOST_TURNS_ON_THE_WAY = 100;
+
+/**
+ * Whether somebody else can act as this agent at that moment: with a saved key of it, or because their own program does its
+ * work. Then a step of the agent proves nothing about its turn. A key belongs to the person who made it.
+ */
+async function othersActAsAgent(db: Reader, scope: { companyId: string; askingAgentId: string; at: Date; ownerId: string }): Promise<boolean> {
+  const { companyId, askingAgentId, at, ownerId } = scope, k = agentApiKeys;
+  const [key] = await db.select({ id: k.id }).from(k).where(and(eq(k.companyId, companyId), eq(k.agentId, askingAgentId), lte(k.createdAt, at),
+    or(isNull(k.revokedAt), gte(k.revokedAt, at)), or(isNull(k.expiresAt), gte(k.expiresAt, at)), ne(sql`coalesce(${k.responsibleUserId}, '')`, ownerId))).limit(1);
+  if (key) return true;
+  for (const b of [museAgentBindings, dotAgentBindings]) {
+    const [worker] = await db.select({ id: b.id }).from(b).where(and(eq(b.companyId, companyId), eq(b.agentId, askingAgentId), lte(b.createdAt, at),
+      or(isNull(b.revokedAt), gte(b.revokedAt, at)), ne(b.operatorId, ownerId))).limit(1);
+    if (worker) return true;
+  }
+  return false;
+}
+
+/** Whether a turn was handed to this person's own computer. Only a start of theirs gets that far, so the way back ends there. */
+async function wentOutToOwnersComputer(db: Reader, turn: { id: string; companyId: string; agentId: string }, ownerId: string): Promise<boolean> {
+  const a = museRunnerAssignments, b = museAgentBindings;
+  const [work] = await db.select({ id: a.id }).from(a).innerJoin(b, eq(b.id, a.bindingId)).where(and(eq(a.companyId, turn.companyId), eq(a.runId, turn.id),
+    eq(a.agentId, turn.agentId), isNotNull(a.claimedAt), eq(b.kind, "own_computer"), eq(b.operatorId, ownerId))).limit(1);
+  return work !== undefined;
+}
+
 /**
  * An agent's request counts as the owner's only when every turn that agent had
  * open at that moment was the owner's. The task's own origin says nothing here:
  * a teammate's agent can move a task that the owner's agent once created.
  */
-async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingAgentId: string; at: Date; ownerId: string }, depth: number): Promise<OwnComputerRefusal | null> {
+async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingAgentId: string; at: Date; ownerId: string }, way: Way): Promise<OwnComputerRefusal | null> {
   const { companyId, askingAgentId, ownerId, at } = scope;
   if (!isUuidLike(askingAgentId)) return "starter_unknown";
   const owners = await db.select({ creator: agents.createdByUserId, primaryFor: userCompanyPreferences.userId })
@@ -255,6 +299,8 @@ async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingA
       eq(userCompanyPreferences.primaryAgentId, agents.id)))
     .where(and(eq(agents.companyId, companyId), eq(agents.id, askingAgentId)));
   if (!owners.length || owners.some(row => (row.primaryFor ?? row.creator) !== ownerId)) return "asked_by_other";
+
+  if (await othersActAsAgent(db, scope)) return "asked_by_other";
 
   // Responsibility is not a start. Follow the wake for every overlapping
   // turn back to its requester; a timer or a default identity is not proof.
@@ -275,26 +321,30 @@ async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingA
   for (const turn of turns) {
     if (!turn.responsibleUserId || turn.source === "timer" || turn.contextSnapshot?.executionIdentityCause === "company_default") return "starter_unknown";
     if (turn.responsibleUserId !== ownerId) return "asked_by_other";
-    const refusal = await refusalForWake(db, turn, ownerId, depth + 1);
+    const known = way.turns.get(turn.id);
+    if (known) continue;
+    if (known === false || way.turns.size >= MOST_TURNS_ON_THE_WAY) return "starter_unknown";
+    way.turns.set(turn.id, false);
+    const refusal = await wentOutToOwnersComputer(db, turn, ownerId) ? null : await refusalForWake(db, turn, ownerId, { ...way, back: true });
     if (refusal) return refusal;
+    way.turns.set(turn.id, true);
   }
   return null;
 }
 
 /** Who asked, judged alike when a wake-up is made and when its run reaches the computer. */
-async function refusalForRequester(db: Reader, input: Request, start: Start, depth = 0): Promise<OwnComputerRefusal | null> {
-  if (depth > 12) return "starter_unknown";
+async function refusalForRequester(db: Reader, input: Request, start: Start, way = newWay()): Promise<OwnComputerRefusal | null> {
   if (input.actorType === "user") return input.actorId === input.ownerId ? null : input.actorId ? "asked_by_other" : "starter_unknown";
   if (input.actorType === "agent") {
-    return input.actorId ? askedInOwnersTurn(db, { companyId: input.companyId, askingAgentId: input.actorId, at: input.askedAt, ownerId: input.ownerId }, depth) : "starter_unknown";
+    return input.actorId ? askedInOwnersTurn(db, { companyId: input.companyId, askingAgentId: input.actorId, at: input.askedAt, ownerId: input.ownerId }, way) : "starter_unknown";
   }
   if (!input.issueId || (input.actorType !== "system" && input.actorType !== null)) return "starter_unknown";
-  const refusal = await refusalForCause(db, input, { ...start, actorId: input.actorId });
+  const refusal = await refusalForCause(db, input, { ...start, actorId: input.actorId }, way);
   if (refusal) return refusal;
   // Recheck the current task at every fence. For an agent's earlier turn,
   // only a request that already existed when that turn started can explain it.
-  const request = await lastRequest(db, input, depth ? input.askedAt : undefined);
-  return request ? refusalForRequester(db, { ...input, ...request }, {}, depth + 1) : "starter_unknown";
+  const request = await lastRequest(db, input, way.back ? input.askedAt : undefined);
+  return request ? refusalForRequester(db, { ...input, ...request }, {}, { ...way, back: true }) : "starter_unknown";
 }
 
 /**
@@ -353,7 +403,7 @@ export async function countRepeatedRefusal(db: Pick<Db, "select" | "update">, in
 type RunRef = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "wakeupRequestId" | "nativeIssueId" | "issueId" | "contextSnapshot">;
 
 /** Who asked for a run, from the wake-up it was started for. A run without one cannot be traced to anybody. */
-async function refusalForWake(db: Reader, run: RunRef, ownerId: string, depth = 0): Promise<OwnComputerRefusal | null> {
+async function refusalForWake(db: Reader, run: RunRef, ownerId: string, way = newWay()): Promise<OwnComputerRefusal | null> {
   const [wake] = run.wakeupRequestId ? await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
     eq(agentWakeupRequests.agentId, run.agentId))) : [];
@@ -362,7 +412,7 @@ async function refusalForWake(db: Reader, run: RunRef, ownerId: string, depth = 
   return refusalForRequester(db, { companyId: run.companyId, agentId: run.agentId, ownerId,
     issueId: run.nativeIssueId ?? run.issueId ?? (typeof context.issueId === "string" ? context.issueId : null),
     actorType: wake.requestedByActorType, actorId: wake.requestedByActorId, askedAt: wake.requestedAt },
-    { payload: wake.payload, contextSnapshot: context }, depth);
+    { payload: wake.payload, contextSnapshot: context }, way);
 }
 
 /**

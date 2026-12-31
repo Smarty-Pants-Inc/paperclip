@@ -20035,6 +20035,7 @@ export function issueRoutes(
                 issueId: stopRelay.parent.id,
                 commentId: stopRelay.comment.id,
                 mutation: "comment",
+                stoppedBy: { actorType: actor.actorType, actorId: actor.actorId },
               },
               requestedByActorType: "system",
               requestedByActorId: "issue_stop_relay",
