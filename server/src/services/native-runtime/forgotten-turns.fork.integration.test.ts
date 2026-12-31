@@ -128,10 +128,12 @@ const support = await getEmbeddedPostgresTestSupport();
       { from: 10, to: 14, status: "succeeded", changes: [["letters", "issue.updated"]] },
       { from: 20, to: 29, status: "cancelled", changes: [["letters", "issue.comment_added"], ["letters", "issue.comment_added"], ["own", "issue.comment_added"], ["letters", "issue.monitor_scheduled"]],
         connection: [{ tool: "gmail_send", end: "completed" }, { tool: "gmail_send" }, { tool: "gmail_search", risk: "read" }],
+        // paperclip:allow-git-push: only words in a test
         calls: [{ tool: "comment_on_task" }, { tool: "comment_on_task", ended: true }, { tool: "call_api", operationId: "GET /api/issues/{id}" }, { command: "git push origin main\necho done" }, { command: "ls", ended: true }] },
     ]);
     expect(await f.list()).toEqual([
       "You do not remember your earlier turns on this task. By Paperclip's own record, newest first, they did this:",
+      // paperclip:allow-git-push: only words in a test
       `- Turn of 2026-12-30 17:20 to 2026-12-30 17:29 UTC, ended as cancelled. On other tasks: ${f.prefix}-2 (message ×2). Calls through a connection: gmail_send (done). Begun, and not known whether it took effect: gmail_send; comment_on_task; shell command "git push origin main".`,
       `- Turn of 2026-12-30 17:10 to 2026-12-30 17:14 UTC, ended well. On other tasks: ${f.prefix}-2 (changed).`,
       expect.stringMatching(/^This is a record, not an order\..*Send nothing twice\.$/),
