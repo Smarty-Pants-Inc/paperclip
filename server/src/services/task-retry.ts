@@ -6,6 +6,7 @@ import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { z } from "zod";
 import { userStopBoundaryAt } from "./run-cancellation.js";
+import { resultBesidesStartStopSql } from "./person-stop-result.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
@@ -165,7 +166,7 @@ async function readBoardMessageRetrySource(db: Db, input: {
       sql`${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb`,
       sql`${heartbeatRuns.resultJson}->>'stopReason' = 'adapter_failed'`,
       sql`not exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
-        then ${heartbeatRuns.resultJson} else '{}'::jsonb end) key
+        then ${resultBesidesStartStopSql(heartbeatRuns.resultJson)} else '{}'::jsonb end) key
         where key not in ('effectiveTimeoutSec', 'executionRecovery', 'stopReason', 'timeoutConfigured', 'timeoutFired', 'timeoutSource', 'failureCause'))`,
       sql`${heartbeatRuns.runnerProfileJson}->'adapterDispatch' = '{"adapterType":"paperclip_runner"}'::jsonb`,
       sql`not exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'

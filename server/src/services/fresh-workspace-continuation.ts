@@ -29,6 +29,7 @@ import { preparePluginWorkspace, type WorkspaceWorkers } from "./plugin-workspac
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { resultBesidesStartStop } from "./person-stop-result.js";
 
 export type ContinuationReadiness =
   | { mode: "resume_preserved_workspace"; preservationReceiptId: string }
@@ -330,7 +331,7 @@ async function reusableDirectoryAfterPreparationFailure(db: Db, source: typeof h
       source.lastOutputSeq !== 0 || source.logCompressed ||
       Object.keys(source.usageJson ?? {}).some(key => key !== "ledgerScope") ||
       Object.keys(source.runnerProfileJson ?? {}).some(key => !["adapterDispatch", "chatControlRecoveryAdmission", "aiConnectionNonAssigneeCommentWake"].includes(key)) ||
-      Object.keys(source.resultJson ?? {}).some(key => !["effectiveTimeoutSec", "executionRecovery", "stopReason", "timeoutConfigured", "timeoutFired", "timeoutSource", "workspaceValidation", "failureCause"].includes(key))) return null;
+      Object.keys(resultBesidesStartStop(source.resultJson)).some(key => !["effectiveTimeoutSec", "executionRecovery", "stopReason", "timeoutConfigured", "timeoutFired", "timeoutSource", "workspaceValidation", "failureCause"].includes(key))) return null;
   const settlement = await readFailedPreparationSettlement(db, source);
   const warning = settlement?.unsupportedHarnessWarning;
   if (!settlement || warning && (warning.message !== "Company observability was not applied: this harness is not supported."

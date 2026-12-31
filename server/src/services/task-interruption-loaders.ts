@@ -32,6 +32,7 @@ import {
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
 import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
+import { automaticStartRetrySql, startFailedBeforeTurnSql } from "./person-stop-result.js";
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
@@ -190,6 +191,7 @@ export async function loadLatestInterruptionRuns(
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
     "personStop" jsonb,
+    "firstTurnDispatchCommitted" jsonb,
     "pauseStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
@@ -329,6 +331,17 @@ export async function loadLatestInterruptionRuns(
       savedConversationWait: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${STORAGE_UNAVAILABLE_WAIT_RETRY_REASON} then (
         select replace(left(tried.error, 600), ' (runner_harness_state_mismatch: resumed_unavailable)', '') from heartbeat_runs tried join native_run_finalizations ended on ended.run_id = tried.id
         where tried.id = ${heartbeatRuns.retryOfRunId} and ended.failure_detail->>'savedConversationUnread' is not null) end`,
+      // Fork: a person's Stop ended the next try of a start that had failed. It stands on the failed run while no try was in line,
+      // otherwise on the try it cancelled before its turn. A person's own Retry is not such a try.
+      stoppedNextTry: sql<{ userId: string | null } | null>`case
+        when ${heartbeatRuns.status} in ('failed', 'interrupted') and ${rjCol("personStop")}->'beforeTurn' = 'true'::jsonb and ${rjCol("personStop")}->'pending' is null
+          then jsonb_build_object('userId', ${boundedJsonString(sql`${rjCol("personStop")}->'userId'`, 160)})
+        when ${heartbeatRuns.status} = 'cancelled' and ${rjCol("cancelledByActorType")} = '"user"'::jsonb
+          and (${heartbeatRuns.startedAt} is null or ${rjCol("personStop")}->'beforeTurn' = 'true'::jsonb)
+          and ${rjCol("firstTurnDispatchCommitted")} is distinct from 'true'::jsonb and ${automaticStartRetrySql()}
+          and exists (select 1 from ${heartbeatRuns} failed where failed.company_id = ${heartbeatRuns.companyId}
+            and failed.id = ${heartbeatRuns.retryOfRunId} and ${startFailedBeforeTurnSql("failed")})
+          then jsonb_build_object('userId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)}) end`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while

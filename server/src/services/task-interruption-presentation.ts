@@ -1,6 +1,7 @@
 import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
 import { refusedRetryWarning, retryConversationBeforePress, retryWarning } from "./native-runtime/retry-conversation.fork.js";
 import { setupWaitCards } from "./setup-wait.fork.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
@@ -29,7 +30,6 @@ import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
-import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
@@ -139,6 +139,8 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   runtimeMode?: string;
   startedAt?: Date | null;
   scheduledRetryReason?: string | null;
+  /** Fork: a person's Stop on this failed start, or on the try after one, before that try's first turn. */
+  stoppedNextTry?: { userId: string | null } | null;
   createdAt?: Date | null;
   finishedAt?: Date | null;
   processPid?: number | null;
@@ -528,7 +530,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The previous controller cannot confirm its own stop. Name the one board
   // action instead of showing the fenced run as working (RC-47).
   if (input.ownerStopRequired) return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "confirm_owner_stop" };
-  if (run.status === "failed" && run.errorCode === CLAUDE_CODE_VERSION_FAILURE && run.agentId === issue.assigneeAgentId) {
+  if (run.status === "failed" && run.errorCode === CLAUDE_CODE_VERSION_FAILURE && run.agentId === issue.assigneeAgentId && !run.stoppedNextTry) {
     const blocked = input.claudeCodeRetryBlock;
     return { ...base, state: "failed", canRetry: !blocked,
       retryWait: { reason: CLAUDE_CODE_VERSION_FAILURE, message: blocked ?? describeClaudeCodeVersionFailure(run) } };
@@ -537,6 +539,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
   if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
+  // A Stop holds the failed start or its automatic replacement. Only the assignee's task offers Retry.
+  const stoppedContinuation = run.stoppedNextTry != null
+    && run.agentId === issue.assigneeAgentId && (issue.status === "in_progress" || issue.status === "todo")
+    && !wait && !retryWait && !action;
   // Intentional Stop is not an unsuccessful attempt unless it stranded a
   // person-accepted confirmation card (which has no draft to re-send). This is
   // presentation only; physical containment and pending cleanup keep their
@@ -544,6 +550,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // when preparation settled without starting a process (`legacyUserStop`); a
   // started legacy process keeps its existing reconciliation presentation.
   const canOfferStoppedAcceptedCard = Boolean(run.strandedAcceptedConfirmation && run.agentId === issue.assigneeAgentId);
+  // Fork: a reviewer's start waits as silently as a reviewer's stopped run does. The task's Retry is for its assignee.
+  const stoppedReviewStart = !wait && !action && run.stoppedNextTry != null && run.agentId !== issue.assigneeAgentId;
   const legacyUserStop = !wait && !action && isAcknowledgedLegacyUserStop(run);
   const nativeUserStop = !wait && run.runtimeMode === "native" && run.companyId === issue.companyId && run.nativeIssueId === issue.id
       && isAcknowledgedNativeStop({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
@@ -560,6 +568,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && hasAcknowledgedNativeRunStopRequest({ ...run, companyId: run.companyId, nativeIssueId: run.nativeIssueId });
   const livePiUserStop = livePiStoppedAcceptedCard;
   if (
+    stoppedContinuation || stoppedReviewStart ||
     legacyUserStop ||
     nativeUserStop ||
     (canOfferStoppedAcceptedCard && (legacyAcceptedCardStop || nativeAcceptedCardStop || nativeBeforeTurnUserStop || livePiUserStop))
@@ -590,6 +599,14 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
           message,
         },
       };
+    }
+    if (stoppedContinuation) {
+      const userId = run.stoppedNextTry?.userId;
+      // What went wrong with the failed start is over with the Stop.
+      const { providerFailure: _provider, workspaceFailure: _workspace, runtimeSecretFailure: _secret, configurationLimitFailure: _limit,
+        setupFailure: _setup, ...quiet } = base;
+      return { ...quiet, responsibility: "user", state: "waiting_for_user", canRetry: true,
+        stoppedContinuation: { userId: typeof userId === "string" ? userId : null } };
     }
     return base;
   }

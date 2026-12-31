@@ -89,6 +89,7 @@ import {
   setPreloadedHeartbeatRunRedaction,
   type ProjectedListExtras,
 } from "./run-list-preloaded.js";
+import { stoppedFailedStartSql } from "../person-stop-result.js";
 
 export { readPreloadedHeartbeatRunReadDecisions, readPreloadedHeartbeatRunRedactions };
 
@@ -2251,6 +2252,7 @@ export function createHeartbeatRunState(db: Db) {
             select "id"
             from "ranked_runs"
             where "agent_rank" = 1 and "status" in ('failed', 'timed_out')
+              and not ${stoppedFailedStartSql(sql`"ranked_runs"."id"`)}
           ) as "latest_failures"`;
           return await db
             .select(lateralSelectColumns)

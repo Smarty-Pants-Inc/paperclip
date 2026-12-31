@@ -230,6 +230,8 @@ export interface TaskInterruptionPresentation {
   observedRunStatus?: string;
   /** That exact attempt carries a person's Stop receipt: the person stopped it, so it is not a failure. */
   observedRunPersonStopped?: boolean;
+  /** A Stop on a failed start withdrew its automatic retry. */
+  stoppedContinuation?: { userId: string | null };
   /** That attempt fell and the server starts again by itself: a Stop of that attempt ends that start, although no run is live. */
   observedRunStartOwed?: true;
   /** Display only: automatic continuation of this company-stopped task, or its brief Resume window. */

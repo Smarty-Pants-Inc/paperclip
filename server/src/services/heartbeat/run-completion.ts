@@ -8,7 +8,8 @@ import { NativeProviderStateIncompatibleError, providerFailureFromError } from "
 import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD,
   PRE_DISPATCH_TASK_WAIT_KEY, failureCauseFromAdapterResult, failureCauseFromError,
-  isNativePreDispatchTransientFailure, isPreDispatchTaskWaitGateErrorCode } from "./run-failure-cause.js";
+  isDatabaseFailureBeforeRuntimeSelection, isNativePreDispatchTransientFailure, isPreDispatchTaskWaitGateErrorCode } from "./run-failure-cause.js";
+import { stoppedFailedStart } from "../person-stop-result.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import {
@@ -1711,6 +1712,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
   }
 
+  /** Fork: a person's Stop on the failed start ended its next try (person-stop-result.ts). Read after the decision about that try. */
+  async function stoppedByPerson(runId: string) {
+    return stoppedFailedStart(await getRun(runId).catch(() => null));
+  }
+
   async function publishDeferredRunStatus(
     targetRun: Run,
     autoRetryScheduled: boolean,
@@ -2393,7 +2399,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         secretValues: readFailureReportSecrets(), predecessorRetirementRetry: decision });
       predecessorRetirementReportRun = null;
     };
-    const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
+    const settleAgent = async () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
@@ -2401,7 +2407,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
         runnerRevisionWaitOutcome === "scheduled" ||
-        runtimeUpdateWaitScheduled,
+        runtimeUpdateWaitScheduled || await stoppedByPerson(run.id),
     });
     try {
       await setWakeupStatus(run.wakeupRequestId, "failed", {
@@ -3141,11 +3147,27 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             })
             : null;
           setupRetryScheduled = retry?.outcome === "scheduled";
-          if (!setupRetryScheduled) {
+          // Fork: a Stop that ended the retry leaves the files as they are; the person's own Retry puts them back.
+          const stopped = retry?.outcome === "not_scheduled" && "errorCode" in retry && retry.errorCode === "person_stopped";
+          if (!setupRetryScheduled && !stopped) {
             await escalateRemoteWorkspaceRestoreFailure(db, livenessRun).catch((escalationError) => {
               logger.error({ err: escalationError, runId: livenessRun.id }, "failed to record a recovery action for a remote workspace restore failure");
             });
           }
+        } else if (isDatabaseFailureBeforeRuntimeSelection(livenessRun)
+          && !providerDispatchStarted && nativeDispatchMayHaveStarted === false && !signal.aborted) {
+          // Retry the untouched input in the bounded preparation lane, unless a
+          // new message won the issue lock. Keep an answer a resolved continuation.
+          const retry = await scheduleBoundedRetryForRun(livenessRun, failedAgent, {
+            retryReason: INTERRUPTED_PREPARATION_RETRY_REASON,
+            latestRunSeenId: livenessRun.id,
+            ...(isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot)
+              ? { wakeReason: readNonEmptyString(livenessRun.contextSnapshot?.wakeReason) ?? undefined } : {}),
+          }).catch(error => {
+            logger.warn({ err: error, runId }, "failed to retry a database failure before runtime selection");
+            return null;
+          });
+          setupRetryScheduled = retry?.outcome === "scheduled";
         } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED) {
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
@@ -3228,7 +3250,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled,
+        // Fork: nor is a start whose next try a person stopped.
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled || await stoppedByPerson(runId),
       }).catch(() => undefined);
     }
     } finally {

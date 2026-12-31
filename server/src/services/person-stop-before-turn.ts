@@ -1,10 +1,14 @@
 import { advancePress, stopPress } from "./person-stop-clock.js";
 import { claimCancellationRequest } from "./native-runtime/native-cancellation-request.js";
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations,
   type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType } from "./conversation-continuation.js";
+import { automaticStartRetrySql, startFailedBeforeTurn, startFailedBeforeTurnSql, stoppedFailedStart } from "./person-stop-result.js";
+import { requestedRunCancellation } from "./run-cancellation.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
@@ -14,7 +18,8 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
-import { settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { LEGACY_RECOVERY_CAUSE, legacyExecutionNeedsReconciliationWithEvidence, settleCancelledLegacyPreparation } from "./legacy-execution-recovery.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 import { answerCustody } from "./question-response-delivery.js";
@@ -200,6 +205,92 @@ export async function recordRetirementRetryStop(tx: Tx, task: Pick<typeof issues
   return stopped ?? null;
 }
 
+/** Durable evidence that the run's first input was handed over, or may have been. The caller holds the run. */
+async function firstInputHandedOver(tx: Tx, run: Run) {
+  // A running native Pi process/session is not delivery of its first input.
+  // Keep generic and terminal absence-of-work safeguards unchanged.
+  const nativePi = run.status === "running" && run.runtimeMode === "native" &&
+    asRecord(asRecord(asRecord(run.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind === "pi_rpc";
+  if ((!nativePi && (run.processPid || run.processGroupId || run.processStartedAt ||
+      asRecord(asRecord(run.usageJson)?.budgetDispatch)?.handedOffAt)) || readFirstTurnQueuedInputReceipt(run) ||
+      Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {}).length) return true;
+  const [started] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.runId, run.id), nativePi ? sql`${heartbeatRunEvents.eventType} like 'turn.%'` :
+      or(executionStartedEventPredicate(), inArray(heartbeatRunEvents.eventType,
+        ["turn.started", "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"])))).limit(1);
+  const [finalization] = await tx.select({ resultId: nativeRunFinalizations.resultId })
+    .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)).limit(1);
+  // Durable dispatch/turn evidence owns this decision. Never call session
+  // capabilities/snapshot (provider I/O) with issue/run ownership locked.
+  return Boolean(run.resultJson?.firstTurnDispatchCommitted || started || finalization?.resultId);
+}
+
+/** A task can move on independently before the server books the retry. Only
+ * a direct successor can tell us whether this failed start's work went on. */
+async function successorOfStart(db: Pick<Db, "select">, failed: Run) {
+  const [next] = await db.select({ run: heartbeatRuns, automatic: automaticStartRetrySql() }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, failed.companyId), eq(heartbeatRuns.agentId, failed.agentId),
+      eq(heartbeatRuns.retryOfRunId, failed.id)))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  return next;
+}
+
+/** Follow only the server's own tries. Before runtime selection settleStartupStop
+ * fences the next one; once selected its live Stop path owns the session/turn. */
+export async function lastFailedStart(db: Pick<Db, "select">, named: Run): Promise<Run> {
+  let failed = named;
+  while (startFailedBeforeTurn(failed)) {
+    const next = await successorOfStart(db, failed);
+    if (!next?.automatic) break;
+    if (next.run.status === "running" && next.run.runtimeModeResolvedAt) return next.run;
+    if (!startFailedBeforeTurn(next.run)) break;
+    failed = next.run;
+  }
+  return failed;
+}
+
+/** Fork: the next try of a failed start, as long as it is in line or starting. A person's own Retry is not one. */
+export async function nextTryOfFailedStart(db: Pick<Db, "select">, failed: Pick<Run, "id" | "companyId">, lock = false) {
+  const query = db.select({ run: heartbeatRuns, automatic: automaticStartRetrySql() }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, failed.companyId), eq(heartbeatRuns.retryOfRunId, failed.id),
+    inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]))).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  const [next] = await (lock ? query.for("no key update") : query);
+  return next?.automatic ? next.run : null;
+}
+
+/** Fork: a person's Stop reached the next try of this failed start itself. The start may still have to release the task. */
+export async function nextTryStoppedByPerson(db: Pick<Db, "select">, failed: Pick<Run, "id" | "companyId">) {
+  const [next] = await db.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson, automatic: automaticStartRetrySql() })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, failed.companyId), eq(heartbeatRuns.retryOfRunId, failed.id)))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  return next?.status === "cancelled" && next.resultJson?.cancelledByActorType === "user" && next.automatic;
+}
+
+/** An unrelated run is not a retry, even on the same task: a Stop must
+ * still prevent the scheduler from booking the failed input behind it. */
+async function taskWentOn(tx: Tx, failed: Run) {
+  const next = await successorOfStart(tx, failed);
+  if (!next) return false;
+  return !next.automatic || !["scheduled_retry", "queued", "running"].includes(next.run.status)
+    || await firstInputHandedOver(tx, next.run);
+}
+
+const beforeTurnMark = (stop: PersonStop) => sql`jsonb_build_object('personStop', ${JSON.stringify({ requestedAt: stop.pressedAt, userId: stop.userId })}::jsonb
+  || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb) || '{"beforeTurn":true}'::jsonb)`;
+
+/** Fork: a Stop on a failed start also ends the next try that is in line already, or that is starting. Its fence is written with the
+ * mark, under the same locks: it takes no turn, whichever server holds it, also when this server dies before it cancels that try. */
+async function fenceNextTry(tx: Tx, failed: Run, stop: PersonStop) {
+  const next = await nextTryOfFailedStart(tx, failed, true);
+  if (!next || await firstInputHandedOver(tx, next)) return;
+  const { runCancellationFenceSql } = await import("./heartbeat/run-control.js");
+  const attribution = { cancelledByActorType: "user", cancelledByUserId: stop.userId, supersededByUserId: undefined };
+  await notifyScheduledRetryCancellation(tx, { companyId: next.companyId, runId: next.id });
+  await tx.update(heartbeatRuns).set({ resultJson: sql`${runCancellationFenceSql({ attribution, errorCode: "cancelled",
+    cancellation: requestedRunCancellation(attribution, "Cancelled by a user"), preserveCancellation: true })}
+    || ${beforeTurnMark(stop)}` }).where(eq(heartbeatRuns.id, next.id));
+}
+
 /** Shared with first-turn admission: issue -> run -> wake input, never run -> issue.
  * Issue serialization must permit event persistence's FK KEY SHARE; no issue key changes. */
 export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop, lockedWakeIds?: string[], recordRetryStop = false) {
@@ -210,6 +301,14 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
       .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update") : [];
     if (!lockedWakeIds && task && existing.status === "cancelled" && existing.resultJson?.personStop)
       lockedWakeIds = await lockQueuedStopWakes(tx, { companyId: existing.companyId, agentId: existing.agentId, issueId: task.id });
+    // Fork: on a failed start, first the task's later runs that wait or run, then the start itself. A next try that is starting holds its own
+    // row, and its next write can need a key share of the failed one. No other can start while this Stop holds the task. The failed run's lock
+    // stays FOR UPDATE: a recovery can be saving or linking a run after it under no lock but such a key share, and the Stop must wait for it.
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, existing.companyId),
+      sql`exists (select 1 from heartbeat_runs failed where failed.id = ${runId} and ${startFailedBeforeTurnSql("failed")})`,
+      sql`${heartbeatRuns.status} in ('scheduled_retry', 'queued', 'running')`, gte(heartbeatRuns.createdAt, existing.createdAt), ne(heartbeatRuns.id, runId),
+      or(eq(heartbeatRuns.retryOfRunId, runId), task && and(eq(heartbeatRuns.agentId, existing.agentId), eq(boundRunIssueIdSql(), task.id)))))
+      .orderBy(heartbeatRuns.id).for("no key update");
     const [current] = await tx.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, runId))).for("update");
     if (!current || current.status === "queued") return null;
@@ -229,40 +328,48 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
     }
     if (recordRetryStop) await recordRetirementRetryStop(tx, task, current, stop);
     const terminal = ["failed", "cancelled", "timed_out", "interrupted", "succeeded"].includes(current.status);
-    // A running native Pi process/session is not delivery of its first input.
-    // Keep generic and terminal absence-of-work safeguards unchanged.
-    const nativePi = !terminal && current.status === "running" && current.runtimeMode === "native" &&
-      asRecord(asRecord(asRecord(current.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind === "pi_rpc";
-    if ((!nativePi && (current.processPid || current.processGroupId || current.processStartedAt ||
-        asRecord(asRecord(current.usageJson)?.budgetDispatch)?.handedOffAt)) || readFirstTurnQueuedInputReceipt(current) ||
-        Object.keys(asRecord(current.resultJson?.queuedSteeringAcknowledgements) ?? {}).length) return null;
     const stillPreparing = current.runtimeMode === "legacy" && !current.runtimeModeResolvedAt &&
       current.executionStage === "preparing" && claimedAdapterType(current) === "paperclip_runner" &&
       asRecord(current.runnerProfileJson)?.nativeExecutionInput == null;
     if (!terminal && current.status !== "running") return null;
-    const [started] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.runId, runId), nativePi ? sql`${heartbeatRunEvents.eventType} like 'turn.%'` :
-        or(executionStartedEventPredicate(), inArray(heartbeatRunEvents.eventType,
-          ["turn.started", "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"])))).limit(1);
-    const [finalization] = await tx.select({ resultId: nativeRunFinalizations.resultId })
-      .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1);
-    // Durable dispatch/turn evidence owns this decision. Never call session
-    // capabilities/snapshot (provider I/O) with issue/run ownership locked.
-    if (current.resultJson?.firstTurnDispatchCommitted || started || finalization?.resultId) return null;
+    if (await firstInputHandedOver(tx, current)) return null;
+    // Do not hand back input or hold answers from a newer request when a stale page names the failure.
+    if (recordRetryStop && startFailedBeforeTurn(current) && await taskWentOn(tx, current)) return null;
+    const nativePi = current.status === "running" && current.runtimeMode === "native" &&
+      asRecord(asRecord(asRecord(current.runnerProfileJson)?.nativeExecutionInput)?.provider)?.kind === "pi_rpc";
     // Reserve the correlation before writing a startup fence, never over it. A
     // redelivery of the same request cannot take back a later message.
     if (stop.requestId && nativePi) {
       const claimed = await claimCancellationRequest(tx as unknown as Db, runId, current.companyId, stop.requestId, stop.userId);
       if (asRecord(current.resultJson?.startupCancellation)?.cancellationRequestId === stop.requestId) return claimed;
     }
+    // A second message can have joined the replacement, not the failed wake.
+    // Fetch its IDs under the task and run locks; returnWakeComments checks author and press time.
+    if (recordRetryStop && startFailedBeforeTurn(current)) {
+      const next = await nextTryOfFailedStart(tx, current);
+      if (next) {
+        const wakeCommentIds = [current, next].flatMap(run => [run.contextSnapshot?.wakeCommentIds, run.contextSnapshot?.wakeCommentId]).flat();
+        current.contextSnapshot = { ...current.contextSnapshot, wakeCommentIds };
+      }
+    }
     const returned = await returnWakeComments(tx as unknown as Db, current, stop, true, lockedWakeIds);
-    if (terminal && !returned && !current.resultJson?.personStop) return null;
-    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+    // Fork: a failed start with no message to give back has its next try before it all the same. Between the failure and the decision
+    // about that try, this row is the only place for the Stop. A limit's continuation has its own mark (cap-start.fork.ts).
+    const onlyNextTry = terminal && !returned && !current.resultJson?.personStop;
+    if (onlyNextTry && !(recordRetryStop && startFailedBeforeTurn(current) && !current.resultJson?.sourceRunStop)) return null;
+    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(onlyNextTry ? {} : {
       startupCancellation: { requestedAt: pressedAt, beforeNativeSelection: stillPreparing,
         ...(nativePi && stop.requestId ? { cancellationRequestId: stop.requestId, requestedBy: { type: "board", userId: stop.userId } } : {}) },
       cancelledByActorType: "user", cancelledByUserId: stop.userId,
-    })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+    })}::jsonb || ${beforeTurnMark(stop)}` }).where(eq(heartbeatRuns.id, runId));
     const [settled] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    if (stoppedFailedStart(settled)) {
+      await fenceNextTry(tx, settled!, stop);
+      // The last failure that the server retries opens a hold with itself, for actions that nobody can account for. This start had none.
+      if (task && !await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, settled!)) await issueRecoveryActionService(db).resolveActiveForIssue({
+        companyId: settled!.companyId, sourceIssueId: task.id, cause: LEGACY_RECOVERY_CAUSE, fingerprint: `legacy-execution:${settled!.id}`,
+        status: "resolved", outcome: "false_positive", resolutionNote: "A person stopped the task, and this start had ended before its turn." }, tx);
+    }
     return settled;
   });
 }
@@ -283,10 +390,15 @@ export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
     const lockedWakeIds = await lockQueuedStopWakes(tx, { companyId: queued.companyId, agentId: queued.agentId, issueId });
     const [current] = await tx.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, queued.companyId), eq(heartbeatRuns.id, queued.id))).for("no key update");
-    const result = asRecord(current?.resultJson);
+    const result = asRecord(current?.resultJson), mark = asRecord(result?.personStop);
     if (current?.status === "queued" && stop.userId) await holdFallenAnswersAtStop(tx, { companyId: current.companyId, agentId: current.agentId, issueId, runId: current.id }, stop.pressedAt);
-    if (current?.status !== "running" || result?.personStop || result?.startupCancellation || result?.cancellation) return;
-    await settleStartupStop(tx as unknown as Db, current, stop, lockedWakeIds);
+    // Fork: the mark can be this press's own, from the write above, when the run started right after it.
+    if (!current || mark && mark.requestedAt !== stop.pressedAt || result?.startupCancellation || result?.cancellation) return;
+    if (current.status === "running") await settleStartupStop(tx as unknown as Db, current, stop, lockedWakeIds);
+    // Fork: the next try of a failed start can still start before it is cancelled. Fence it, as a Stop that names the failed start does.
+    const [failed] = current.status === "queued" && current.retryOfRunId ? await tx.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, current.retryOfRunId))) : [];
+    if (failed && startFailedBeforeTurn(failed)) await fenceNextTry(tx, failed, stop);
   }), 3, { shouldRetry: error => postgresErrorCode(error) === "40P01" });
 }
 
@@ -522,7 +634,7 @@ export async function withdrawScheduledRetry(db: Db, stopped: Pick<Run, "id" | "
   cancel: (retryRunId: string) => Promise<Run | null | undefined>) {
   const [retry] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, stopped.companyId), eq(heartbeatRuns.retryOfRunId, stopped.id),
-    eq(heartbeatRuns.status, "scheduled_retry"))).limit(1);
+    eq(heartbeatRuns.status, "scheduled_retry"), automaticStartRetrySql())).limit(1);
   const cancelled = retry ? await cancel(retry.id) : null;
   return cancelled?.status === "cancelled" ? confirmNeverStartedStop(db, cancelled) : null;
 }

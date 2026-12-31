@@ -58,6 +58,8 @@ import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-r
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-runtime/native-recovery-wait-codes.js";
 import { personStoppedBeforeRunner } from "../../../services/native-runtime/stopped-before-runner.fork.js";
+import { nextTryStoppedByPerson } from "../../../services/person-stop-before-turn.js";
+import { startFailedBeforeTurn, stoppedFailedStart } from "../../../services/person-stop-result.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { closeAnsweredSetupHold } from "../../../services/recovery/answered-setup-hold.fork.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
@@ -116,6 +118,7 @@ import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS, issueTreeControlService, i
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
 import { executionRetryAccounting } from "../../../services/execution-recovery-attempt.js";
+import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../../../services/heartbeat/run-failure-cause.js";
 import { issueService, resolveChatOriginPublicationBindings } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { isFailedTurnContinuationRun } from "../../../services/native-runtime/native-failed-turn-continuation.js";
@@ -2708,11 +2711,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           await notifyEnvironmentCleanup(tx, { companyId: run.companyId, runId: run.id });
         }
         const acknowledgedNativeStop = isAcknowledgedNativeStop(run) || stoppedEmptyStart;
+        // Fork: a person's Stop on a start that had failed, or on its next try, which can be booked before this release.
+        const stoppedStart = stoppedFailedStart(run) || startFailedBeforeTurn(run) && await nextTryStoppedByPerson(tx, run);
         const preDrainFacts: PreDrainFacts = {
           issueRowPresent: issueRow !== null,
           executionRunIdMatchesRun: !issueRow || !issueRow.executionRunId || issueRow.executionRunId === run.id,
-          isWorkspaceValidationFailedRun: isWorkspaceValidationFailedRun(run),
-          isConfigurationIncompleteFailedRun: !runSnapshot.configurationRestored && isConfigurationIncompleteFailedRun(run),
+          isWorkspaceValidationFailedRun: !stoppedStart && isWorkspaceValidationFailedRun(run),
+          isConfigurationIncompleteFailedRun: !stoppedStart && !runSnapshot.configurationRestored && isConfigurationIncompleteFailedRun(run),
           issueStatus: issueRow?.status ?? "",
           hasAssigneeUser: Boolean(issueRow?.assigneeUserId),
           assigneeAgentMatchesRunAgent: issueRow?.assigneeAgentId === run.agentId,
@@ -2721,12 +2726,18 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           // Operator Stop closes the broad drain. A narrow allowlist of other
           // authors’ pending comments is computed below under the task lock.
           executionCancellationAcknowledged:
-            isAcknowledgedNativeReassignmentStop(run) ||
+            stoppedStart || isAcknowledgedNativeReassignmentStop(run) ||
             (run.status === "cancelled" &&
             (queuedOperatorStop || parseObject(run.resultJson?.executionCancellation).state === "acknowledged" || acknowledgedNativeStop) &&
             !interruptedQueue),
         };
         const preDrain = decidePreDrain(preDrainFacts);
+        // Fork: no executor ever claimed a native start that failed before its turn. Close its coordinator here, as the hold that a
+        // stopped start doesn't get would have done: an open one counts as pending cleanup and would keep the person's Retry waiting.
+        if (stoppedStart && run.runtimeMode === "native") await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure",
+          failureCode: NATIVE_PRE_DISPATCH_FAILURE_CODE, updatedAt: input.now }).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
+          eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.phase, "observed"), eq(nativeRunFinalizations.attempt, 0),
+          isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.controllerBootId), isNull(nativeRunFinalizations.resultId)));
         // A deliberate stop does not promote the stopped agent's queued work.
         // When a reassignment committed while that stop was still settling, the
         // new assignee's wake parked behind this run; it is explicit new work

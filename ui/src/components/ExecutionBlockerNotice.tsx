@@ -23,6 +23,7 @@ import {
   isObservedPersonStop,
   isObservedRunRefused,
   isStoppedAcceptedConfirmation,
+  isStoppedContinuationWait,
   isSupersededChatCompletion,
   isComputerWait,
   retryWaitText,
@@ -243,7 +244,7 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, scheduledRetry, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, onGoOnWithoutSavedFiles, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, canChangeEnvironment = false, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, scheduledRetry, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, onGoOnWithoutSavedFiles, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, canChangeEnvironment = false, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false, stoppedByViewer = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
   scheduledRetry?: IssueScheduledRetry | null;
   heldVisible?: boolean;
@@ -269,6 +270,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   assigneeAgentId?: string | null;
   /** The observed run's sandbox was asked to stop and has not confirmed it. */
   observedSandboxStopPending?: boolean;
+  stoppedByViewer?: boolean;
   blocker?: ExecutionBlocker | null;
   companyId?: string;
   blockers?: IssueRelationIssueSummary[];
@@ -336,10 +338,11 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const observedRun = { agentId: observedAgentId, resultJson: observedResultJson, errorCode: observedErrorCode };
   const personStopped = isObservedPersonStop(presentation, observedRun);
   const stoppedAcceptedConfirmation = isStoppedAcceptedConfirmation(presentation);
+  const stoppedContinuation = isStoppedContinuationWait(presentation);
   const heldMessageCount = blocker?.savedMessageCount ?? 0;
   // Stop is not a failure, but it does not resolve any hold on saved messages
   // or a person-accepted confirmation card stranded before it could be applied.
-  if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped && !stoppedAcceptedConfirmation) return null;
+  if (!workspaceRepairRequired && heldMessageCount <= 0 && personStopped && !stoppedAcceptedConfirmation && !stoppedContinuation) return null;
   const retryRefused = isExecutionRetryRefused(presentation, observedErrorCode ?? blocker?.cause, observedResultJson);
   const baseCanRetry = canRetry && !retryRefused && presentation?.canRetry !== false && (!repairRecoveryOwned ||
     (presentation?.canRetry ?? blocker?.workspaceRecovery?.canRetry ?? false) && blocker?.workspaceRecovery?.canRetry !== false);
@@ -719,6 +722,17 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
       </div>
     </div>
   );
+  // Fork: a late Stop leaves a wait that no card names. Say so calmly; it is not a failure.
+  if (stoppedContinuation) {
+    const stoppedCopy = `${stoppedByViewer ? "You stopped this task." : "This task was stopped."} ${retryRunAllowed
+      ? "Send a message or press Retry to continue." : "Send a message to continue."}`;
+    return statusCopy(stoppedCopy, <div role="status" aria-label="Task status" className={cn("flex items-center gap-3 pt-4 text-sm text-muted-foreground", className)}>
+      <PauseCircle className="size-4 shrink-0" aria-hidden="true" />
+      <span className="min-w-0 flex-1">{stoppedCopy}</span>
+      {retryRunAllowed && <Button variant="outline" size="sm" className="shrink-0" disabled={optimistic || retryWaiting || observedRunPending} onClick={onRetry}
+        data-testid="task-execution-retry">{optimistic ? "Retrying…" : "Retry"}</Button>}
+    </div>);
+  }
   if ((optimistic && !savedMessageBlocked) || !presentation || presentation.responsibility !== "system" ||
       !["failed", "retry_scheduled"].includes(presentation.state)) return null;
   const finalRetryEnabled = canRetry && presentation.canRetry && !optimistic;

@@ -268,6 +268,7 @@ import {
   hasAcknowledgedNativeLifecycleStopIntent,
   hasAcknowledgedNativeReassignmentStopIntent,
   hasAcknowledgedNativeStopIntent,
+  hasRecordedUserStopRequest,
   hasAcknowledgedNativeRunStopReceipt,
 } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
@@ -21596,7 +21597,13 @@ async function executePaperclipNativeSessionAttempt(
         const governancePauseStop = !!stoppedRun
           && isGovernancePauseStop({ status: "cancelled", resultJson: stoppedRun.resultJson })
           && (hasAcknowledgedNativeRunStopReceipt(stoppedRun) || turnStartedAtMs === null);
-        if (stoppedRun && (pendingStartupStop || hasAcknowledgedNativeStopIntent(stoppedRun) || hasAcknowledgedNativeReassignmentStopIntent(stoppedRun)
+        // The first-turn check can see a person's startup fence before the
+        // cancellation dispatcher saves its receipt. This fresh executor has
+        // refused admission; retire its own claim, not the next message's.
+        const fencedStart = error instanceof NativeCancellationPendingRecoveryError && turnStartedAtMs === null
+          && !input.restartRecovery && !input.leaseOwner && stoppedRun?.resultJson?.startupCancellation != null
+          && stoppedRun.resultJson.firstTurnDispatchCommitted !== true && hasRecordedUserStopRequest(stoppedRun);
+        if (stoppedRun && (fencedStart || pendingStartupStop || hasAcknowledgedNativeStopIntent(stoppedRun) || hasAcknowledgedNativeReassignmentStopIntent(stoppedRun)
           || hasAcknowledgedNativeIssueCancelStopIntent(stoppedRun)
           || governancePauseStop || hasAcknowledgedNativeLifecycleStopIntent(stoppedRun)
           || hasAcknowledgedNativeGitHubSupersessionStopIntent(stoppedRun)

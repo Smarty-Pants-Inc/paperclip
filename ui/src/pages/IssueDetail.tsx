@@ -10099,6 +10099,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
+                  stoppedByViewer={!!currentUserId && issue.interruption?.stoppedContinuation?.userId === currentUserId}
                   observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
                   blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction}
                   issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}

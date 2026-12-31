@@ -57,7 +57,7 @@ import { followRefusalRelay, REFUSAL_RECHECK_MS, refusalEpisode, relayContinuati
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitText } from "../setup-wait.fork.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { personStopOutcome, stoppedFailedStart } from "../person-stop-result.js";
 import { companyDefersStranding } from "./pause-hold-guard.js";
 import { readRunCancellation, runStopPresentationJson } from "../run-cancellation.js";
 import { hasRequestedStopMark } from "../explicit-native-continuation.js";
@@ -760,7 +760,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))
             // Seam 0260: a person's Stop that ended the turn (0233, run succeeded) is the person's move too.
-            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed"))),
+            || (latest.status === "succeeded" && personStopOutcome(latest.resultJson) === "confirmed")
+            // Fork: so is one that ended the next try of a start that had failed.
+            || stoppedFailedStart(latest))),
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),

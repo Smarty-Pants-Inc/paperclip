@@ -252,6 +252,8 @@ export const heartbeatsApi = {
   cancel: async (runId: string, options?: { cancellationRequestId: string }) => {
     runsStoppedInThisTab.add(runId);
     const run = await api.post<HeartbeatRun | null>(`/heartbeat-runs/${runId}/cancel`, options ?? {});
+    // Fork: the server can have started the task again since this page read the run. It then stops the new run and answers with that one.
+    if (run) runsStoppedInThisTab.add(run.id);
     if (options && run?.status !== "cancelled") {
       const value = run?.resultJson?.nativeCancellation;
       const intent = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;

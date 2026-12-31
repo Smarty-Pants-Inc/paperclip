@@ -13,6 +13,7 @@ import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readFailedPreparationSettlement } from "./failed-preparation-settlement.js";
 import { failedPreparationOwnsBoundedRetry } from "./failed-preparation-retry.js";
 import { hasVerifiedPreparationLog } from "./verified-preparation-log.js";
+import { resultBesidesStartStop } from "./person-stop-result.js";
 import { executionStartedEventPredicate, isPreDispatchResourceWait, noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.js";
 import { claimedOnlyForRetry } from "./native-runtime/same-run-resume-disposition.js";
 
@@ -112,7 +113,7 @@ async function hasSettledFailedPreparationEvidence(db: Db, run: Run, historicalR
       "chatControlRecoveryAdmission"].includes(key) && !(key === "aiConnectionNonAssigneeCommentWake" && typeof value === "boolean")
       && !(key === "nativeWorkspaceOwnerStopProof" && isRetainedWorkspaceWorkerStopProof(value, run.id)))
     || run.resultJson?.stopReason !== "adapter_failed"
-    || Object.keys(run.resultJson).some(key => !["stopReason", "timeoutFired", "timeoutSource", "executionRecovery",
+    || Object.keys(resultBesidesStartStop(run.resultJson)).some(key => !["stopReason", "timeoutFired", "timeoutSource", "executionRecovery",
       "timeoutConfigured", "effectiveTimeoutSec", "systemRecoveryAdoption", "workspaceRestoreFailure",
       // A bounded diagnostic code; it carries no execution or replay authority.
       "workspaceRestoreRecovery", "failureCause"].includes(key))) return false;

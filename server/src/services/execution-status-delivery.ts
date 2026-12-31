@@ -47,6 +47,7 @@ export async function deliverExecutionStatuses(
         ${heartbeatRuns.status} in ('failed', 'timed_out') and (
           ${heartbeatRuns.nativePhase} = 'retryable_failure'
           or (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ->> 'autoRetryScheduled') = 'true'
+          or ${heartbeatRuns.resultJson} #> '{personStop,beforeTurn}' = 'true'::jsonb
           or (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'freshContinuationSupersededAt')
           or (coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) ? 'successorRunId')
         )

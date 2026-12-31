@@ -8400,7 +8400,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             // Only failedRunId validated against the stored run above can name a
             // deferred source. Never infer it from a caller's previousRunId.
-            if (exactResume && opts.failedRunId) payload = { ...payload, runDetailRetryOfRunId: opts.failedRunId };
+            // A run-page Retry can also join an ordinary queued replacement. Keep its validated
+            // source on that receipt: the merged wake's reason alone doesn't identify a Retry.
+            if (opts.failedRunId && (exactResume || activeExecutionRun.retryOfRunId === opts.failedRunId &&
+                (activeExecutionRun.status === "queued" || activeExecutionRun.status === "scheduled_retry"))) {
+              payload = { ...payload, runDetailRetryOfRunId: opts.failedRunId };
+            }
             // An already-deferred interrupt, saved-comment, or task-retry receipt
             // is its own durable outbox. Never fold it into an active run or insert
             // a second deferred wake that loses its exact receipt-binding authority.

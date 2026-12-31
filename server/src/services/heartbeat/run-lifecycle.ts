@@ -23,7 +23,7 @@ import { notifyNativeRunProjection } from "../native-run-projection-notification
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
 import { answerCustody, wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
-import { personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
+import { personStopHoldsRunEndRecovery, preservePersonStopResultSql, stoppedFailedStart } from "../person-stop-result.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -1019,6 +1019,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       input.issueId,
     );
     if (!interaction || !input.issueId) return null;
+    // Fork: a person's Stop on the failed start came first: the task waits for them.
+    if (stoppedFailedStart((await db.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, input.run.companyId), eq(heartbeatRuns.id, input.run.id))))[0])) return null;
 
     const issue = await db
       .select()

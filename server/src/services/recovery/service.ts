@@ -151,7 +151,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
-import { personStopOutcome } from "../person-stop-result.js";
+import { personStopOutcome, stoppedFailedStart } from "../person-stop-result.js";
 import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitOf, setupWaitText } from "../setup-wait.fork.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
@@ -1347,6 +1347,8 @@ function isOperatorCancelledRun(
     personStopOutcome(latestRun.resultJson) === "confirmed"
   )
     return true;
+  // Fork: so is one that ended the next try of a start that had failed.
+  if (latestRun?.agentId === currentAgentId && stoppedFailedStart(latestRun)) return true;
   if (!latestRun || latestRun.status !== "cancelled") return false;
   if (latestRun.errorCode === "operator_interrupted") return true;
   const result = parseObject(latestRun.resultJson);
@@ -2735,6 +2737,10 @@ export function recoveryService(
             : input.latestRunSeenId ? await deps.scheduleRecoveryRetry(predecessor.id, scheduling, undefined, input.latestRunSeenId)
             : await deps.scheduleRecoveryRetry(predecessor.id, scheduling);
           if (retry) return retry;
+          if (scheduling.personStopped) {
+            if (input.outcome) input.outcome.personStopped = true;
+            return null;
+          }
           if (input.outcome && scheduling.continuationRefused) input.outcome.continuationRefused = true;
           // A spent budget is the one "no retry" the sweeper must not wait
           // out: nothing else will ever queue a successor for this run, so
@@ -4928,6 +4934,10 @@ export function recoveryService(
         eq(issues.id, input.issue.id),
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || !sameStrandedIssue(current, input.issue)) return null;
+      // Fork: a person's Stop can reach the failed start after recovery read it. The task then waits for that person.
+      const [failed] = input.latestRun ? await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, input.latestRun.id))) : [];
+      if (stoppedFailedStart(failed)) return null;
       if (input.workspaceWait && !await input.workspaceWait.stillNeeded(tx as unknown as Db)) return null;
 
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
@@ -7302,6 +7312,7 @@ export function recoveryService(
         opts?.onDeferredDeadline?.(Date.now());
         result.skipped += 1;
       } else if (
+        !recoveryOutcome.personStopped &&
         (recoveryOutcome.retryExhausted || recoveryOutcome.continuationRefused || preparationRetry) &&
         !assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId) &&
         !(await hasActiveExecutionPath(issue.companyId, issue.id, null))

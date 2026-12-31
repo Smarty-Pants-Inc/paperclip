@@ -1,14 +1,15 @@
 import { heartbeatRuns, type Db, agentWakeupRequests, heartbeatRunEvents, issueComments } from "@paperclipai/db";
-import { and, eq, sql, type SQL, asc, inArray, isNull, or } from "drizzle-orm";
+import { and, eq, sql, type SQL, type SQLWrapper, asc, inArray, isNull, or } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { TASK_HISTORY_READ_EVENT } from "./queued-comment-delivery.js";
+import { hasNativePreDispatchFailureRecord } from "./heartbeat/run-failure-cause.js";
 
 /** Seam 0233/0260: a turn-only Stop's outcome. Each press holds a claim in `pending` until it settles. A mark with no
  * `pending` is a confirmed Stop (or a bare mark written before claims existed): the person's move. An empty `pending`
  * is a mark kept only for returned input, not a Stop. */
 export function personStopOutcome(result: unknown): "confirmed" | "pending" | null {
   const stop = (result as { personStop?: { pending?: unknown } } | null)?.personStop;
-  if (!stop || typeof stop !== "object") return null;
+  if (!stop || typeof stop !== "object" || Array.isArray(stop)) return null;
   if (stop.pending === undefined) return "confirmed";
   return Array.isArray(stop.pending) && stop.pending.length ? "pending" : null;
 }
@@ -18,6 +19,83 @@ export function personStoppedTurn(result: unknown): boolean {
   const marks = (result ?? {}) as Record<string, unknown>;
   return personStopOutcome(result) === "confirmed" && !marks.pauseTurnStop && !marks.treeHoldTurnStop && !marks.pauseStop;
 }
+
+/** How a start ends that the server tries again by itself: it failed, or a server that shut down interrupted it. */
+const failedStartStatuses = ["failed", "interrupted"];
+
+/** Fork: the server's own record that this start ended before its turn began. */
+export function startFailedBeforeTurn(run: { status: string; resultJson?: unknown }): boolean {
+  const recovery = (run.resultJson as { executionRecovery?: { kind?: unknown; providerWorkStarted?: unknown } } | null)?.executionRecovery;
+  return failedStartStatuses.includes(run.status) && (recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false
+    || hasNativePreDispatchFailureRecord(run.resultJson));
+}
+
+/** SQL twin of `startFailedBeforeTurn`. */
+export function startFailedBeforeTurnSql(alias: string): SQL {
+  const result = sql.raw(`${alias}.result_json`);
+  return sql`(${sql.raw(`${alias}.status`)} in ('failed', 'interrupted') and (${result}#>>'{executionRecovery,kind}' = 'bootstrap'
+    and ${result}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb
+    or ${result}#>'{nativePreDispatchFailure}' @> '{"version":1,"providerWorkStarted":false}'::jsonb))`;
+}
+
+/** Fork: a person's Stop on a run whose start failed. What it ends is the next try, so the task waits for the person: nothing starts
+ * it and nothing reports a failure, until a Retry or a new message. A press still being settled counts too, as that start took no turn.
+ * `beforeTurn` stands on the mark itself, for a reader that has only the mark. */
+export function stoppedFailedStart(run: { status: string; resultJson?: unknown } | null | undefined): boolean {
+  if (!run || !failedStartStatuses.includes(run.status) || personStopOutcome(run.resultJson) === null) return false;
+  return (run.resultJson as { personStop?: { beforeTurn?: unknown } }).personStop?.beforeTurn === true || startFailedBeforeTurn(run);
+}
+
+/** Stop follows only the server's own direct successors. The scheduler copies the parent's
+ * wake reason and can renew its explicit authorization. Conversely a manual Retry or a
+ * message delivering a pending continuation can have a retry link. Use this run's own
+ * dispatch and receipt, as in fresh-issue-run.ts, not the failure recovery policy.
+ * Retry now writes to this receipt too; the context alone is inherited by later tries. */
+export const automaticStartRetrySql = () => sql<boolean>`(heartbeat_runs.retry_of_run_id is not null
+  and heartbeat_runs.invocation_source = 'automation' and heartbeat_runs.trigger_detail = 'system'
+  and exists (select 1 from ${agentWakeupRequests} origin
+    where origin.company_id = heartbeat_runs.company_id and origin.id = heartbeat_runs.wakeup_request_id
+      and origin.requested_by_actor_type = 'system'
+      and (heartbeat_runs.context_snapshot->>'retryNowRequestedByActorType' is distinct from 'user'
+        or origin.payload->>'retryNowRequestedAt' is null))
+  -- The task and run-detail routes can attach a new click to an existing run.
+  -- Only that run changes hands, never the next try after another failure.
+  and not exists (select 1 from ${agentWakeupRequests} click
+    where click.company_id = heartbeat_runs.company_id and click.run_id = heartbeat_runs.id
+      and click.status = 'coalesced' and click.requested_by_actor_type = 'user'
+      and (click.payload->>'runDetailRetryOfRunId' = heartbeat_runs.retry_of_run_id::text
+        or (click.reason = 'task_retry' and click.payload#>>'{taskRetry,sourceRunId}' = heartbeat_runs.id::text
+          and coalesce(click.payload#>>'{taskRetry,initiatedBy}', 'person_comment') = 'person_comment'
+          and click.idempotency_key is distinct from 'task-retry:budget-resume:' || heartbeat_runs.id::text))))`;
+
+/** Fork: what a person's Stop writes on a failed start. A server that shares the work keeps each press and each interrupted turn too. */
+const startStopKeys = ["personStop", "startupCancellation", "cancelledByActorType", "cancelledByUserId", "personStopPresses", "personStopAttempts"];
+
+/** Fork: a failed start's saved result without the Stop that a person pressed before its turn, for a check that lists every key of a
+ * start that did no work. The Stop is no work: `beforeTurn` is written under the run's lock, and only when nothing had begun. A Stop of
+ * a turn, any interrupted turn and a press that is still being settled stay in, so such a run does not pass. */
+export function resultBesidesStartStop(result: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  const besides = { ...result }, { personStopAttempts: interrupted = [] } = besides;
+  if (personStopOutcome(besides) === "confirmed" && (besides.personStop as { beforeTurn?: unknown }).beforeTurn === true
+      && Array.isArray(interrupted) && !interrupted.length)
+    for (const key of startStopKeys) delete besides[key];
+  return besides;
+}
+
+/** SQL twin of `resultBesidesStartStop`. */
+export const resultBesidesStartStopSql = (result: SQLWrapper) => sql`case when ${result}#>'{personStop,beforeTurn}' = 'true'::jsonb
+  and ${result}#>'{personStop,pending}' is null and coalesce(${result}->'personStopAttempts', '[]'::jsonb) = '[]'::jsonb
+  then ${result} - ${sql.raw(`array['${startStopKeys.join("', '")}']`)} else ${result} end`;
+
+/** SQL twin of stoppedFailedStart for the failure list and count. Absent pending means
+ * confirmed; only a nonempty array means pending. An empty array only keeps returned input. */
+export const stoppedFailedStartSql = (runId: SQLWrapper) => sql<boolean>`exists (select 1 from ${heartbeatRuns} stopped
+  where stopped.id = ${runId} and stopped.status in ('failed', 'interrupted')
+    and jsonb_typeof(stopped.result_json->'personStop') = 'object'
+    and (stopped.result_json #> '{personStop,pending}' is null
+      or (jsonb_typeof(stopped.result_json #> '{personStop,pending}') = 'array'
+        and stopped.result_json #> '{personStop,pending,0}' is not null))
+    and (stopped.result_json #> '{personStop,beforeTurn}' = 'true'::jsonb or ${startFailedBeforeTurnSql("stopped")}))`;
 
 /** Seam 0260 for a decision made once, at run end. A confirmed Stop holds it for good. While a press is still settling,
  * the decision is recorded as owed on the mark and held; the Stop route decides it again if that press found no turn. */

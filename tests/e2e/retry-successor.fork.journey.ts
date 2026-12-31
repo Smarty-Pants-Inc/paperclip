@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { expect, test, type APIResponse } from "@playwright/test";
+import { setup } from "./agent-chat.shared";
 
 interface Run {
   id: string;
@@ -20,7 +21,7 @@ async function json<T>(response: APIResponse): Promise<T> {
 
 // Seed only the starting history in the suite's throwaway database. The
 // server owns the due time change, gate decision, cancellation and dispatch.
-async function seedWaitingRetry(companyId: string, agentId: string, issueId: string, offList: boolean) {
+async function seedWaitingRetry(companyId: string, agentId: string, issueId: string, { offList = false, failedStart = false } = {}) {
   const config = JSON.parse(await readFile(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
   const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
   const sql = postgres(config.database.connectionString, { max: 1 });
@@ -39,14 +40,14 @@ async function seedWaitingRetry(companyId: string, agentId: string, issueId: str
         insert into heartbeat_runs (
           id, company_id, agent_id, scope_kind, issue_id, responsible_user_id, invocation_source,
           trigger_detail, status, context_snapshot, created_at, finished_at, error_code,
-          retry_of_run_id, scheduled_retry_at, scheduled_retry_attempt, scheduled_retry_reason, wakeup_request_id
+          retry_of_run_id, scheduled_retry_at, scheduled_retry_attempt, scheduled_retry_reason, wakeup_request_id, result_json
         ) values
           (${failedId}, ${companyId}, ${agentId}, 'issue', ${issueId}, 'local-board', 'assignment',
            'system', 'failed', ${sql.json({ issueId })}, now() - interval '60 seconds', now(), 'adapter_failed',
-           null, null, 0, null, null),
+           null, null, 0, null, null, ${failedStart ? sql.json({ executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }) : null}),
           (${waitingId}, ${companyId}, ${agentId}, 'issue', ${issueId}, 'local-board', 'automation',
            'system', 'scheduled_retry', ${sql.json({ issueId, retryOfRunId: failedId })}, now(), null, null,
-           ${failedId}, now() + interval '1 hour', 1, 'transient_failure', (select id from wake))
+           ${failedId}, now() + interval '1 hour', 1, 'transient_failure', (select id from wake), null)
         returning id, status
       )
       update issues set assignee_agent_id = ${agentId}, status = 'in_progress',
@@ -65,6 +66,30 @@ async function seedWaitingRetry(companyId: string, agentId: string, issueId: str
   } finally {
     await sql.end();
   }
+}
+
+for (const width of [1280, 390]) {
+  test(`Stop on a failed start offers Retry on the task at ${width}px`, async ({ page, request }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const f = await setup(request);
+    try {
+      const task = await json<{ id: string; identifier: string }>(await request.post(`/api/companies/${f.company.id}/issues`, {
+        data: { title: "Process the request", status: "backlog" },
+      }));
+      const { failedId, waitingId } = await seedWaitingRetry(f.company.id, f.agent.id, task.id, { failedStart: true });
+      const stop = await request.post(`/api/heartbeat-runs/${failedId}/cancel`);
+      expect(stop.status()).toBe(200);
+      expect(await json<Run>(await request.get(`/api/heartbeat-runs/${waitingId}`))).toMatchObject({ status: "cancelled", startedAt: null });
+      await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+      await expect(page.getByRole("status", { name: "Task status" })).toContainText("Send a message or press Retry to continue.");
+      const retry = page.waitForResponse(response => new URL(response.url()).pathname === `/api/issues/${task.id}/retry`
+        && response.request().method() === "POST");
+      await page.getByTestId("task-execution-retry").click();
+      expect((await retry).status()).toBe(202);
+    } finally {
+      await f.restore();
+    }
+  });
 }
 
 for (const [action, outcome] of [
@@ -87,7 +112,7 @@ for (const [action, outcome] of [
       title: "Process the request", status: "backlog",
     } }));
     const offList = action === "stop";
-    const { failedId, waitingId } = await seedWaitingRetry(company.id, agent.id, task.id, offList);
+    const { failedId, waitingId } = await seedWaitingRetry(company.id, agent.id, task.id, { offList });
     const detail = async (id: string) => json<Run>(await api.get(`/api/heartbeat-runs/${id}`));
     const hydrated = page.waitForResponse(response =>
       new URL(response.url()).pathname === `/api/heartbeat-runs/${failedId}` && response.ok());

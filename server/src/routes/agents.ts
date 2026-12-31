@@ -113,7 +113,8 @@ import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { stopContinuationOf } from "../services/native-runtime/cap-start.fork.js";
-import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
+import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun, lastFailedStart, nextTryOfFailedStart } from "../services/person-stop-before-turn.js";
+import { startFailedBeforeTurn, stoppedFailedStart } from "../services/person-stop-result.js";
 import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { and, desc, eq, inArray, not, or, sql } from "drizzle-orm";
@@ -8732,15 +8733,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }));
   });
 
-  router.post("/heartbeat-runs/:runId/cancel", async (req, res) => {
+  router.post("/heartbeat-runs/:runId/cancel", async function stopRun(req, res): Promise<void> {
     assertBoard(req);
-    const runId = readHeartbeatRunId(req);
-    const pressedAt = await readPressTime(db);
-    const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
-    if (!existing) return;
-    if (!(await assertRunReadAllowed(req, res, existing))) return;
+    // Retargeting this request is not another press. Later messages must stay later.
+    const pressedAt: string = res.locals.stopPressedAt ??= await readPressTime(db);
+    const named = await getAccessibleResource(req, res, heartbeat.getRun(readHeartbeatRunId(req)), "Heartbeat run not found");
+    if (!named) return;
+    if (!(await assertRunReadAllowed(req, res, named))) return;
     // Stopping another person's primary agent is theirs (and instance admins') to do.
-    await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
+    await assertMayControlPrimaryAgent(req, { id: named.agentId, companyId: named.companyId });
+    // Fork: a start that failed has its tries behind it. The Stop is meant for the newest of them.
+    const last = await lastFailedStart(db, named), existing = last.id === named.id ? named : (await heartbeat.getRun(last.id)) ?? named, runId = existing.id;
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS;
     // The mark keeps the first press. Keep each effective local press beside it, in the same form as a routed Stop.
@@ -8767,20 +8770,24 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // A visible scheduled retry is still withdrawable. The locked startup reread below
       // separately fences retirement renewal if the failed run still owns the task claim.
       // Fork: also of a run that ended otherwise. The server continues a turn that a limit ended, whatever its status.
+      let settled: Awaited<ReturnType<typeof settleStartupStop>> = null;
       if (["failed", "cancelled", "succeeded"].includes(existing.status)) {
         const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
-        const withdrawn = await withdrawRetry(existing);
+        // Fork: on a failed start the Stop is written first. Its next try then takes no turn, also when it cannot be cancelled now.
+        if (!taken && startFailedBeforeTurn(existing)) settled = await settleStartupStop();
+        const withdrawn = settled ? null : await withdrawRetry(existing);
         // The same Stop pressed again: the first one is written and told already.
         if (taken === "standing" && !withdrawn) { res.json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
         // Its continuation is opening already and ends at its start. The other two statuses are recorded below.
         if (taken && !withdrawn && existing.status === "succeeded") await logStopActivity(existing);
       }
-      const settled = await settleStartupStop();
+      settled ??= await settleStartupStop();
       if (settled) {
         // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
-        if (existing.status === "failed" && settled.status === "failed") await logStopActivity(settled);
+        if (existing.status === "failed" && settled.status === "failed" || stoppedFailedStart(settled)) await logStopActivity(settled);
         res.json(await runRedactions.redactForRun(settled.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(settled)), getActorInfo(req).actorId)); return;
       }
+      if (await newStartWentOn(existing)) return stopRun(req, res);
     }
     if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
       // Record before interrupt/dispatch can race Stop: only on a live run, this press adds its own named claim to the
@@ -8844,7 +8851,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         // The owner that could not confirm the interrupt cancels the run: the press answers null (200)
         // once that cancellation is recorded, and pending (202) until then.
         const answer = admitted.kind === "turn" ? await answerPersonStop(db, existing.companyId, runId, admitted) : admitted.kind === "hold" ? "pending" : null;
-        const current = (await heartbeat.getRun(runId)) ?? existing;
+        let current = (await heartbeat.getRun(runId)) ?? existing;
+        if (admitted.kind === "no_op") current = (await stopFailedStart(current)) ?? current;
+        if (admitted.kind === "no_op" && await newStartWentOn(current)) return stopRun(req, res);
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
@@ -8874,7 +8883,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           if (stoppedBeforeTurn.status === "running") await cancelStoppedRun();
           else {
             const settled = (await heartbeat.getRun(runId)) ?? stoppedBeforeTurn;
-            if (recordedRetirementRetryStop(settled)) await logStopActivity(settled);
+            if (recordedRetirementRetryStop(settled) || stoppedFailedStart(settled)) await logStopActivity(settled);
             res.json(await runRedactions.redactForRun(settled.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(settled)), getActorInfo(req).actorId));
           }
           return;
@@ -8884,6 +8893,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         // A hold whose write matched no row did not stop the turn. Only a separately
         // admitted Stop on the failed Retry can veto retirement renewal here.
         if (!held) { await settle("missed"); const ended = (await heartbeat.getRun(runId)) ?? existing;
+          if (await newStartWentOn(ended)) return stopRun(req, res);
           if (recordedRetirementRetryStop(ended)) await logStopActivity(ended);
           res.json(await runRedactions.redactForRun(ended.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(ended)), getActorInfo(req).actorId)); return; }
         await settle("hold");
@@ -8933,7 +8943,31 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
     }
     async function settleStartupStop() {
-      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null, requestId }, undefined, !requestId);
+      const settled = await settlePersonStartupStop(db, existing, { pressedAt, userId: req.actor.userId ?? null, requestId }, undefined, !requestId);
+      // Fork: the next try of a failed start can be in line already, or have been booked while this Stop waited for the task. The
+      // write above has fenced it, so it takes no turn. It ends here as by a Stop of its own; the task stays where it is.
+      const next = settled && stoppedFailedStart(settled) ? await nextTryOfFailedStart(db, settled) : null;
+      if (asRecord(next?.resultJson?.personStop)?.beforeTurn === true) {
+        const stopped = await heartbeat.cancelRun(next!.id, "Cancelled by a user", {
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null } });
+        if (stopped?.status === "cancelled") {
+          await confirmNeverStartedStop(db, stopped);
+          await returnWakeComments(db, stopped);
+          await logStopActivity(stopped);
+        }
+      }
+      return settled;
+    }
+    /** Fork: this start failed, and the server's new one went to work before this Stop was written down. It is meant for that run
+     * now, so the request is taken up again from the start. Each round needs one more start that fell, and those are limited. */
+    async function newStartWentOn(run: typeof heartbeatRuns.$inferSelect) {
+      return !requestId && !res.headersSent && !stoppedFailedStart(run) && (await lastFailedStart(db, run)).id !== run.id;
+    }
+    /** Fork: this request saw the run before its start failed, so nothing of the Stop is on it yet. */
+    async function stopFailedStart(run: typeof heartbeatRuns.$inferSelect) {
+      const settled = !requestId && startFailedBeforeTurn(run) && !stoppedFailedStart(run) ? await settleStartupStop() : null;
+      if (settled) await logStopActivity(settled);
+      return settled;
     }
     // The press is first written on the run's row. Tell other screens to read the live run now: they
     // draw the turn as stopped from that read, not only from the run history read at the run's end.
@@ -8965,7 +8999,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (retry) await logStopActivity(retry);
       return retry;
     }
-    async function cancelStoppedRun() { if (!existing) return;
+    async function cancelStoppedRun() {
     // Re-read under the same ownership locks if setup/runtime selection changed
     // while Stop was interrupting or waiting. Never cancel first, then try a
     // receipt write guarded on the old running status.
@@ -8981,14 +9015,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
         cancelledByUserId: req.actor.userId ?? null,
       },
     });
+    const stoppedNow = run && existing.status !== "failed" ? await stopFailedStart(run) : null;
+    if (run && !stoppedNow && await newStartWentOn(run)) return stopRun(req, res);
     if (run?.status === "cancelled" && existing.status === "scheduled_retry") {
       run = await confirmNeverStartedStop(db, run);
       // Its message goes back only now, with the accepted Stop: a refused Stop hands nothing back.
       if (await returnWakeComments(db, run)) run = (await heartbeat.getRun(runId)) ?? run;
     }
 
-    if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation ||
-        recordedRetirementRetryStop(run) || (!requestId && existing.status === "failed" && run.status === "failed"))) {
+    if (stoppedNow) run = stoppedNow;
+    else if (run && (run.status === "cancelled" || run.resultJson?.executionCancellation || recordedRetirementRetryStop(run) ||
+        // Fork: also when its start failed with this Stop on it already.
+        !requestId && (existing.status === "failed" && run.status === "failed" || stoppedFailedStart(run)))) {
       await logStopActivity(run);
       // Stop on a task still waiting in line: the run never started, so the
       // task should not keep looking in progress.
