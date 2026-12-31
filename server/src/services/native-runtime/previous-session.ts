@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, decisions, nativeHarnessBackups, heartbeatRuns, issues, issueComments, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, approvals, decisions, nativeHarnessBackups, heartbeatRuns, issues, issueComments, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { conversationIdentityPredicate } from "../heartbeat/conversation-keep-rule.fork.js";
 import { answeredByAskedProvider, sameModelProvider } from "../heartbeat/model-route.fork.js";
@@ -88,7 +88,16 @@ function onlyParticipant(person: SQL) {
     || case when jsonb_typeof(r.context_snapshot->'interactionIds') = 'array'
             then r.context_snapshot->'interactionIds' else '[]'::jsonb end
     || coalesce(jsonb_path_query_array(r.runner_profile_json, '$.nativeExecutionInput.interactionResponses[*].interactionId'), '[]'::jsonb)`;
+  // These two words stand where no person did it: a review that expired, for example.
+  const nobody = sql`('board', 'local-board')`;
   return sql`not exists (
+    -- The server's own next try has a wake of its own that names nobody. Whoever asked for the try before it asked for this one too.
+    with recursive tries(id, before) as (
+      select r.id, r.retry_of_run_id
+      union
+      select earlier.id, earlier.retry_of_run_id from tries join ${heartbeatRuns} earlier
+        on earlier.company_id = r.company_id and earlier.id = tries.before
+    )
     select 1 from (
       select r.responsible_user_id
       union all
@@ -107,27 +116,40 @@ function onlyParticipant(person: SQL) {
       where message.author_agent_id is null and message.author_user_id is not null
       union all
       -- An approval, a mark on a remark in a document, or a button: whatever it was, somebody asked for this turn.
-      select asked.requested_by_actor_id from ${agentWakeupRequests} asked
-      where asked.company_id = r.company_id and asked.run_id = r.id
-        and asked.requested_by_actor_type = 'user'
-        -- These two words stand where no person did it: a review that expired, for example.
-        and asked.requested_by_actor_id not in ('board', 'local-board')
+      select asked.requested_by_actor_id from tries join ${agentWakeupRequests} asked
+        on asked.company_id = r.company_id and asked.run_id = tries.id
+      where asked.requested_by_actor_type = 'user' and asked.requested_by_actor_id not in ${nobody}
+      union all
+      -- A wake that went into one that was waiting already can leave no request of its own. The turn's context still names these two.
+      select nullif(r.context_snapshot->>'annotationReactionUserId', '')
+        where nullif(r.context_snapshot->>'annotationReactionUserId', '') is not null
+      union all
+      select approval.decided_by_user_id from ${approvals} approval
+      where approval.company_id = r.company_id and approval.id = ${textAsUuid(sql`lower(r.context_snapshot->>'approvalId')`)}
+        and approval.decided_by_user_id not in ${nobody}
       union all
       -- A decision that stands alone wakes without an asker, and only the wake names it.
-      select decision.decided_by_user_id from ${agentWakeupRequests} asked
+      select decision.decided_by_user_id from tries join ${agentWakeupRequests} asked
+        on asked.company_id = r.company_id and asked.run_id = tries.id
       join ${decisions} decision on decision.company_id = r.company_id and decision.id = ${textAsUuid(sql`lower(asked.payload->>'decisionId')`)}
-      where asked.company_id = r.company_id and asked.run_id = r.id and decision.decided_by_user_id is not null
+      where decision.decided_by_user_id is not null
       union all
-      select answer.person from ${issueThreadInteractions} card
+      -- Two lookups, by the cards' own keys and by the task: one condition for both would read every card of the company for each run.
+      select answer.person from (
+        select true brought, card.* from jsonb_array_elements_text(${cards}) named(id)
+        join ${issueThreadInteractions} card on card.company_id = r.company_id and card.id = ${textAsUuid(sql`lower(named.id)`)}
+        union all
+        -- A turn at work can also get the answer to its own card. That leaves nothing on the run.
+        select false, card.* from ${issueThreadInteractions} card
+        where card.company_id = r.company_id and card.issue_id = r.issue_id and card.source_run_id = r.id
+      ) card
       -- A list of verdicts names a person for each item, also while other items are open.
       cross join lateral (select card.resolved_by_user_id, card.resolved_at union all select card.dismissed_by_user_id, card.dismissed_at
         union all select item->>'resolvedByUserId', case when item->>'resolvedAt' ~ '^\\d{4}(-\\d\\d){2}T\\d\\d(:\\d\\d){2}(\\.\\d+)?Z$'
           then (item->>'resolvedAt')::timestamptz end from jsonb_path_query(card.result, '$.items[*]') item) answer(person, at)
-      where card.company_id = r.company_id and answer.person is not null
-        and (card.id = any(array(select ${textAsUuid(sql`lower(brought.id)`)} from jsonb_array_elements_text(${cards}) brought(id)))
-          -- A turn at work can also get the answer to its own card. That leaves nothing on the run. An answer without a time counts as such.
-          or (card.issue_id = r.issue_id and card.source_run_id = r.id
-            and coalesce(answer.at, '-infinity'::timestamptz) < coalesce(r.finished_at, 'infinity'::timestamptz)))
+      -- An answer without a time counts as one that came while the turn was at work.
+      where answer.person is not null
+        and (card.brought or coalesce(answer.at, '-infinity'::timestamptz) < coalesce(r.finished_at, 'infinity'::timestamptz))
     ) participant(person)
     where participant.person is distinct from ${person}
   )`;

@@ -30,7 +30,10 @@ checks every run of that conversation, and the calling run as well:
   work. A message that was sent into a turn counts whatever became of it. So
   does whoever asked for the turn in another way: by deciding an approval or a
   decision that stands alone, by a question mark on a remark in a document, or
-  with a button.
+  with a button. If the server starts a turn again by itself, whoever asked for
+  the first try counts. **Two requests can be lost** when they go into a turn
+  that somebody else had asked for already: a press of a button without a word,
+  and the first of two decisions that stand alone. Nothing on the run names them.
 - **The same AI account.** Each run's record has to name the same login. A run
   without an AI connection names none, so its agent is told of no session.
 - **The same provider,** by the name of the model that was asked for. For a

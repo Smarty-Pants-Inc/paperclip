@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, createDb, decisions, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts, toolActionDeliveries, toolActionRequests, toolInvocations } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, approvals, createDb, decisions, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts, toolActionDeliveries, toolActionRequests, toolInvocations } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { waitForCondition } from "./helpers/native-restart.js";
@@ -417,7 +417,7 @@ describe("previous session on a fresh native turn", () => {
     faultCount = 0;
     targetObject = undefined;
     versioned = false;
-    for (const name of ["silent", "full"]) await rm(join(root, "boxes", name), { force: true });
+    for (const name of ["silent", "full", "away"]) await rm(join(root, "boxes", name), { force: true });
     for (const name of ["refuses", "raises", "says", "unheard", "unwilling"]) await rm(join(root, name), { force: true });
     // A case that stopped half way must not leave a gate to the next one.
     for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn", "review", "ending"]) {
@@ -1247,39 +1247,55 @@ return true;`, { companyId: c.companyId, runId: other.id, long, short });
     expect(await c.audits(next.id)).toHaveLength(0);
   }, CASE_MS);
 
-  it("opens no saved record of another task's runs for a page", async () => {
+  it("opens no saved record of another task's runs or cards for a page", async () => {
     const c = await company();
     await c.firstTurn();
     await c.comment("Check the second span.");
     const next = await c.ended(c.issueId, 2);
+    const { id: other } = await api("POST", "/companies/" + c.companyId + "/issues", { title: "Inspect the pier", status: "done" });
     await kill(); // From here on only the reader opens saved records. The next case gets a new server.
-    const blocks = async () => Number((await db.execute<{ blocks: string }>(sql`select toast_blks_hit + toast_blks_read as blocks from pg_statio_all_tables where relname = 'heartbeat_runs'`))[0]!.blocks);
-    /** How much of the runs' saved records this opens, in blocks. A connection reports its reads when it ends. */
+    type Blocks = { runs: number; cards: number };
+    const blocks = async () => {
+      const rows = await db.execute<{ relname: string; blocks: string }>(sql`select relname, toast_blks_hit + toast_blks_read as blocks from pg_statio_all_tables
+        where relname in ('heartbeat_runs', 'issue_thread_interactions')`);
+      const of = (name: string) => Number(rows.find(row => row.relname === name)!.blocks);
+      return { runs: of("heartbeat_runs"), cards: of("issue_thread_interactions") } satisfies Blocks;
+    };
+    /** How much of the saved records of runs and cards this opens, in blocks. A connection reports its reads when it ends. */
     const opened = async (read: () => Promise<unknown>) => {
       await db.execute(sql`select pg_stat_force_next_flush()`);
       const before = await blocks();
       await read();
-      let now = await blocks(), last = -1;
-      await waitForCondition("the reads to be counted", async () => { last = now; now = await blocks(); return now === last && now > before; }, STEP_MS);
-      return now - before;
+      let now = await blocks(), last: Blocks | undefined;
+      await waitForCondition("the reads to be counted", async () => { last = now; now = await blocks(); return now.runs === last.runs && now.cards === last.cards && now.runs > before.runs; }, STEP_MS);
+      return { runs: now.runs - before.runs, cards: now.cards - before.cards };
     };
     const page = async () => expect(await callReader(c, next)).toMatchObject({ entries: [{ role: "user" }, { role: "assistant" }, { role: "assistant" }, { role: "assistant" }] });
+    await opened(page); // The server that was stopped can report its last reads late. They count here, not in the next figure.
     const alone = await opened(page);
-    // Six hundred runs of other tasks, with text that does not compress away.
+    // Six hundred runs and as many answered cards of other tasks, with text that does not compress away.
     await db.execute(sql`with pad as materialized (select string_agg(md5(n::text), '') as text from generate_series(1, 4000) n)
       insert into heartbeat_runs (company_id, agent_id, status, invocation_source, created_at, context_snapshot)
       select ${c.companyId}::uuid, ${c.agentId}::uuid, 'succeeded', 'automation', now() - make_interval(mins => n), jsonb_build_object('issueId', md5((n % 20)::text), 'saved', pad.text)
       from generate_series(1, 600) n, pad`);
+    await db.execute(sql`with pad as materialized (select string_agg(md5(n::text), '') as text from generate_series(1, 4000) n)
+      insert into issue_thread_interactions (company_id, issue_id, kind, status, payload, result, resolved_by_user_id, resolved_at)
+      select ${c.companyId}::uuid, ${other}::uuid, 'ask_user_questions', 'answered', '{}'::jsonb, jsonb_build_object('saved', pad.text), ${secondUser.id}, now()
+      from generate_series(1, 600) n, pad`);
     // Now, or the database does it by itself while the case measures, and that counts as well.
     await db.execute(sql`vacuum (analyze) heartbeat_runs`);
+    await db.execute(sql`vacuum (analyze) issue_thread_interactions`);
     const all = await opened(() => db.transaction(async tx => {
       await tx.execute(sql`select count(context_snapshot->>'none') from heartbeat_runs where company_id = ${c.companyId}::uuid`);
+      await tx.execute(sql`select count(result->>'none') from issue_thread_interactions where company_id = ${c.companyId}::uuid`);
       await tx.execute(sql`select pg_stat_force_next_flush()`);
     }));
     const among = await opened(page);
     console.info("blocks of saved records", { alone, all, among });
-    expect(all, "the measure sees each of them").toBeGreaterThan(600 * 10);
-    expect(among).toBeLessThan(alone + all / 20);
+    expect(all.runs, "the measure sees each run").toBeGreaterThan(600 * 10);
+    expect(all.cards, "the measure sees each card").toBeGreaterThan(600 * 10);
+    expect(among.runs).toBeLessThan(alone.runs + all.runs / 20);
+    expect(among.cards).toBeLessThan(alone.cards + all.cards / 20);
   }, CASE_MS);
 
   it("ends a page before it gets too large, and cuts a message that is too large for a page of its own", async () => {
@@ -1558,6 +1574,31 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await verifySeen(c, next, [first], who());
   }, CASE_MS);
 
+  it.each(each)("an approval that goes into a turn which another one had asked for already, given by %s", async (_, who) => {
+    const c = await company(), turn = await gate("review"), ending = await gate("ending");
+    await writeFile(join(root, "raises"), JSON.stringify({ waits: true }));
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    await turn.reached;
+    const ids = [randomUUID(), randomUUID()];
+    for (const id of ids) {
+      await db.insert(approvals).values({ id, companyId: c.companyId, type: "request_board_approval", requestedByAgentId: c.agentId, payload: { title: "The next span", summary: "Inspect it next." } });
+      await db.insert(issueApprovals).values({ companyId: c.companyId, issueId: c.issueId, approvalId: id, linkedByAgentId: c.agentId });
+    }
+    await turn.remove();
+    await ending.reached;
+    // The turn is still at work, so the first approval waits for the next one, and the second goes in with it.
+    await api("POST", "/approvals/" + ids[0] + "/approve", {}, firstUser);
+    await api("POST", "/approvals/" + ids[1] + "/approve", { decisionNote: "South, please." }, who());
+    await ending.remove();
+    const first = await c.ended(c.issueId, 1), next = await c.ended(c.issueId, 2);
+    expect(await askedBy(next), "only the first approval asked for the turn").toEqual([firstUser.id]);
+    expect(next.contextSnapshot).toMatchObject({ approvalId: ids[1] });
+    expect(next.nativeSessionId).toBe(first.nativeSessionId);
+    await c.reset();
+    await c.comment("Check the third span.");
+    await verifySeen(c, await c.ended(c.issueId, 3), [first, next], who());
+  }, CASE_MS);
+
   it.each(each)("a decision that stands alone, made by %s", async (_, who) => {
     const c = await company();
     await writeFile(join(root, "raises"), JSON.stringify({ name: "call_api", args: { operationId: "POST /api/companies/{companyId}/decisions", pathParams: { companyId: c.companyId },
@@ -1603,6 +1644,22 @@ process.stdout.write("\\nRESULT " + JSON.stringify(result) + "\\n", () => proces
     await api("PATCH", "/issues/" + c.issueId, { status: "todo" }, who());
     const next = await c.ended(c.issueId, 2);
     expect(await askedBy(next)).toEqual([who().id]);
+    await verifySeen(c, next, [first], who());
+  }, CASE_MS);
+
+  it.each(each)("a turn that %s set going, and that the server had to start a second time", async (_, who) => {
+    const c = await company(), first = await c.firstTurn(), away = join(root, "boxes", "away");
+    await writeFile(away, "");
+    await api("PATCH", "/issues/" + c.issueId, { status: "todo" }, who());
+    await waitForCondition("the server's own next try", async () => (await c.runs(c.issueId))[2]?.status === "scheduled_retry", STEP_MS);
+    const [, failed, retry] = await c.runs(c.issueId);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+    expect(await askedBy(failed!)).toEqual([who().id]);
+    await rm(away);
+    await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date() }).where(eq(heartbeatRuns.id, retry!.id)); // It would wait for a minute.
+    const next = await c.ended(c.issueId, 3);
+    expect(next).toMatchObject({ id: retry!.id, retryOfRunId: failed!.id });
+    expect(await askedBy(next), "its own wake names nobody").toEqual([]);
     await verifySeen(c, next, [first], who());
   }, CASE_MS);
 

@@ -106,6 +106,8 @@ const plugin = definePlugin({
   async onEnvironmentAcquireLease({ environmentId, runId }) {
     const id = environmentId + "." + runId;
     await gate("acquire");
+    // A test can let the provider be away for a while. The server then tries the start again by itself.
+    if (existsSync(${JSON.stringify(join(boxes, "away"))})) throw Object.assign(new Error("The sandbox service is away"), { status: 503 });
     // A test can let the provider have no room for a new sandbox.
     if (existsSync(${JSON.stringify(join(boxes, "full"))})) throw new Error("No sandbox is free");
     remove(id);
