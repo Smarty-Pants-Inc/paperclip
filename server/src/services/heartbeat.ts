@@ -643,7 +643,7 @@ import { effectiveProjectWorkspacePolicy, sourcelessProjectWorkspacePolicy } fro
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { recordPreparedPersonScopedContext } from "./managed-ai-session-personal-use.js";
 
-import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, subscribeTaskDrainChanges,
+import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTaskDrain, isControllerLeaseQuiesced, subscribeTaskDrainChanges,
   subscribeTaskDrainExpiry } from "./task-admission.js";
 
 const execFile = promisify(execFileCallback);
@@ -5765,6 +5765,8 @@ export function heartbeatService(
     schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
   };
   const dispatchAllowed = (canRun: () => boolean) => () => canRun() && readTaskDrain(new Date()) === null;
+  // Fork: these passes go on while the server is drained, for its own turns only (nativeFinalizationLeftToOthers).
+  const finishesOwnTurns = (canRun: () => boolean) => () => canRun() && !isControllerLeaseQuiesced();
 
   // `stateOnly` reads a few small columns, for a caller that only checks whose run it is and its state.
   function getRunForCaller(runId: string, opts: { stateOnly: true }): ReturnType<typeof getRunCleanupState>;
@@ -5915,7 +5917,7 @@ export function heartbeatService(
       await releaseIssueExecutionAndPromote(run)
         .catch(err => logger.warn({ err, runId: run.id }, "queued messages after a result commit deferred to the stranded sweep"));
     }).register(coordinator,
-      () => canRun() && readTaskDrain(new Date()) === null,
+      finishesOwnTurns(canRun),
       async () => {
         const state = await getSchedulingSuppression(true);
         return !state.suppressed || state.reason === "task_drain";
@@ -5931,7 +5933,7 @@ export function heartbeatService(
     registerNativeWorkspaceFinalizationWork: (
       coordinator: Parameters<typeof registerNativeWorkspaceFinalizationWork>[0], canRun: () => boolean,
     ) => registerNativeWorkspaceFinalizationWork(coordinator,
-      () => canRun() && readTaskDrain(new Date()) === null,
+      finishesOwnTurns(canRun),
       async () => {
         const state = await getSchedulingSuppression(true);
         return !state.suppressed || state.reason === "task_drain";

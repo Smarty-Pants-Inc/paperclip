@@ -9,7 +9,7 @@ import { preparedStatements } from "../prepared-statements.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { measureRunPhase, withRunWorkspaceFinalizationTiming } from "../execution-preparation-timing.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
-import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns } from "./live-native-finalization.js";
+import { foreignNativeFinalizationControllerHeld, nativeFinalizationControllerColumns, nativeFinalizationLeftToOthers } from "./live-native-finalization.js";
 import { attemptNativeWorkspaceFinalization, recordNativeWorkspaceFinalizationFailure } from "./native-workspace-finalizer.js";
 
 type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
@@ -177,7 +177,7 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     if (!row) return null;
     const due = entry(row);
     if (due.dueAt > Date.now()) return due;
-    if ("controllerBootId" in row && await foreignNativeFinalizationControllerHeld(row)) {
+    if (nativeFinalizationLeftToOthers(row) || "controllerBootId" in row && await foreignNativeFinalizationControllerHeld(row)) {
       return { ...due, dueAt: Date.now() + OWNERSHIP_RECHECK_MS };
     }
     if (signal?.aborted) throw new Error("Native workspace finalization stopped");
