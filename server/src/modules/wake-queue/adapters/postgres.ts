@@ -2516,7 +2516,7 @@ export function createFreshIssueRunStore(
       )).returning();
       return receipt;
     },
-    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId }) {
+    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, reconciledUserId, conversationResetCommentId }) {
       const [handoff] = handoffRunId ? await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, handoffRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
@@ -2538,6 +2538,11 @@ export function createFreshIssueRunStore(
             eq(agentWakeupRequests.status, "deferred_issue_execution"),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
             receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
+            // The wake's actor need not be the author of every comment it carries.
+            reconciledUserId ? sql`not exists (select 1 from ${issueComments} c
+              where c.company_id = ${companyId} and c.issue_id = ${issueId}
+                and (c.author_type = 'user' or c.author_user_id is not null) and c.author_user_id is distinct from ${reconciledUserId}
+                and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? c.id::text)` : undefined,
           )).orderBy(...wakeDispatchOrder)
         : [];
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (
