@@ -18,6 +18,7 @@ import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-s
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -2586,6 +2587,18 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }));
   }
 
+  /**
+   * The task a run is bound to, its native binding first: a request for a secret is checked by the trust of that task.
+   * Every other check keeps `loadRunIssueId`, which answers as the task list's filter does. Read again each time.
+   */
+  async function loadBoundRunIssueId(runId: string | null | undefined, companyId: string, agentId: string) {
+    if (!runId) return null;
+    const [run] = await db.select({ issueId: boundRunIssueIdSql() }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+    ));
+    return run?.issueId ?? null;
+  }
+
   async function isDirectParentReportTarget(input: {
     actor: AuthorizationActor;
     actorAgentId: string;
@@ -2634,20 +2647,26 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     resource: AuthorizationResource;
     action: AuthorizationAction;
   }): Promise<TrustPresetResolution> {
-    const runIssueId = input.resource.type === "connection_management" || input.action === "run_slots:manage"
-      ? await loadRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
-      : null;
-    const { issue, project } = await loadResourceContext(runIssueId
-      ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
-      : input.resource);
+    const runIssueId = input.action === "secrets:propose"
+      ? await loadBoundRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
+      : input.resource.type === "connection_management" || input.action === "run_slots:manage"
+        ? await loadRunIssueId(input.actor.runId, input.companyId, input.actorAgent.id)
+        : null;
     const run = await loadRunPolicy(input.actor.runId, input.companyId, input.actorAgent.id, input.actor);
-    const resolution = resolveCoreTrustPreset({
+    const resolveOn = async (resource: AuthorizationResource) => resolveCoreTrustPreset({
       companyId: input.companyId,
       agent: input.actorAgent,
-      project,
-      issue,
+      ...await loadResourceContext(resource),
       run,
     });
+    let resolution = await resolveOn(runIssueId
+      ? { type: "issue", companyId: input.companyId, issueId: runIssueId }
+      : input.resource);
+    // A run that switched tasks asks for a secret on another task than its own: both have to be standard.
+    if (input.action === "secrets:propose" && resolution.kind === "standard" && runIssueId
+      && input.resource.type === "issue" && input.resource.issueId !== runIssueId) {
+      resolution = await resolveOn(input.resource);
+    }
     if (!input.actor.runId || resolution.kind !== "low_trust_review") return resolution;
     return withHumanDirectedWork(db, resolution, {
       companyId: input.companyId, agentId: input.actorAgent.id, runId: input.actor.runId,
@@ -3702,6 +3721,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             input.action === "agent:wake" ||
             input.action === "runtime:manage" ||
             input.action === "secrets:read" ||
+            input.action === "secrets:propose" ||
             input.action === "decision_queue:manage" ||
             input.action === "decision_triage:manage";
           if (membership && (!requiresNonViewer || membership.membershipRole !== "viewer")) {
@@ -3770,6 +3790,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         reason: "deny_company_boundary",
         explanation: "Actor agent was not found in the target company.",
       });
+    }
+
+    if (input.action === "secrets:propose" && !isAgentStatusInvokable(actorAgent.status)) {
+      return deny({ action: input.action, reason: "deny_missing_membership", explanation: "The proposing agent is not active." });
     }
 
     // Waking a different agent used to be self-only, including for unattended workers.
@@ -4380,7 +4404,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
 
     const companyId = companyIdForResource(input.resource);
-    const snapshot = isConnectionManagementAction(input.action)
+    const snapshot = isConnectionManagementAction(input.action) || input.action === "secrets:propose"
       ? await loadResponsibleUserSnapshot(companyId, responsibleUserId)
       : await getResponsibleUserSnapshot({ actor: input.actor, companyId, userId: responsibleUserId });
     const denyCode: AuthorizationDecision["code"] =
@@ -4467,7 +4491,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }, "responsible-user authorization intersection denied");
 
     // Shadow mode only logs a denial, but never for another person's primary agent: that rule always holds.
-    const alwaysEnforced = input.action === "agent_instructions:update" || input.action === "run_slots:manage" || isConnectionManagementAction(input.action)
+    const alwaysEnforced = input.action === "agent_instructions:update" || input.action === "secrets:propose" || input.action === "run_slots:manage" || isConnectionManagementAction(input.action)
       || userDecision.reason === "deny_primary_agent_owner";
     return !alwaysEnforced && responsibleUserAuthzShadowMode() ? agentDecision : denied;
   }
