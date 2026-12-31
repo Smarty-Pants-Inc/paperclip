@@ -561,6 +561,21 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
         );
       }
 
+      // Fork: the press itself, once, before the run is reached: a run can still be in the making, and a cancellation can take long,
+      // wait for another try, or fail for good.
+      const pressed = async (userId: string, pressedRunId: string | null) => {
+        if (previousAttempts > 0) return;
+        await logActivityAfterCommit(tx, {
+          companyId: current.companyId,
+          actorType: "user",
+          actorId: userId,
+          action: "chat.stop_requested",
+          entityType: "chat_action",
+          entityId: current.id,
+          issueId: issue.id,
+          details: { endpointId: current.endpointId, conversationId: current.conversationId, issueId: issue.id, ...(pressedRunId ? { runId: pressedRunId } : {}) },
+        });
+      };
       const eventCutoff = new Date(payload.occurredAt);
       let runId: string | null = null;
       if (payload.target.kind === "run") {
@@ -663,6 +678,7 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
               updatedAt: now,
             })
             .where(eq(chatActions.id, current.id));
+          await pressed(authorization.userId, null);
           return { kind: "retry" };
         }
       }
@@ -734,19 +750,7 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
           updatedAt: now,
         })
         .where(eq(chatActions.id, current.id));
-      // Fork: the press itself, once, before the run is reached: a cancellation can take long, wait for another try, or fail for good.
-      if (previousAttempts === 0) {
-        await logActivityAfterCommit(tx, {
-          companyId: current.companyId,
-          actorType: "user",
-          actorId: authorization.userId,
-          action: "chat.stop_requested",
-          entityType: "chat_action",
-          entityId: current.id,
-          issueId: issue.id,
-          details: { endpointId: current.endpointId, conversationId: current.conversationId, issueId: issue.id, runId: run.id },
-        });
-      }
+      await pressed(authorization.userId, run.id);
       return {
         kind: "cancel_run",
         runId: run.id,

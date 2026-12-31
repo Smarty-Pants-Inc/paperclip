@@ -1,5 +1,16 @@
 import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
-import { activityLog, decisionEffectExecutions, decisions, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
+import {
+  activityLog,
+  approvals,
+  decisionEffectExecutions,
+  decisions,
+  heartbeatRuns,
+  issueApprovals,
+  issues,
+  issueThreadInteractions,
+  userCompanyPreferences,
+  type Db,
+} from "@paperclipai/db";
 import { ISSUE_STATUSES, type IssueReviewPolicy } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 
@@ -119,6 +130,8 @@ type TaskReview = {
   ordinary: boolean;
   /** Of such a review that an agent or a person sent by name, the ordinary check asks who did. */
   sentByName: boolean;
+  /** When it began. Null when the log does not say that this review began. */
+  since: Date | null;
   /** When it ended. Null while it goes on, and when nobody can say. */
   until: Date | null;
   over: boolean;
@@ -152,6 +165,8 @@ async function reviewsOf(db: Db, issue: ReviewPolicyIssue & { status: string }):
     statesReview: sql<boolean>`(${own} - array['sourceIssueStatus','resolvedByStatus'])::text ~ '"[^" ]*\\min_review\\M[^" ]*"'`,
     namesReview: sql<boolean>`${own}::text ~ '"[^" ]*in_review[^" ]*"'`,
     cardId: sql<string | null>`case when jsonb_typeof(${activityLog.details} -> 'reviewInteractionId') = 'string' then ${activityLog.details} ->> 'reviewInteractionId' end`,
+    // It lists what it changed, and the status is not in the list.
+    keepsStatus: sql<boolean | null>`jsonb_typeof(${activityLog.details} -> 'changes') = 'object' and ${activityLog.details} #> '{changes,status}' is null`,
     actorType: activityLog.actorType,
     actorId: activityLog.actorId,
     // Behind the server or a plugin stands an agent or its run, or the person that the plugin acts for.
@@ -167,7 +182,7 @@ async function reviewsOf(db: Db, issue: ReviewPolicyIssue & { status: string }):
 
   const status = (value: string | null) => (ISSUE_STATUSES as readonly string[]).includes(value ?? "") ? value : null;
   const reviews: TaskReview[] = [];
-  const unread = () => reviews.push({ cardId: null, sender: null, ordinary: false, sentByName: false, until: null, over: false });
+  const unread = () => reviews.push({ cardId: null, sender: null, ordinary: false, sentByName: false, since: null, until: null, over: false });
   const began = entries.some((entry) => CREATIONS.includes(entry.action) && status(entry.ordinaryTo ?? entry.otherTo));
   if (!began) {
     // The database counts every change of a task's status. One without any has the status it began with, and that is read below.
@@ -190,12 +205,15 @@ async function reviewsOf(db: Db, issue: ReviewPolicyIssue & { status: string }):
         sender: byName ?? (entry.agentId ? { type: "agent", id: entry.agentId } : entry.pluginUserId ? { type: "user", id: entry.pluginUserId } : null),
         ordinary,
         sentByName: ordinary && byName !== null,
+        since: entry.at,
         until: null,
         over: false,
       });
       continue;
     }
-    if (to === IN_REVIEW ? !from || !goesOn : from === IN_REVIEW ? !goesOn : entry.statesReview || (entry.namesReview && !goesOn)) unread();
+    // A change of something else says nothing new of a review that goes on, also when it repeats the status or its text holds the word.
+    if (!(goesOn && entry.keepsStatus)
+      && (to === IN_REVIEW ? !from || !goesOn : from === IN_REVIEW ? !goesOn : entry.statesReview || (entry.namesReview && !goesOn))) unread();
     const ordinaryEnd = entry.action === "issue.updated" && entry.ordinaryTo !== null && entry.ordinaryTo !== IN_REVIEW;
     // Another entry can hold the status of something else, such as a run.
     const ends = to !== null && to !== IN_REVIEW && (from !== null || ["issue.updated", "decision.effect_executed"].includes(entry.action));
@@ -216,10 +234,44 @@ async function reviewsOf(db: Db, issue: ReviewPolicyIssue & { status: string }):
  */
 function reviewAsked(review: TaskReview, item: ReviewItem): boolean {
   if (review.cardId) return review.cardId === item.id;
-  const { sender } = review;
-  const itsOwn = !sender || (!item.createdByAgentId && !item.createdByUserId)
-    || (sender.type === "agent" ? item.createdByAgentId : item.createdByUserId) === sender.id;
+  const itsOwn = !review.sender || (!item.createdByAgentId && !item.createdByUserId) || raisedBy(item, review.sender);
   return itsOwn && (!review.until || item.createdAt <= review.until);
+}
+
+type Raised = Pick<ReviewItem, "createdByAgentId" | "createdByUserId">;
+const raisedBy = (item: Raised, by: ReviewSender) => (by.type === "agent" ? item.createdByAgentId : item.createdByUserId) === by.id;
+
+/** Every card on the task and every approval that is linked to it: who raised it, and from when to when it waited there. */
+async function waitedOn(db: Db, task: { id: string; companyId: string }): Promise<Array<Raised & { from: Date; until: Date | null }>> {
+  const cards = await db.select({
+    createdByAgentId: issueThreadInteractions.createdByAgentId,
+    createdByUserId: issueThreadInteractions.createdByUserId,
+    from: issueThreadInteractions.createdAt,
+    waits: sql<boolean>`${issueThreadInteractions.status} = 'pending'`,
+    until: issueThreadInteractions.resolvedAt,
+  }).from(issueThreadInteractions)
+    .where(and(eq(issueThreadInteractions.companyId, task.companyId), eq(issueThreadInteractions.issueId, task.id)));
+  const linked = await db.select({
+    createdByAgentId: approvals.requestedByAgentId,
+    createdByUserId: approvals.requestedByUserId,
+    from: issueApprovals.createdAt,
+    waits: sql<boolean>`${approvals.status} in ('pending', 'revision_requested')`,
+    until: approvals.decidedAt,
+  }).from(issueApprovals)
+    .innerJoin(approvals, and(eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, issueApprovals.companyId)))
+    .where(and(eq(issueApprovals.companyId, task.companyId), eq(issueApprovals.issueId, task.id)));
+  // Without a time at which it was settled, nobody can say that it still waited later on.
+  return [...cards, ...linked].map(({ waits, until, ...item }) => ({ ...item, until: waits ? null : until ?? item.from }));
+}
+
+/**
+ * Whether the review can only have asked by what others had raised, and this was there. A review that names no card, and whose
+ * known sender had nothing of its own waiting on the task as it began, asks by whatever was waiting there at that moment.
+ */
+function askedByOthers(review: TaskReview, item: ReviewItem, waited: Awaited<ReturnType<typeof waitedOn>>): boolean {
+  const { sender, since } = review;
+  if (review.cardId || !sender || !since || item.createdAt > since) return false;
+  return !waited.some((other) => raisedBy(other, sender) && other.from <= since && (!other.until || other.until > since));
 }
 
 /**
@@ -229,7 +281,8 @@ function reviewAsked(review: TaskReview, item: ReviewItem): boolean {
  * A review that only a person may accept stays theirs whatever the task's status is by then. So does every approval on a task with
  * that setting, whoever asked for it, in review or not. While a task is in a review that its sender may not decide, their agent
  * decides nothing that the person or one of their agents sent, and nothing whose sender the server cannot tell. The issue route
- * names the review's card, or its sender's are the ones. The other forms name none, so there anything can be what the review asked.
+ * names the review's card, or its sender's are the ones, or, when the sender had none waiting, the ones that others had. The other
+ * forms name none, so there anything can be what the review asked.
  */
 export async function assertReviewLeavesItemToOwnerAgent(
   db: Db,
@@ -241,13 +294,17 @@ export async function assertReviewLeavesItemToOwnerAgent(
     .from(issues)
     .where(and(eq(issues.companyId, companyId), inArray(issues.id, input.taskIds), inArray(issues.reviewPolicy, ["human_only", "not_creator"])));
   for (const task of tasks) {
-    if (task.reviewPolicy === "human_only") {
-      if (item.kind === "approval" || (await reviewsOf(db, task)).some((review) => reviewAsked(review, item))) throw onlyAPersonMayReview();
+    const onlyPeople = task.reviewPolicy === "human_only";
+    if (onlyPeople && item.kind === "approval") throw onlyAPersonMayReview();
+    if (!onlyPeople && task.status !== IN_REVIEW) continue;
+    const reviews = await reviewsOf(db, task), waited = await waitedOn(db, task);
+    const asked = (review: TaskReview) => reviewAsked(review, item) || askedByOthers(review, item, waited);
+    if (onlyPeople) {
+      if (reviews.some(asked)) throw onlyAPersonMayReview();
       continue;
     }
-    if (task.status !== IN_REVIEW) continue;
-    for (const review of await reviewsOf(db, task)) {
-      if (review.over || !(reviewAsked(review, item) || (!review.cardId && !review.sentByName))) continue;
+    for (const review of reviews) {
+      if (review.over || !(asked(review) || (!review.cardId && !review.sentByName))) continue;
       if (!review.sender) throw reviewSenderUnknown("not_creator");
       if (await isPersonOrTheirAgent(db, companyId, input.agentId, input.forUserId, review.sender)) throw reviewSentByVerdictActor("not_creator");
     }

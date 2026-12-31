@@ -1576,7 +1576,7 @@ export async function cancelSchedule(
       entityType: "scheduled_board_post",
       entityId: row.id,
       details: {
-        ...(masked ? {} : { target: row.target }),
+        ...(masked ? {} : { target: row.target, ...(row.issueId ? { issueId: row.issueId } : {}) }),
         // A reason code only: company activity names no one and no conversation.
         ...(cancelledByOther ? { reason: SCHEDULE_CANCELLED_BY_OTHER } : {}),
       },

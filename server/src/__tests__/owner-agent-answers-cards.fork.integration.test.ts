@@ -2541,6 +2541,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await commitNativeStatusDecision({ db: ctx.db, companyId, issueId, runId, assessmentId, priorStatus, priorStatusVersion, priorDecisionId: null,
       decision: { policyVersion: "test", statusAction: "in_review", toStatus: "in_review", reasonCode: "governed_response_waiting", unblockDescriptor: null, effects: [] } as never });
   }
+  /** Sent for review, and then two changes that leave it there. */
+  const WHILE_IT_GOES_ON = [{ status: "in_review" }, { status: "in_review" }, { description: 'It is "in_review" until Friday.' }];
   /** Every other way than the ordinary change of a task's status (A30b) in which a task comes into review. */
   const REVIEW_ROADS: Record<string, (w: World, rules: Rules, card: (sent: Omit<Sent, "known">) => Promise<unknown>) => Promise<Sent>> = {
     "a change of its status and its labels at once": async (w, rules, card) => {
@@ -2611,6 +2613,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       await card(next);
       return { ...next, known: true };
     },
+    "a review that goes on while the task is changed": async (w, rules, card) => {
+      const sent = await reviewTask(w, rules);
+      await card(sent);
+      for (const body of WHILE_IT_GOES_ON) await change(raising(w, sent.runId).x, sent.issueId, body);
+      return { ...sent, known: true };
+    },
     // Fixture: a part of the server that a later build adds, with an entry of a form that nobody has taught the check to read.
     "a form of entry that no build writes yet": async (w, rules, card) => {
       const sent = await reviewTask(w, rules);
@@ -2649,11 +2657,11 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   const decide = (http: Http, row: { id: string; issueId: string }, how: "accept" | "reject") =>
     request(http).post(`/api/issues/${row.issueId}/interactions/${row.id}/${how}`).send(how === "reject" ? { reason: "Shorter" } : {});
   /** A card of another agent, W, on the same task. */
-  const byWorker = async (w: World, issueId: string) => {
+  const byWorker = async (w: World, issueId: string, body: Record<string, unknown> = {}) => {
     const runId = randomUUID();
     await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId: w.W, status: "running", invocationSource: "assignment", issueId, startedAt: new Date(), contextSnapshot: { issueId } });
     const made = await request(app({ type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.W, runId })).post(`/api/issues/${issueId}/interactions`)
-      .send({ kind: "request_confirmation", resolverPolicy: "human_only", sourceRunId: runId, addresseeUserId: w.P, title: "Print it in blue?", payload: CONFIRMATION });
+      .send({ kind: "request_confirmation", resolverPolicy: "human_only", sourceRunId: runId, addresseeUserId: w.P, title: "Print it in blue?", payload: CONFIRMATION, ...body });
     expect(made.status, made.text).toBe(201);
     return made.body as { id: string; issueId: string };
   };
@@ -2781,9 +2789,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       await ctx.db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
       await ctx.db.insert(activityLog).values({ companyId: w.companyId, actorType: "system", actorId: "system", action: "issue.updated", entityType: "issue", entityId: issueId, details });
     };
+    const changedSince = async (http: Http, issueId: string) => { for (const body of WHILE_IT_GOES_ON.slice(1)) await change(http, issueId, body); };
     const ways: Record<string, [(w: World, issueId: string) => Promise<unknown>, unknown]> = {
       "P's agent sent it": [async (w, issueId) => sends((await nextTurn(w)).http, issueId), [403, "review_policy_denied"]],
       "another agent sent it": [(w, issueId) => sends(raising(w).x, issueId), [200, null]],
+      "P's agent sent it, and the task is changed since": [async (w, issueId) => { const { http } = await nextTurn(w); await sends(http, issueId); await changedSince(http, issueId); }, [403, "review_policy_denied"]],
+      "another agent sent it, and the task is changed since": [async (w, issueId) => { const { x } = raising(w); await sends(x, issueId); await changedSince(x, issueId); }, [200, null]],
       // Fixtures: a part of the server that names neither an agent nor a run, in a form of its own and in the ordinary one.
       "nobody can tell who sent it": [(w, issueId) => byTheServer(w, issueId, { fromStatus: "todo", toStatus: "in_review" }), [403, "review_policy_denied"]],
       "nobody can tell, in the ordinary form": [(w, issueId) => byTheServer(w, issueId, { status: "in_review", _previous: { status: "todo" } }), [403, "review_policy_denied"]],
@@ -2884,6 +2895,76 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await over(sp.runId);
     expect([answerOf(await decideApproval(app(w.asP), path.id, APPROVAL_DECISIONS[0]!)), await approvalStatus(path.id)]).toEqual([[200, null], "approved"]);
   }, 120_000);
+
+  const ANY_CARD: typeof OTHER_CARDS = {
+    "a confirmation": { body: { kind: "request_confirmation", payload: CONFIRMATION }, answers: [["reject", { reason: "Shorter" }], ["accept", {}]] },
+    ...OTHER_CARDS,
+  };
+  const KINDS = ["a confirmation", "a list of verdicts", "a question"];
+
+  it.each(KINDS)("A30h: a review that only a person may accept stays P's, whoever raised what it waits for; any other card there is answered: %s", async kind => {
+    const { body, answers } = ANY_CARD[kind]!, last = answers.at(-1)!;
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    /** W's card on a task of P's, X's own if it has one, and then the review. W's comes last when it is `later`. */
+    const sent = async (own: "none" | "a card" | "an approval", who: "X" | "P" = "X", later = false) => {
+      const { issueId, runId } = await reviewTask(w, { reviewPolicy: "human_only" }, w.asP);
+      const { x, card, approval } = raising(w, runId);
+      const raise = () => byWorker(w, issueId, body);
+      const before = later ? null : await raise();
+      const mine = own === "a card" ? await card(issueId, { title: "Is the work right?", ...body, addresseeUserId: w.P }) : null;
+      if (own === "an approval") await approval([issueId]);
+      await change(who === "X" ? x : app(w.asP), issueId, { status: "in_review" });
+      return { issueId, others: before ?? await raise(), mine };
+    };
+    const alone = await sent("none"), byP = await sent("none", "P"), beside = await sent("a card"), besideApproval = await sent("an approval");
+    const later = await sent("a card", "X", true), laterByP = await sent("none", "P", true);
+    const sp = await nextTurn(w);
+    const tries = async (row: { id: string; issueId: string }) => {
+      const said: unknown[] = [];
+      for (const answer of answers) said.push(saysItWaits(await answerCard(sp.http, row, answer)));
+      return [said, await status(row.id)];
+    };
+    const refused = [answers.map(() => HIS_REVIEW), "pending"];
+    // The controls first: W's card beside one of X's own, and one that W raised once the review had begun.
+    const answered: Record<string, unknown> = {};
+    for (const [name, { others }] of Object.entries({ beside, besideApproval, later, laterByP })) answered[name] = answerOf(await answerCard(sp.http, others, last));
+    expect(answered).toEqual({ beside: [200, null], besideApproval: [200, null], later: [200, null], laterByP: [200, null] });
+    expect(await tries(beside.mine!)).toEqual(refused);
+    expect({ alone: await tries(alone.others), byP: await tries(byP.others) }).toEqual({ alone: refused, byP: refused });
+    await change(sp.http, alone.issueId, { status: "todo" });
+    expect(await tries(alone.others)).toEqual(refused);
+    await over(sp.runId);
+    expect(answerOf(await answerCard(app(w.asP), alone.others, last))).toEqual([200, null]);
+  }, 120_000);
+
+  it("A30i: when P's agent sent a review that its sender may not decide, it decides nothing that the review waits for; any other card or approval there is answered", async () => {
+    const outcomes: Record<string, unknown> = {}, wanted: Record<string, unknown> = {};
+    for (const kind of [...KINDS, "an approval"]) for (const own of ["none", "its own", "its own, and the task is changed since", "raised later"]) {
+      const w = await world();
+      await switchFor(w, w.asP, true);
+      const { issueId } = await reviewTask(w, { reviewPolicy: "not_creator" }, w.asP);
+      const { body, answers } = ANY_CARD[kind] ?? { body: {}, answers: [] };
+      const raise = async (): Promise<(http: Http) => request.Test> => {
+        if (kind === "an approval") { const { id } = await raising(w).approval([issueId]); return http => decideApproval(http, id, APPROVAL_DECISIONS[0]!); }
+        const row = await byWorker(w, issueId, body);
+        return http => answerCard(http, row, answers.at(-1)!);
+      };
+      const before = own === "raised later" ? null : await raise();
+      const first = await nextTurn(w);
+      if (own !== "none") {
+        const mine = await request(first.http).post(`/api/issues/${issueId}/interactions`).send({ kind: "request_confirmation", resolverPolicy: "human_only", sourceRunId: first.runId,
+          addresseeUserId: w.P, title: "Is the work right?", payload: CONFIRMATION });
+        expect(mine.status, mine.text).toBe(201);
+      }
+      for (const change_ of own.endsWith("since") ? WHILE_IT_GOES_ON : WHILE_IT_GOES_ON.slice(0, 1)) await change(first.http, issueId, change_);
+      const answer = before ?? await raise();
+      await over(first.runId);
+      outcomes[`${kind}, ${own}`] = answerOf(await answer((await nextTurn(w)).http));
+      wanted[`${kind}, ${own}`] = own === "none" ? [403, "review_policy_denied"] : [200, null];
+    }
+    expect(outcomes).toEqual(wanted);
+  }, 240_000);
 
   it("A31: an approval made with the tool gateway's or a record review's marker is never P's agent's, also when its asker sends it in again without the marker", async () => {
     const w = await world();
@@ -4610,17 +4691,50 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await ctx.db.insert(chatIdentityLinks).values({ companyId, endpointId: endpoint!.id, principalId: principal!.id, paperclipUserId: w.P, status: "linked", confirmedAt: new Date() });
     return { endpoint: endpoint!, conversation: conversation!, principal: principal! };
   }
-  /** P presses Stop on X's session in Slack: the press as the webhook saves it, then the server's own handling of it. */
-  async function slackStop(w: World, issueId: string, runId: string, cancelRun?: () => Promise<never>) {
+  /** P's press of Stop on X's session in Slack, as the webhook saves it, and the server's own handling of it. */
+  async function slackSession(w: World, issueId: string, cancelRun?: () => Promise<never>) {
     const { endpoint, conversation, principal } = await connectedChat(w, "slack", issueId);
-    await ctx.db.update(issues).set({ executionRunId: runId, assigneeAgentId: w.X }).where(eq(issues.id, issueId));
-    return async () => {
+    const handle = () => chatChannelService(ctx.db, { heartbeat: cancelRun ? { cancelRun } : heartbeatService(ctx.db), scheduleDeferredWork: () => {} } as never).processPendingSlackSessionStops();
+    const press = async (target: { id: string; kind: "run" | "wakeup" }) => {
       const now = new Date();
       await ctx.db.insert(chatActions).values({ companyId: w.companyId, endpointId: endpoint.id, conversationId: conversation.id, principalId: principal.id, kind: "slack_session_stop",
         providerActionId: `slack_session_stop:${randomUUID()}`, status: "received", payload: { version: 1, assignedAgentId: w.X, eventTimestamp: String(now.getTime() / 1000), issueId,
-          occurredAt: now.toISOString(), sessionGeneration: conversation.sessionGeneration, target: { id: runId, kind: "run" }, threadId: conversation.externalThreadId, userId: principal.externalId } });
-      await chatChannelService(ctx.db, { heartbeat: cancelRun ? { cancelRun } : heartbeatService(ctx.db), scheduleDeferredWork: () => {} } as never).processPendingSlackSessionStops();
+          occurredAt: now.toISOString(), sessionGeneration: conversation.sessionGeneration, target, threadId: conversation.externalThreadId, userId: principal.externalId } });
+      await handle();
+    };
+    return { handle, press };
+  }
+  /** P presses Stop on X's session in Slack. */
+  async function slackStop(w: World, issueId: string, runId: string, cancelRun?: () => Promise<never>) {
+    const { press } = await slackSession(w, issueId, cancelRun);
+    await ctx.db.update(issues).set({ executionRunId: runId, assigneeAgentId: w.X }).where(eq(issues.id, issueId));
+    return async () => {
+      await press({ id: runId, kind: "run" });
       expect([await activityFor(w, "chat.stop_requested"), await activityFor(w, "chat.slack_session_stopped")].map(rows => rows.map(row => row.actorId))).toEqual([[w.P], cancelRun ? [] : [w.P]]);
+    };
+  }
+  /** The same on work that the server has taken up and has no run for yet, and once more when the run is there. */
+  async function slackStopOfNewWork(w: World, issueId: string) {
+    const { press, handle } = await slackSession(w, issueId);
+    await ctx.db.update(issues).set({ executionRunId: null, assigneeAgentId: w.X }).where(eq(issues.id, issueId));
+    // Fixture: the wake as the queue leaves it between taking it up and saving its run.
+    const [wake] = await ctx.db.insert(agentWakeupRequests).values({ companyId: w.companyId, agentId: w.X, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      status: "claimed", payload: { issueId }, requestedAt: new Date(Date.now() - 1_000) }).returning();
+    return {
+      press: () => press({ id: wake!.id, kind: "wakeup" }),
+      theRunIsThere: async () => {
+        const runId = await anotherRun(w, issueId);
+        await ctx.db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id }).where(eq(heartbeatRuns.id, runId));
+        await ctx.db.update(agentWakeupRequests).set({ runId }).where(eq(agentWakeupRequests.id, wake!.id));
+        await ctx.db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+        // Its next try is due.
+        await ctx.db.update(chatActions).set({ result: sql`${chatActions.result} || jsonb_build_object('retryAt', ${new Date(Date.now() - 1_000).toISOString()}::text)` }).where(eq(chatActions.companyId, w.companyId));
+        await handle();
+        return runId;
+      },
+      entries: async () => (await ctx.db.select({ action: activityLog.action, who: activityLog.actorId, details: activityLog.details }).from(activityLog)
+        .where(and(eq(activityLog.companyId, w.companyId), eq(activityLog.entityType, "chat_action"))).orderBy(activityLog.createdAt))
+        .map(({ action, who, details }) => [action, who, details?.issueId, details?.runId ?? null]),
     };
   }
   /** P writes /stop in a connected chat. */
@@ -4694,6 +4808,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     // Fixture: the worker that has to end the run can't be reached yet.
     ["presses Stop in Slack while the run can't be ended yet", async ({ w, id }) => slackStop(w, id, await anotherRun(w, id), async () => { throw new Error("The worker does not answer"); })],
     ["presses Stop in Slack on the run that asked, on another task", ({ w }) => slackStop(w, w.work, w.xRun)],
+    ["presses Stop in Slack on work that has just been taken up", async ({ w, id }) => (await slackStopOfNewWork(w, id)).press],
     ["writes /stop in the connected chat of the task", async ({ w, id }) => { await anotherRun(w, id); return writesStop(w, id); }],
     ["writes /stop in the connected chat of the run that asked", ({ w }) => writesStop(w, w.work)],
     ["pauses the goal of an agent's session on the task", async ({ w, id, post }) => {
@@ -4720,6 +4835,13 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       await ctx.db.update(issues).set({ identifier }).where(eq(issues.id, id));
       return () => family.ok(request(family.person).post(`/api/companies/${w.companyId}/schedules`).send({ target: identifier, message: "Do not ship", in: "2h" }));
     }],
+    ["cancels a comment that they had planned on the task", async ({ w, id, family }) => {
+      const identifier = `OT-${Date.now()}`;
+      await ctx.db.update(issues).set({ identifier }).where(eq(issues.id, id));
+      const schedules = `/api/companies/${w.companyId}/schedules`;
+      const planned = await family.ok(request(family.person).post(schedules).send({ target: identifier, message: "Ship it tomorrow", in: "2h" })) as { id: string };
+      return () => family.ok(request(family.person).delete(`${schedules}/${planned.id}`));
+    }],
     ["writes into the task's text through a plugin that names them", async ({ w, id }) => () =>
       pluginHost().issues.update({ issueId: id, companyId: w.companyId, patch: { description: "Do not ship", actorUserId: w.P } } as never)],
     // Fixture: a kind of entry that no build writes yet. It names the task only in its details.
@@ -4728,7 +4850,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   ])("A42s: a No counts however the server logs it: after his message the person %s", async (name, prepare) => {
     // A plugin may not write into a private task.
     // An open family too where a chat, a schedule or another member has to reach the task.
-    const family = await (/plugin|member|chat|Slack|plans a comment/.test(name) ? itemFamily() : sharedFamily());
+    const family = await (/plugin|member|chat|Slack|plans a comment|planned/.test(name) ? itemFamily() : sharedFamily());
     const { w, id, parent: above, post } = family;
     const then: Array<() => unknown> = [];
     const act = await prepare({ family, w, id, above, post, afterwards: step => { then.push(step); } });
@@ -4738,6 +4860,34 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       await checkPair(family, sp);
     } finally { for (const step of then) await step(); }
   }, 90_000);
+
+  it("A42w: one press of Stop in Slack is entered once, also when the server needs a second try to reach the run", async () => {
+    const w = await world();
+    const issueId = await task(w);
+    const { press, theRunIsThere, entries } = await slackStopOfNewWork(w, issueId);
+    await press();
+    expect(await entries()).toEqual([["chat.stop_requested", w.P, issueId, null]]);
+    const runId = await theRunIsThere();
+    expect((await ctx.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toEqual({ status: "cancelled" });
+    expect(await entries()).toEqual([["chat.stop_requested", w.P, issueId, null], ["chat.slack_session_stopped", w.P, issueId, runId]]);
+  }, 60_000);
+
+  it("A42x: when P cancels a comment that he had planned on a task he can't see any more, the entry names neither the task nor its number", async () => {
+    const w = await world();
+    const ok = async (call: request.Test) => { const res = await call; expect(res.status, res.text).toBeLessThan(300); return res.body; };
+    const schedules = `/api/companies/${w.companyId}/schedules`;
+    const { id } = await ok(request(app(w.asK)).post(`/api/companies/${w.companyId}/issues`).send({ title: "Launch step", visibility: "private", status: "todo" })) as { id: string };
+    const grant = await ok(request(app(w.asK)).post(`/api/issues/${id}/access-grants`).send({ subjectType: "user", subjectId: w.P })) as { id: string };
+    const entries: unknown[] = [];
+    for (const hidden of [false, true]) {
+      const planned = await ok(request(app(w.asP)).post(schedules).send({ target: id, message: "Ship it tomorrow", in: "2h" })) as { id: string };
+      if (hidden) await ok(request(app(w.asK)).post(`/api/issues/${id}/access-grants/${grant.id}/revoke`).send({}));
+      expect((await request(app(w.asP)).get(`/api/issues/${id}`)).status).toBe(hidden ? 404 : 200);
+      await ok(request(app(w.asP)).delete(`${schedules}/${planned.id}`));
+      entries.push((await activityFor(w, "schedule.cancelled")).find(row => row.entityId === planned.id)!.details);
+    }
+    expect(entries).toEqual([{ target: expect.any(String), issueId: id }, {}]);
+  }, 60_000);
 
   it("A42u: the activity shows one line for one press of Stop: the press, or that it cancelled the run", async () => {
     const lines: Record<string, unknown> = {};

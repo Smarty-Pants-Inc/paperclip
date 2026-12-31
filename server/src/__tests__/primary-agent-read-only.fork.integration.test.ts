@@ -595,7 +595,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(view?.failureReason ?? "", "the author learns someone else cancelled it, not who").toBe("Cancelled by someone else.");
     const [cancelled] = await server.db.select({ details: activityLog.details }).from(activityLog)
       .where(and(eq(activityLog.entityId, first), eq(activityLog.action, "schedule.cancelled")));
-    expect(cancelled?.details, "company activity: a reason code, no name").toEqual({ target: expect.any(String), reason: "cancelled_by_other" });
+    expect(cancelled?.details, "company activity: a reason code, no name").toEqual({ target: expect.any(String), issueId: chatId, reason: "cancelled_by_other" });
     const second = await schedule("Another reminder");
     expect(await status(owner, "DELETE", `/companies/${companyId}/schedules/${second}`), "the author cancels their own").toBe(200);
     expect((await listed(second))?.failureReason ?? null, "no reason for the author's own cancel").toBeNull();
