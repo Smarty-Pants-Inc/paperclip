@@ -325,3 +325,47 @@ it("goes on past a busy workspace and comes back to it after five minutes withou
     finally { await pg.cleanup(); }
   }
 }, 240_000);
+
+it("archives finished workspaces that fall due while the same server prepares a run", async () => {
+  await prepareMaintenanceRuntime();
+  const pg = await startEmbeddedPostgresTestDatabase("due-while-preparing-", { localOnly: true });
+  const db = createDb(pg.connectionString, { maxConnections: 2 });
+  enableDatabaseWorkNotifications(db);
+  const directory = await mkdtemp(join(tmpdir(), "scan-due-while-preparing-"));
+  // The run's environment starts slowly. Its preparation keeps the source lock for that long.
+  const gate = await pageGate(pg.connectionString, sql => sql.includes('insert into "environment_leases"'));
+  let server: Controller | undefined;
+  try {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: directory });
+    git("init", "-q", "-b", "main");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "--allow-empty", "-m", "Initial");
+    server = await startMaintenanceServer(gate.url, { serverRole: "controller" });
+    await expect.poll(() => server!.output.includes("startup recovery passes complete"), { timeout: 60_000 }).toBe(true);
+    const [company] = await db.insert(companies).values({ name: "Due together" }).returning();
+    const companyId = company!.id;
+    // Finished almost a day ago: their cooldown of one day ends in 25 seconds, for all three.
+    const dueAt = Date.now() + 25_000;
+    const completedAt = new Date(dueAt - 86_400_000);
+    for (const name of ["One", "Two", "Three"]) {
+      const [issue] = await db.insert(issues).values({ companyId, title: name, status: "done", completedAt, updatedAt: completedAt }).returning();
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issue!.id, name, mode: "shared_workspace",
+        strategyType: "project_primary", providerType: "local_fs", cwd: directory, baseRef: "main", updatedAt: completedAt }).returning();
+      await db.transaction(tx => notifyTerminalWorkspaceWork(tx, `workspace:${workspace!.id}`));
+    }
+    const states = async () => (await db.$client`select status from execution_workspaces
+      where company_id = ${companyId} and name in ('One', 'Two', 'Three')`).map(row => row.status);
+    const agent = await server.api<{ id: string }>("POST", `/companies/${companyId}/agents`, { name: "Worker", role: "general", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "console.log('ok')"], cwd: server.directory },
+      runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } });
+    await server.api("POST", `/companies/${companyId}/issues`, { title: "New work", status: "todo", assigneeAgentId: agent.id });
+    await expect.poll(gate.paused, { timeout: 20_000, interval: 50 }).toBe(true);
+    expect(Date.now()).toBeLessThan(dueAt);
+    expect(await states()).toEqual(["active", "active", "active"]);
+    // The run is still being prepared, and there is no further notice.
+    await expect.poll(states, { timeout: dueAt - Date.now() + 15_000 }).toEqual(["archived", "archived", "archived"]);
+  } finally {
+    gate.release();
+    try { await server?.stop(); }
+    finally { await gate.close(); await pg.cleanup(); await rm(directory, { recursive: true, force: true }); }
+  }
+}, 240_000);

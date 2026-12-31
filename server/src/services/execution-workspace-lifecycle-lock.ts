@@ -1,7 +1,7 @@
 import { executionWorkspaces, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
-import { workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { workspaceSourceIdentities, withIndependentWorkspaceSourceLocks, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { limitTransaction } from "./transaction-limits.js";
@@ -63,7 +63,9 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
     }),
   );
   return (projectIds.length || issueIds.length) && source
-    ? withWorkspaceSourceLocks(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle, false,
+    // A sweep's timer may have been made inside a run's preparation and carry its source locks along. A bounded wait
+    // needs a scope of its own, and the sweep has nothing to do with that run.
+    ? (bounds ? withIndependentWorkspaceSourceLocks : withWorkspaceSourceLocks)(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle, false,
       bounds && { waitMs: bounds.waitMs })
     : workWithLifecycle();
 }
