@@ -792,9 +792,18 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
     agentMap: new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]]) };
   render(<Component {...props} />);
   await act(async () => { editorCallbacks.change("Please check again."); });
-  const send = surface === "task" ? container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')
-    : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === "Send");
-  await act(async () => { send!.click(); });
+  // Cancelled tasks default to a note. Only an explicit reopen starts a reply.
+  if (surface === "task" && previous === "cancelled") {
+    const menu = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send-menu"]')!;
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    const reopen = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Reopen and send");
+    await act(async () => { reopen!.click(); });
+  } else {
+    const label = previous === "cancelled" ? "Reopen and send" : "Send";
+    const send = surface === "task" ? container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')
+      : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === label);
+    await act(async () => { send!.click(); });
+  }
   expect(onAdd).toHaveBeenCalledTimes(1);
   const responder = () => startupIndicator(surface);
   const identity = responder();
