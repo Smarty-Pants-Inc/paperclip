@@ -360,7 +360,7 @@ export function createStalledTurnStop(db: Db, cancelRun: CancelRun, enabled: (tx
       await activity("heartbeat.stalled_turn_interrupted", { acknowledged: outcome !== null });
       return { stopped: outcome !== null, retryAt: Date.parse(stop.nextCheckAt) };
     }
-    const reason = stoppedReason(stop), session = beginStalledCancellation(runId);
+    const reason = stoppedReason(stop), session = beginStalledCancellation({ companyId, runId });
     const cancelled = await cancelRun(runId, reason, cancelOptions(runId, reason, stop)).catch((error: unknown) => {
       logger.warn({ runId, errorName: stallErrorName(error) }, "stalled run: the stop did not settle");
       return null;

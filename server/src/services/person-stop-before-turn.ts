@@ -401,7 +401,8 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       const saved = queuedCommentIdsFromWakePayload(wake.payload), left = saved.filter(id => !mine.includes(id.toLowerCase())), now = new Date();
       if (left.length !== saved.length) await tx.update(agentWakeupRequests).set(left.length
         ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
-        : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id));
+        : { status: "cancelled", finishedAt: now, updatedAt: now })
+        .where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId)));
     }
     // Only the stopper's own earlier messages, typed in Paperclip, go back to their input box. Another person's
     // earlier message, or a channel's (a GitHub review request posted as the stopper's linked account), was
@@ -502,7 +503,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       }
       await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
         ${JSON.stringify({ [readmittedKey]: readmitted, ...(stalled && Object.keys(releases).length ? { steeredWakeReleases: releases } : {}) })}::jsonb` })
-        .where(eq(heartbeatRuns.id, run.id));
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
     } else await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       ${Object.keys(releases).length ? sql`jsonb_build_object('steeredWakeReleases', ${JSON.stringify(releases)}::jsonb) ||` : sql``}
       jsonb_build_object('personStopReadmitted', ${JSON.stringify(readmitted)}::jsonb, 'personStop',

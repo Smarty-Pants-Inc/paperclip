@@ -15272,14 +15272,15 @@ export function holdsWatchedNativeSession(runId: string): boolean {
 /** Fork: the sessions of the runs that the watchdog cancels, until their stop is settled. A turn that ends on the
  * cancellation's interrupt takes its session out of `activeNativeSessions` before that session closes. */
 const stalledSessions = new Map<string, ActiveNativeSession["session"]>();
+const stalledKey = (companyId: string, runId: string) => `${companyId}:${runId}`;
 /**
  * Fork: the watchdog is about to cancel this run as stalled, so its session stays at hand from here until `settle` or
  * `giveUp`. `taskSession` has the session parameters that this controller prepared for the run; they live only here.
  */
-export function beginStalledCancellation(runId: string) {
-  const active = activeNativeSessions.get(runId);
-  if (active) stalledSessions.set(runId, active.session);
-  const giveUp = () => { stalledSessions.delete(runId); };
+export function beginStalledCancellation({ companyId, runId }: { companyId: string; runId: string }) {
+  const active = activeNativeSessions.get(runId), key = stalledKey(companyId, runId);
+  if (active) stalledSessions.set(key, active.session);
+  const giveUp = () => { stalledSessions.delete(key); };
   return { taskSession: active?.taskSessionContext, giveUp,
     settle: (input: { sessionId: string; turnId: string; timeoutMs: number }) => settleStalledNativeTurn(active, { runId, ...input }).finally(giveUp) };
 }
@@ -21082,7 +21083,7 @@ async function executePaperclipNativeSessionAttempt(
       // Fork: a stalled run's conversation goes on from what its Runner saves at the close, and without this run's lease the
       // server refuses the Runner's last answer. The runtime waits for the whole close of a Runner that the server started
       // itself (requireSessionCloseBeforeReturn), so this one is over by then; it waits only a moment for any other backend.
-      const stalled = stalledSessions.get(runId);
+      const stalled = stalledSessions.get(stalledKey(input.execution.binding.companyId, runId));
       if (stalled) await within(stalled.close({ reason: "stalled_turn_stopped" }).catch(() => undefined), STALLED_CLOSE_MS);
       // Stop before paperclip_finish is normal. Bounded provider teardown has
       // finished; a missing result must not overwrite cancellation or trigger
