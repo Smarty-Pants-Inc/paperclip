@@ -9,7 +9,7 @@ import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { registerDeadlineWork } from "./deadline-work.js";
 import { timerLeadership } from "./scheduled-work.js";
-import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, PULL_CLOSED } from "./delivery-work-notifications.js";
 import { advanceIssueMonitors } from "./issue-monitor-wake-when.fork.js";
 import { taskAndAbove } from "./task-ancestors.fork.js";
 import type { IssueExecutionMonitorState } from "@paperclipai/shared";
@@ -31,10 +31,30 @@ function watches(issue: Issue, names: string[], booking: string): GitHubWait[] {
   });
 }
 
+// Reserve before acquiring a mutation connection. Each immediate look holds
+// that connection and borrows from the pool for the login. On small pools
+// leave room for unrelated work too. Never queue a booking behind a look.
+const bookingLooks = new Map<string, AbortController>();
+export function reserveBookingLook(db: Db, agentId: string, names?: string[]) {
+  if (!names?.some(parseGitHubWatch)) return;
+  // Mutations by the same agent also serialize on its row. Let a competing
+  // booking through instead of holding that lock through a network delay.
+  const earlier = bookingLooks.get(agentId);
+  if (earlier) {
+    earlier.abort();
+    return;
+  }
+  const capacity = Math.min(10, Math.floor((db.$client.options.max - 1) / 2));
+  if (bookingLooks.size >= capacity) return;
+  const controller = new AbortController();
+  bookingLooks.set(agentId, controller);
+  return { signal: controller.signal, release: () => { bookingLooks.delete(agentId); } };
+}
+
 // Called after authorization and receipt replay, while the target is locked.
 // Use the pool, not the mutation transaction, for credential work. A slow
 // installation lookup may outlive the deadline but cannot use a released tx.
-export async function bookGitHubWatches(db: Db, issue: Issue, names: string[], trusted: boolean) {
+export async function bookGitHubWatches(db: Db, issue: Issue, names: string[], trusted: boolean, look?: AbortSignal) {
   const booking = randomUUID();
   const waits = watches(issue, names, booking);
   if (waits.length !== names.length) throw unprocessable("Use repo#number or repo@<40-hex commit>:check name, optionally prefixed by owner/.");
@@ -43,14 +63,16 @@ export async function bookGitHubWatches(db: Db, issue: Issue, names: string[], t
   const state: WatchState = { booking, agentId: issue.assigneeAgentId!, responsibleUserId: issue.responsibleUserId,
     bookedAt, nextPollAt: nextSlot(bookedAt), seen: [] };
   if (!waits.length) return { notices, names: [], state: null };
-  const signal = AbortSignal.timeout(4_500);
   const answers = new Map<GitHubWait, Observation>();
-  if (trusted) await Promise.race([
-    lookAtGitHub(db, waits, bookedAt, signal, async (wait, result) => {
-      if (!signal.aborted) answers.set(wait, result);
-    }),
-    new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })),
-  ]);
+  if (trusted && look && !look.aborted) {
+    const signal = AbortSignal.any([look, AbortSignal.timeout(4_500)]);
+    await Promise.race([
+      lookAtGitHub(db, waits, bookedAt, signal, async (wait, result) => {
+        if (!signal.aborted) answers.set(wait, result);
+      }),
+      new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })),
+    ]);
+  }
   for (const wait of waits) {
     const { name } = wait.watch;
     const observation = answers.get(wait);
@@ -121,10 +143,15 @@ async function canStart(db: Pick<Db, "execute">, { issue, agent, project }: Cand
 
 // Short, cluster-wide claim. Commit it BEFORE touching the network. A crash
 // loses at most one look; the next slot and the original date are durable.
-async function claim(db: Db, now: Date) {
+async function claim(db: Db, now: Date, notified: boolean) {
   return db.transaction(async tx => {
-    const [lock] = await tx.execute<{ held: boolean }>(sql`select pg_try_advisory_xact_lock(hashtext('github-monitor-look')) as held`);
-    if (!lock?.held) return null;
+    // A concurrent sweep may already have selected its rows before the
+    // delivery committed. Queue behind its short claim, never its network I/O.
+    if (notified) await tx.execute(sql`select pg_advisory_xact_lock(hashtext('github-monitor-look'))`);
+    else {
+      const [lock] = await tx.execute<{ held: boolean }>(sql`select pg_try_advisory_xact_lock(hashtext('github-monitor-look')) as held`);
+      if (!lock?.held) return null;
+    }
     const rows = await candidates(tx, now, sql`${watchState}->'nextPollAt' <= to_jsonb(${now.getTime()}::bigint)`);
     const selected = [];
     for (const row of rows) {
@@ -162,11 +189,12 @@ async function claim(db: Db, now: Date) {
   });
 }
 
-export async function pollGitHubWatches(db: Db, now = new Date(), signal = AbortSignal.timeout(90_000)) {
-  const rows = await claim(db, now);
+export async function pollGitHubWatches(db: Db, now = new Date(), signal = AbortSignal.timeout(90_000), notified = false) {
+  const rows = await claim(db, now, notified);
   if (!rows) return;
   const active = new Set(rows.map(row => row.state.booking));
-  pruneGitHubChecks(db, active);
+  // An early look is only a subset. Keep the other bookings' validators.
+  if (!notified) pruneGitHubChecks(db, active);
   if (!rows.length || signal.aborted) return;
 
   const slot = nextSlot(now.getTime());
@@ -238,17 +266,44 @@ export async function pollGitHubWatches(db: Db, now = new Date(), signal = Abort
     }
     if (changed) await save(row);
   }
-  pruneGitHubChecks(db, active);
+  if (!notified) pruneGitHubChecks(db, active);
+}
+
+// The next look any booked watch still needs. Without one this worker rests,
+// and a booking wakes it. This is wider than eligible() on purpose: a turn that
+// ends, a pause or a hold that is lifted does not notify this queue.
+export async function nextGitHubLookAt(db: Pick<Db, "select">, now = Date.now()) {
+  const [booked] = await db.select({ at: sql<string | null>`min((${watchState}->>'nextPollAt')::bigint)` }).from(issues)
+    .where(and(gt(issues.monitorNextCheckAt, new Date(now)), sql`${watchState}->>'nextPollAt' is not null`));
+  if (booked?.at == null) return null;
+  // Keep a future off-slot deadline (e.g. clock skew between servers). An
+  // overdue but ineligible row must not cause a tight loop.
+  return Number(booked.at) > now ? Number(booked.at) : nextSlot(now);
 }
 
 export function registerGitHubWatches(
   db: Db, coordinator: Parameters<typeof registerDeadlineWork>[0], canRun: () => boolean, shutdown: AbortSignal,
 ) {
+  // A booking only sets the clock again: its own lookup has just happened, and
+  // the first shared look belongs to the next slot. One read, not a claim.
+  let due = 0, notified = false;
   return registerDeadlineWork(coordinator, DELIVERY_QUEUES.githubMonitors, {
     // Follow the agent timer leader. The transactional claim still fences overlapping elections.
     canRun: () => !shutdown.aborted && canRun() && timerLeadership() === "leader",
-    retryMs: interval,
-    run: signal => pollGitHubWatches(db, new Date(), AbortSignal.any([signal, shutdown, AbortSignal.timeout(90_000)])),
-    next: async () => nextSlot(Date.now()),
+    retryMs: interval, immediateHint: PULL_CLOSED,
+    // Latch independently of the deadline. A delivery during run() or next()
+    // must survive the older look resetting its clock to the next slot.
+    onSettled: hints => { if (hints?.has(PULL_CLOSED)) notified = true; },
+    run: async signal => {
+      if (!notified && Date.now() < due) return;
+      const early = notified;
+      notified = false;
+      await pollGitHubWatches(db, new Date(), AbortSignal.any([signal, shutdown, AbortSignal.timeout(90_000)]), early);
+    },
+    next: async () => {
+      const at = await nextGitHubLookAt(db);
+      due = at ?? Infinity;
+      return at;
+    },
   });
 }

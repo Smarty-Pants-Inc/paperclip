@@ -3,7 +3,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { unprocessable } from "../errors.js";
 import { authorizationService, issueReadSqlCondition, monitorRecipientCanRead, type AuthorizationActor } from "./authorization.js";
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork, PULL_CLOSED } from "./delivery-work-notifications.js";
 import type { setTaskMonitorSchema } from "./issue-monitors.js";
 import type { bookGitHubWatches } from "./github-wake.fork.js";
 import { parseGitHubWatch } from "./github-wake-name.fork.js";
@@ -126,7 +126,10 @@ export async function advanceIssueMonitors(tx: Pick<Db, "execute">, input: {
           'bookedFor', w.execution_policy #>> '{monitor,nextCheckAt}')),
       execution_state = jsonb_set(w.execution_state - 'monitorDeferral', '{monitor,nextCheckAt}', to_jsonb(${now}::text))
     from matched where w.id = matched.id returning w.id`);
-  if (moved.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+  if (moved.length) {
+    const pull = input.waitingIssueId && parseGitHubWatch(input.names[0]!)?.number;
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors, pull ? PULL_CLOSED : undefined);
+  }
   return moved.length;
 }
 
