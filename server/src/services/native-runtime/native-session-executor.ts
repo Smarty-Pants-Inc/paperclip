@@ -11,7 +11,7 @@ import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAccepte
 import { settleReattachRun } from "../heartbeat/run-admission.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
-import { postgresErrorCode, retryTransientLockContention } from "../transient-lock-contention.js";
+import { postgresErrorCode, retryDeadlockVictim, retryTransientLockContention } from "../transient-lock-contention.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../heartbeat/run-terminal-statuses.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
@@ -14603,7 +14603,8 @@ async function performNativeCancellation(
     const cancellationContext = decisionContext;
     const effects = cancellationDecision.effects.map((effect) => effect.kind);
     let intentPublication: Parameters<typeof publishActivity>[0] | null = null;
-    const intent = await options.db.transaction(async (tx) => {
+    // Fork: a waiting run's next look locks the coordinator before the run, and this Stop the other way round.
+    const intent = await retryDeadlockVictim(() => options.db.transaction(async (tx) => {
       await notifyNativeCancellation(tx, runId);
       const lockedRun = await tx
         .select({
@@ -14803,7 +14804,7 @@ async function performNativeCancellation(
         priorCoordinatorDecisionId: cancellationContext.coordinatorDecisionId,
         existing: false,
       };
-    }).catch(rethrowNativeCancellationLockConflict);
+    })).catch(rethrowNativeCancellationLockConflict);
     if (intentPublication) publishActivity(intentPublication);
     cancellationIntentId = intent.intentId;
     auditId = intent.auditId;

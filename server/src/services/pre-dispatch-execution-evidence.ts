@@ -3,6 +3,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActi
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { SAME_RUN_RESUME_DISPOSITION } from "./native-runtime/same-run-resume-disposition.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 
 export type HeartbeatRunSqlAlias = "newer" | "held" | "heartbeat_runs" | "lr" | "r";
@@ -149,10 +150,16 @@ export function executionStartedEventPredicate() {
 }
 
 /** Fork: the claim on the run is still the one the server's own retry (native-finalization-reconciler.ts, ":resume:") took before
- * it is prepared. An executor that takes it over counts the attempt in the same write, and refuses to under a recorded Stop. Any
+ * it is prepared. Or that retry gave it back and waits for its next try, as a run does that looks again every few seconds whether
+ * another server has let go of the conversation: then nobody holds the run, and the controller it names has nothing to confirm.
+ * An executor that takes it over counts the attempt in the same write, and refuses to under a recorded Stop. Any
  * trace of a Runner on the run says no. The caller has committed the Stop's intent, or holds the coordinator's lock. */
 export function retryStillPreparedCondition() {
-  return sql`(coalesce(${nativeRunFinalizations.attempt} = 0 and ${nativeRunFinalizations.leaseOwner} like '%:resume:%', false)
+  const { controllerBootId, controllerGeneration, leaseOwner, recoveryHistory, runId } = nativeRunFinalizations;
+  const givenBack = sql`${leaseOwner} is null and ${recoveryHistory} @> jsonb_build_array(jsonb_build_object('disposition', ${SAME_RUN_RESUME_DISPOSITION}::text,
+      'controllerBootId', ${controllerBootId}, 'controllerGeneration', ${controllerGeneration}))
+    and not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${runId} and ${heartbeatRuns.processPid} is not null)`;
+  return sql`(coalesce(${nativeRunFinalizations.attempt} = 0 and (${leaseOwner} like '%:resume:%' or (${givenBack})), false)
     and not exists (select 1 from ${heartbeatRunEvents} where ${and(eq(heartbeatRunEvents.companyId, nativeRunFinalizations.companyId),
       eq(heartbeatRunEvents.runId, nativeRunFinalizations.runId), executionStartedEventPredicate())})
     and not exists (select 1 from ${nativeRunnerCheckpoints} where ${nativeRunnerCheckpoints.companyId} = ${nativeRunFinalizations.companyId}

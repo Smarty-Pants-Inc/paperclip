@@ -2,8 +2,12 @@
 // directory and home, and shares the database, the object storage and the sandbox provider with the server of the test.
 import { createServer } from "node:http";
 import { createDb, type Db } from "@paperclipai/db";
+import express from "express";
+import request from "supertest";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
+import { errorHandler } from "../../middleware/index.js";
 import { setupRunnerPrpWebSocketServer } from "../../realtime/runner-prp-ws.js";
+import { agentRoutes } from "../../routes/agents.js";
 import { registerLocalRuntimeApiServer } from "../../runtime-api.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { deploymentNotifications } from "../../services/deployment-notifications.js";
@@ -43,11 +47,30 @@ const heartbeat = heartbeatService(db, { pluginWorkerManager });
 if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await shareWork(db, process.env.DATABASE_URL!, heartbeat, undefined, work => Promise.all([
   registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready, registerBoardQueuedCommentSteering(db, work).ready]));
 
+/** The board's own Stop route on this server, as the signed-in person. */
+async function stop({ companyId, userId, runId }: { companyId: string; userId: string; runId: string }) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false } as never;
+    next();
+  });
+  app.use("/api", agentRoutes(db));
+  app.use(errorHandler);
+  const { status, body } = await request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({});
+  return { status, code: body?.code ?? null };
+}
+
 process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }
-  | { ask: number; stopCompany: string; owner: string }) => {
+  | { ask: number; stopCompany: string; owner: string } | { ask: number; stop: Parameters<typeof stop>[0] }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
+    return;
+  }
+  if ("stop" in message) {
+    void stop(message.stop).then(value => process.send!({ asked: message.ask, value }),
+      error => process.send!({ asked: message.ask, error: String(error?.stack ?? error) }));
     return;
   }
   void (async () => {

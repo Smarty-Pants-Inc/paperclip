@@ -563,13 +563,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       env: { ...process.env, ...(options.sameDisk ? {} : { PAPERCLIP_HOME: join(own, "home"), PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller") }), NODE_EXTRA_CA_CERTS: join(root, "c"),
         SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
     others.push(child);
-    const asked = new Map<number, (error?: string) => void>();
+    const asked = new Map<number, (error?: string, value?: unknown) => void>();
     let ask = 0;
     await new Promise<void>((resolve, reject) => {
       child.once("exit", code => reject(new Error(`The other server stopped (${code})`)));
       child.on("message", (message: any) => {
         if (message.ready) return resolve();
-        if (message.asked) return asked.get(message.asked)?.(message.error);
+        if (message.asked) return asked.get(message.asked)?.(message.error, message.value);
         void pluginWorkerManager.call(message.plugin, message.method, message.params).then(value => ({ value }),
           error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error) } }))
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
@@ -585,6 +585,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       emergencyStop: () => request({ stopCompany: companyId, owner }),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => request({ wake }),
+      /** The task's owner presses Stop on this server. */
+      stop: (runId: string) => new Promise<{ status: number; code: string | null }>((resolve, reject) => {
+        asked.set(++ask, (error, value) => error ? reject(new Error(error)) : resolve(value as { status: number; code: string | null }));
+        child.send({ ask, stop: { companyId, userId: owner, runId } });
+      }),
     };
   }
 
