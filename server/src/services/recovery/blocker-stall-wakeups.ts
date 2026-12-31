@@ -41,7 +41,8 @@ import { readSetupWait, setupWaitLeftText } from "../setup-wait.fork.js";
 import { isPersonsCard, terminalBlockerRequiresAttention } from "../attention-source-eligibility.js";
 import { issueService } from "../issues.js";
 import { isProspectiveBlockedTransition } from "../routable-blocked.js";
-import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
+import { recheckRefusedAssignment, refusedAssignmentRoute, unreadableSaveRoute } from "./assignment-refusal.js";
+import { isMakersAction, UNREADABLE_SAVE_POLICY } from "../remote-workspace-missing-save-reason.fork.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { authorizationService } from "../authorization.js";
@@ -136,6 +137,8 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
     makerIssueId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerIssueId'`,
     makerRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerRunId'`,
     setupWait: sql<unknown>`${issueRecoveryActions.evidence}->'setupWait'`, // Fork
+    routingPolicy: sql<string | null>`${issueRecoveryActions.evidence}->>'routingPolicy'`, // Fork
+    failedRunId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'latestRunId', ${issueRecoveryActions.evidence}->>'runId')`, // Fork
     issueId: issues.id, identifier: issues.identifier, title: issues.title, issueStatus: issues.status, parentId: issues.parentId,
     projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
   };
@@ -163,7 +166,7 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
           includeMaker ? and(eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.ownerType, "agent"),
             eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issues.status, "blocked"),
             eq(issueRecoveryActions.returnOwnerAgentId, issues.assigneeAgentId),
-            sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`) : undefined,
+            inArray(sql`${issueRecoveryActions.evidence}->>'routingPolicy'`, [REFUSED_ASSIGNMENT_POLICY, UNREADABLE_SAVE_POLICY])) : undefined,
           // A final board refusal is not a request to the old maker via a parent edge.
           and(sql`${issueRecoveryActions.evidence}->>'routingPolicy' is distinct from ${REFUSED_ASSIGNMENT_POLICY}`,
             or(eq(issueRecoveryActions.ownerType, "board"), eq(issueRecoveryActions.status, "escalated"))),
@@ -329,7 +332,7 @@ async function stillBlocked(db: Db, companyId: string, issueId: string, action: 
     projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId }).from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.status, "blocked"), isNull(issues.hiddenAt)));
   return task ? { ...task, companyId, actionId: action.id, kind: action.kind, cause: action.cause, status: "resolved", ownerType: action.ownerType,
-    ownerAgentId: null, makerIssueId: null, makerRunId: null, setupWait: null, nextAction: "Find out what the task is blocked on." } : null;
+    ownerAgentId: null, makerIssueId: null, makerRunId: null, setupWait: null, routingPolicy: null, failedRunId: null, nextAction: "Find out what the task is blocked on." } : null;
 }
 
 /** Fork: the stopped tasks that the server starts again by itself. They have no card, and nobody has to act on them. */
@@ -410,7 +413,7 @@ export async function listStalledDependencies(db: Db, input: { companyId: string
 /** A refused assignment blocks its maker's work, not necessarily the parent. Only
  * the maker may receive this wake, and only on the recorded originating task. */
 async function makerWaiter(db: Db, stall: StallRow) {
-  if (!isAssignmentRefusal(stall.cause) || !stall.ownerAgentId || !stall.makerIssueId || stall.makerIssueId === stall.issueId) return [];
+  if (!isMakersAction(stall) || !stall.ownerAgentId || !stall.makerIssueId || stall.makerIssueId === stall.issueId) return [];
   return db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId, responsibleUserId: issues.responsibleUserId,
     executionWorkspaceId: issues.executionWorkspaceId, relation: sql<"blocker">`'blocker'` })
     .from(issues).where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.makerIssueId),
@@ -418,11 +421,11 @@ async function makerWaiter(db: Db, stall: StallRow) {
 }
 
 async function currentMakerStall(db: Db, stall: StallRow, originId: string, agentId: string | null | undefined, runId?: string) {
-  if (!agentId || stall.ownerAgentId !== agentId || stall.makerIssueId !== originId || !isAssignmentRefusal(stall.cause)) return null;
+  if (!agentId || stall.ownerAgentId !== agentId || stall.makerIssueId !== originId || !isMakersAction(stall)) return null;
   const [task] = await db.select().from(issues).where(and(eq(issues.companyId, stall.companyId), eq(issues.id, stall.issueId),
     eq(issues.status, "blocked"), eq(issues.assigneeAgentId, stall.assigneeAgentId!), isNull(issues.hiddenAt)));
   if (!task) return null;
-  const route = await refusedAssignmentRoute(db, task, runId);
+  const route = stall.routingPolicy === UNREADABLE_SAVE_POLICY ? await unreadableSaveRoute(db, task, stall.failedRunId, runId) : await refusedAssignmentRoute(db, task, runId);
   if (!route?.maker && runId) {
     // A run may carry a narrower boundary than its agent. Recheck under the
     // recovery lock rather than leaving an undeliverable action agent-owned.
