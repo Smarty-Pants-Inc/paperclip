@@ -336,11 +336,11 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     const wait = { ...run("wait", "cancelled", 1), startedAt: null, errorCode: "execution_reconciliation_required" };
     const props = { comments: [notice, comment("response", "Saved the useful response.", "old")], onAdd: async () => {}, issueStatus: "in_progress" };
     render(<TaskChatThread {...props} linkedRuns={[run("old", "failed", 0), wait]} />);
-    expect(container.textContent).toContain("Run failed");
+    expect(container.textContent).toContain(runtimeMode === "native" ? "Run failed" : "Couldn't finish");
     expect(container.textContent).toContain("Waiting to resume");
     for (const linkedRuns of [[run("new", "succeeded", 2), wait, run("old", "failed", 0)], [run("old", "failed", 0), wait, run("new", "succeeded", 2)]]) {
       render(<TaskChatThread {...props} linkedRuns={linkedRuns} />);
-      expect(container.textContent).not.toContain("Run failed");
+      expect(container.textContent).not.toContain(runtimeMode === "native" ? "Run failed" : "Couldn't finish");
       expect(container.textContent).not.toContain("Waiting to resume");
       expect(container.textContent).not.toContain("Stopped");
       expect(container.querySelector('[data-testid="task-chat-system-notice"]')).toBeNull();
@@ -352,7 +352,7 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     const retry = vi.fn();
     const linkedRuns = [run("new-failure", "failed", 2), run("old-failure", "failed", 0)];
     render(<TaskChatThread comments={[]} onAdd={async () => {}} issueStatus="blocked" linkedRuns={linkedRuns} onRetryFailedRun={retry} />);
-    expect(container.textContent?.match(/Run failed/g)).toHaveLength(1);
+    expect(container.textContent?.match(runtimeMode === "native" ? /Run failed/g : /Couldn't finish/g)).toHaveLength(1);
     const button = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-run-failed-try-again"]');
     expect(button).not.toBeNull();
     flushSync(() => button!.click());
@@ -3246,7 +3246,8 @@ describe("TaskChatThread runtime transcript selection", () => {
     });
     expect(container.textContent?.match(/Waiting to resume/g)).toHaveLength(2);
     expect(container.textContent).not.toContain("Couldn't start");
-    expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Stopped");
+    expect(container.textContent).toContain(runtimeMode === "native" ? "Run cancelled" : "Couldn't finish");
+    expect(container.textContent).not.toContain("Stopped");
   });
 
   it("shows cancellation after native progress without offering a retry", () => {
@@ -3565,9 +3566,8 @@ describe("TaskChatThread runtime transcript selection", () => {
           },
         ],
       });
-      expect(container.textContent).toContain(
-        runtimeMode === "native" ? "Run cancelled" : "Stopped",
-      );
+      expect(container.textContent).toContain("Run cancelled");
+      expect(container.textContent).not.toContain("Stopped");
     },
   );
 
@@ -4544,7 +4544,8 @@ describe("TaskChatThread runtime transcript selection", () => {
         ],
       });
 
-      expect(container.textContent).toContain(status === "cancelled" ? "Stopped" : "Run failed");
+      expect(container.textContent).toContain(status === "cancelled" ? "Run cancelled" : "Couldn't finish");
+      expect(container.textContent).not.toContain("Stopped");
       if (status !== "cancelled") {
         expect(container.textContent).toContain("You can retry this message now.");
       }
@@ -5973,7 +5974,8 @@ describe("TaskChatThread no-live-execution-path recovery", () => {
           errorCode: "runner_exited",
         }]}
       />);
-      expect(container.textContent?.includes("Run failed")).toBe(!recoveryIsLatest);
+      const failureLabel = runtimeMode === "native" ? "Run failed" : "Couldn't finish";
+      expect(container.textContent?.includes(failureLabel)).toBe(!recoveryIsLatest);
       expect(container.textContent?.includes("No live execution path")).toBe(recoveryIsLatest);
       expect(container.querySelector(".border-dashed")).toBeNull();
       expect(container.querySelectorAll('button[data-testid$="try-again"]')).toHaveLength(1);
