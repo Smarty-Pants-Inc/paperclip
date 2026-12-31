@@ -116,6 +116,9 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
     .concat(options.lockedWakeIds ? sendingCommentIds(run?.result) : []);
   await holdStoppedAnswers(tx, wakes, { runId, userId, received,
     pressedAt: String((options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt) ?? pressedAt) });
+  // Task Pause uses a turn interrupt too, but never returns queued comments to
+  // the composer. The task hold owns them, whether it saved their wakes yet or not.
+  if (typeof asRecord(run?.result?.treeHoldTurnStop)?.holdId === "string") return;
   // Keep UUID lock order; the stable sort retains it for equal request times.
   const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
   const ids = orderedWakes.filter(wake => !isAnswerWake(wake)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));

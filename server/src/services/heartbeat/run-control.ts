@@ -1,3 +1,4 @@
+import { issueTreeControlService } from "../issue-tree-control.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -1362,6 +1363,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (wake.requestedByActorType !== "user") continue;
       if (readTaskRetryIntent(wake.payload)) { await resumeTaskRetry(wake.companyId, wake.id); continue; }
       let payload = parseObject(wake.payload);
+      // Settlement may finish after company Resume but before task Resume. The
+      // task owns this wait; don't rewrite it as a recovery failure or try a Retry.
+      if (parseObject(payload.executionWait).savedAtPauseStop === true
+        && await issueTreeControlService(db).getActivePauseHoldGate(run.companyId, issueId)) continue;
       if (payload.queuedCommentInterrupt) {
         await resumeQueuedCommentInterrupt(wake.companyId, wake.id);
         continue;
