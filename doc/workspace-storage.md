@@ -259,8 +259,8 @@ capture gets the record of its parent snapshot as an argument:
   copy is hashed before and after the checks, and the archive's own list must name the same content. Otherwise the capture
   is refused as changed (`check=git_copy`), like a workspace that changed while it was read.
 - If anything wrote to the copy during the checks, even the same bytes, the save goes on without a record of that
-  repository, and the next one checks it again. Git itself does that to a repository with a sparse index. The folder lists
-  that Git makes from such an index are written before the copy is listed, so the archive has them.
+  repository, and the next one checks it again. Git itself does that to a repository with a sparse index, because it
+  makes the lists of the folders that the index leaves out. So such a copy is checked before it is listed and archived.
 
 The check's version, Git's version and the object format are part of each digest.
 A record that is missing, cut to its limit of 150 digests, or made for anything
