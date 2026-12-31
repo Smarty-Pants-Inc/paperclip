@@ -1,5 +1,6 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
+import { WORKSPACE_SAVE_EVENT_TYPE } from "../native-runtime/workspace-save-event.fork.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
@@ -303,6 +304,7 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
   "adapter.invoke",
   "error",
+  WORKSPACE_SAVE_EVENT_TYPE,
 ];
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
