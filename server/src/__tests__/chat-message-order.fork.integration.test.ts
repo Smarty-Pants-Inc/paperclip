@@ -462,13 +462,19 @@ if (process.argv[2] === "--report-server") {
       expect(board.sendWouldSteer).toBe(true);
     }, 120_000);
 
-    it("a finished task's report that waits, too, doesn't split the texts", async () => {
-      const finish = await ending(), next = hold(1), taskId = randomUUID(), delivery = randomUUID();
-      await db.insert(issues).values({ id: taskId, companyId, title: "Garden task", status: "done", assigneeAgentId: agentId });
-      await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
-      await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
+    it.each(["finished task's report", "monitor's wake-up"])("a %s that waits, too, doesn't split the texts", async kind => {
+      const finish = await ending(), next = hold(1);
       for (const word of words.slice(0, 2)) await send(word);
-      await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
+      if (kind === "monitor's wake-up") await owner!.heartbeat.wakeup(agentId, { source: "automation", reason: "issue_monitor_due", triggerDetail: "system",
+        requestedByActorType: "system", requestedByActorId: "monitor", payload: { issueId, mutation: "monitor" },
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_monitor_due", source: "issue.monitor" } });
+      else {
+        const taskId = randomUUID(), delivery = randomUUID();
+        await db.insert(issues).values({ id: taskId, companyId, title: "Garden task", status: "done", assigneeAgentId: agentId });
+        await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
+        await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
+        await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
+      }
       await send(words[2]!); finish(); await turn(1);
       await send(words[3]!); await look(); next(); await turn(2);
       expect((await settled()).slice(1)).toEqual([words.slice(0, 4), [""]]);

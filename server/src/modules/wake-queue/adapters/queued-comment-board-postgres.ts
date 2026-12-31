@@ -384,8 +384,8 @@ function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot
 }
 
 /** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. What the queue passes over
- * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, a finished task's report,
- * or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
+ * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, an automatic wake-up without a message
+ * (a finished task's report, a monitor), or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
@@ -402,7 +402,8 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
     sql`${c.id}::text = ${w.payload}->>'commentId'`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
-        and not ${w.payload} ? 'chatCompletionDeliveryIds' and (${c.id} is null or ${currentConversationCommentCondition()})))`)).orderBy(c.createdAt, c.id);
+        and case when ${c.id} is not null then ${currentConversationCommentCondition()}
+          else ${w.requestedByActorType} = 'user' or ${w.payload} ?| array['commentId', 'interactionId'] end))`)).orderBy(c.createdAt, c.id);
   const waiting = await waitingFileCommentIds(executor, issue, activeRun.id, all.flatMap(row => row.filed && row.id ? [row.id] : []));
   const rows = all.filter(row => !row.filed || !waiting.has(row.id!));
   // Several receipts of the opening can belong to this run (a delivery tried again merges into it). One that still waits would steer the opening in twice.
