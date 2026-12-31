@@ -24492,7 +24492,23 @@ export function issueRoutes(
                 })
             : Promise.resolve(undefined),
         ]);
-        const wakeIssueSnapshot = refetchedWakeIssue ?? currentIssue;
+        let wakeIssueSnapshot = refetchedWakeIssue ?? currentIssue;
+        // Fork: somebody closed the task after this request had read it as open and before the comment was saved. A person's message opens a task that
+        // is done again, here as well. From now on no other run can close it: the comment is saved.
+        if (wakeIssueSnapshot.status === "done" && currentIssue.status !== "done" && shouldImplicitlyMoveCommentedIssueToTodo({
+          issueStatus: "done", conversation: isConversation(wakeIssueSnapshot), assigneeAgentId: wakeIssueSnapshot.assigneeAgentId, actorType: actor.actorType,
+          actorId: actor.actorId, actorRunId: actor.runId, checkoutRunId: wakeIssueSnapshot.checkoutRunId, executionRunId: wakeIssueSnapshot.executionRunId,
+        }) && actor.actorType === "user") {
+          const open = await db.transaction(async tx => (await svc.getByIdForUpdate(currentIssue.id, tx))?.status === "done" ? svc.update(currentIssue.id, { status: "todo" }, tx) : null)
+            .catch(err => { logger.warn({ err, issueId: currentIssue.id }, "failed to reopen a task that was closed while a person wrote"); return null; });
+          if (open) {
+            wakeIssueSnapshot = { ...wakeIssueSnapshot, ...open };
+            reopened = true;
+            reopenFromStatus = "done";
+            await logActivity(db, { companyId: open.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
+              action: "issue.updated", entityType: "issue", entityId: open.id, details: { status: "todo", reopened: true, reopenedFrom: "done", source: "comment", identifier: open.identifier } });
+          }
+        }
         const assigneeId = wakeIssueSnapshot.assigneeAgentId;
         const actorIsAgent = actor.actorType === "agent";
         const selfComment =
