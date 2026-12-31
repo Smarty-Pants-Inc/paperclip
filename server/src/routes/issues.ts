@@ -455,6 +455,7 @@ import {
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   buildIssueBlockersResolvedWakeStateKey,
+  childCompletionSummaryFields,
   findExistingIssueBlockersResolvedWakeForReadyState,
   shouldWakeOnRestoredBlockedDependency,
 } from "../services/issue-dependency-wakeups.js";
@@ -20072,6 +20073,7 @@ export function issueRoutes(
         if (becameTerminal && issue.parentId) {
           const parent = await svc.getWakeableParentAfterChildCompletion(
             issue.parentId,
+            { issueId: issue.id, summary: null },
           );
           if (parent) {
             addWakeup(parent.assigneeAgentId, {
@@ -20082,9 +20084,7 @@ export function issueRoutes(
                 issueId: parent.id,
                 completedChildIssueId: issue.id,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
@@ -20095,9 +20095,7 @@ export function issueRoutes(
                 source: "issue.children_completed",
                 completedChildIssueId: issue.id,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               },
             });
           }
@@ -24613,6 +24611,7 @@ export function issueRoutes(
         if (becameTerminal && currentIssue.parentId) {
           const parent = await svc.getWakeableParentAfterChildCompletion(
             currentIssue.parentId,
+            { issueId: currentIssue.id, summary: null },
           );
           if (parent) {
             addWakeup(parent.assigneeAgentId, {
@@ -24623,9 +24622,7 @@ export function issueRoutes(
                 issueId: parent.id,
                 completedChildIssueId: currentIssue.id,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
@@ -24636,9 +24633,7 @@ export function issueRoutes(
                 source: "issue.children_completed",
                 completedChildIssueId: currentIssue.id,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               },
             });
           }
