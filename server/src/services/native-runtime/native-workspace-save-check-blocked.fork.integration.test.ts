@@ -18,7 +18,7 @@ const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
 /**
- * Ours: the finish's workspace save check on a finish that reports the task blocked. A filtered fetch by URL leaves
+ * Ours: the finish's workspace save check on a finish that reports the task blocked. A filtered fetch from a folder leaves
  * a partial-clone remote with no url; the save after the turn refuses it and holds the task. The agent must hear that
  * once, with the repair, while it can still repair it, and its blocked report must still go through after the repair or
  * after that one hand-back. Every finish records the check's outcome, a skip included.
@@ -30,7 +30,8 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
   let db: ReturnType<typeof createDb>;
   const made: string[] = [];
   const companyId = randomUUID(), agentId = randomUUID();
-  const url = "https://example.invalid/source.git";
+  // A full URL as the name is a portable remote and is saved. A folder as the name is not, and is refused.
+  const source = "/srv/source.git", url = "https://example.invalid/source.git";
 
   const runner: Pick<CommandManagedRuntimeRunner, "execute"> = {
     async execute(input) {
@@ -60,13 +61,13 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
     await temporary?.cleanup();
   });
 
-  /** A box whose workspace root is a repository that a filtered fetch by URL left with a URL-named promisor. */
+  /** A box whose workspace root is a repository that a filtered fetch from a folder left with a promisor named after it. */
   async function seed() {
     const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "blocked-save-check-"));
     made.push(workspace);
     await git(workspace, "init", "-q");
-    await git(workspace, "config", `remote.${url}.promisor`, "true");
-    await git(workspace, "config", `remote.${url}.partialclonefilter`, "blob:none");
+    await git(workspace, "config", `remote.${source}.promisor`, "true");
+    await git(workspace, "config", `remote.${source}.partialclonefilter`, "blob:none");
     const runId = randomUUID(), workspaceId = randomUUID(), leaseId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", startedAt: new Date() });
     await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, mode: "isolated_workspace", strategyType: "remote_sandbox",
@@ -102,7 +103,7 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
   it("RED: a blocked report goes through once the agent names the remote", async () => {
     const box = await seed();
     const first = await box.finish({ blocked: true });
-    await git(box.workspace, "config", `remote.${url}.url`, url);
+    await git(box.workspace, "config", `remote.${source}.url`, url);
     const second = await box.finish({ blocked: true });
     expect({ first: repair.test(first), second, outcomes: await box.outcomes() }, first).toEqual({
       first: true, second: "went through", outcomes: ["refused:unsupported_git_setting:promisor_remote_without_url", "passed"] });

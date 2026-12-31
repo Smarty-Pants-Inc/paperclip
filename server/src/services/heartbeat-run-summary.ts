@@ -201,6 +201,11 @@ export interface ResolvedHeartbeatRunResponse {
   /** The text as chosen, before masking: compare it, never the masked text, with comments already posted. */
   sourceText?: string | null;
   decision: RunPresentationDecision;
+  /**
+   * A reused comment that holds the run's final answer as whole lines, and that final's source event (ids only).
+   * The resolver proves the pair; a reader matches the saved reply to its final by it, not by text.
+   */
+  heldFinal?: { commentId: string; sourceEventId: string };
 }
 
 export interface CompletedFinalAgentMessageCandidate {
@@ -803,6 +808,10 @@ function chooseHeartbeatRunResponse(input: {
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
     .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
   const answerText = readCommentText(answerComment?.body);
+  // The final this reused comment holds, as whole lines (the rule above): readers pair the two by this.
+  const finalSourceEventId = readCommentText(input.finalAgentMessage?.sourceEventId);
+  const heldFinal = (commentId: string, text: string) => explicitProviderFinal && finalAgentText && finalSourceEventId &&
+    holdsWholeLines(text, finalAgentText) ? { heldFinal: { commentId, sourceEventId: finalSourceEventId } } : {};
   if (answerComment && answerText) {
     return {
       text: answerText,
@@ -812,6 +821,7 @@ function chooseHeartbeatRunResponse(input: {
         sourceEventId: input.finalAgentMessage?.sourceEventId,
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
       }),
+      ...heldFinal(answerComment.id, answerText),
     };
   }
   if (input.existingComment && existingText && !finalOutsideExisting) {
@@ -823,6 +833,7 @@ function chooseHeartbeatRunResponse(input: {
         sourceEventId: existingHoldsFinal ? input.finalAgentMessage?.sourceEventId : null,
         reasonCodes: ["explicit_non_progress_comment_precedence"],
       }),
+      ...heldFinal(input.existingComment.id, existingText),
     };
   }
 

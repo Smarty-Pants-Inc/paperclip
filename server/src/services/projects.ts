@@ -6,7 +6,7 @@ import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "
 import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { enqueueProjectSkillSource, detachProjectSkillSource } from "./project-skill-source-bindings.js";
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   projects,
@@ -729,14 +729,17 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       return rows.filter((row) => deriveProjectUrlKey(row.name, row.id) === urlKey);
     },
 
-    // Project discovery never reads workspace JSON, goals, metrics, or full descriptions.
-    listSummaries: async (companyId: string, opts: { limit: number; cursor?: string; includeArchived: boolean; candidateIds: string[] | null }): Promise<ProjectDiscoverySummary[]> => {
-      return db.select({
+    // Project discovery never reads workspace JSON, goals, budgets, or full descriptions.
+    // Its one metric is the task count (taskCountsByProjectId): the caller runs it once for the
+    // page it returns, not for every scanned batch.
+    listSummaries: async (companyId: string, opts: { limit: number; cursor?: string; includeArchived: boolean; candidateIds: string[] | null }): Promise<Array<Omit<ProjectDiscoverySummary, "taskCount">>> => {
+      const rows = await db.select({
         id: projects.id,
         name: sql<string>`left(${projects.name}, 500)`,
         status: projects.status,
         description: sql<string | null>`left(${projects.description}, 1000)`,
         descriptionTruncated: sql<boolean>`coalesce(length(${projects.description}) > 1000, false)`,
+        archivedAt: projects.archivedAt,
       }).from(projects).where(and(
         eq(projects.companyId, companyId),
         opts.includeArchived ? undefined : isNull(projects.archivedAt),
@@ -748,9 +751,21 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           sql`${projects.executionWorkspacePolicy}->'authorizationPolicy' is not null`,
         ),
       )).orderBy(asc(projects.id)).limit(opts.limit);
+      return rows.map(row => ({ ...row, archivedAt: row.archivedAt?.toISOString() ?? null }));
     },
 
-    list: async (companyId: string, opts: { includeArchived?: boolean } = {}): Promise<ProjectWithGoals[]> => {
+    /** Tasks per project that the reader may read (`readCondition`: `issueReadSqlCondition` for the request's actor). */
+    taskCountsByProjectId: async (companyId: string, projectIds: string[], readCondition: SQL<boolean>): Promise<Map<string, number>> => {
+      if (projectIds.length === 0) return new Map();
+      return buildProjectListMetricMaps(await loadProjectTaskCounts(db, companyId, projectIds, readCondition), []).taskCountByProjectId;
+    },
+
+    /**
+     * Pass `readCondition` (`issueReadSqlCondition` for the reader) whenever the rows reach a
+     * reader: each `taskCount` then counts only tasks that reader may read. Without it the
+     * count includes every task, for server-internal callers only.
+     */
+    list: async (companyId: string, opts: { includeArchived?: boolean; readCondition?: SQL<boolean> } = {}): Promise<ProjectWithGoals[]> => {
       // NOTE: this service default is intentionally the inverse of the HTTP route default.
       // The route (`GET /companies/:companyId/projects`) defaults `includeArchived` to `false`
       // (active-only) for its callers, but the service defaults to `true` so that existing
@@ -767,7 +782,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       let budgetRows: ProjectBudgetRow[];
 
       if (includeArchived) {
-        const loaded = await loadArchivedProjectListData(db, companyId);
+        const loaded = await loadArchivedProjectListData(db, companyId, opts.readCondition);
         if (!loaded) return [];
         ({ workspaceBundle, taskCountRows, providerCatalog, managedRows, budgetRows } = loaded);
         withGoals = buildProjectsWithGoals(loaded.rows, loaded.goalLinks);
@@ -781,7 +796,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         let goalLinks: ProjectGoalLinkRow[];
         [workspaceBundle, taskCountRows, goalLinks] = await Promise.all([
           loadProjectWorkspaceBundle(db, companyId, activeProjectIds),
-          loadProjectTaskCounts(db, companyId, activeProjectIds),
+          loadProjectTaskCounts(db, companyId, activeProjectIds, opts.readCondition),
           loadProjectGoalLinks(db, companyId, activeProjectIds),
         ]);
         withGoals = buildProjectsWithGoals(rows, goalLinks);

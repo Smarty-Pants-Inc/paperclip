@@ -37,6 +37,8 @@ import type {
 } from "./ports.js";
 import type { PostCommitEffect, ReleaseOutcome } from "./types.js";
 import { WakeQueueApplicationError } from "./types.js";
+import { answerContinuation } from "./fresh-issue-run.js";
+import { isPersonStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
 
 const ISSUE_DISPOSITION_REPAIR_RETRY_REASON = "issue_disposition_repair";
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASONS = new Set([
@@ -212,6 +214,12 @@ async function runReleaseDrain(
       preservedWakeIds.push(candidate.id);
       continue;
     }
+    // Never promote a Stop-held answer by itself. A promoted Send or Continue
+    // adopts it when the new run is bound, regardless of receipt order.
+    if (isPersonStopHeldAnswer(candidate.payload)) {
+      preservedWakeIds.push(candidate.id);
+      continue;
+    }
 
     // Settle only the exact response this successful live run already read.
     // Completion of the task is independent of delivery of its answer. Keep
@@ -219,8 +227,11 @@ async function runReleaseDrain(
     // A card read is not delivery proof for its person's source comment.
     const sourceCommentId = readNonEmptyString(candidate.payload.sourceCommentId);
     const interactionIds = candidate.payload.interactionIds;
+    // An answer steered into an earlier run is proven against that run, whatever this run's outcome.
+    const steeredTarget = parseObject(parseObject(candidate.payload.queuedSteeringReservations)[
+      String(candidate.payload.interactionId)]).targetRunId;
     if (
-      run.status === "succeeded" &&
+      (run.status === "succeeded" || (typeof steeredTarget === "string" && steeredTarget !== run.id)) &&
       run.agentId === issue.assigneeAgentId && candidate.agentId === run.agentId &&
       run.contextSnapshot.issueId === issue.id && !candidate.authorizedFailedChatRetry &&
       candidate.payload.mutation === "interaction" &&
@@ -655,6 +666,8 @@ async function promoteDeferredWake(
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
     payload: promotedPayload,
+    answerContinuation: answerContinuation(workingCandidate, promotedContextSnapshot,
+      promotedReason === "task_retry" ? workingCandidate.id : undefined),
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
@@ -1047,8 +1060,9 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       isSameExecutionAgent,
       shouldDeferFollowupWake,
       shouldQueueFollowupForRunningWake,
-      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (shouldDeferFollowupWake &&
-        isSameExecutionAgent && input.activeExecutionRun.status === "running" && Boolean(input.wakeCommentId)),
+      // Fork: a run that this server doesn't work on itself can still be another one's. A person's message waits behind it, and so does their answer.
+      availableActiveExecutionRunPresent: availableActiveExecutionRun !== null || (isSameExecutionAgent && input.activeExecutionRun.status === "running" &&
+        (interactionReceipt || (shouldDeferFollowupWake && Boolean(input.wakeCommentId)))),
     });
 
     if (decision.kind === "proceed") return { kind: "proceed" };
