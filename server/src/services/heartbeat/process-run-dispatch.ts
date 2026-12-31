@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { agentTaskSessions, controllerInstances, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
@@ -328,6 +328,8 @@ function createProcessRunDispatch(db: Db) {
         const [last] = await db.select({ id: heartbeatRuns.id, measuredAt: mark.at }).from(heartbeatRuns)
           .leftJoin(mark, eq(mark.runId, heartbeatRuns.id))
           .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+            // A turn cancelled while it still waited took nothing from the holder.
+            or(eq(heartbeatRuns.id, prior.id), isNotNull(heartbeatRuns.startedAt)),
             eq(boundRunIssueIdSql(), boundRunIssueId(run) ?? taskKey), gte(heartbeatRuns.finishedAt, prior.finishedAt)))
           .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt)).limit(1);
         if (last?.id !== prior.id) return false;

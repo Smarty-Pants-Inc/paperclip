@@ -246,10 +246,19 @@ describe("warm follow-up placement", () => {
     } finally { await f.done(); }
   });
 
+  it("keeps the grace when a waiting turn was cancelled before it began", async () => {
+    const f = await afterTidying(20_000, null, { chat: true });
+    try {
+      await db.insert(heartbeatRuns).values({ ...f.run, status: "cancelled", startedAt: null, createdAt: new Date(f.now - 16_000), finishedAt: new Date(f.now - 14_000) });
+      expect(await peer.request(f)).toMatchObject({ claimed: null, status: "queued" });
+      expect(await owner.request(f)).toMatchObject({ claimed: owner.bootId, status: "running", sourceRunId: f.prior, waitingOn: null });
+    } finally { await f.done(); }
+  });
+
   it.each(["failed", "cancelled"])("does not extend grace when a later %s turn left the session pointer alone", async status => {
     const f = await afterTidying(20_000, status === "failed" ? 4_000 : null, { chat: true });
     try {
-      await db.insert(heartbeatRuns).values({ ...f.run, status, createdAt: new Date(f.now - 16_000), finishedAt: new Date(f.now - 14_000),
+      await db.insert(heartbeatRuns).values({ ...f.run, status, createdAt: new Date(f.now - 16_000), startedAt: new Date(f.now - 15_000), finishedAt: new Date(f.now - 14_000),
         ...(status === "cancelled" ? { issueId: null, contextSnapshot: { issueId: f.run.issueId } } : {}) });
       expect(await peer.request(f)).toMatchObject({ claimed: peer.bootId, status: "running" });
     } finally { await f.done(); }
