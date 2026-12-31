@@ -47,6 +47,27 @@ pub(crate) const MAX_PENDING_CALLS: usize = 4_096;
 // cannot replay an old call ID after crossing a turn boundary. At the bound,
 // the backend must reap the idle process before it rotates this ledger.
 const MAX_DURABLE_CALL_RECEIPTS: usize = 4_096;
+// The Pi pack numbers requests per MCP initialization. A fixed-width decimal
+// suffix sorts in request order, even after durable state has been reloaded.
+const PI_REPLAY_WINDOW: usize = 64;
+
+fn valid_pi_request(scope: &str, number: u64) -> bool {
+    scope.len() == 32
+        && scope
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        && (1..=9_007_199_254_740_991).contains(&number) // Number.MAX_SAFE_INTEGER
+}
+
+fn pi_request(id: &str) -> Option<(&str, u64)> {
+    let (scope, suffix) = id.strip_prefix("pi2-")?.split_once('-')?;
+    if suffix.len() != 16 || !suffix.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let number = suffix.parse().ok()?;
+    valid_pi_request(scope, number).then_some((scope, number))
+}
+
 pub(crate) const MAX_COMPLETION_SUMMARY_CHARS: usize = 12_000;
 const MAX_SETTLED_CALL_IDS: usize = 65_536;
 // Retain the legacy serialized filter shape for recovery compatibility. New
@@ -290,6 +311,10 @@ pub struct ProviderToolBridge {
     // Exact replay tombstones span every provider turn in the durable run.
     #[serde(default)]
     settled_call_ids: SettledCallIds,
+    // Inclusive replay fence per Pi MCP scope, saved atomically with the
+    // remaining receipts. Exact pending and completed entries take priority.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired_pi_calls: BTreeMap<String, u64>,
     #[serde(default)]
     settled_call_filter: DurableReplayFilter,
     // Resource exhaustion stops the active turn. prepare_turn releases bulky
@@ -440,6 +465,7 @@ impl ProviderToolBridge {
         self.turn_closed = false;
         self.completed.clear();
         self.settled_results.clear();
+        self.retired_pi_calls.clear();
         self.retained_result_bytes = 0;
         self.settled_call_ids.clear();
         self.settled_call_filter = DurableReplayFilter::default();
@@ -500,6 +526,7 @@ impl ProviderToolBridge {
                 && self.completed.is_empty()
                 && self.settled_results.is_empty()
                 && self.settled_call_ids.is_empty()
+                && self.retired_pi_calls.is_empty()
                 && self.settled_call_filter.is_empty()
                 && !self.durable_run_receipt_limit_reached
             {
@@ -530,6 +557,13 @@ impl ProviderToolBridge {
         }
         self.validate_retained_value_bytes()?;
         self.settled_call_filter.validate()?;
+        if self
+            .retired_pi_calls
+            .iter()
+            .any(|(scope, &number)| !valid_pi_request(scope, number))
+        {
+            return Err(ProviderBridgeError::invalid("invalid Pi tool replay fence"));
+        }
         if self.settled_call_ids.len() > MAX_SETTLED_CALL_IDS {
             return Err(ProviderBridgeError::invalid(
                 "recovered provider tool bridge exceeds its settled call identity limit",
@@ -660,7 +694,8 @@ impl ProviderToolBridge {
     }
 
     pub(crate) fn replay_history_blocks_admission(&self) -> bool {
-        self.settled_call_ids.len() >= MAX_SETTLED_CALL_IDS || !self.settled_call_filter.is_empty()
+        self.settled_call_ids.len() + self.retired_pi_calls.len() >= MAX_SETTLED_CALL_IDS
+            || !self.settled_call_filter.is_empty()
     }
 
     pub(crate) fn has_active_receipts(&self) -> bool {
@@ -690,6 +725,7 @@ impl ProviderToolBridge {
             ));
         }
         self.settled_call_ids.clear();
+        self.retired_pi_calls.clear();
         self.settled_call_filter = DurableReplayFilter::default();
         self.durable_run_receipt_limit_reached = false;
         Ok(())
@@ -698,7 +734,8 @@ impl ProviderToolBridge {
     fn settled_identity_capacity_allows(&self, additional_calls: usize) -> bool {
         self.settled_call_ids
             .len()
-            .checked_add(self.total_call_receipts())
+            .checked_add(self.retired_pi_calls.len())
+            .and_then(|total| total.checked_add(self.total_call_receipts()))
             .and_then(|total| total.checked_add(additional_calls))
             .is_some_and(|total| total <= MAX_SETTLED_CALL_IDS)
     }
@@ -889,6 +926,39 @@ impl ProviderToolBridge {
         self.pending.contains_key(call_id) || self.has_completed_call(call_id)
     }
 
+    /// Only Pi's ordered request IDs can be compacted. The backend has
+    /// already checked exact result replays. A result is durable before a
+    /// subsequent request can retire it; an interrupted save leaves either
+    /// the original receipt or its fence, never a gap. Never evict pending
+    /// calls, even if a later request finished first.
+    pub fn begin_pi_call(
+        &mut self,
+        call_id: String,
+        operation_id: String,
+        input: Value,
+    ) -> Result<PendingToolCall, ProviderBridgeError> {
+        while self.completed.len() >= PI_REPLAY_WINDOW
+            || self.retained_result_bytes > MAX_SETTLED_RESULT_BYTES / 4
+        {
+            let Some((id, receipt, scope, number)) =
+                self.completed.iter().find_map(|(id, receipt)| {
+                    pi_request(id).map(|(scope, number)| (id.clone(), receipt, scope, number))
+                })
+            else {
+                break;
+            };
+            let bytes = retained_result_entry_bytes(&id, receipt)?;
+            self.retained_result_bytes = self
+                .retained_result_bytes
+                .checked_sub(bytes)
+                .ok_or_else(|| ProviderBridgeError::invalid("invalid Pi receipt byte count"))?;
+            let fence = self.retired_pi_calls.entry(scope.to_owned()).or_default();
+            *fence = (*fence).max(number);
+            self.completed.remove(&id);
+        }
+        self.begin_call(call_id, operation_id, input)
+    }
+
     pub fn begin_call(
         &mut self,
         call_id: String,
@@ -941,6 +1011,16 @@ impl ProviderToolBridge {
                     "conflicting duplicate provider tool call",
                 ))
             };
+        }
+        if pi_request(&call_id).is_some_and(|(scope, number)| {
+            self.retired_pi_calls
+                .get(scope)
+                .is_some_and(|&last| number <= last)
+        }) {
+            return Err(ProviderBridgeError {
+                message: "Pi tool request precedes the replay window".to_owned(),
+                safe_provider_message: Some("This request is too old to replay; check its outcome before repeating any change.".to_owned()),
+            });
         }
         if self.completed.contains_key(&call_id)
             || self.settled_results.contains_key(&call_id)
