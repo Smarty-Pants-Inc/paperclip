@@ -288,7 +288,8 @@ describe("free run slots by model maker", () => {
     await db.update(agents).set({ reportsTo: first.agentId }).where(eq(agents.id, held.agentId));
     const s = server();
     await s.drain();
-    expect(s.started).toEqual([mine.id, design.id, first.id, review.id, next.id]);
+    // The one with reports leads, so it goes right behind her own task.
+    expect(s.started).toEqual([mine.id, first.id, design.id, review.id, next.id]);
     await finish(design.id);
     await s.drain();
     expect(s.deps.getAgent.mock.calls.flat()).not.toContain(held.agentId);
