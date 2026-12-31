@@ -496,6 +496,10 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
   } catch { /* measuring only */ }
 }
 
+/** Fork: how long after its time a try to write a result down is still waited for, how long after it the next look comes, and how long
+ * at most without a look: the try can come sooner than booked, or be given up. */
+const RESULT_RETRY_OVERDUE_MS = 60_000, RESULT_RETRY_LOOK_MS = 2_000, RESULT_RETRY_LOOK_EVERY_MS = 30_000;
+
 /** Bind a read of retained Runner lifecycle to the surviving sandbox and
  * return the directory that Runner wrote under. The ordinary admission owner
  * still checks current permissions before execution. */
@@ -570,6 +574,15 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   const needsProof = owner.phase !== "committed" && !stoppedWithoutResult && !await onlyStatusUnsettled(db, owner);
   const [finished] = needsProof && owner.leaseOwner === null && owner.resultId
     ? await selectFinishedTurnAwaitingEvidence(db, input, owner.resultId, "read_sandbox") : [];
+  // Fork: that turn is over, but its result could not be written down yet: no decision about its task is saved, and the next try is
+  // booked. A message that came meanwhile waits for that try. Nobody made it a minute after it was due, or no other one is booked:
+  // refused as before. So is one whose task has its decision and only waits for a later one.
+  const nextTry = needsProof && !finished && !owner.leaseOwner && !owner.decisionId && owner.phase === "retryable_failure"
+    ? owner.nextAttemptAt?.getTime() : undefined;
+  if (nextTry !== undefined && nextTry > Date.now() - RESULT_RETRY_OVERDUE_MS) {
+    const now = Date.now();
+    throw new NativeControllerRecoveryWaitingError(new Date(Math.min(Math.max(nextTry, now) + RESULT_RETRY_LOOK_MS, now + RESULT_RETRY_LOOK_EVERY_MS)));
+  }
   if (owner.leaseOwner || (needsProof && (!finished || finished.recoveryState !== null))) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
