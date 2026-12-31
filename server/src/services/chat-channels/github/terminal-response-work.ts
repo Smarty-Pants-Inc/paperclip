@@ -17,6 +17,16 @@ type Entry = { id: string; companyId: string; endpointId: string; deliveryId: st
 const broad = (scope?: Scope) => !scope || (!scope.issueId && !scope.deliveryId && !scope.conversationId &&
   !scope.endpointId && !scope.repositoryId && !scope.number);
 
+// Reserve only three texts under this name. Mixed scopes and cursor pages
+// would crowd the frequent first-page lookups out of the per-name limit.
+function pinPage(scope?: Scope, cursor?: string, actionId?: string) {
+  if (cursor) return false;
+  if (actionId) return !scope;
+  if (!scope || scope.deliveryId || scope.conversationId) return false;
+  if (scope.issueId) return !scope.endpointId && !scope.repositoryId && !scope.number;
+  return !!(scope.endpointId && scope.repositoryId && scope.number);
+}
+
 export function registerGitHubTerminalResponseWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -64,12 +74,8 @@ export function registerGitHubTerminalResponseWork(
   const waitKey = sql<string>`${GITHUB_TERMINAL_RESPONSE_DECISION_VERSION} || '|' || coalesce(${latestIssueRun.version}, 'none')
     || '|' || ${issues.status} || '|' || ${actionVersion} || '|' || ${latestPublication}`;
   async function page(scope?: Scope, cursor?: string, actionId?: string) {
-    // Fork: keep the common task lookup prepared even when the ordinary slots have filled.
-    // Other filter combinations and continuation pages must not compete for pinned slots.
-    const byIssue = scope?.issueId && !scope.deliveryId && !scope.conversationId && !scope.endpointId
-      && !scope.repositoryId && !scope.number && !cursor && !actionId;
     return db.select({
-      id: byIssue ? pinnedColumn("github.terminal-by-issue", chatActions.id) : chatActions.id,
+      id: pinPage(scope, cursor, actionId) ? pinnedColumn("github.terminal-response-page", chatActions.id) : chatActions.id,
       companyId: chatActions.companyId, endpointId: chatActions.endpointId,
       deliveryId: chatActions.deliveryId, conversationId: chatConversations.id, issueId: issues.id,
       agentId: chatEndpoints.assignedAgentId, issueStatus: issues.status,
