@@ -1,0 +1,31 @@
+{
+  "sessionId": "1dfabbd7-477b-4ac0-8f94-186a9d81073d",
+  "__paperclipConfiguredModel": "paperclip/gpt-6.1-sol",
+  "__paperclipConfigFingerprint": "v1:sha256:781c3de48d64f0e1062b9d4e526a85df90f7b247682171a68b639de3a81509bb",
+  "__paperclipConfigFingerprintVersion": 1,
+  "__paperclipConfigCategories": [
+    "adapter",
+    "adapterConfig",
+    "agentRuntimeConfig",
+    "instructions",
+    "issueOverrides",
+    "workspaceConfig",
+    "environment",
+    "envBindings",
+    "secrets",
+    "runtimeSkills"
+  ],
+  "__paperclipConfigCategoryFingerprints": {
+    "adapter": "v1:sha256:a5ca0172443735d2c9d87d7070d5f3b7c7a45817bd562e3b51a5339e41ccf619",
+    "adapterConfig": "v1:sha256:ab99e310478670e12f66a7173e8ca07e921ce4a5103ed878e603e9b115dfaae0",
+    "agentRuntimeConfig": "v1:sha256:e4e550a99254e1ea36f706c8778960d5bf3ac8f1b7215cac090d9c1deabf8bc0",
+    "instructions": "v1:sha256:8ab53c8385958d7cc11bcd9833f77cb82f02f6b4061954c5ac2cf9d27630d4f6",
+    "issueOverrides": "v1:sha256:54a9d829899ea51ff0fa3b2b7ce8fa0e3f5b46b26862931646c05cc2bb623b48",
+    "workspaceConfig": "v1:sha256:3a8634e250371e70d877e38dc1dc679c1c2f2ae24d5d106153e63a15c982861b",
+    "environment": "v1:sha256:9cb6da02e2b128b16028277f57aa2471704ed93d840f146711e9c3f3b2a906a3",
+    "envBindings": "v1:sha256:b070c54c194f7b9edc53976cfbb766dd30f0df9e1c52f360b160adfacb9909d6",
+    "secrets": "v1:sha256:3fb261f554e98b180948b2ce7b5cdfd23b1b5db949cd475db9101a8974230868",
+    "runtimeSkills": "v1:sha256:ad9998e14138d5e64ccf50aac76416d0a74ff8b1085298c239185dc6c807cff9"
+  },
+  "__paperclipConnectionSources": {}
+}

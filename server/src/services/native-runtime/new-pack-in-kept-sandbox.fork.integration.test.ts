@@ -1,0 +1,121 @@
+// Fork: a conversation goes on in the sandbox it had, and the server has a newer provider pack for it. The sandbox deletes the old
+// pack, unpacks the new one and then reads the saved conversation, all on one slow disk. Real queue, PostgreSQL, executor, Runner,
+// tar and rm; the provider is a stand-in at its plug-in RPC edge, and it cuts a command that needs longer than its limit.
+import { and, eq } from "drizzle-orm";
+import { afterEach, beforeEach, expect } from "vitest";
+import { heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+
+const WORDS = "Check April too.";
+const isUnpacking = (command: string) => /tar --zstd .* -xf \S+\/provider-pack\.upload-/.test(command);
+const isDelete = (command: string) => /^sh -c rm -rf -- \S+\/provider-pack.$/.test(command);
+/** A read that checks the pack: its files, or their identity since the last check. */
+const isCheck = (command: string) => command.includes("/provider-pack/") && command.includes("packIdentity");
+/** A look at the saved conversation: the Runner has written it, and the provider has its own file of it. */
+const isLook = (command: string) => /^sh -c test -f \S+\/runner-state\.json. && test -f \S+ && base64 < \S+$/.test(command);
+/** The read of the Runner's own state after that look, and the move of it out of the way of the next Runner. */
+const isStateRead = (command: string) => /^sh -c test -f (\S+\/runner-state\.json.) && base64 < \1$/.test(command);
+const isStateMove = (command: string) => command.includes(" paperclip-runner-authority-archive ");
+/** Whether the sandbox has the tools to unpack. */
+const isProbe = (command: string) => command.startsWith("sh -c command -v zstd ");
+
+describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk", () => {
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
+  let orders: { command: string; limit: number }[];
+  /** Seconds that a command needs. */
+  let slow: (command: string) => number | Promise<number>;
+  afterEach(async () => { await t?.close(); });
+  const fixture = nativeRestartFixture();
+  objectStorage(fixture);
+  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    t = await refusingSandboxTask(fixture);
+    [orders, slow] = [[], () => 0];
+    t.provider.needs = async (command, limit) => { orders.push({ command, limit }); return await slow(command) * 1_000; };
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
+    await t.upgradePack();
+    orders.length = 0;
+  });
+  const limits = (which: (command: string) => boolean) => orders.filter(order => which(order.command)).map(order => order.limit);
+
+  /** The first look after the new pack is the one that prepares the run. */
+  const isFirstLook = (command: string) => isLook(command) && limits(isUnpacking).length > 0 && limits(isLook).length === 1;
+  /** The first read of all: how the Runner of the last run left its state. */
+  const isFirstStateRead = (command: string) => isStateRead(command) && limits(isStateRead).length === 1;
+  /** The first one behind the pack. Later ones watch the new Runner. */
+  const isStateReadBehindThePack = (command: string) => isStateRead(command) && limits(isUnpacking).length > 0 && limits(isStateRead).length === 2;
+  boxIt.each([
+    ["the first read of the last Runner's state needs 30 seconds", isFirstStateRead, 30],
+    ["the delete of the old pack needs 180 seconds", isDelete, 180],
+    ["the unpacking of the new one needs 200", isUnpacking, 200],
+    ["a check of the pack needs 90", isCheck, 90],
+    ["the look at the saved conversation needs 30", isFirstLook, 30],
+    ["the look for tar and zstd needs 30", isProbe, 30],
+    ["the read of the Runner's state needs 30", isStateReadBehindThePack, 30],
+    ["the move of that state needs 30", isStateMove, 30],
+  ] as const)("goes on in the same conversation when %s", async (_name, which, seconds) => {
+    let met = 0;
+    slow = command => {
+      if (!which(command)) return 0;
+      met++; return seconds;
+    };
+    await t.say(WORDS, {});
+    const runs = await t.drain(), last = runs.at(-1)!;
+    expect(last.status, last.error ?? "second turn").toBe("succeeded");
+    expect(met).toBeGreaterThan(0);
+    expect(runs).toHaveLength(2);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect((await t.opens()).map(open => open.event)).toEqual(["start", "resume"]);
+    expect(t.boxes.size).toBe(1);
+  }, 240_000);
+
+  boxIt("gives the longer limits to these commands only", async () => {
+    await t.say(WORDS, {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
+    expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000, 60_000], [60_000]]);
+    // The next message in the same sandbox finds its pack there. Only the check of it and the very first read keep the longer limit.
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    orders.length = 0;
+    await t.say("And May.", {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], [...new Set(limits(isLook))]]).toEqual([[], [], [120_000], [10_000]]);
+    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [60_000, 10_000], [10_000]]);
+  }, 240_000);
+
+  boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {
+    let finish!: () => void, begun!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; }), unpacking = new Promise<void>(resolve => { begun = resolve; });
+    slow = async command => {
+      if (isUnpacking(command)) { begun(); await done; }
+      return 0;
+    };
+    await t.say(WORDS, {});
+    const working = t.drain();
+    await unpacking;
+    const [run] = await t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "running")));
+    const stopped = t.heartbeat.cancelRun(run!.id, "Stopped by a person");
+    finish();
+    await stopped; await working;
+    const ended = (await t.runs()).find(row => row.id === run!.id)!;
+    expect(ended.status, ended.error ?? "stopped").toBe("cancelled");
+    // The conversation was not even looked at, and nothing reached the model.
+    expect([limits(isUnpacking).length, limits(isLook)]).toEqual([1, []]);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 240_000);
+
+  boxIt("starts nothing beside an unpacking that was cut, because it may still be at work", async () => {
+    slow = command => isUnpacking(command) ? 400 : 0;
+    await t.say(WORDS, {});
+    const failed = (await t.drain()).at(-1)!;
+    expect(failed.status).toBe("failed");
+    expect([limits(isUnpacking), limits(isDelete), limits(isLook)]).toEqual([[300_000], [300_000], []]);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 240_000);
+});

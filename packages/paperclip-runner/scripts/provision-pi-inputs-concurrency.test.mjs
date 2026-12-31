@@ -26,7 +26,14 @@ test("concurrent Runner preparations into one output root each publish the one l
   for (let attempt = 0; attempt < 10; attempt++) {
     const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-pi-concurrent-inputs-")));
     try {
-      await Promise.all([bundlePiProvisioner({ outputRoot: root }), bundlePiProvisioner({ outputRoot: root })]);
+      // Settle both builds before cleanup: a build that rejects first must not
+      // let the finally block remove the root under its still-running sibling,
+      // which hides the first error behind the cleanup's own.
+      const builds = await Promise.allSettled([bundlePiProvisioner({ outputRoot: root }), bundlePiProvisioner({ outputRoot: root })]);
+      const failures = builds.flatMap((build, index) => build.status === "rejected"
+        ? [`attempt ${attempt + 1}, build ${index + 1}: ${build.reason?.stack ?? build.reason}`]
+        : []);
+      assert.deepEqual(failures, []);
       await assertOneLockedPackageSet(root);
     } finally {
       await rm(root, { recursive: true, force: true });

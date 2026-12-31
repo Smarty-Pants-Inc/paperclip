@@ -1,9 +1,14 @@
 import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatMessageLinks, issueComments, toolConnections } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, heartbeatRuns, issueComments, toolConnections, type Db } from "@paperclipai/db";
+import { HttpError } from "../../../errors.js";
+import { boundRunIssueIdSql, runTaskContextColumn } from "../../run-task-binding.js";
+import { chatRunSourceMessageId } from "../run-origin.js";
+import { isMainPullThread } from "./response-target.js";
 import { chatWakeAuthorityDenied } from "../inbound/wakeup-authorization-error.js";
 import type { DbOrTransaction, EndpointRow, LifecycleRuntimeFence } from "../runtime-types.js";
 import { credentialFingerprint } from "../credential-fingerprint.js";
 import { readTaskChatRetryIntent } from "../task-retry-authority.js";
+import { invalidatedRetryDeliveryIds } from "../task-retry-input.js";
 
 export type TaskRetryWakeAuthority = {
   intentId: string;
@@ -76,6 +81,56 @@ export function githubTaskRetryDestinationMatches(delivery: typeof chatDeliverie
     && originalThread?.externalThreadId === conversation.externalThreadId
     && (automatic?.context?.repositoryId === undefined
       || automatic.context.repositoryId === resource.metadata.providerRepositoryId);
+}
+
+/** A board continuation of saved work is not a replay. Inherit only the
+ * accepted identity of this Retry's source, never a message found by recency.
+ * Review tools still check current access and policy on every call. */
+export async function githubBoardRetryOrigin(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; actorId: string; sourceRunId: string;
+}) {
+  const bindings = await db.select({ conversation: chatConversations, endpoint: chatEndpoints, resource: chatEndpointResources })
+    .from(chatConversations)
+    .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId), eq(chatEndpoints.companyId, input.companyId)))
+    .leftJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId),
+      eq(chatEndpointResources.companyId, input.companyId), eq(chatEndpointResources.endpointId, chatEndpoints.id)))
+    .where(and(eq(chatConversations.companyId, input.companyId), eq(chatConversations.issueId, input.issueId),
+      eq(chatEndpoints.provider, "github")));
+  if (!bindings.some(row => isMainPullThread(row.conversation.externalThreadId))) return null;
+  const unavailable = { kind: "unavailable" as const };
+  const [source] = await db.select({
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId, contextSnapshot: runTaskContextColumn,
+    activeIdentityContextId: heartbeatRuns.activeIdentityContextId, responsibleUserId: heartbeatRuns.responsibleUserId,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(boundRunIssueIdSql(), input.issueId)));
+  if (!source?.activeIdentityContextId || !source.responsibleUserId) return unavailable;
+  if (source.responsibleUserId !== input.actorId) return { kind: "requester_mismatch" as const };
+  const commentId = await chatRunSourceMessageId(db, source, { provider: "github" }).catch(error => {
+    if (error instanceof HttpError && error.status === 403) return null;
+    throw error;
+  });
+  if (!commentId) return unavailable;
+  const [receipt] = await db.select({ delivery: chatDeliveries, response: { payload: chatActions.payload } })
+    .from(chatMessageLinks)
+    .innerJoin(issueComments, and(eq(issueComments.id, chatMessageLinks.commentId), eq(issueComments.companyId, input.companyId),
+      eq(issueComments.issueId, input.issueId), isNull(issueComments.deletedAt)))
+    .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatMessageLinks.deliveryId), eq(chatDeliveries.companyId, input.companyId),
+      eq(chatDeliveries.conversationId, chatMessageLinks.conversationId), eq(chatDeliveries.endpointId, chatMessageLinks.endpointId)))
+    .leftJoin(chatActions, and(eq(chatActions.companyId, input.companyId), eq(chatActions.deliveryId, chatDeliveries.id),
+      eq(chatActions.endpointId, chatDeliveries.endpointId), eq(chatActions.kind, "github_response_comment")))
+    .where(and(eq(chatMessageLinks.companyId, input.companyId), eq(chatMessageLinks.commentId, commentId),
+      eq(chatMessageLinks.direction, "inbound"), eq(chatDeliveries.state, "processed"))).limit(1);
+  const binding = bindings.find(row => row.conversation.id === receipt?.delivery.conversationId);
+  if (!receipt?.delivery.principalId || !binding?.endpoint.botExternalId || !["active", "waiting"].includes(binding.conversation.state) ||
+      binding.endpoint.assignedAgentId !== input.agentId || binding.endpoint.id !== receipt.delivery.endpointId ||
+      !githubTaskRetryDestinationMatches(receipt.delivery, binding.conversation, binding.resource) ||
+      !await githubTaskRetryAppAuthorized(db, binding.endpoint, receipt.delivery, receipt.response ?? undefined)) return unavailable;
+  const invalidated = await invalidatedRetryDeliveryIds(db, { companyId: input.companyId, endpointId: binding.endpoint.id,
+    conversationId: binding.conversation.id, deliveries: [receipt.delivery] });
+  if (invalidated.has(receipt.delivery.id)) return unavailable;
+  return { kind: "linked" as const, identityContextId: source.activeIdentityContextId };
 }
 
 export async function githubTaskRetryRuntimeFence(tx: DbOrTransaction, endpoint: EndpointRow,

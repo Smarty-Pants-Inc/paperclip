@@ -21,7 +21,7 @@ export type LiveEventEntry =
   | ["f", LiveEvent]
   | ["r", string, number, number, string, number, Record<string, unknown>]
   | ["a", string, string, number, string, unknown]
-  | ["g"];
+  | ["g", companies?: string[]];
 type RowEntry = Extract<LiveEventEntry, ["r" | "a", ...unknown[]]>;
 
 export function liveEventEntry(event: LiveEvent, source?: LiveEventSource): LiveEventEntry {

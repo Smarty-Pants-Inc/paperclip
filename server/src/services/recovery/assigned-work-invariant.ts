@@ -7,8 +7,7 @@ import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } fro
  *
  * 1. a live run (queued or running) whose owner is not proven gone;
  * 2. a durable pending intent that will start one (a queued wake, a scheduled
- *    retry, a monitor check, a native recovery the coordinator still owns, a
- *    pending hand-off);
+ *    retry, a monitor check, a native recovery the coordinator still owns);
  * 3. a named, user-visible reason it is waiting that is truly someone else's
  *    move. The list is closed (`WAITING_REASONS`): anything not on it is not a
  *    reason to wait.
@@ -23,7 +22,6 @@ export const PENDING_INTENTS = [
   "scheduled_retry",
   "scheduled_monitor",
   "native_recovery",
-  "pending_handoff",
   "session_goal",
   "system_recovery_working",
   "saved_work_recovery",
@@ -96,11 +94,16 @@ const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
   unblock: "assignee_declared_block",
 };
 
+export const CONTINUATION_REFUSAL_EXHAUSTED_CAUSE = "automatic_continuation_refused";
+
 /** Active recovery-action causes that name a person's move. Every other cause
  * (stranded work, interrupted sessions, unknown codes) is a recovery outcome. */
 const WAITING_RECOVERY_CAUSES: Readonly<Record<string, WaitingReason>> = {
   configuration_incomplete: "credential",
+  dot_remote_workspace_access_unavailable: "credential",
   ownership_owner_unprovable: "board_confirmation",
+  fresh_continuation_limit_reached: "board_confirmation",
+  [CONTINUATION_REFUSAL_EXHAUSTED_CAUSE]: "board_confirmation",
 };
 /** Provider usage limits are a wait only while a resume time is known. */
 const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_limit"]);
@@ -149,6 +152,7 @@ export type AssignedWorkFacts = {
     queuedStall?: { personWork: boolean; replacement: boolean; queuedSince: Date } | null }>;
   latestRun: {
     id: string;
+    agentId?: string | null;
     status: string;
     runtimeMode?: string | null;
     errorCode: string | null;
@@ -157,10 +161,10 @@ export type AssignedWorkFacts = {
     settlingUntil: Date | null;
     operatorStopped: boolean;
     boardResponseWaiting?: boolean;
+    workspaceWait?: boolean;
   } | null;
   pendingWakes: number;
   nativeRecoveryPending: boolean;
-  pendingHandoff: boolean;
   sessionGoal: "active" | "paused" | null;
   /** The user-visible interruption projection (task-interruption-presentation.ts). */
   interruption: {
@@ -293,6 +297,18 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   return { kind: "violation", reason: "no_pending_path", stale: false };
 }
 
+/**
+ * Fork: whether the sweep goes on with this held task, now or once a run or wake that is already there has ended. The verdict is the sweep's
+ * own. A run that just ended is judged as at the end of its settling time, so that no card comes and goes meanwhile.
+ */
+export function goesOnByItself(facts: AssignedWorkFacts, now: Date = new Date()): boolean {
+  if (!facts.activeRecoveryAction?.continuedBySweep) return false;
+  const verdict = evaluateAssignedWork(facts, now);
+  if (verdict.kind === "settling") return goesOnByItself(facts, verdict.recheckAt);
+  if (verdict.kind === "ok") return verdict.clause !== "waiting" && !waitingReason(facts, now);
+  return verdict.kind === "violation" && !verdict.stale;
+}
+
 /** The waits that name a pause. */
 export type PauseWait = Extract<WaitingReason, "company_paused" | "agent_paused">;
 
@@ -392,7 +408,6 @@ function pendingIntent(facts: AssignedWorkFacts, now: Date, queuedRunStalled = f
   if (facts.pendingWakes > 0) return "queued_wake";
   if (facts.activeRuns.some(run => run.status === "scheduled_retry")) return "scheduled_retry";
   if (facts.nativeRecoveryPending) return "native_recovery";
-  if (facts.pendingHandoff) return "pending_handoff";
   if (facts.sessionGoal === "active") return "session_goal";
   if (facts.issue.monitorNextCheckAt && facts.issue.monitorNextCheckAt.getTime() > now.getTime()) return "scheduled_monitor";
   if (facts.savedWorkRecovery && savedWorkRecoveryPending(facts.savedWorkRecovery, now)) return "saved_work_recovery";

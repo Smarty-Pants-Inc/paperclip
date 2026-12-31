@@ -3,6 +3,7 @@ import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { closedPlace } from "./new-private-root.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -10,9 +11,11 @@ import {
   channels,
   companies,
   companyMemberships,
+  heartbeatRuns,
   instanceUserRoles,
   issueComments,
   issues,
+  issueQuestionResponseDeliveries,
   issueThreadInteractions,
   projects,
   scheduledBoardPosts,
@@ -27,6 +30,7 @@ import {
   ResolveInteractionInputSchema,
   SchedulePostSchema,
   splitMessageIntoTitleAndDescription,
+  type AskUserQuestionsInteraction,
   type AskUserQuestionsPayload,
   type AskUserQuestionsResult,
   type BoardEventView,
@@ -40,11 +44,14 @@ import {
   type ScheduleView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import {
+  agentPeerAccess,
   authorizationDeniedDetails,
   authorizationService,
   issueReadSqlCondition,
+  primaryAgentOwners,
   primaryAgentProtectionOwners,
   type AuthorizationActor,
   type AuthorizationDecision,
@@ -52,7 +59,7 @@ import {
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
-import { listIssueDependencyReadinessMap } from "./issues.js";
+import { assertPublicPeerCommentSource, listIssueDependencyReadinessMap } from "./issues.js";
 import { logger } from "../middleware/logger.js";
 import {
   allowsUnchanneledScope,
@@ -70,6 +77,9 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { cardHoldsUnsettledInput, cardMayReturnHeldInput, decisionGoesWithHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { withholdHeldAnswers } from "./held-answer-reads.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -170,6 +180,8 @@ const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
 const SCHEDULE_AUTHOR_ACCESS_LOST = "author_access_lost";
 /** An occurrence whose author is gone (both author ids null, as when a purged agent's id is nulled): decided as nobody. */
 const SCHEDULE_AUTHOR_MISSING = "author_missing";
+/** An occurrence for a channel whose default project is closed to new tasks. */
+const SCHEDULE_PROJECT_CLOSED = "project_closed";
 /** The target an author sees for their own schedule into an issue they can no longer read. */
 const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
 /** A post someone other than its author cancelled: its activity reason code, and the reason its author sees. */
@@ -280,15 +292,23 @@ export async function askOnIssue(
         .limit(1);
       if (existing) {
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
+        const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
           events: [] as BoardEventView[],
           view: serializeInteractionRow(
-            existing,
+            card!,
             issue.identifier ?? issue.id,
             cursor,
           ),
         };
       }
+    }
+
+    if ((actor.principalType === "agent" || actor.agentId !== null) && input.humanOnly === true) {
+      throw unprocessable(
+        "Agents cannot set humanOnly on ask_user_questions; omit humanOnly.",
+        { code: "interaction_agent_human_only_disallowed" },
+      );
     }
 
     if (issue.claimTokenHash !== null) {
@@ -520,10 +540,11 @@ export async function confirmOnIssue(
         .limit(1);
       if (existing) {
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
+        const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
           events: [] as BoardEventView[],
           view: serializeInteractionRow(
-            existing,
+            card!,
             issue.identifier ?? issue.id,
             cursor,
           ),
@@ -935,7 +956,6 @@ async function resolveInteractionOnIssue(
         code: "interaction_already_resolved",
       });
     }
-
     // In a chat, the owner's one-line answer or confirmation decision is a
     // chat turn. Skipping a question card is not, the same as cancelling it.
     if (!actor.agentId && !(isAsk && nextStatus === "rejected")) {
@@ -1068,11 +1088,28 @@ async function resolveInteractionOnIssue(
     if (policyAllowsAssigneeResume && issue.assigneeAgentId && issue.status !== "done" && issue.status !== "cancelled") {
       wakeAssigneeAgentId = issue.assigneeAgentId;
     }
+    // A question declined here closes unanswered: input a chat turn held on it comes back once, in this transaction. Its
+    // restored wake is then the agent's one wake for this close, so the later wake below is not made beside it.
+    // A confirmation's accept or reject gives held input back too, and keeps its own wake: the agent learns the decision from it.
+    const restoredHere = cardReturnsHeldInput(updatedInteraction)
+      && (await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id })).length > 0;
+    // Ours: a plain yes or no rides on that input's wake instead, so that the agent has both in one turn.
+    const heldInputRestored = restoredHere && (cardMayReturnHeldInput(updatedInteraction) || decisionGoesWithHeldInput(updatedInteraction));
+    // A question its own chat turn held input on, answered here: the answer goes through the same durable delivery as the respond
+    // route, whose wake is the one successor and carries what the card held (settleHeldOnAnswer). The later wake below is not made.
+    const answerDelivered = isAsk && nextStatus === "answered" && Boolean(updatedInteraction.sourceRunId)
+      && await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
+        runId: updatedInteraction.sourceRunId! });
+    if (answerDelivered) {
+      await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.question);
+      await tx.insert(issueQuestionResponseDeliveries)
+        .values(questionResponseDeliveryValues(updatedInteraction as unknown as AskUserQuestionsInteraction));
+    }
 
     const lastCursor = events[events.length - 1]!.cursor;
     return {
       events,
-      wakeAssigneeAgentId,
+      wakeAssigneeAgentId: heldInputRestored || answerDelivered ? null : wakeAssigneeAgentId,
       interactionId: updatedInteraction.id,
       interactionKind: updatedInteraction.kind,
       interactionStatus: updatedInteraction.status,
@@ -1186,6 +1223,8 @@ export async function createSchedule(
   const row = await db.transaction(async (tx) => {
     let targetChannelId: string | null = null;
     let targetIssueId: string | null = null;
+    let peerRunId: string | null = null;
+    let reminderForUserId: string | null = null;
     let normalizedTarget: string;
 
     if (isIssueReferenceTarget(input.target)) {
@@ -1199,6 +1238,30 @@ export async function createSchedule(
       );
       await assertIssueChannelScopeAccess(tx, issue, actor);
       await opts.assertMayPostToIssue?.(issue.id);
+      if (actor.agentId && issue.conversationAgentId && actor.agentId !== issue.conversationAgentId) {
+        const owners = await primaryAgentProtectionOwners(tx, companyId, issue.conversationAgentId);
+        if (owners.length) {
+          if (!owners.some(owner => owner.userId === issue.conversationUserId)
+              || effectiveAuthActor.agentId !== actor.agentId || !effectiveAuthActor.runId) {
+            throw forbidden("A scheduled message to another primary agent requires the author's current run");
+          }
+          const [run] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+            responsibleUserId: heartbeatRuns.responsibleUserId, nativeIssueId: heartbeatRuns.nativeIssueId,
+            issueId: heartbeatRuns.issueId, context: heartbeatRuns.contextSnapshot })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, effectiveAuthActor.runId),
+              eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, actor.agentId))).for("share");
+          if (run?.status !== "running" || agentRunWritesRevoked(run)) throw forbidden("The author run is no longer active");
+          // Match a direct comment: only the authenticated run can establish whose reminder this is.
+          if (run.responsibleUserId && run.responsibleUserId === issue.conversationUserId
+              && (effectiveAuthActor.onBehalfOfUserId === undefined || effectiveAuthActor.onBehalfOfUserId === run.responsibleUserId)) {
+            reminderForUserId = run.responsibleUserId;
+          } else if (!await agentPeerAccess(tx, effectiveAuthActor, companyId, "contact")) {
+            throw forbidden("This run cannot schedule a message in another person's primary chat");
+          }
+          await assertPublicPeerCommentSource(tx, companyId, run.nativeIssueId ?? run.issueId ?? run.context?.issueId ?? run.context?.taskId);
+          peerRunId = effectiveAuthActor.runId;
+        }
+      }
       targetIssueId = issue.id;
       normalizedTarget = issue.identifier ?? issue.id;
     } else {
@@ -1247,14 +1310,16 @@ export async function createSchedule(
           ? actor.agentId ?? "unknown-agent"
           : actor.userId ?? "board",
       agentId: actor.agentId ?? null,
-      responsibleUserId: actor.responsibleUserId ?? null,
+      responsibleUserId: reminderForUserId ?? actor.responsibleUserId ?? null,
       action: "schedule.created",
+      runId: peerRunId,
       entityType: "scheduled_board_post",
       entityId: inserted!.id,
       details: {
         target: normalizedTarget,
         nextRunAt: nextRunAt.toISOString(),
         intervalMs,
+        ...(reminderForUserId ? { forChatOwner: true } : {}),
         // The local board the deployment mode grants (never a stored id): its delivery-time access is that grant too.
         ...(actor.principalType === "local_trusted" ? { localTrusted: true } : {}),
       },
@@ -1529,9 +1594,8 @@ export interface ScheduledPostWakeup {
 
 /**
  * The denial, if any, for delivering one occurrence of a scheduled post into a person's chat with their primary agent,
- * decided as the post's author: the person who scheduled it. An agent authored it as nobody: the person an agent seems
- * to act for may be one the company's default inferred, so no person is read from it. Nobody may not write in a
- * conversation with an agent that is some person's primary agent, and writes in any other.
+ * decided as the post's author. A worker must have scheduled for this chat's person; peer contact
+ * requires a current binding. The checked run that created the reminder may since have finished.
  */
 async function scheduledPostConversationRefusal(
   tx: DbOrTx,
@@ -1546,13 +1610,30 @@ async function scheduledPostConversationRefusal(
       ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
         companyId: issue.companyId, agentId: issue.conversationAgentId });
   }
-  const owners = await primaryAgentProtectionOwners(tx as unknown as Db, issue.companyId, issue.conversationAgentId);
-  if (owners.length === 0) return null;
-  // The one exemption: the post's author IS the chat's own agent, and the chat is that agent's owner's own chat with it
-  // (a reminder the person asked for, arriving in their chat). The read-only rule keeps others out, not the agent itself,
-  // and not in anyone else's chat with it. Its access is still checked on every delivery (scheduledPostAuthorAccessRefusal).
-  const ownersOwnChat = owners.some((owner) => owner.userId === issue.conversationUserId);
+  const owners = await primaryAgentProtectionOwners(tx, issue.companyId, issue.conversationAgentId);
+  // A checked reminder must not become an ordinary post when the recipient changes
+  // primary agents. Include all creation records so a duplicate cannot grant delivery.
+  const created = row.authorAgentId && row.authorAgentId !== issue.conversationAgentId
+    ? await tx.select({ actorType: activityLog.actorType, actorId: activityLog.actorId, runId: activityLog.runId,
+        responsibleUserId: activityLog.responsibleUserId, details: activityLog.details })
+      .from(activityLog).where(and(eq(activityLog.companyId, row.companyId), eq(activityLog.entityType, "scheduled_board_post"),
+        eq(activityLog.entityId, row.id), eq(activityLog.action, "schedule.created"))).limit(2)
+    : [];
+  if (owners.length === 0 && created.length < 2 && !created[0]?.runId) return null;
+  const ownersOwnChat = owners.some(owner => owner.userId === issue.conversationUserId);
   if (row.authorAgentId === issue.conversationAgentId && ownersOwnChat) return null;
+  // Another agent's post also needs the chat's person to be an active owner now; a suspended or pending owner only protects.
+  if (ownersOwnChat && row.authorAgentId && row.authorAgentId !== issue.conversationAgentId
+    && (await primaryAgentOwners(tx, issue.companyId, issue.conversationAgentId)).some(owner => owner.userId === issue.conversationUserId)) {
+    const proof = created.length === 1 ? created[0] : null;
+    if (proof?.actorType === "agent" && proof.actorId === row.authorAgentId && proof.runId) {
+      if (proof.details?.forChatOwner === true) {
+        if (proof.responsibleUserId && proof.responsibleUserId === issue.conversationUserId) return null;
+      } else if (await agentPeerAccess(tx, { type: "agent", companyId: row.companyId, agentId: row.authorAgentId }, issue.companyId, "contact")) {
+        return null;
+      }
+    }
+  }
   return { allowed: false, action: "issue:comment", reason: "deny_primary_agent_owner",
     explanation: "This post's author may not write in a person's chat with their primary agent, so it is not delivered." };
 }
@@ -1638,7 +1719,7 @@ async function scheduledPostAuthorAccessRefusal(
   return null;
 }
 
-/** Skips this one occurrence: nothing posted or woken, a company-activity record carrying a reason code only, the series kept. */
+/** Cancels the series at its first refusal: nothing posted or woken, a company-activity record carrying a reason code only. */
 async function refuseOccurrence(tx: DbOrTx, row: typeof scheduledBoardPosts.$inferSelect, now: Date, reason: string) {
   await tx.insert(activityLog).values({
     companyId: row.companyId,
@@ -1652,7 +1733,10 @@ async function refuseOccurrence(tx: DbOrTx, row: typeof scheduledBoardPosts.$inf
     // member can read company activity and the target may be private.
     details: { reason },
   });
-  await advanceSeries(tx, row, now, false);
+  await tx
+    .update(scheduledBoardPosts)
+    .set({ status: "cancelled", updatedAt: now })
+    .where(eq(scheduledBoardPosts.id, row.id));
 }
 
 /**
@@ -1764,9 +1848,8 @@ export function createScheduledBoardPostsWorker(
                 ),
               );
 
-            // A person's chat with their primary agent is written only by that person and instance admins. Asked again
-            // at each occurrence, as the person who scheduled the post: a refusal skips that one occurrence (nothing is
-            // posted or woken) and records it; the series stays, and its next occurrence is decided again.
+            // Recheck the author and conversation at each occurrence: a refusal cancels the series (nothing is posted
+            // or woken) and records it.
             // The author's current access is checked first, on every delivery, as creation checks it: a post is never
             // written for someone who can no longer read and comment on its target, whatever refused it before.
             const refusalReason = !issue ? null
@@ -1854,8 +1937,10 @@ export function createScheduledBoardPostsWorker(
               .where(eq(channels.id, row.channelId));
 
             // The same recheck for a channel target, which creates a thread or task (or posts) as the author: an author
-            // that is nobody, or whose access to the channel cannot be proven, has only this occurrence refused.
-            const channelRefusal = ch ? await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode) : null;
+            // that is nobody, or whose access to the channel cannot be proven, cancels the series at this occurrence.
+            const channelRefusal = !ch ? null
+              : await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode)
+                ?? (await closedPlace(tx, row.companyId, { projectIds: [ch.defaultProjectId] }) ? SCHEDULE_PROJECT_CLOSED : null);
             if (channelRefusal) {
               await refuseOccurrence(tx, row, now, channelRefusal);
               continue;

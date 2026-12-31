@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { antigravityApiKeyModels, type AiConnectionBinding } from "@paperclipai/shared";
+import { ANTIGRAVITY_PAID_PLAN_NOTE, antigravityApiKeyModels, type AiConnectionBinding } from "@paperclipai/shared";
 import { AntigravityModelDiscoveryCleanupError, AntigravityRuntimeUnavailableError, discoverAntigravityModels } from "../vendor/paperclip-runner/index.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -39,6 +39,10 @@ export async function antigravityConnectionModels(db: Db, input: {
   try {
     // The binding named sign-in but the selected connection holds a Gemini API key.
     if (runtime.attribution.method !== "subscription") return antigravityApiKeyModelCatalog();
+    // No controller-side account discovery: the target admits the exact model.
+    if (runtime.agySignIn) return antigravityApiKeyModels().map(({ id, label }) => ({
+      id, label: label.replace(` · ${ANTIGRAVITY_PAID_PLAN_NOTE}`, ""),
+    }));
     const home = runtime.config.env.GEMINI_HOME;
     if (typeof home !== "string" || !home) throw unprocessable("The selected Google runtime account is unavailable.");
     try { return (await discoverAntigravityModels(home)).models; }

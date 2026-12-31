@@ -15,13 +15,18 @@ const reasons = {
   harness_test_failed: "The execution test did not pass. Open Configuration and run the agent test to inspect the failed checks.",
   ai_connection_required: "This agent's environment requires a managed AI connection and an isolated Runner home. Check both in Configuration, then retry.",
   harness_auth_failed: "Authentication failed. Check the agent's AI connection or sign in to its execution tool, then retry.",
+  harness_permission_denied: "The agent's AI account does not have permission to run this request. Check the account's access or choose another AI connection in Configuration, then retry.",
+  harness_quota_exhausted: "The agent's AI account has no usage remaining. Check the account's plan limits or credits, or choose another AI connection in Configuration, then retry.",
   harness_model_unavailable: "The selected model is unavailable. Choose a model supported by the agent's AI connection in Configuration, then retry.",
   harness_command_unavailable: "The execution command was not found. Check the command and its installation in the agent's environment, then retry.",
   harness_cwd_invalid: "The working directory is unavailable. Check the working directory in Configuration, then retry.",
+  harness_rate_limited: "The agent's AI account is temporarily rate limited. Paperclip will retry automatically. If this continues, run the agent test in Configuration.",
+  harness_provider_overloaded: "The AI provider is temporarily unavailable. Paperclip will retry automatically. If this continues, run the agent test in Configuration.",
   harness_probe_timed_out: "The execution test timed out. Paperclip will retry automatically. If this continues, run the agent test in Configuration.",
   harness_probe_unexpected_output: "The execution test did not return the expected response. Run the agent test in Configuration to inspect the failed checks.",
+  harness_test_interrupted: "The execution test keeps stopping before it finishes, so this agent cannot start yet. Your AI account was not checked. Paperclip will keep trying automatically. To try sooner, choose Retry now.",
   runner_revision_mismatch: "The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.",
-  test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Configuration. Paperclip will retry automatically.",
+  test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Configuration.",
   required_plugin_unavailable: "A required plugin is unavailable. Check the plugin's status in Settings. Paperclip will retry automatically.",
   invalid_lifecycle_result: "A required plugin returned an invalid result. Check the plugin's status in Settings. Paperclip will retry automatically.",
 } as const;
@@ -75,15 +80,16 @@ export function lifecycleSetupFailure(storedCode: unknown) {
 
 const transientCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "40001", "40P01", "53300", "57P01"]);
 const configurationFailures = new Set([
-  "ai_connection_required", "harness_auth_failed", "harness_model_unavailable",
-  "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output",
+  "ai_connection_required", "harness_auth_failed", "harness_permission_denied", "harness_quota_exhausted",
+  "harness_model_unavailable", "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output",
 ]);
 
 export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error: unknown): boolean {
   const code = lifecycleFailureCode(error) ?? "";
   return ["verifying", "resuming"].includes(context.phase ?? "") && context.stage === "host"
     && (readAiConnectionConfigurationFailure(error) !== null || context.phase === "verifying"
-      && (configurationFailures.has(code) || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
+      && (configurationFailures.has(code) || lifecycleEnvironmentCheck(error) === "environment_target_unsupported"
+        || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
 }
 
 export function lifecycleFailureCode(error: unknown): string | undefined {
@@ -121,6 +127,8 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
   const check = lifecycleEnvironmentCheck(error);
   // Only known checks add words; any other check code is kept on the operation, not shown.
   const why = check && Object.hasOwn(environmentChecks, check) ? `${environmentChecks[check as keyof typeof environmentChecks]} ` : "";
-  return `${step} failed. ${why}${reason}${lifecycleVerificationNeedsRetry(context, error)
-    ? " Automatic verification is paused. Update Configuration or choose Retry now." : ""}`;
+  const next = lifecycleVerificationNeedsRetry(context, error)
+    ? " Automatic verification is paused. Update Configuration or choose Retry now."
+    : code === "test_environment_unavailable" ? " Paperclip will retry automatically." : "";
+  return `${step} failed. ${why}${reason}${next}`;
 }

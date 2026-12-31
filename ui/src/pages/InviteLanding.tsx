@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AGENT_ADAPTER_TYPES } from "@paperclipai/shared";
@@ -6,7 +7,8 @@ import { Button } from "@/components/ui/button";
 import { CompanyPatternIcon } from "@/components/CompanyPatternIcon";
 import { useCompany } from "@/context/CompanyContext";
 import { Link, useNavigate, useParams } from "@/lib/router";
-import { accessApi } from "../api/access";
+import { accessApi, type InviteAgentDecision } from "../api/access";
+import { ApiError } from "../api/api-error";
 import { describeError } from "../api/errors";
 import { AuthApiError, authApi, authErrorServerMessage } from "../api/auth";
 import { fetchCompanyListForCurrentAccount, useCompanyListQuery } from "../api/companies-query";
@@ -47,10 +49,10 @@ function readNestedString(value: unknown, path: string[]): string | null {
 }
 
 const fieldClassName =
-  "w-full border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-zinc-500";
-const panelClassName = "border border-zinc-800 bg-zinc-950/95 p-6";
+  uiStyle("w-full border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none focus:border-zinc-500", "w-full rounded-md border field-outline bg-background px-3 py-2 text-sm text-foreground");
+const panelClassName = uiStyle("border border-zinc-800 bg-zinc-950/95 p-6", "rounded-dialog border border-border bg-card p-6");
 const modeButtonBaseClassName =
-  "flex-1 border px-3 py-2 text-sm transition-colors";
+  `flex-1 ${uiStyle("border px-3 py-2 text-sm", "rounded-md border px-3 py-2 text-label font-label")} transition-colors`;
 
 function formatHumanRole(role: string | null | undefined) {
   if (!role) return null;
@@ -119,6 +121,12 @@ function mapInviteAuthFeedback(
   };
 }
 
+function agentNoticeFor(decision?: InviteAgentDecision | null) {
+  if (!decision || decision.bound) return null;
+  if (decision.code === "primary_agent_binding_ended") return decision.message;
+  return `This invite did not set your main agent. ${decision.message ?? ""}`.trim();
+}
+
 function isBootstrapAcceptancePayload(payload: unknown) {
   return Boolean(
     payload &&
@@ -168,40 +176,40 @@ function AwaitingJoinApprovalPanel({
   onboardingTextUrl = null,
 }: AwaitingJoinApprovalPanelProps) {
   return (
-    <div className="min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100">
-      <div className="mx-auto max-w-md border border-zinc-800 bg-zinc-950 p-6" data-testid="invite-pending-approval">
+    <div className={uiStyle("min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100", "min-h-screen bg-background px-6 py-12 text-foreground")}>
+      <div className={`mx-auto max-w-md ${uiStyle("border border-zinc-800 bg-zinc-950", "rounded-dialog border border-border bg-card")} p-6`} data-testid="invite-pending-approval">
         <div className="flex items-center gap-3">
           <InviteCompanyLogo
             companyDisplayName={companyDisplayName}
             companyLogoUrl={companyLogoUrl}
-            className="h-12 w-12 border border-zinc-800 rounded-none"
+            className={uiStyle("h-12 w-12 border border-zinc-800 rounded-none", "h-12 w-12 border border-border rounded-none")}
           />
           <h1 className="text-lg font-semibold">Request to join {companyDisplayName}</h1>
         </div>
         <div className="mt-4 space-y-3">
-          <p className="text-sm text-zinc-400">
+          <p className={uiStyle("text-sm text-zinc-400", "text-sm text-muted-foreground")}>
             Your request is awaiting approval.
           </p>
-          <div className="border border-zinc-800 p-3">
-            <p className="text-xs text-zinc-500 mb-1">Approval page</p>
-            <p className="text-sm text-zinc-200">Settings → Members</p>
+          <div className={uiStyle("border border-zinc-800 p-3", "border border-border p-3")}>
+            <p className={uiStyle("text-xs text-zinc-500 mb-1", "text-xs text-muted-foreground mb-1")}>Approval page</p>
+            <p className={uiStyle("text-sm text-zinc-200", "text-sm text-foreground")}>Settings → Members</p>
           </div>
-          <p className="text-sm text-zinc-400">
-            Ask someone with permission to approve join requests to visit <span className="text-zinc-200">Settings → Members</span> to approve your request.
+          <p className={uiStyle("text-sm text-zinc-400", "text-sm text-muted-foreground")}>
+            Ask someone with permission to approve join requests to visit <span className={uiStyle("text-zinc-200", "text-foreground")}>Settings → Members</span> to approve your request.
           </p>
-          <p className="text-xs text-zinc-500">
+          <p className={uiStyle("text-xs text-zinc-500", "text-xs text-muted-foreground")}>
             Refresh this page after you've been approved — you'll be redirected automatically.
           </p>
         </div>
         {claimSecret && claimApiKeyPath ? (
-          <div className="mt-4 space-y-1 border border-zinc-800 p-3 text-xs text-zinc-400">
-            <div className="text-zinc-200">Claim secret</div>
+          <div className={`mt-4 space-y-1 border ${uiStyle("border-zinc-800 p-3 text-xs text-zinc-400", "border-border p-3 text-xs text-muted-foreground")}`}>
+            <div className={uiStyle("text-zinc-200", "text-foreground")}>Claim secret</div>
             <div className={cn("font-mono break-all", ANALYTICS_NO_CAPTURE_CLASS)}>{claimSecret}</div>
             <div className="font-mono break-all">POST {claimApiKeyPath}</div>
           </div>
         ) : null}
         {onboardingTextUrl ? (
-          <div className="mt-4 text-xs text-zinc-400">
+          <div className={uiStyle("mt-4 text-xs text-zinc-400", "mt-4 text-xs text-muted-foreground")}>
             Onboarding: <span className={cn("font-mono break-all", ANALYTICS_NO_CAPTURE_CLASS)}>{onboardingTextUrl}</span>
           </div>
         ) : null}
@@ -224,7 +232,9 @@ export function InviteLandingPage() {
   const [agentName, setAgentName] = useState("");
   const [adapterType, setAdapterType] = useState<AgentAdapterType>("claude_local");
   const [capabilities, setCapabilities] = useState("");
-  const [result, setResult] = useState<{ kind: "bootstrap" | "join"; payload: unknown } | null>(null);
+  const [result, setResult] = useState<{
+    kind: "bootstrap" | "join"; payload: unknown; agentNotice: string | null;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [authFeedback, setAuthFeedback] = useState<AuthFeedback | null>(null);
   const [autoAcceptStarted, setAutoAcceptStarted] = useState(false);
@@ -243,8 +253,11 @@ export function InviteLandingPage() {
   });
   const inviteQuery = useQuery({
     queryKey: queryKeys.access.invite(token),
-    queryFn: () => accessApi.getInvite(token),
+    // A read after a lost reply must not share the previous request or hang indefinitely.
+    queryFn: ({ signal }) => accessApi.getInvite(token, { signal, fresh: true, timeoutMs: 15_000 }),
     enabled: token.length > 0,
+    // Fetch alongside the session, but never keep a used link's disclosure for another visit.
+    gcTime: 0,
   });
 
   // Whose list this is, is no longer this page's problem: the entry is keyed by
@@ -295,9 +308,8 @@ export function InviteLandingPage() {
     Boolean(sessionQuery.data) &&
     Boolean(invite?.companyId) &&
     !membershipListIsCurrent;
-  const isCurrentMember =
-    Boolean(invite?.companyId) &&
-    companyList.some((company) => company.id === invite?.companyId);
+  const listed = Boolean(invite?.companyId) && companyList.some(company => company.id === invite?.companyId);
+  const isCurrentMember = membershipIsAccountScoped ? invite?.activeInviteMember ?? listed : listed;
   const companyName = invite?.companyName?.trim() || null;
   const companyDisplayName = companyName || "this Paperclip company";
   const companyLogoUrl = invite?.companyLogoUrl?.trim() || null;
@@ -306,6 +318,30 @@ export function InviteLandingPage() {
   const requestedHumanRole = formatHumanRole(invite?.humanRole);
   const inviteJoinRequestStatus = invite?.joinRequestStatus ?? null;
   const inviteJoinRequestType = invite?.joinRequestType ?? null;
+  // Fork: an invite may name the agent that accepting makes this person's primary agent. The page says so before the
+  // person accepts, never accepts it on its own, and sends the agent it showed as the person's confirmation.
+  // Another server may have approved the join before this server's company list caught up.
+  const finishing = membershipIsAccountScoped && invite?.canFinishPrimaryAgent === true;
+  const openOnly = isCurrentMember && !finishing;
+  const namedPrimaryAgent = openOnly ? null : invite?.primaryAgent ?? null;
+  const decided = invite?.primaryAgentDecision;
+  const recordedNotice = agentNoticeFor(decided);
+  const notFound = inviteQuery.error instanceof ApiError && inviteQuery.error.status === 404;
+  // Older summaries did not distinguish a reused request from a direct one.
+  const usedUp = !isCurrentMember && !finishing && inviteJoinRequestType !== "agent" && inviteJoinRequestStatus !== "rejected" &&
+    (invite?.canReplayHumanInvite === false ||
+      (invite?.canReplayHumanInvite === undefined && decided && !namedPrimaryAgent && invite?.activeInviteMember === false));
+  const uncertain = error && (inviteQuery.fetchStatus !== "idle" || inviteQuery.isError);
+  const offer = namedPrimaryAgent && !decided && (
+    <p className="text-sm leading-6" data-testid="invite-primary-agent">
+      {uncertain
+        ? `We could not check the result. If the assignment is still pending, accepting makes ${namedPrimaryAgent.name} your main agent in ${companyDisplayName} and you follow it.`
+        : sessionQuery.data && !error && !finishing
+        ? `This will grant or complete your access to ${companyDisplayName} and make ${namedPrimaryAgent.name} your main agent there. You will follow it.`
+        : `When you accept, ${namedPrimaryAgent.name} becomes your main agent in ${companyDisplayName}, and you follow it.`}
+      {" "}After that, only an instance admin can change it. An existing main agent will not be replaced.
+    </p>
+  );
   const canCompleteAcceptedHumanInvite =
     inviteJoinRequestType === "human" &&
     (inviteJoinRequestStatus === "pending_approval" || inviteJoinRequestStatus === "approved");
@@ -322,10 +358,14 @@ export function InviteLandingPage() {
     Boolean(sessionQuery.data) &&
     Boolean(invite) &&
     !showsAgentForm &&
+    !usedUp && !notFound &&
     invite?.inviteType !== "bootstrap_ceo" &&
     (!inviteJoinRequestStatus || canCompleteAcceptedHumanInvite) &&
     !isCheckingExistingMembership &&
     !isCurrentMember &&
+    !finishing &&
+    !decided &&
+    !namedPrimaryAgent &&
     !result &&
     error === null;
   const sessionLabel =
@@ -344,11 +384,14 @@ export function InviteLandingPage() {
       if (isCheckingExistingMembership) {
         throw new Error("Checking your organization access. Try again in a moment.");
       }
-      if (isCurrentMember) {
+      if (openOnly) {
         throw new Error("This account already belongs to the organization.");
       }
       if (invite.inviteType === "bootstrap_ceo" || invite.allowedJoinTypes !== "agent") {
-        return accessApi.acceptInvite(token, { requestType: "human" });
+        return accessApi.acceptInvite(token, {
+          requestType: "human",
+          ...(namedPrimaryAgent ? { confirmPrimaryAgentId: namedPrimaryAgent.id } : {}),
+        });
       }
       if (!selectedAdapterType) throw new Error("No adapters are available for this invite.");
       return accessApi.acceptInvite(token, {
@@ -362,17 +405,25 @@ export function InviteLandingPage() {
       setError(null);
       clearPendingInviteToken(token);
       const asBootstrap = isBootstrapAcceptancePayload(payload);
-      setResult({ kind: asBootstrap ? "bootstrap" : "join", payload });
+      const outcome = "primaryAgent" in payload ? payload.primaryAgent : null;
+      // An older server can approve the join without answering the agent question.
+      const agentNotice = !outcome && (invite?.primaryAgent || invite?.canFinishPrimaryAgent)
+        ? "The server did not confirm your main agent. Check your settings or ask an instance admin."
+        : agentNoticeFor(outcome);
+      setResult({ kind: asBootstrap ? "bootstrap" : "join", payload, agentNotice });
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
       await queryClient.invalidateQueries({ queryKey: queryKeys.access.currentBoardAccess });
       await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
       if (invite?.companyId && isApprovedHumanJoinPayload(payload, showsAgentForm)) {
         setSelectedCompanyId(invite.companyId, { source: "manual" });
-        navigate("/", { replace: true });
+        if (!agentNotice) navigate("/", { replace: true });
       }
     },
     onError: (err) => {
       setError(describeError(err).body);
+      // A plain rejoin can restore membership without a new request. Don't block retry on either read.
+      if (sessionQuery.data && invite?.companyId) void companiesQuery.refetch();
+      void inviteQuery.refetch();
     },
   });
 
@@ -398,6 +449,9 @@ export function InviteLandingPage() {
     onSuccess: async () => {
       setAuthFeedback(null);
       rememberPendingInviteToken(token);
+      // The signed-out summary of a used link cannot tell us which agent to confirm.
+      // Refresh it as the signed-in account before allowing any automatic acceptance.
+      const refreshed = invite?.joinRequestStatus ? await inviteQuery.refetch() : null;
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
       await queryClient.invalidateQueries({ queryKey: queryKeys.health });
       await queryClient.invalidateQueries({ queryKey: queryKeys.access.currentBoardAccess });
@@ -408,6 +462,8 @@ export function InviteLandingPage() {
       // originally carried, which #11488 made both unnecessary and weaker.
       const { companies: freshCompanies } = await fetchCompanyListForCurrentAccount(queryClient);
 
+      const signedInInvite = refreshed?.data ?? invite;
+      if (refreshed?.isError || signedInInvite?.canFinishPrimaryAgent || agentNoticeFor(signedInInvite?.primaryAgentDecision)) return;
       if (invite?.companyId && freshCompanies.some((company) => company.id === invite.companyId)) {
         clearPendingInviteToken(token);
         setSelectedCompanyId(invite.companyId, { source: "manual" });
@@ -440,86 +496,23 @@ export function InviteLandingPage() {
 
   const joinButtonLabel = useMemo(() => {
     if (!invite) return "Continue";
-    if (isCurrentMember) return "Open organization";
+    if (finishing) return "Finish invite";
+    if (openOnly) return "Open organization";
     if (invite.inviteType === "bootstrap_ceo") return "Accept invite";
     if (showsAgentForm) return "Submit request";
     return sessionQuery.data ? "Accept invite" : "Continue";
-  }, [invite, isCurrentMember, sessionQuery.data, showsAgentForm]);
+  }, [invite, finishing, openOnly, sessionQuery.data, showsAgentForm]);
 
   if (!token) {
     return <div className="mx-auto max-w-xl py-10 text-sm text-destructive">Invalid invite token.</div>;
   }
 
-  if (inviteQuery.isLoading || healthQuery.isLoading || sessionQuery.isLoading) {
-    return <div className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Loading invite...</div>;
-  }
-
-  if (isCheckingExistingMembership) {
-    return <div className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Checking your access...</div>;
-  }
-
-  if (inviteQuery.error || !invite) {
-    return (
-      <div className="mx-auto max-w-xl py-10">
-        <div className="border border-border bg-card p-6" data-testid="invite-error">
-          <h1 className="text-lg font-semibold">Invite not available</h1>
-          <p className="mt-2 text-sm text-muted-foreground">
-            This invite may be expired, revoked, or already used.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (
-    inviteJoinRequestStatus === "approved" &&
-    inviteJoinRequestType === "human" &&
-    isCurrentMember
-  ) {
-    return <div className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Opening organization...</div>;
-  }
-
-  if (inviteJoinRequestStatus === "pending_approval" && !canCompleteAcceptedHumanInvite) {
-    return (
-      <AwaitingJoinApprovalPanel
-        companyDisplayName={companyDisplayName}
-        companyLogoUrl={companyLogoUrl}
-      />
-    );
-  }
-
-  if (inviteJoinRequestStatus && !canCompleteAcceptedHumanInvite) {
-    return (
-      <div className="mx-auto max-w-xl py-10">
-        <div className="border border-border bg-card p-6" data-testid="invite-error">
-          <h1 className="text-lg font-semibold">Invite not available</h1>
-          <p className="mt-2 text-sm text-muted-foreground">
-            {inviteJoinRequestStatus === "rejected"
-              ? "This join request was not approved."
-              : "This invite has already been used."}
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (result?.kind === "bootstrap") {
-    return (
-      <div className="min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100">
-        <div className="mx-auto max-w-md border border-zinc-800 bg-zinc-950 p-6">
-          <h1 className="text-lg font-semibold">Bootstrap complete</h1>
-          <div className="mt-4">
-            <Button asChild className="rounded-none">
-              <Link to="/">Open Paperclip</Link>
-            </Button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (result?.kind === "join") {
-    const payload = result.payload as JoinRequest & {
+  // Keep the acceptance result ahead of membership and invite refetches. A refusal
+  // is still a successful join, but only the person's click should dismiss it.
+  const savedRefusal = Boolean(sessionQuery.data && isCurrentMember && recordedNotice);
+  if (result?.kind === "join" || savedRefusal) {
+    const payload = (result?.payload ?? {}) as JoinRequest & {
+      primaryAgent?: InviteAgentDecision;
       claimSecret?: string;
       claimApiKeyPath?: string;
       onboarding?: Record<string, unknown>;
@@ -527,23 +520,36 @@ export function InviteLandingPage() {
     const claimSecret = typeof payload.claimSecret === "string" ? payload.claimSecret : null;
     const claimApiKeyPath = typeof payload.claimApiKeyPath === "string" ? payload.claimApiKeyPath : null;
     const onboardingTextUrl = readNestedString(payload.onboarding, ["textInstructions", "url"]);
-    const joinedNow = !showsAgentForm && payload.status === "approved";
+    const joinedNow = savedRefusal || (!showsAgentForm && payload.status === "approved");
+    const notice = result?.agentNotice ?? recordedNotice;
 
     return (
       joinedNow ? (
-        <div className="min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100">
-          <div className="mx-auto max-w-md border border-zinc-800 bg-zinc-950 p-6">
+        <div className={uiStyle("min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100", "min-h-screen bg-background px-6 py-12 text-foreground")}>
+          <div className={`mx-auto max-w-md ${uiStyle("border border-zinc-800 bg-zinc-950", "rounded-dialog border border-border bg-card")} p-6`}>
             <div className="flex items-center gap-3">
               <InviteCompanyLogo
                 companyDisplayName={companyDisplayName}
                 companyLogoUrl={companyLogoUrl}
-                className="h-12 w-12 border border-zinc-800 rounded-none"
+                className={uiStyle("h-12 w-12 border border-zinc-800 rounded-none", "h-12 w-12 border border-border rounded-none")}
               />
-              <h1 className="text-lg font-semibold">You joined the organization</h1>
+              <h1 className="text-lg font-semibold">
+                {payload.primaryAgent?.code === "person_not_active_member" && !payload.primaryAgent.replayed ? "Invite accepted" : "You joined the organization"}
+              </h1>
             </div>
+            {notice ? (
+              <p role="status" className="mt-4 text-sm" data-testid="invite-primary-agent-not-set">
+                {notice}
+              </p>
+            ) : null}
             <div className="mt-4">
               <Button asChild className="w-full rounded-none">
-                <Link to="/">Open Paperclip</Link>
+                <Link to="/" onClick={() => {
+                  if (savedRefusal && invite?.companyId) {
+                    clearPendingInviteToken(token);
+                    setSelectedCompanyId(invite.companyId, { source: "manual" });
+                  }
+                }}>Open Paperclip</Link>
               </Button>
             </div>
           </div>
@@ -560,8 +566,80 @@ export function InviteLandingPage() {
     );
   }
 
+  if (inviteQuery.isLoading || healthQuery.isLoading || sessionQuery.isLoading) {
+    return <div className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Loading invite...</div>;
+  }
+
+  if (isCheckingExistingMembership) {
+    return <div className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Checking your access...</div>;
+  }
+
+  if (!invite && !notFound) {
+    return (
+      <div className="mx-auto max-w-xl space-y-4 py-10">
+        <p role="alert">{describeError(inviteQuery.error).body}</p>
+        <Button onClick={() => void inviteQuery.refetch()}>Try again</Button>
+      </div>
+    );
+  }
+
+  if (notFound || !invite) {
+    return (
+      <div className="mx-auto max-w-xl py-10">
+        <div className="border border-border bg-card p-6" data-testid="invite-error">
+          <h1 className="text-lg font-semibold">Invite not available</h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            This invite may be expired, revoked, or already used.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (inviteJoinRequestStatus === "pending_approval" && !canCompleteAcceptedHumanInvite) {
+    return (
+      <AwaitingJoinApprovalPanel
+        companyDisplayName={companyDisplayName}
+        companyLogoUrl={companyLogoUrl}
+      />
+    );
+  }
+
+  if (usedUp || (inviteJoinRequestStatus && !canCompleteAcceptedHumanInvite)) {
+    return (
+      <div className="mx-auto max-w-xl py-10">
+        <div className="border border-border bg-card p-6" data-testid="invite-error">
+          <h1 className="text-lg font-semibold">{usedUp ? "Invite used" : "Invite not available"}</h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {inviteJoinRequestStatus === "rejected"
+              ? "This join request was not approved."
+              : usedUp
+                ? "This invite has already been used. Ask an admin to send you a new one."
+                : "This invite has already been used."}
+          </p>
+          {recordedNotice ? <p role="status" className="mt-2 text-sm">{recordedNotice}</p> : null}
+        </div>
+      </div>
+    );
+  }
+
+  if (result?.kind === "bootstrap") {
+    return (
+      <div className={uiStyle("min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100", "min-h-screen bg-background px-6 py-12 text-foreground")}>
+        <div className={`mx-auto max-w-md ${uiStyle("border border-zinc-800 bg-zinc-950", "rounded-dialog border border-border bg-card")} p-6`}>
+          <h1 className="text-lg font-semibold">Bootstrap complete</h1>
+          <div className="mt-4">
+            <Button asChild className="rounded-none">
+              <Link to="/">Open Paperclip</Link>
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100">
+    <div className={uiStyle("min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100", "min-h-screen bg-background px-6 py-12 text-foreground")}>
       <div className="mx-auto max-w-5xl">
         <div className="grid gap-6 lg:grid-cols-(--gtc-36)">
           <section className={`${panelClassName} space-y-6`}>
@@ -569,16 +647,16 @@ export function InviteLandingPage() {
               <InviteCompanyLogo
                 companyDisplayName={companyDisplayName}
                 companyLogoUrl={companyLogoUrl}
-                className="h-16 w-16 rounded-none border border-zinc-800"
+                className={uiStyle("h-16 w-16 rounded-none border border-zinc-800", "h-16 w-16 rounded-none border border-border")}
               />
               <div className="min-w-0">
-                <p className="text-xs uppercase tracking-(--tracking-caps) text-zinc-500">
+                <p className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-zinc-500", "text-muted-foreground")}`}>
                   You&apos;ve been invited to join Paperclip
                 </p>
                 <h1 className="mt-2 text-2xl font-semibold">
                   {invite.inviteType === "bootstrap_ceo" ? "Set up Paperclip" : `Join ${companyDisplayName}`}
                 </h1>
-                <p className="mt-2 max-w-2xl text-sm leading-6 text-zinc-300">
+                <p className={uiStyle("mt-2 max-w-2xl text-sm leading-6 text-zinc-300", "mt-2 max-w-2xl text-sm leading-6 text-foreground")}>
                   {showsAgentForm
                     ? "Review the invite details, then submit the agent information below to start the join request."
                     : requiresHumanAccount
@@ -589,35 +667,43 @@ export function InviteLandingPage() {
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
-              <div className="border border-zinc-800 p-3">
-                <div className="text-xs uppercase tracking-(--tracking-caps) text-zinc-500">Organization</div>
-                <div className="mt-1 text-sm text-zinc-100">{companyDisplayName}</div>
+              <div className={uiStyle("border border-zinc-800 p-3", "border border-border p-3")}>
+                <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-zinc-500", "text-muted-foreground")}`}>Organization</div>
+                <div className={uiStyle("mt-1 text-sm text-zinc-100", "mt-1 text-sm text-foreground")}>{companyDisplayName}</div>
               </div>
-              <div className="border border-zinc-800 p-3">
-                <div className="text-xs uppercase tracking-(--tracking-caps) text-zinc-500">Invited by</div>
-                <div className="mt-1 text-sm text-zinc-100">{invitedByUserName ?? "Unknown user"}</div>
+              <div className={uiStyle("border border-zinc-800 p-3", "border border-border p-3")}>
+                <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-zinc-500", "text-muted-foreground")}`}>Invited by</div>
+                <div className={uiStyle("mt-1 text-sm text-zinc-100", "mt-1 text-sm text-foreground")}>{invitedByUserName ?? "Unknown user"}</div>
               </div>
-              <div className="border border-zinc-800 p-3">
-                <div className="text-xs uppercase tracking-(--tracking-caps) text-zinc-500">Requested access</div>
-                <div className="mt-1 text-sm text-zinc-100">
+              <div className={uiStyle("border border-zinc-800 p-3", "border border-border p-3")}>
+                <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-zinc-500", "text-muted-foreground")}`}>Requested access</div>
+                <div className={uiStyle("mt-1 text-sm text-zinc-100", "mt-1 text-sm text-foreground")}>
                   {showsAgentForm ? "Agent join request" : requestedHumanRole ?? "Organization access"}
                 </div>
               </div>
-              <div className="border border-zinc-800 p-3">
-                <div className="text-xs uppercase tracking-(--tracking-caps) text-zinc-500">Invite expires</div>
-                <div className="mt-1 text-sm text-zinc-100">{formatDate(invite.expiresAt)}</div>
+              <div className={uiStyle("border border-zinc-800 p-3", "border border-border p-3")}>
+                <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-zinc-500", "text-muted-foreground")}`}>Invite expires</div>
+                <div className={uiStyle("mt-1 text-sm text-zinc-100", "mt-1 text-sm text-foreground")}>{formatDate(invite.expiresAt)}</div>
               </div>
             </div>
 
+            {recordedNotice ? (
+              <p role="status" data-testid="invite-primary-agent-not-set">{recordedNotice}</p>
+            ) : null}
+            {requiresHumanAccount ? offer : null}
+            {decided && namedPrimaryAgent ? (
+              <p className="text-sm">This invite named {namedPrimaryAgent.name}. Accepting again will not change your main agent.</p>
+            ) : null}
+
             {inviteMessage ? (
-              <div className="border border-amber-500/40 bg-amber-500/10 p-4">
-                <div className="text-xs uppercase tracking-(--tracking-caps) text-amber-200/80">Message from inviter</div>
-                <p className="mt-2 text-sm leading-6 text-amber-50">{inviteMessage}</p>
+              <div className={uiStyle("border border-amber-500/40 bg-amber-500/10 p-4", "border border-warning/30 bg-warning-surface p-4")}>
+                <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-amber-200/80", "text-warning")}`}>Message from inviter</div>
+                <p className={uiStyle("mt-2 text-sm leading-6 text-amber-50", "mt-2 text-sm leading-6 text-warning")}>{inviteMessage}</p>
               </div>
             ) : null}
 
             {sessionQuery.data ? (
-              <div className="border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-50">
+              <div className={uiStyle("border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm text-emerald-50", "border border-success/30 bg-success-surface p-4 text-sm text-success")}>
                 Signed in as <span className="font-medium">{sessionLabel}</span>.
               </div>
             ) : null}
@@ -628,12 +714,12 @@ export function InviteLandingPage() {
               <div className="space-y-4">
                 <div>
                   <h2 className="text-lg font-semibold">Submit agent details</h2>
-                  <p className="mt-1 text-sm text-zinc-400">
+                  <p className={uiStyle("mt-1 text-sm text-zinc-400", "mt-1 text-sm text-muted-foreground")}>
                     This invite will create an approval request for a new agent in {companyDisplayName}.
                   </p>
                 </div>
                 <label className="block text-sm">
-                  <span className="mb-1 block text-zinc-400">Agent name</span>
+                  <span className={uiStyle("mb-1 block text-zinc-400", "mb-1 block text-muted-foreground")}>Agent name</span>
                   <input
                     className={fieldClassName}
                     value={agentName}
@@ -641,7 +727,7 @@ export function InviteLandingPage() {
                   />
                 </label>
                 <label className="block text-sm">
-                  <span className="mb-1 block text-zinc-400">Adapter type</span>
+                  <span className={uiStyle("mb-1 block text-zinc-400", "mb-1 block text-muted-foreground")}>Adapter type</span>
                   <select
                     className={fieldClassName}
                     value={selectedAdapterType ?? ""}
@@ -657,7 +743,7 @@ export function InviteLandingPage() {
                   </select>
                 </label>
                 <label className="block text-sm">
-                  <span className="mb-1 block text-zinc-400">Capabilities</span>
+                  <span className={uiStyle("mb-1 block text-zinc-400", "mb-1 block text-muted-foreground")}>Capabilities</span>
                   <textarea
                     className={fieldClassName}
                     rows={4}
@@ -665,7 +751,7 @@ export function InviteLandingPage() {
                     onChange={(event) => setCapabilities(event.target.value)}
                   />
                 </label>
-                {error ? <p className="text-xs text-red-400">{error}</p> : null}
+                {error ? <p className={uiStyle("text-xs text-red-400", "text-xs text-destructive")}>{error}</p> : null}
                 <Button
                   className="w-full rounded-none"
                   disabled={acceptMutation.isPending || agentName.trim().length === 0 || !selectedAdapterType}
@@ -680,7 +766,7 @@ export function InviteLandingPage() {
                   <h2 className="text-lg font-semibold">
                     {authMode === "sign_up" ? "Create your account" : "Sign in to continue"}
                   </h2>
-                  <p className="mt-1 text-sm text-zinc-400">
+                  <p className={uiStyle("mt-1 text-sm text-zinc-400", "mt-1 text-sm text-muted-foreground")}>
                     {authMode === "sign_up"
                       ? `Start with a Paperclip account. After that, you'll come right back here to accept the invite for ${companyDisplayName}.`
                       : "Use the Paperclip account that already matches this invite. If you do not have one yet, switch back to create account."}
@@ -692,8 +778,8 @@ export function InviteLandingPage() {
                     type="button"
                     className={`${modeButtonBaseClassName} ${
                       authMode === "sign_up"
-                        ? "border-zinc-100 bg-zinc-100 text-zinc-950"
-                        : "border-zinc-800 text-zinc-300 hover:border-zinc-600"
+                        ? uiStyle("border-zinc-100 bg-zinc-100 text-zinc-950", "border-primary bg-primary text-primary-foreground")
+                        : uiStyle("border-zinc-800 text-zinc-300 hover:border-zinc-600", "border-border text-foreground hover:border-input")
                     }`}
                     onClick={() => {
                       setAuthFeedback(null);
@@ -706,8 +792,8 @@ export function InviteLandingPage() {
                     type="button"
                     className={`${modeButtonBaseClassName} ${
                       authMode === "sign_in"
-                        ? "border-zinc-100 bg-zinc-100 text-zinc-950"
-                        : "border-zinc-800 text-zinc-300 hover:border-zinc-600"
+                        ? uiStyle("border-zinc-100 bg-zinc-100 text-zinc-950", "border-primary bg-primary text-primary-foreground")
+                        : uiStyle("border-zinc-800 text-zinc-300 hover:border-zinc-600", "border-border text-foreground hover:border-input")
                     }`}
                     onClick={() => {
                       setAuthFeedback(null);
@@ -735,7 +821,7 @@ export function InviteLandingPage() {
                 >
                   {authMode === "sign_up" ? (
                     <label className="block text-sm" htmlFor="invite-name">
-                      <span className="mb-1 block text-zinc-400">Name</span>
+                      <span className={uiStyle("mb-1 block text-zinc-400", "mb-1 block text-muted-foreground")}>Name</span>
                       <input
                         id="invite-name"
                         name="name"
@@ -755,7 +841,7 @@ export function InviteLandingPage() {
                     </label>
                   ) : null}
                   <label className="block text-sm" htmlFor="invite-email">
-                    <span className="mb-1 block text-zinc-400">Email</span>
+                    <span className={uiStyle("mb-1 block text-zinc-400", "mb-1 block text-muted-foreground")}>Email</span>
                     <input
                       id="invite-email"
                       name="email"
@@ -775,7 +861,7 @@ export function InviteLandingPage() {
                     />
                   </label>
                   <label className="block text-sm" htmlFor="invite-password">
-                    <span className="mb-1 block text-zinc-400">Password</span>
+                    <span className={uiStyle("mb-1 block text-zinc-400", "mb-1 block text-muted-foreground")}>Password</span>
                     <input
                       id="invite-password"
                       name="password"
@@ -798,7 +884,7 @@ export function InviteLandingPage() {
                       id={authErrorId}
                       role="alert"
                       className={`text-xs ${
-                        authFeedback.tone === "info" ? "text-amber-300" : "text-red-400"
+                        authFeedback.tone === "info" ? uiStyle("text-amber-300", "text-info") : uiStyle("text-red-400", "text-destructive")
                       }`}
                     >
                       {authFeedback.message}
@@ -818,7 +904,7 @@ export function InviteLandingPage() {
                   </Button>
                 </form>
 
-                <p className="text-xs leading-5 text-zinc-500">
+                <p className={uiStyle("text-xs leading-5 text-zinc-500", "text-xs leading-5 text-muted-foreground")}>
                   {authMode === "sign_up"
                     ? "Already signed up before? Use the existing-account option instead so the invite lands on the right Paperclip user."
                     : "No account yet? Switch back to create account so you can accept the invite with a new login."}
@@ -828,7 +914,9 @@ export function InviteLandingPage() {
               <div className="space-y-4">
                 <div>
                   <h2 className="text-lg font-semibold">
-                    {isCurrentMember
+                    {finishing
+                      ? namedPrimaryAgent ? "Finish setting up your main agent" : "Finish invite"
+                      : openOnly
                       ? "Already in this organization"
                       : shouldAutoAcceptHumanInvite
                       ? "Completing organization access"
@@ -836,19 +924,22 @@ export function InviteLandingPage() {
                         ? "Accept bootstrap invite"
                         : "Accept organization invite"}
                   </h2>
-                  <p className="mt-1 text-sm text-zinc-400">
+                  {!offer && <p className={uiStyle("mt-1 text-sm text-zinc-400", "mt-1 text-sm text-muted-foreground")}>
                     {shouldAutoAcceptHumanInvite
                       ? `Granting your access to ${companyDisplayName}.`
-                      : isCurrentMember
-                      ? `This account already belongs to ${companyDisplayName}.`
-                      : `This will ${
-                          invite.inviteType === "bootstrap_ceo" ? "finish setting up Paperclip" : `grant or complete your access to ${companyDisplayName}`
-                        }.`}
-                  </p>
+                      : finishing
+                      ? "The named agent is no longer available. Finish the invite without assigning it."
+                      : openOnly
+                      ? decided?.bound ? "This invite set your main agent." : `This account already belongs to ${companyDisplayName}.`
+                      : invite.inviteType === "bootstrap_ceo"
+                      ? "This will finish setting up Paperclip."
+                      : `This will grant or complete your access to ${companyDisplayName}.`}
+                  </p>}
                 </div>
-                {error ? <p className="text-xs text-red-400">{error}</p> : null}
+                {error && !(openOnly && (decided?.bound || !invite.primaryAgent)) ? <p role="alert" className={uiStyle("text-xs text-red-400", "text-xs text-destructive")}>{error}</p> : null}
+                {offer}
                 {shouldAutoAcceptHumanInvite ? (
-                  <div className="text-sm text-zinc-400">
+                  <div className={uiStyle("text-sm text-zinc-400", "text-sm text-muted-foreground")}>
                     {acceptMutation.isPending ? "Submitting request..." : "Finishing sign-in..."}
                   </div>
                 ) : (
@@ -856,7 +947,7 @@ export function InviteLandingPage() {
                     className="w-full rounded-none"
                     disabled={acceptMutation.isPending}
                     onClick={() => {
-                      if (isCurrentMember && invite.companyId) {
+                      if (openOnly && invite.companyId) {
                         clearPendingInviteToken(token);
                         setSelectedCompanyId(invite.companyId, { source: "manual" });
                         navigate("/", { replace: true });

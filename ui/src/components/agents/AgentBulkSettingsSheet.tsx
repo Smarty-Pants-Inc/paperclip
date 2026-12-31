@@ -7,6 +7,7 @@ import { agentsApi, type AdapterModel } from "@/api/agents";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentConnection, agentDefaultModel, bulkAgentHarness, bulkConnectionName, mapBulkAgents, resolveBulkConnection, sameBinding } from "@/lib/bulk-agent-settings";
+import { modelSettingLabel, useModelAnswers } from "@/lib/model-answers";
 import { nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { queryKeys } from "@/lib/queryKeys";
 import { AgentIdentityChipContent, agentIdentityChipClass } from "./AgentIdentityChip";
@@ -48,6 +49,7 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
         const connection = resolveBulkConnection(effective, accounts);
         const routing = connection?.routing;
         const openRouter = routing?.kind === "openrouter" || (!routing && effective?.provider === "openrouter");
+        const boundless = routing?.kind === "boundless";
         const nativeCatalog = nativeTaskModelCatalogOptions(agent);
         let models: AdapterModel[];
         if (routing?.models.length) {
@@ -57,16 +59,18 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
           // the existing unrestricted manual-model configuration path.
           models = [];
         } else {
-          const type = nativeCatalog ? "paperclip_runner" : openRouter ? "opencode_local" : harness;
+          const type = nativeCatalog ? "paperclip_runner" : (openRouter || boundless) ? "opencode_local" : harness;
           const options = nativeCatalog
             ? { provider: "acpx", ...nativeCatalog, aiConnection: effective, environmentId: agent.defaultEnvironmentId }
             : openRouter ? { provider: "openrouter" }
+            : boundless ? { provider: "boundless" }
             : { environmentId: agent.defaultEnvironmentId };
           const key = JSON.stringify([type, options]);
           let request = modelRequests.get(key);
           if (!request) { request = agentsApi.adapterModels(companyId, type, options); modelRequests.set(key, request); }
           models = await request;
           if (openRouter && !["opencode_local", "pi_local"].includes(harness)) models = models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
+          if (boundless && routing) models = models.map(m => ({ ...m, id: aiRoutingModel(routing, harness, m.id) }));
         }
         const restricted = Boolean(routing?.models.length || openRouter || harness === "copilot_runtime");
         return { agent, accounts, binding: effective, models, restricted } satisfies Catalog;
@@ -97,6 +101,7 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
   const updateCount = changed.length || agents.length;
   const otherSelected = totalSelected - agents.length;
   const currentConnections = [...new Set(agents.map(a => bulkConnectionName(agentConnection(a), rows.find(r => r.agent.id === a.id)?.accounts)))];
+  const modelAnswers = useModelAnswers();
   const currentModels = [...new Set(agents.map(a => agentDefaultModel(a) ?? "Harness default"))];
   const close = () => { if (!savingRef.current) onClose(updatedIds); };
 
@@ -143,7 +148,7 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
             setSelectionError(""); setBinding(value);
           }} /></div>}
         </section>
-        <section className="space-y-3"><label className="flex cursor-pointer items-start gap-3"><Checkbox checked={changeModel} onCheckedChange={value => setChangeModel(value === true)} aria-label="Change default model" className="mt-0.5" /><span className="space-y-1"><span className="block text-sm font-medium">Change default model</span><span className="block text-xs text-muted-foreground">{currentModels.length === 1 ? currentModels[0] : `${currentModels.length} different models`}{!changeModel && " · Keep current"}</span></span></label>
+        <section className="space-y-3"><label className="flex cursor-pointer items-start gap-3"><Checkbox checked={changeModel} onCheckedChange={value => setChangeModel(value === true)} aria-label="Change default model" className="mt-0.5" /><span className="space-y-1"><span className="block text-sm font-medium">Change default model</span><span className="block text-xs text-muted-foreground">{currentModels.length === 1 ? modelSettingLabel(modelAnswers, currentModels[0]) ?? currentModels[0] : `${currentModels.length} different models`}{!changeModel && " · Keep current"}</span></span></label>
           {changeModel && <div className="pl-7"><ModelDropdown models={availableModels} value={model} onChange={setModel} open={modelOpen} onOpenChange={setModelOpen} allowDefault={false} required groupByProvider={false} preserveOrder creatable={allowManualModel} /><p className="pt-2 text-xs text-muted-foreground">{allowManualModel ? "Choose a suggested model or enter a model ID supported by your harness." : `Available on every selected agent’s ${changeConnection ? "new connection" : "current connection"}.`}</p></div>}
         </section>
       </fieldset>

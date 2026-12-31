@@ -1,13 +1,38 @@
 import type { PaperclipQuestion, PaperclipQuestionResponse, PaperclipQuestionSet } from "@paperclipai/adapter-utils";
-import type { TranscriptContentVersion, TranscriptEntry, UIAdapterModule } from "../types";
+import type { TranscriptEntry, UIAdapterModule } from "../types";
 import { parseCodexStdoutLine, buildPaperclipRunnerConfig } from "@paperclipai/adapter-codex-local/ui";
 import { CodexLocalConfigFields } from "../codex-local/config-fields";
 import { heldTailMessage, markHeldTail, markTranscriptMessage } from "../transcript";
 import { isRunLogOnlyProviderEvent } from "@/components/transcript/run-log-only-events";
 import { createBridgeCallPairing, type BridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
-import { summarizeToolInput } from "@/components/task-chat/transcript-adapter";
+import { summarizeToolInput, summaryIsArguments, wrappedAppToolName } from "@/components/task-chat/transcript-adapter";
 
-type JsonRecord = Record<string, unknown>;
+import {
+  type JsonRecord,
+  canonicalRunnerChannel,
+  canonicalRunnerContentVersion,
+  canonicalRunnerEventId,
+  canonicalRunnerItemId,
+  canonicalRunnerItemText,
+  canonicalRunnerToolResult,
+  normalizedItemType,
+  record,
+  stringify,
+  structuredResultSummary,
+  suppressStructuredFinalDelta,
+  text,
+} from "./canonical-runner-items";
+
+export {
+  canonicalRunnerChannel,
+  canonicalRunnerContentVersion,
+  canonicalRunnerEventId,
+  canonicalRunnerItemId,
+  canonicalRunnerItemText,
+  canonicalRunnerToolResult,
+  structuredResultSummary,
+  suppressStructuredFinalDelta,
+};
 
 interface PaperclipRunnerParserState {
   assistantDeltaItemIds: Set<string>;
@@ -39,117 +64,17 @@ function pairedBridgeEntries(event: JsonRecord, item: JsonRecord, phase: "starte
   if (!executionId) return null;
   const row = state.paperclipExecutions.get(executionId);
   // The same summary the settled row shows for these arguments ("u1.txt", a search query).
-  const subject = phase === "started" ? summarizeToolInput(item.input ?? item.arguments) : undefined;
+  const input = item.input ?? item.arguments;
+  const subject = phase === "started" ? summarizeToolInput(input) : undefined;
   if (!row || !subject) return [];
   return [{ kind: "provider_activity", ts: row.ts, family: "tool_execution", eventType: row.eventType, status: "running",
-    title: "Tool execution", summary: row.summary, payload: { ...row.payload, subject } }];
-}
-
-type RunnerItemChannel = "progress" | "final" | "summary" | "detail" | "unknown";
-
-// PRP permits channel on either the payload or its nested item. Both readers
-// must also retain the last channel when a partial update omits it.
-export function canonicalRunnerChannel(payload: JsonRecord, fallback: RunnerItemChannel = "unknown"): RunnerItemChannel {
-  const channel = text(payload.channel) || text(record(payload.item).channel);
-  if ((!channel || channel === "unknown") && record(payload.update).channel === "progress") return "progress";
-  return channel === "progress" || channel === "final" || channel === "summary" || channel === "detail" || channel === "unknown"
-    ? channel
-    : fallback;
-}
-
-export function suppressStructuredFinalDelta(value: string, channel: RunnerItemChannel, id: string, structuredIds: Set<string>): boolean {
-  if (channel !== "final" || (!structuredIds.has(id) && !value.trimStart().startsWith("{"))) return false;
-  structuredIds.add(id);
-  return true;
-}
-
-export function structuredResultSummary(value: string): string | null {
-  if (!value.trimStart().startsWith("{")) return null;
-  try {
-    const parsed = record(JSON.parse(value));
-    return text(parsed.schema) === "paperclip.run_result.v1" && text(parsed.summary)
-      ? text(parsed.summary)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function record(value: unknown): JsonRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as JsonRecord
-    : {};
-}
-
-function text(value: unknown, fallback = ""): string {
-  return typeof value === "string" ? value : fallback;
+    title: "Tool execution", summary: row.summary, payload: { ...row.payload, subject,
+      ...(summaryIsArguments(input) ? { subjectIsArguments: true } : {}),
+      appToolName: wrappedAppToolName(text(row.payload.name), input) } }];
 }
 
 function number(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function stringify(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (value === undefined || value === null) return "";
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-}
-
-export function canonicalRunnerItemText(payload: JsonRecord): string {
-  const item = record(payload.item ?? payload);
-  const direct = text(item.text, text(payload.text));
-  if (direct) return direct;
-  const summary = Array.isArray(item.summary) ? item.summary : [];
-  return summary
-    .map((part) => text(record(part).text, text(part)))
-    .filter(Boolean)
-    .join("\n");
-}
-
-function normalizedItemType(item: JsonRecord, payload: JsonRecord): string {
-  return text(item.type, text(payload.kind)).replaceAll("_", "").toLowerCase();
-}
-
-// Both native history and PRP log projection use this identity precedence.
-// A source event can identify an unkeyed snapshot; prose and receipt time cannot.
-export function canonicalRunnerItemId(event: JsonRecord, payload: JsonRecord, sourceEventId?: unknown): string | null {
-  const item = record(payload.item ?? payload);
-  // A result's own id identifies the receipt, not the call it completes.
-  const callId = normalizedItemType(item, payload) === "toolresult" ? text(item.tool_use_id) : "";
-  return text(event.itemId) || text(payload.itemId) || callId || text(item.id) || text(event.sourceEventId) || text(sourceEventId) || null;
-}
-
-export function canonicalRunnerToolResult(item: JsonRecord): string | undefined {
-  if (!Object.prototype.hasOwnProperty.call(item, "result")) {
-    const content = item.content ?? item.output ?? item.error;
-    return content === undefined ? undefined : stringify(content);
-  }
-  try { return JSON.stringify(item.result) ?? ""; }
-  catch { return "Tool result could not be serialized"; }
-}
-
-// Use the PRP identity, never the native/log transport cursor or receipt time.
-export function canonicalRunnerEventId(event: JsonRecord, ts: string): string {
-  return JSON.stringify([event.turnId ?? null, event.sequence ?? event.sourceEventId ?? event.emittedAt ?? ts]);
-}
-
-// Content freshness is independent of first-painted placement and log receipt time.
-// Source sequences are comparable only within their producer (legacy: turn).
-export function canonicalRunnerContentVersion(event: JsonRecord): TranscriptContentVersion | undefined {
-  const at = text(event.emittedAt);
-  const sequence = event.sourceSeq ?? event.sequence;
-  const sequenced = typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0;
-  if (!at && !sequenced) return undefined;
-  return {
-    at,
-    ...(event.eventType === "item.completed" && typeof event.sourceEventId === "string" ? { sourceEventId: event.sourceEventId } : {}),
-    ...(sequenced ? { sequence, scope: JSON.stringify([event.sourceInstanceId ?? event.normalizedSessionId ?? null, event.sourceSeq === undefined ? event.turnId ?? null : null]) } : {}),
-    completed: /\.(completed|failed|cancelled|interrupted|closed)$/.test(text(event.eventType)),
-  };
 }
 
 function itemId(event: JsonRecord, item: JsonRecord): string {
@@ -431,45 +356,8 @@ function nullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-export function workspaceChangeEntry(payload: JsonRecord, ts: string): TranscriptEntry {
-  const totals = record(payload.totals);
-  const files = (Array.isArray(payload.files) ? payload.files : [])
-    .map(record)
-    .filter((file) => SAFE_WORKSPACE_PATH.test(text(file.path)))
-    .slice(0, 2000)
-    .map((file) => {
-      const rawOperation = text(file.operation);
-      const operation: "create" | "modify" | "delete" | "rename" | "mode_change" = rawOperation === "create" || rawOperation === "delete" || rawOperation === "rename" || rawOperation === "mode_change"
-        ? rawOperation
-        : "modify";
-      const previousPath = nullableText(file.previousPath);
-      return {
-        path: text(file.path),
-        operation,
-        previousPath: previousPath && SAFE_WORKSPACE_PATH.test(previousPath) ? previousPath : null,
-        additions: nullableNumber(file.additions),
-        deletions: nullableNumber(file.deletions),
-        binary: file.binary === true,
-        diff: nullableText(file.diff),
-        ...(file.diffTruncated === true ? { diffTruncated: true } : {}),
-      };
-    });
-  return {
-    kind: "workspace_change",
-    ts,
-    changeSetId: text(payload.changeSetId, "workspace-change"),
-    revision: Math.max(1, number(payload.revision)),
-    source: payload.source === "runner_verified" ? "runner_verified" : "harness_reported",
-    complete: payload.complete === true,
-    files,
-    totals: {
-      files: Math.max(files.length, number(totals.files)),
-      additions: nullableNumber(totals.additions),
-      deletions: nullableNumber(totals.deletions),
-    },
-    patchArtifactRef: nullableText(payload.patchArtifactRef),
-  };
-}
+import { workspaceChangeEntry } from "./workspace-change-entry";
+export { workspaceChangeEntry };
 
 function workspaceFileReferenceEntry(payload: JsonRecord, ts: string): TranscriptEntry | null {
   const path = text(payload.path);
@@ -645,8 +533,8 @@ function parseQuestionSet(value: unknown): PaperclipQuestionSet | null {
       required: question.required === true,
       answerMode,
       ...(answerMode !== "text" ? { options } : {}),
-      ...(customAnswer.enabled === true ? { customAnswer: {
-        enabled: true as const,
+      ...(typeof customAnswer.enabled === "boolean" ? { customAnswer: {
+        enabled: customAnswer.enabled,
         ...(nullableText(customAnswer.label) ? { label: text(customAnswer.label).slice(0, 1_000) } : {}),
         ...(nullableText(customAnswer.placeholder) ? { placeholder: text(customAnswer.placeholder).slice(0, 1_000) } : {}),
       } } : {}),
