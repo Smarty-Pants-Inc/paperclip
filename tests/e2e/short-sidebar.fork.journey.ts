@@ -738,6 +738,31 @@ test("What can't be read says so, and every other way in ends at the right home"
     await expect(page).toHaveURL(`/${garden.issuePrefix}/decisions`);
   });
 
+  await test.step("Coming back within a moment opens the main agent of now, however it was changed elsewhere", async () => {
+    const enter = async (name: string, target: string, agent: string) => {
+      await page.getByRole("button", { name: /organization switcher$/ }).click();
+      await destination(page, target, () => page.getByRole("menuitem").filter({ hasText: name }).click());
+      await expect(main.getByText(`Work with ${agent}`).first()).toBeVisible();
+    };
+    const leave = () => enter("River Workshop", otherHome, "Willow");
+    const back = (agent: string) => enter("Garden Studio", `/${garden.issuePrefix}/chats/${agent.toLowerCase()}`, agent);
+    const choose = (agentId: string) => api(page, "PUT", `${root(garden)}/primary-agent/me`, { primaryAgentId: agentId });
+    const { primaryAgentId: juniper } = await api<{ primaryAgentId: string }>(page, "GET", `${root(garden)}/primary-agent/me`);
+    await page.goto(`/${garden.issuePrefix}`);
+    await expect(page).toHaveURL(home, { timeout: 30_000 });
+    await leave();
+    // An agent this browser has never heard of.
+    const poppy = await api<{ id: string }>(page, "POST", `${root(garden)}/agents`, {
+      name: "Poppy", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+    });
+    await choose(poppy.id);
+    await back("Poppy");
+    await leave();
+    await choose(juniper);
+    await back("Juniper");
+  });
+
   await test.step("Changing the organization in the list of them leads to the person's own chat there", async () => {
     await page.goto(`/${garden.issuePrefix}/companies`);
     await destination(page, otherHome, () => main.getByRole("button", { name: /River Workshop/ }).click());
