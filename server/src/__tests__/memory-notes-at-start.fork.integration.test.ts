@@ -1,18 +1,31 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, vi } from "vitest";
-import { heartbeatRunEvents, heartbeatRuns, toolCatalogEntries, toolConnections, toolPolicies } from "@paperclipai/db";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolActionRequests, toolCatalogEntries, toolConnections, toolPolicies } from "@paperclipai/db";
+import { LIVE_APP_CONTRACT, NO_APP_CONTRACT } from "../services/native-runtime/app-tool-contract.js";
+import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { memoryNotesAtStart } from "../services/native-runtime/memory-notes-at-start.js";
+import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
+import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
+import { closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
+import { materializeAsset } from "../services/native-runtime/runtime-context.js";
+import { runAppCatalog } from "../services/native-runtime/run-app-catalog.js";
+import { runnerAttachmentDownloadUrl } from "../services/native-runtime/runner-attachment-download.js";
+import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { toolAccessService } from "../services/tool-access.js";
-import { defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
-import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
+import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
 import { startServer, terminal, until, type Server } from "./helpers/real-server.fork.js";
-import { createRemoteMcpToolFixture } from "./helpers/tool-gateway-service-harness.js";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService,
+  describeToolGatewayEmbeddedPostgres } from "./helpers/tool-gateway-service-harness.js";
 
 // Observe the wire into the repository's provider fixture. It never asks for memory.
 function observe(dir: string) {
@@ -39,7 +52,12 @@ child.on("exit", code => process.exit(code ?? 0));
 }
 
 const tools = ["recall", "retain"].map(name => ({ name, inputSchema: { type: "object", additionalProperties: true } }));
-const fact = (id: string, text: string, semantic: number, document_id = id) => ({ id, text, scores: { semantic }, document_id });
+const ids = new Map<string, string>();
+const idFor = (name: string) => {
+  if (!ids.has(name)) ids.set(name, randomUUID());
+  return ids.get(name)!;
+};
+const fact = (id: string, text: string, semantic: number, document_id = id) => ({ id: idFor(id), text, scores: { semantic }, document_id });
 type Call = { name: string; arguments: { query: string; tags?: string[] }; at: number; bank: string };
 const calls: Call[] = [];
 let requests = 0;
@@ -71,6 +89,8 @@ const memory = createServer(async (req, res) => {
       occurred_start: "2026-10-24T06:00:00Z" }, fact("long", "longword ".repeat(600), 0.7)];
     if (query.includes("warehouse")) results = [fact("warehouse", `Depot ${bank}`, 0.9)];
     if (query.includes("list change")) results = [fact("list", "The notebook is open.", 0.9)];
+    if (query.includes("bad identifier")) results = [blue, { ...fact("bad", "Do not quote this", 0.9), id: "A sentence instead of an id" }];
+    if (query.includes("broken Unicode")) results = [fact("unicode", "Keep 🚲, repair \uD800 and \uDC00.", 0.91)];
     result = { content: [{ type: "text", text: JSON.stringify({ results }) }] };
     if (query.includes("large notebook")) {
       const misses = Array.from({ length: 29 }, (_, index) => ({
@@ -92,7 +112,13 @@ const memory = createServer(async (req, res) => {
   res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
 });
 
-async function connect({ db }: Server, companyId: string, agentId: string) {
+beforeAll(async () => {
+  memory.listen(0, "127.0.0.1");
+  await once(memory, "listening");
+});
+afterAll(() => { memory.close(); });
+
+async function connect({ db }: Pick<Server, "db">, companyId: string, agentId: string, ask = false) {
   const { application, connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
   const url = `http://127.0.0.1:${(memory.address() as AddressInfo).port}/${companyId}`;
   await db.update(toolConnections).set({ config: { url } }).where(eq(toolConnections.id, connection.id));
@@ -104,10 +130,265 @@ async function connect({ db }: Server, companyId: string, agentId: string) {
   const access = toolAccessService(db);
   await access.updateConnection(connection.id, { agentInstructions: { enabled: true, text: "Check the parcel ledger." } });
   await access.finishGalleryAppConnection(companyId, connection.id, {
-    enabledCatalogEntryIds: entries.map(entry => entry.id), askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
+    enabledCatalogEntryIds: entries.filter(entry => !ask || entry.name !== "recall").map(entry => entry.id),
+    askFirstCatalogEntryIds: ask ? [entries.find(entry => entry.name === "recall")!.id] : [], access: { agentIds: [agentId] },
   });
   return connection.id;
 }
+
+// The control and the restricted executions have the same real grant, connection, instructions and run.
+// Exercise the server's preparation boundary directly for states the chat UI cannot request.
+describeToolGatewayEmbeddedPostgres("memory opening eligibility and failure boundaries", () => {
+  // Each case gets a company. Keep the database until all the asynchronous gateway revocations finish.
+  let postgres: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  beforeAll(async () => {
+    postgres = await startEmbeddedPostgresTestDatabase("memory-opening-");
+    db = createDb(postgres.connectionString);
+  }, 120_000);
+  afterAll(async () => { await db?.$client.end(); await postgres?.cleanup(); }, 60_000);
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+  async function setup(title = "Parcel route", ask = false, description: string | null = null) {
+    const { company, agent, issue, run } = await createRunFixture(db);
+    const binding = { companyId: company.id, agentId: agent.id, runId: run.id };
+    const gateway = createTestToolGatewayService(db);
+    registerAssignedMcpGateway(db, gateway);
+    await connect({ db }, company.id, agent.id, ask);
+    const instructions = await gateway.resolveConnectionInstructionsForRun(binding);
+    const events: Record<string, unknown>[] = [];
+    const onEvent = async (event: { payload?: Record<string, unknown> }) => { events.push(event.payload!); };
+    vi.stubEnv("PAPERCLIP_MEMORY_AT_START_AGENTS", agent.id);
+    requests = calls.length = 0;
+    const prepare = (mode: "live" | "review" | "preconfigured" = "live", opening?: {
+      prompt: string; continuation?: string; staged?: string;
+    }) => {
+      const runtimeContext = nativeRuntimeContextFixture();
+      runtimeContext.mcp.assignmentSetId = mode === "review" ? NO_APP_CONTRACT : LIVE_APP_CONTRACT;
+      if (instructions) runtimeContext.connectionInstructions = instructions;
+      runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+      const execution = buildNativeExecutionInput({ ...binding, normalizedSessionId: randomUUID(), provider: "codex", runtimeContext,
+        homeMode: mode === "preconfigured" ? mode : "isolated",
+        issue: { id: issue.id, identifier: "TEST-1", title, description, workMode: "standard" }, taskPrompt: title,
+        workspace: { id: run.id, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: title, criteria: [{ id: "objective", requirement: title }] } },
+      });
+      if (opening) {
+        execution.task.prompt = opening.prompt;
+        if (opening.continuation) Object.assign(execution, { continuationPrompt: opening.continuation });
+      }
+      return memoryNotesAtStart({ db, execution, onEvent }, Promise.resolve(true), opening?.staged);
+    };
+    return { prepare, events, issue, binding, gateway, instructions, agent };
+  }
+
+  it.each(["review", "preconfigured"] as const)("never asks for notes in a %s execution with an otherwise granted app", async mode => {
+    const { prepare } = await setup();
+    expect(await prepare(mode)).toBeNull();
+    expect(requests).toBe(0);
+    expect(await prepare()).toContain("blue bicycle");
+  });
+
+  it("checks command bytes for both openings, including staged text and the fresh fallback", async () => {
+    const { prepare, events } = await setup();
+    const long = "x".repeat(400_001);
+    expect(await prepare("live", { prompt: long })).toBeNull();
+    expect(await prepare("live", { prompt: "brief", continuation: "x".repeat(399_995), staged: "file" })).toBeNull();
+    expect(await prepare("live", { prompt: long, continuation: "short" })).toBeNull();
+    expect(await prepare("live", { prompt: "brief", continuation: "车".repeat(173_000) })).toBeNull();
+    expect(requests).toBe(0);
+    expect(events.map(e => e.reason)).toEqual(Array(4).fill("long_opening"));
+    expect(await prepare("live", { prompt: "x".repeat(400_000) })).toContain("blue bicycle");
+  });
+
+  it("uses the description only without a wake comment, bounded with the title to 800", async () => {
+    const description = "Deliver by Friday. ".repeat(80);
+    const { prepare, issue, binding } = await setup("Route", false, description);
+    await prepare();
+    const query = `Route\n${description}`.slice(0, 800);
+    expect(calls.map(c => c.arguments.query)).toEqual([query, query]);
+    const [comment] = await db.insert(issueComments).values({ companyId: issue.companyId, issueId: issue.id,
+      authorUserId: "requester", body: "Use the ferry." }).returning();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, wakeCommentId: comment!.id } })
+      .where(eq(heartbeatRuns.id, binding.runId));
+    calls.length = 0;
+    await prepare();
+    expect(calls.map(c => c.arguments.query)).toEqual(["Route\nUse the ferry.", "Route\nUse the ferry."]);
+  });
+
+  it("does not post a question for an ask-first recall", async () => {
+    const { prepare, issue } = await setup("Ask first", true);
+    expect(await prepare()).toBeNull();
+    expect(requests).toBe(0);
+    const questions = await db.select({ id: toolActionRequests.id }).from(toolActionRequests)
+      .where(eq(toolActionRequests.companyId, issue.companyId));
+    expect(questions).toEqual([]);
+  });
+
+  it("never reuses matching approved results when recall requires approval", async () => {
+    const query = "Parcel route";
+    const { prepare, issue, binding, gateway, instructions, agent } = await setup(query, true);
+    const scope = { ...binding, issueId: issue.id };
+    const catalog = runAppCatalog(db, gateway, scope);
+    try {
+      const auth = await catalog.authenticate();
+      const entries = await db.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries)
+        .where(and(eq(toolCatalogEntries.companyId, issue.companyId), eq(toolCatalogEntries.toolName, "recall")));
+      const [reader] = await gateway.resolveRunTools({ ...auth, catalogEntryIds: entries.map(e => e.id) });
+      // These are agent calls, not allow-only startup reads. Have the test reviewer approve both.
+      for (const own of [true, false]) {
+        await expect(gateway.executeTool({ sessionToken: auth.sessionToken, tool: reader!.name,
+          runTarget: { ...scope, ref: reader!.ref, deliveredInstructions: instructions?.text, preparedDirect: reader },
+          parameters: { query, budget: "mid", max_tokens: 5000, types: ["world", "experience"],
+            ...(own ? { tags: [`agent:${agent.name}`], tags_match: "any_strict" } : {}) } }))
+          .rejects.toMatchObject({ reasonCode: "approval_required" });
+        const [request] = await db.select({ id: toolActionRequests.id }).from(toolActionRequests)
+          .where(and(eq(toolActionRequests.companyId, issue.companyId), eq(toolActionRequests.status, "pending")));
+        await gateway.approveActionRequest({ companyId: issue.companyId, actionRequestId: request!.id, actor: { userId: "reviewer" } });
+      }
+      expect(calls).toHaveLength(2);
+      expect(await prepare()).toBeNull();
+      expect(calls).toHaveLength(2);
+    } finally { catalog.close(); }
+  });
+
+  it("discards prose in place of a fact identifier", async () => {
+    const { prepare, events } = await setup("bad identifier");
+    await prepare();
+    expect(events[0]?.ids).toEqual([idFor("blue")]);
+  });
+
+  it("repairs broken Unicode without changing valid pairs", async () => {
+    const { prepare } = await setup("broken Unicode");
+    expect(await prepare()).toContain("Keep 🚲, repair � and �.");
+  });
+
+  it("cannot lose the opening to an error during abort", async () => {
+    const { prepare } = await setup();
+    const abort = vi.spyOn(AbortController.prototype, "abort").mockImplementationOnce(() => { throw new Error("abort failed"); });
+    await expect(prepare()).resolves.toContain("blue bicycle");
+    expect(abort).toHaveBeenCalled();
+  });
+
+  it("cannot lose the opening when the catalog fails to release its cache", async () => {
+    const { prepare } = await setup();
+    const abort = AbortController.prototype.abort;
+    let reached = false;
+    vi.spyOn(AbortController.prototype, "abort").mockImplementationOnce(function (this: AbortController) {
+      abort.call(this);
+      // Fail the cache clear immediately following abort, not discovery or any call.
+      vi.spyOn(Map.prototype, "clear").mockImplementationOnce(() => { reached = true; throw new Error("cache release failed"); });
+    });
+    await expect(prepare()).resolves.toContain("blue bicycle");
+    expect(reached).toBe(true);
+  });
+
+  it.runIf(process.platform === "linux")("bounds a list whose open waits for a pipe writer", async () => {
+    const { prepare } = await setup();
+    const dir = mkdtempSync(path.join(tmpdir(), "memory-list-"));
+    const fifo = path.join(dir, "agents");
+    execFileSync("mkfifo", [fifo]);
+    vi.stubEnv("PAPERCLIP_MEMORY_AT_START_AGENTS", `@${fifo}`);
+    try {
+      const start = performance.now();
+      expect(await prepare()).toBeNull();
+      expect(performance.now() - start).toBeLessThan(750);
+      expect(requests).toBe(0);
+    } finally {
+      // Release the real blocked open, even on the old three-second path.
+      closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describeEmbeddedPostgres("opening notes at native startup", () => {
+  const environment = nativeRestartFixture();
+  let installed = false;
+  realProcessIt.each(["remote overlap", "173,000 Chinese characters"])("%s", async scenario => {
+    const fixture = await environment.seedRun(`memory-${randomUUID()}`);
+    const { db, issueId, runId, native, preparedProfile } = fixture;
+    const { companyId, agentId, runtimeRoot } = environment.current;
+    try {
+      const gateway = createTestToolGatewayService(db);
+      registerAssignedMcpGateway(db, gateway);
+      if (!installed) { await connect({ db }, companyId, agentId); installed = true; }
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+      const runtimeContext = nativeRuntimeContextFixture();
+      runtimeContext.mcp.assignmentSetId = LIVE_APP_CONTRACT;
+      const instructions = await gateway.resolveConnectionInstructionsForRun({ companyId, agentId, runId });
+      if (instructions) runtimeContext.connectionInstructions = instructions;
+      runtimeContext.instructions.bundle = await materializeAsset([{ path: "AGENTS.md", mode: 0o444, content: Buffer.from("Complete the task.") }]);
+      runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+      const execution = buildNativeExecutionInput({ companyId, agentId, runId, provider: "codex", runtimeContext,
+        issue: { id: issueId, identifier: issue!.identifier, title: issue!.title, description: null, workMode: "standard" },
+        taskPrompt: "Check the parcel.", workspace: { id: runId, cwd: path.join(runtimeRoot, runId), repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId: native.normalizedSessionId, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+        completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+          contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) } });
+      if (scenario !== "remote overlap") execution.task.prompt = "车".repeat(173_000);
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { ...preparedProfile, nativeExecutionInput: execution },
+        usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, runId));
+      vi.stubEnv("PAPERCLIP_MEMORY_AT_START_AGENTS", agentId);
+      requests = calls.length = 0;
+      if (scenario !== "remote overlap") {
+        const root = path.join(runtimeRoot, runId), home = path.join(runtimeRoot, `home-${runId}`);
+        mkdirSync(root);
+        mkdirSync(home);
+        const report = path.join(root, "result.json"), log = path.join(root, "requests.log");
+        const { revision, criteria } = execution.completionContract.contract;
+        writeFileSync(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Completed.",
+          completionClaim: { contractRevision: revision, objectiveSatisfied: true, remainingWork: [],
+            criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })) },
+          evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+        const env = { CODEX_HOME: home, PATH: process.env.PATH };
+        const runner = createRunnerdCodexTransport({ ...environment.transportOptions(fixture, path.join(runtimeRoot, `session-${runId}`)),
+          codexArgs: ["--state-file", path.join(root, "state.json"), "--terminal-result-file", report, "--request-log", log, "--durable-turn-ids"],
+          runtimeContext, runnerRuntimeContext: runtimeContext, sourceCodexHome: home, environment: env, closeGraceMs: 1000 });
+        const driver = createNativeSessionBackend(execution, { runnerInstanceId: native.runnerInstanceId, environment: env,
+          codexTransportFactory: () => runner.transport });
+        // The managed fresh-session backend on this base forwards the session methods, not the
+        // direct driver's extra constraints (the direct envelope exceeds the limit even without notes).
+        const backend = { descriptor: driver.descriptor.bind(driver), openSession: driver.openSession.bind(driver) };
+        const receipts: unknown[] = [];
+        try {
+          const result = await executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: native.runnerInstanceId,
+            useRunnerd: true, turnTimeoutMs: 20_000,
+            onEvent: async e => { if (e.eventType === "memory_at_start") receipts.push(e.payload); } });
+          expect(result.exitCode).toBe(0);
+          expect(requests).toBe(0);
+          const frames = readFileSync(log, "utf8");
+          expect(frames.includes(execution.task.prompt)).toBe(true);
+          expect(frames.includes("From the shared memory")).toBe(false);
+          expect(receipts).toEqual([expect.objectContaining({ reason: "long_opening", ids: [], characters: 0 })]);
+        } finally {
+          await closeIdleWarmNativeSessionsForRestart();
+          await runner.transport.close();
+        }
+        return;
+      }
+      vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://attachments.example.test");
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
+      expect(runnerAttachmentDownloadUrl()).toBeTruthy();
+      // Hold the real executor at the lease boundary. No session can ask for its first input yet.
+      const run = executePaperclipNativeSession({ db, execution, useRunnerd: true, runnerInstanceId: native.runnerInstanceId,
+        runnerIngressAuthorized: true, runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: path.join(runtimeRoot, runId),
+          providerKey: "fixture", environmentId: randomUUID(), leaseId: randomUUID() },
+        onExecutionLeaseAcquired: async () => {
+          await until("recalls before the opening", async () => calls.length === 2, 5000);
+          throw new Error("test finished at the lease boundary");
+        },
+      });
+      await expect(run).rejects.toThrow("test finished at the lease boundary");
+      expect(calls.map(call => call.name)).toEqual(["recall", "recall"]);
+    } finally {
+      vi.unstubAllEnvs();
+      await db.$client.end();
+    }
+  }, 60_000);
+});
 
 describe("shared memory in a run's opening message (real server, fork)", () => {
   let server: Server;
@@ -122,15 +403,12 @@ describe("shared memory in a run's opening message (real server, fork)", () => {
   };
   beforeAll(async () => {
     if (!existsSync(defaultCapabilityRunnerdBinary()) || !existsSync(fakeCodexAppServer)) return;
-    memory.listen(0, "127.0.0.1");
-    await once(memory, "listening");
     directory = mkdtempSync(path.join(tmpdir(), "paperclip-notes-"));
     listFile = path.join(directory, "agents");
     writeFileSync(listFile, "*");
     await start(`@${listFile}`);
   }, 600_000);
   afterAll(async () => {
-    memory.close();
     await server?.stop();
     if (directory) rmSync(directory, { recursive: true, force: true });
   }, 120_000);
@@ -169,7 +447,7 @@ describe("shared memory in a run's opening message (real server, fork)", () => {
     const first = await send(id, "How does the parcel travel?");
     expect(first.text.includes("The parcel travels by blue bicycle.")).toBe(true);
     expect(first.events).toHaveLength(1);
-    expect(first.receipt).toEqual({ ids: ["blue"], count: 1, characters: expect.any(Number), ms: expect.any(Number) });
+    expect(first.receipt).toEqual({ ids: [idFor("blue")], count: 1, characters: expect.any(Number), ms: expect.any(Number) });
     expect(calls.map(call => call.name)).toEqual(["recall", "recall"]);
     const args = { query: expect.stringContaining("How does the parcel travel?"), budget: "mid", max_tokens: 5000, types: ["world", "experience"] };
     expect(calls.map(call => call.arguments)).toEqual(expect.arrayContaining([args, { ...args, tags: ["agent:Worker"], tags_match: "any_strict" }]));
@@ -178,7 +456,7 @@ describe("shared memory in a run's opening message (real server, fork)", () => {
     expect(second.session).toBe(first.session);
     expect(second.text).toContain("April deliveries use green vans.");
     expect(second.text).not.toContain("blue bicycle");
-    expect(second.receipt?.ids).toEqual(["green"]);
+    expect(second.receipt?.ids).toEqual([idFor("green")]);
     expect(calls[0]?.arguments.query).toContain("And in April?");
     const third = await send(id, "And in April again?");
     expect(third.text).not.toContain("From the shared memory");
@@ -246,7 +524,7 @@ describe("shared memory in a run's opening message (real server, fork)", () => {
     expect(text.split("\n").filter(line => line.startsWith("> "))).toEqual([
       "> Yellow square", "> Blue square", "> Red square", "> White circle", "> Gold circle",
     ]);
-    expect(receipt?.ids).toEqual(["own-best", "own-mid", "own-low", "top", "next"]);
+    expect(receipt?.ids).toEqual(["own-best", "own-mid", "own-low", "top", "next"].map(idFor));
     const weak = await send(await chat(), "Something unrelated?");
     expect(weak.text).not.toContain("From the shared memory");
     expect(weak.receipt?.reason).toBe("empty");
@@ -256,7 +534,7 @@ describe("shared memory in a run's opening message (real server, fork)", () => {
     const { text, receipt } = await send(await chat(), "Consult the large notebook.");
     expect(text).toContain("A ferry takes the last parcel.");
     expect(text).not.toContain("A different route.");
-    expect(receipt?.ids).toEqual(["last"]);
+    expect(receipt?.ids).toEqual([idFor("last")]);
   }, 240_000);
 
   realProcessIt("rereads the list file between two runs of the same agent without a restart", async () => {
