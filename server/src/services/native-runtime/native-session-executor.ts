@@ -58,7 +58,7 @@ import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fo
 import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
-import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { opensSameSandboxSave, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { startsSince } from "./undelivered-attachment.fork.js";
@@ -11858,7 +11858,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId,
   })) return;
   // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
-  if ((await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox === "restarted") return;
+  if (opensSameSandboxSave(await readLastSavedTurnPin(input.db, input.execution.binding))) return;
   let state: Record<string, unknown>;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
@@ -28359,7 +28359,7 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   /**
-   * Fork: this sandbox stopped in the middle of the last turn, and this run goes on from a save (crashedTurn). Everything its
+   * Fork: the last turn was cut off in this sandbox, and this run goes on from a save (crashedTurn). Everything its
    * Runner left is moved as it is, never read and never deleted, so that the save goes beside it. From then on that folder,
    * `<session>.crashed-before-<run>`, holds the ONLY copy of the turn that was cut. Whoever clears this sandbox loses it. Once for each run: the folder
    * it was moved to says that it was done, and is made empty when an earlier try has moved everything. A later start of this run finds its own Runner's files here, and a provider can run
@@ -28367,7 +28367,7 @@ async function createRunnerdBackendWithinSessionClaim(
    */
   const putCrashedSessionAside = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteSessionRoot
-      || (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox !== "restarted") return false;
+      || !opensSameSandboxSave(await readLastSavedTurnPin(input.db, input.execution.binding))) return false;
     const aside = await remoteCommandRunner.execute({ command: "sh", args: ["-c",
       'set -eu; if test -e "$2" || test -L "$2"; then exit 0; fi; if test ! -e "$1" && test ! -L "$1"; then mkdir -p -- "$2"; echo moved; exit 0; fi; if test ! -d "$1" || test -L "$1"; then exit 1; fi; mv -- "$1" "$2"; echo moved',
       "paperclip-runner-crashed-session", remoteSessionRoot, `${remoteSessionRoot}.crashed-before-${input.execution.binding.runId}`],
@@ -29874,7 +29874,7 @@ async function createRunnerdBackendWithinSessionClaim(
           // place. So nothing in there may be settled one by one first, as the state of a start that a Stop ended would be: the move would take
           // the settled state away with it, and this run's Runner found none.
           const behindCutTurn = sandboxLeaseAcquisition?.outcome === "resumed"
-            && (await readLastSavedTurnPin(input.db, input.execution.binding))?.sandbox === "restarted";
+            && opensSameSandboxSave(await readLastSavedTurnPin(input.db, input.execution.binding));
           const putAside = () => archiveRemoteRunnerAuthorityState({
             runner: remoteCommandRunner,
             remoteStateDirectory,
