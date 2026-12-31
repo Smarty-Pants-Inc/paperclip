@@ -14,6 +14,7 @@ import { issueRoutes } from "../../routes/issues.js";
 import { recoveryService } from "../recovery/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
+import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 
 // The provider ended at thread/resume, before any work. The system holds the task and resumes the same conversation by
 // itself. A write that decides nothing about the task leaves that plan alone; a decision about the task still ends it.
@@ -31,6 +32,7 @@ describeEmbeddedPostgres("a write to a task whose crashed resume the system repe
     await t.db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.agentId));
     const [writer] = await t.db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: t.companyId, agentId: t.agentId, status: "running",
       startedAt: new Date(), responsibleUserId: t.owner }).returning();
+    const start = await holdAgentStarts(t.db, t.agentId);
     const api = (as: "agent" | "person") => {
       const app = express();
       app.use(express.json());
@@ -53,6 +55,7 @@ describeEmbeddedPostgres("a write to a task whose crashed resume the system repe
         await t.heartbeat.resumeQueuedRuns();
       }
       await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, writer!.id));
+      await start();
       // The update gave the task to the writing run. The server's own sweep takes it back from an ended run.
       await recovery.sweepStaleIssueLocks({ companyId: t.companyId, issueId: t.issueId });
     };

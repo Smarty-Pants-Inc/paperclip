@@ -27,6 +27,7 @@ import type { PrpStructuredRunResult, PrpTerminalState } from "../../vendor/pape
 import { finalizeNativeRun, repairCommittedNativeChatResponse } from "../../services/native-runtime/native-run-finalizer.js";
 import { NativeRunCoordinatorStore } from "../../services/native-runtime/native-run-coordinator-store.js";
 import { PaperclipControlPlanePort } from "../../services/native-runtime/paperclip-control-plane-port.js";
+import { holdAgentStarts } from "../helpers/hold-agent-starts.fork.js";
 import { type TestDb, makeThread, makeMessage, boardActor } from "./providers.js";
 import type { ChatChannelHarness } from "./harness.js";
 import type { GitHubHarness } from "./github-harness.js";
@@ -140,6 +141,7 @@ export function createRetryFixtures(h: ChatChannelHarness, gh: GitHubHarness) {
       .where(eq(agents.id, f.fixture.assignedAgentId));
     await db.insert(heartbeatRuns).values({ companyId, agentId: f.fixture.assignedAgentId,
       status: "running", startedAt: new Date() });
+    await holdAgentStarts(db, f.fixture.assignedAgentId);
     f.wakeup.mockImplementation(heartbeatService(db).wakeup);
     return { ...f, pending, originalDelivery };
   }

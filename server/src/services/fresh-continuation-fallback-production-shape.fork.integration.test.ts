@@ -21,6 +21,7 @@ import { heartbeatService } from "./heartbeat.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { issueRoutes } from "../routes/issues.js";
+import { holdAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -104,6 +105,7 @@ suite("fresh-continuation fallback in the production shape", () => {
   async function occupySlot() {
     const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
     await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+    await holdAgentStarts(db, agentId);
   }
   async function deliver() {
     const heartbeat = heartbeatService(db);

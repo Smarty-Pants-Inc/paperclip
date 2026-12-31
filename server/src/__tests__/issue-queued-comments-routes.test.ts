@@ -66,6 +66,7 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 import { createIssueQueuedCommentsHarness, type QueuedCommentsDb } from "./helpers/issue-queued-comments-harness.js";
+import { holdAgentStarts } from "./helpers/hold-agent-starts.fork.js";
 
 describeEmbeddedPostgres("issue queued-comment routes", () => {
   const h = createIssueQueuedCommentsHarness("paperclip-queued-comments-");
@@ -214,6 +215,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     await db.insert(heartbeatRuns).values({ companyId: seeded.companyId, agentId: seeded.agentId,
       status: "running", contextSnapshot: { issueId: randomUUID() },
     });
+    await holdAgentStarts(db, seeded.agentId);
     const client = app(seeded.companyId);
     const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
     await request(client).post(`/api/issues/${seeded.issueId}/queued-comments/interrupt`).send({

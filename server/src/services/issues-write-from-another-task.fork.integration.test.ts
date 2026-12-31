@@ -12,6 +12,7 @@ import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-po
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
 import { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
+import { holdAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 
 const MARA = "mara";
 const STAYS = "setInterval(() => {}, 1000)", ENDS = "process.exit(0)";
@@ -298,12 +299,14 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a run writ
   it.each(Object.keys(priorities).flatMap(priority => (["message", "answer"] as const).map(word => [priority, word] as const)))(
     "hears Mara if the priority %s, her %s waits for a place, and then the first run hands the task on", async (priority, word) => {
       const s = await scene(), heartbeat = heartbeatService(s.db), other = await s.begin(null);
+      const start = await holdAgentStarts(s.db, s.agent);
       await priorities[priority]!(s);
       const hers = await words[word](s);
       await expect.poll(async () => (await hers())?.status, { timeout: 15_000 }).toBe("queued");
       const waiting = (await hers())!.contextSnapshot!, named = String(waiting.wakeCommentId ?? waiting.interactionId);
       const ended = await s.by(s.writer).patch({ assigneeAgentId: await another(s) });
       for (const run of [other, s.writer]) await s.end(run);
+      await start();
       // By the agent that has the task then, whether the hand-over was allowed or refused; and in a turn that has gone through, not
       // only begun: a start can still be taken back before its program runs.
       await expect.poll(async () => {

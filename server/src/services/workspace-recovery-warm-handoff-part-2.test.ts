@@ -43,6 +43,7 @@ import { useWorkspaceRecoveryFixture, acceptedRemoteExport, action, connectionSt
 import { finalizeNativeRun } from "./native-runtime/native-run-finalizer.js";
 import { readRemoteWorkspaceAuthority } from "./remote-workspaces.js";
 import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
+import { holdAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 const targets = vi.hoisted(() => new Map<string, AdapterSandboxExecutionTarget>());
 vi.mock("./environment-execution-target.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./environment-execution-target.js")>();
@@ -216,6 +217,7 @@ describe("automatic retained workspace recovery", () => {
     }
     // Leave admission observable without substituting a fake model turn.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: source.agentId, status: "running" });
+    await holdAgentStarts(db, source.agentId);
     let releaseStop!: () => void;
     const stopped = new Promise<void>(resolve => { releaseStop = resolve; });
     f.runtime.retryPendingSandboxTeardown.mockImplementation(async () => {

@@ -15,6 +15,7 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { serverWorksUntil } from "../../__tests__/helpers/cut-line-server-background-work.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { nobodyAsksForNew } from "./last-saved-turn-pin.fork.js";
+import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 
 const FIRST = "Check March.", CUT = "Check April too.", NEXT = "Check June as well.";
 const TOLD = "The connection to your last turn broke in the middle of it, and you don't remember that turn.";
@@ -84,10 +85,14 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     const holder = randomUUID();
     await t.db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.agentId));
     await t.db.insert(heartbeatRuns).values({ id: holder, companyId: t.companyId, agentId: t.agentId, status: "running", startedAt: new Date(), responsibleUserId: t.owner });
+    const start = await holdAgentStarts(t.db, t.agentId);
     const waiting = async () => (await t.runs()).find(run => run.retryOfRunId === cutId && run.status === "queued");
     await serverWorksUntil({ ...t, drain: async () => [] } as never, async () => await waiting() !== undefined, 120_000);
     expect(await waiting(), "the server's own start waits").toBeDefined();
-    const free = () => t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, holder));
+    const free = async () => {
+      await t.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, holder));
+      await start();
+    };
     await says();
     return free;
   }

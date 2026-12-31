@@ -25,6 +25,7 @@ import { questionResponseDeliveryService } from "./question-response-delivery.js
 import { createRunStartHandover, registerRunStartHandover } from "./run-start-handover.js";
 import { requestedRunCancellation } from "./run-cancellation.js";
 import { secretService } from "./secrets.js";
+import { holdAgentStarts, releaseAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 
 const MARA = "mara", BEN = "ben", CLEO = "cleo";
 /** Longer than any case needs. It ends by itself, so that a stop which falls between its preparation and its start can't leave it behind. */
@@ -90,6 +91,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
         invocationSource: "assignment", responsibleUserId: MARA, startedAt: now, contextSnapshot: { issueId: elsewhere!.id } }).returning();
       await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, elsewhere!.id));
       busy[agent] = { run: run!.id, task: elsewhere!.id };
+      await holdAgentStarts(db, agent);
     };
     for (const agent of atWork ? [second, lead] : [clerk, second, lead]) await occupy(agent);
     const said = new Set<string>(), names = new Map<string, string>([[clerk, "clerk"], [colleague, "colleague"], [second, "second"]]);
@@ -131,7 +133,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       const answer = await request(harness.app(company, BEN)).patch(`/api/issues/${task}`).send(change);
       expect(answer.status, JSON.stringify(answer.body)).toBe(200);
     };
-    const free = async (agent: string) => { await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy[agent]!.run)); };
+    const free = async (agent: string) => { await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy[agent]!.run)); await releaseAgentStarts(agent); };
     open.push(async () => {
       for (const run of await runs()) if (["queued", "running", "scheduled_retry"].includes(run.status)) await beat.cancelRun(run.id);
       await db.update(agents).set({ status: "terminated" }).where(eq(agents.companyId, company));

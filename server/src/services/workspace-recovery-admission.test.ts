@@ -56,6 +56,7 @@ import { getExecutionBlocker, hasPendingRunCleanup } from "./execution-blocker.j
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import * as workerProof from "./native-runtime/native-workspace-platform-proof.js";
 import { useWorkspaceRecoveryFixture, action, connectionString, db, makeRetryDue, replaceFixtureState, root, run, seed } from "./__tests__/workspace-recovery-fixture.js";
+import { holdAgentStarts } from "../__tests__/helpers/hold-agent-starts.fork.js";
 const targets = vi.hoisted(() => new Map<string, AdapterSandboxExecutionTarget>());
 vi.mock("./environment-execution-target.js", async importOriginal => {
   const actual = await importOriginal<typeof import("./environment-execution-target.js")>();
@@ -917,6 +918,7 @@ describe("automatic retained workspace recovery", () => {
     // Occupy the agent, not this workspace. This keeps the admitted turn queued
     // so this test does not substitute a model mock for recovery evidence.
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: source.agentId, status: "running" });
+    await holdAgentStarts(db, source.agentId);
     await db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId,
       authorType: "user", authorUserId: "board", body: "Confirm the existing publication. Do not publish it again." });
     await db.insert(agentWakeupRequests).values({ id: queueId, companyId: f.companyId, agentId: source.agentId,
@@ -1010,6 +1012,7 @@ describe("automatic retained workspace recovery", () => {
     const f = await seed("legacy", false);
     const source = await run(f.runId);
     await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: source.agentId, status: "running" });
+    await holdAgentStarts(db, source.agentId);
     if (failure === "copyback_unknown") await db.update(heartbeatRuns).set({ runnerProfileJson: {
       ...source.runnerProfileJson, nativeWorkspaceFinalizationOwner: {
         token: randomUUID(), hostname: "previous-controller", pid: 123, processStartedAt: new Date().toISOString(),

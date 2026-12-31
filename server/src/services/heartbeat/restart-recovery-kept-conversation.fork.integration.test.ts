@@ -19,6 +19,7 @@ import { issueService } from "../issues.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "./retries.js";
 import { requestInterruptedNativeTurnRetry } from "./restart-interrupted-turn.js";
+import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 import { useRestartRecovery } from "../../__tests__/helpers/restart-recovery.js";
 
 describeEmbeddedPostgres("restart recovery of a task with a kept native conversation", () => {
@@ -359,6 +360,67 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     expect(await db.select({ id: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
       sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`))).toEqual([{ id: own.id }]);
+  }, 60_000);
+
+  // The agent stays full from here to the end, and what people wrote starts all the same. So a second person can write
+  // before the first one's turn, and while it runs. Whose words are in which turn, and for whom does each turn act? The
+  // answers are those of an agent with room. A's own conversation is never opened again once B has written.
+  type TurnOf = { words: string[]; actsFor: string; account: string };
+  const forA = (...words: string[]): TurnOf => ({ words, actsFor: "A", account: "A" }), forB: TurnOf = { words: ["B"], actsFor: "B", account: "B" };
+  realProcessIt.each([
+    ["B behind A's queued restart", [forA(), forB]],
+    // The restart that takes up a message acts for the interrupted person, whoever wrote it ("second person" above).
+    ["B then A before the start", [forA("A", "B")]],
+    ["B in A's turn", [forA("A"), forB]],
+    ["A in B's turn", [forA("A", "B")]],
+  ] as Array<[string, TurnOf[]]>)(
+    "two people write after a restart while the agent is full: %s", async (order, expected) => {
+    const { db, companyId, agentId, owner, commenter, heartbeat } = box.current();
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    await openBoard(owner, true);
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running",
+      contextSnapshot: { issueId: other!.id } }).returning();
+    const words = { A: "Check the bronze ledger once.", B: "Check the silver ledger once." };
+    const send = async (who: "A" | "B") => {
+      const { token } = await boardAuthService(db).createNamedBoardApiKey({ companyId, userId: who === "A" ? owner : commenter, name: who });
+      const sent = await request(box.api!).post(`/api/issues/${f.issueId}/comments`).set("Authorization", `Bearer ${token}`)
+        .set("Origin", "http://127.0.0.1:3100").send({ body: words[who] }).expect(201);
+      await waitForCondition(`${who}'s message is saved`, async () => (await taskWakes(f.issueId))
+        .some(w => w.payload?.commentId === sent.body.id));
+    };
+    // The HTTP app has no provider of its own. The fixture's heartbeat starts what the app saved.
+    const start = await holdAgentStarts(db, agentId);
+    const [first, second] = order === "B in A's turn" ? ["A", "B"] as const : ["B", "A"] as const;
+    if (order === "B behind A's queued restart") await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await send(first);
+    if (order === "B then A before the start") await send(second);
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+    if (order.endsWith("turn")) box.afterClaim = async id => { if (id === carrier.id) await send(second); };
+    await heartbeat.drainActiveRunExecutions();
+    await start();
+    const texts = order === "B behind A's queued restart" ? [words.B] : [words.A, words.B];
+    const turns = async () => db.select({ id: heartbeatRunEvents.runId, text: sql<string>`${heartbeatRunEvents.payload}::text` })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted")));
+    await waitForCondition("every message was delivered", async () => {
+      await drain();
+      const open = (await runs(f.issueId)).some(run => ["queued", "running"].includes(run.status));
+      const submitted = await turns();
+      return !open && texts.every(text => submitted.some(turn => turn.text.includes(text)));
+    });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, busy!.id)))[0]!.status).toBe("running");
+    const submitted = await turns();
+    const next = (await runs(f.issueId)).slice(2);
+    expect(next.map(run => ({
+      words: Object.entries(words).filter(([, text]) => submitted.some(turn => turn.id === run.id && turn.text.includes(text))).map(([who]) => who),
+      actsFor: run.responsibleUserId === owner ? "A" : run.responsibleUserId === commenter ? "B" : "nobody",
+      account: (run.contextSnapshot?.aiConnection as { sessionIdentity?: string } | undefined)?.sessionIdentity?.split(":")[1] === owner ? "A" : "B",
+    }))).toEqual(expected);
+    expect(next.map(run => [run.status, run.nativeSessionId === f.prior.nativeSessionId])).toEqual(next.map(() => ["succeeded", false]));
+    for (const text of Object.values(words)) expect(submitted.filter(turn => turn.text.includes(text)).length).toBeLessThanOrEqual(1);
   }, 60_000);
 
   realProcessIt.each(["same account", "different account"])(

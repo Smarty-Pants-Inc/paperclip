@@ -58,6 +58,7 @@ import { type TestDb, describeEmbeddedPostgres, FakeEndpointRuntime, FakeChatSdk
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createRetryFixtures } from "./retry-fixtures.js";
+import { holdAgentStarts, releaseAgentStarts } from "../helpers/hold-agent-starts.fork.js";
 
 describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
   const h = createChatChannelHarness();
@@ -1147,6 +1148,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
       await db.update(agents).set({ status: "running", runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
         .where(eq(agents.id, agentId));
       const [capacity] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" }).returning();
+      await holdAgentStarts(db, agentId);
       const heartbeat = heartbeatService(db);
       const current = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system",
         reason: "issue_reopened_via_comment", requestedByActorType: "user", requestedByActorId: "owner-user",
@@ -1171,6 +1173,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
           message: "task.run.measured", payload: { durableSettlement: true, durationMs: 18000, outcome: "failed", phase: "task.run.measured" } },
       ]);
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, capacity.id));
+      await releaseAgentStarts(agentId);
       await db.update(issues).set({ status: "blocked", executionRunId: null }).where(eq(issues.id, issueId));
       await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
       const [failed] = await readHeartbeatRunsById(current!.id);
@@ -1262,6 +1265,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
       expect(await db.select().from(chatActions).where(and(eq(chatActions.companyId, companyId), eq(chatActions.kind, "failed_run_retry")))).toHaveLength(0);
       await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
       const [dispatchCapacity] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" }).returning();
+      await holdAgentStarts(db, agentId);
       await db.update(issueComments).set({ body: "Changed after Retry acceptance", updatedAt: new Date() }).where(eq(issueComments.id, comment.id));
       await heartbeat.resumeExecutionWaitComments();
       expect((await readAgentWakeupRequestsById(retry.id))[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
@@ -1309,6 +1313,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
       });
       try {
         await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, dispatchCapacity.id));
+        await releaseAgentStarts(agentId);
         await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
         await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
@@ -1728,6 +1733,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
           .where(eq(agents.id, context.fixture.assignedAgentId));
         await db.insert(heartbeatRuns).values({ companyId, agentId: context.fixture.assignedAgentId,
           status: "running", startedAt: new Date() });
+        await holdAgentStarts(db, context.fixture.assignedAgentId);
         context.wakeup.mockImplementation(heartbeatService(db).wakeup);
       } else if (mode !== "still_budget_blocked") context.wakeup.mockImplementation(async () => ({ accepted: true }));
       if (mode === "source_edited" || mode === "source_claimed" || mode === "endpoint_paused" || mode === "principal_revoked") {
@@ -1831,6 +1837,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
           try {
             await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(
               eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"), isNull(heartbeatRuns.wakeupRequestId)));
+            await releaseAgentStarts(context.fixture.assignedAgentId);
             await db.update(agents).set({ status: "idle" }).where(eq(agents.id, context.fixture.assignedAgentId));
             await heartbeat.resumeQueuedRuns();
             await heartbeat.drainActiveRunExecutions();
@@ -1948,6 +1955,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
                   .not.toHaveProperty("coalescedIntoWakeupRequestId");
                 await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(
                   eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"), isNull(heartbeatRuns.wakeupRequestId)));
+                await releaseAgentStarts(context.fixture.assignedAgentId);
                 await db.update(agents).set({ status: "idle" }).where(eq(agents.id, context.fixture.assignedAgentId));
                 await heartbeat.resumeQueuedRuns();
                 await heartbeat.drainActiveRunExecutions();
@@ -2146,6 +2154,7 @@ describeEmbeddedPostgres("chat channels: github retry and recovery", () => {
               try {
                 await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(
                   eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running"), isNull(heartbeatRuns.wakeupRequestId)));
+                await releaseAgentStarts(context.fixture.assignedAgentId);
                 await db.update(agents).set({ status: "idle" }).where(eq(agents.id, context.fixture.assignedAgentId));
                 await heartbeat.resumeQueuedRuns();
                 await heartbeat.drainActiveRunExecutions();

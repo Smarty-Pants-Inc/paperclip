@@ -18,6 +18,7 @@ import { sameRunResumeClaimEntry } from "../native-runtime/scheduled-resume-cont
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, automaticFollowUpPacing, createAutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { automaticRunBrake } from "./automatic-run-brake.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { holdAgentStarts } from "../../__tests__/helpers/hold-agent-starts.fork.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -258,6 +259,7 @@ suite("pacing of the first follow-up after a failed same-run retry", () => {
     const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: task.agentId }).returning();
     await db.insert(heartbeatRuns).values(Array.from({ length: 50 }, () => ({ companyId, agentId: task.agentId, issueId: other!.id, status: "running",
       contextSnapshot: { issueId: other!.id } })));
+    await holdAgentStarts(db, task.agentId);
   }
 
   async function refused(task: Task, request: () => Promise<Wake>, whileQueued?: (runId: string) => Promise<unknown>) {
