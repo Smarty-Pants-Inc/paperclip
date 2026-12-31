@@ -67,6 +67,7 @@ export function OwnComputerApproval({ computerName, targets, requestedCompanyId,
               <p>{target.agentId
                 ? `${target.agentName} in ${organization} will move to ${computerName}.`
                 : `You get a Smarty of your own in ${organization}.`}</p>
+              {target.agentId && <p>Your Smarty keeps its skills, but its model, AI account and environment settings stay behind.</p>}
               {target.connected && <p>{target.connected.name} will be disconnected from {organization}.</p>}
             </>}
           </Section>

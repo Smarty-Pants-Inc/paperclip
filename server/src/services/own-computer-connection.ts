@@ -22,7 +22,8 @@ const RUNNER_CONFIG = { provider: OWN_COMPUTER_PROVIDER, lifecycleMode: "per_tur
 
 /** What the agent is told stays; the model, sign-in and workspace of its former runtime do not apply to a person's computer. */
 function keptInstructions(config: unknown): Record<string, unknown> {
-  return Object.fromEntries(Object.entries((config ?? {}) as Record<string, unknown>).filter(([key]) => key.startsWith("instructions")));
+  return Object.fromEntries(Object.entries((config ?? {}) as Record<string, unknown>).filter(([key]) =>
+    key.startsWith("instructions") || key === "paperclipSkillSync"));
 }
 
 /** An agent that never had instructions starts with the default ones, as every new agent does. */
@@ -121,7 +122,7 @@ export async function prepareOwnComputerAgentInTransaction(tx: ExternalAdmission
       await updateAgentConfigurationInTransaction(txDb, agent.id, {
         adapterType: "paperclip_runner", adapterConfig: { ...instructions, ...RUNNER_CONFIG }, defaultEnvironmentId: null,
       }, { recordRevision: { createdByUserId: input.userId, source: "own-computer" } });
-      if (!Object.keys(instructions).length) {
+      if (!Object.keys(instructions).some(key => key.startsWith("instructions"))) {
         const [moved] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, input.companyId)));
         await withDefaultInstructions(txDb, moved!);
       }

@@ -194,7 +194,7 @@ test("the server names the new agent and gives it an ordinary role, whatever the
   expect({ name: agent.name, role: agent.role }).toEqual({ name: "Anna's Smarty", role: "general" });
 });
 
-test("an agent that moves to a computer keeps the skills it was given", async () => {
+test("an agent that moves to a computer keeps the skills it was given", async ({ browser }) => {
   const company = await admin.ok("POST", "/companies", { name: "Bakery" }), anna = await joins("Anna", company);
   const agentId = (await anna.ok("POST", `/companies/${company.id}/agents`, { name: "Anna's Smarty", role: "general", adapterType: "codex_local", adapterConfig: {} })).id as string;
   const slug = `baking-${randomUUID().slice(0, 6)}`;
@@ -206,6 +206,10 @@ test("an agent that moves to a computer keeps the skills it was given", async ()
   expect(before).toContain(key);
   const challenge = await request("Anna's MacBook", company.id), [target] = await targets(anna, challenge);
   expect(target!.agentId).toBe(agentId);
+  const page = await anna.page(browser);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(pageOf(challenge));
+  await expect(page.getByText(/keeps its skills.*model.*AI account.*environment settings/i)).toBeVisible();
   expect((await approve(anna, challenge, target!)).status).toBe(200);
   expect(await kept()).toBe(before);
 });
