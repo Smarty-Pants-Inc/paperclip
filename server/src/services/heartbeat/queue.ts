@@ -556,7 +556,7 @@ const deferredPauseLiftedStatements = preparedStatements<DeferredScopeShape, any
       isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')`,
       sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('company.inactive', 'agent.not_invokable', 'wake_lost') or coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false))`,
-      sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
+      sql`${agentWakeupRequests.requestedByActorType} in ('user', 'agent')`,
       sql`(${issues.conversationAgentId} is null or ${issues.conversationUserId} = ${agentWakeupRequests.requestedByActorId} or coalesce(${agentWakeupRequests.payload}->>'mutation', '') <> 'annotation_reaction')`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
       sql`exists (select 1 from agents pause_agent where pause_agent.id = ${agentWakeupRequests.agentId}
@@ -3676,7 +3676,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // stranded-queue pass, which touches each saved wake.
     const skipPauseLifted = scopedProbe !== null && (
       !scopedProbe.hasExecutionWait
-      || scopedProbe.requestedByActorType !== "user"
+      || !["user", "agent"].includes(scopedProbe.requestedByActorType ?? "")
       || Boolean(scopedProbe.idempotencyKey?.startsWith("chat-inbound:"))
     );
     const pauseLifted: Array<{ wake: typeof agentWakeupRequests.$inferSelect }> = skipPauseLifted
@@ -3701,7 +3701,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // hold, so the same explicit wake sends it.
               sql`${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')`,
               sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('company.inactive', 'agent.not_invokable', 'wake_lost') or coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false))`,
-              eq(agentWakeupRequests.requestedByActorType, "user"),
+              inArray(agentWakeupRequests.requestedByActorType, ["user", "agent"]),
               sql`(${issues.conversationAgentId} is null or ${issues.conversationUserId} = ${agentWakeupRequests.requestedByActorId} or coalesce(${agentWakeupRequests.payload}->>'mutation', '') <> 'annotation_reaction')`,
               sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
               sql`exists (select 1 from agents pause_agent where pause_agent.id = ${agentWakeupRequests.agentId}
@@ -3735,8 +3735,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // is not delivering the answer, so only message receipts are consumed here.
         if (parseObject(receipt.payload).mutation === "interaction" && !returnedWakeCardClose(parseObject(receipt.payload))) continue;
         const commentIds = queuedCommentIdsFromWakePayload(receipt.payload);
+        const candidates = commentIds.filter(isUuidLike);
+        const tracked = candidates.length ? await db.select({ id: agentMessages.commentId, state: agentMessages.state,
+          receiver: agentMessages.receiverAgentId }).from(agentMessages).where(and(eq(agentMessages.issueId, issueKeyId),
+          inArray(agentMessages.commentId, candidates))) : [];
         const delivered = await deliveredQueuedCommentIds(db, { companyId: wake.companyId, issueId: issueKeyId,
-          agentId: wake.agentId, commentIds: commentIds.filter(isUuidLike) });
+          agentId: wake.agentId, commentIds: candidates.filter(id => !tracked.some(row => row.id === id)) });
+        for (const row of tracked) if (row.state !== "waiting" || row.receiver !== wake.agentId) delivered.add(row.id);
         if (delivered.size === 0) continue;
         const remaining = commentIds.filter(commentId => !delivered.has(commentId));
         const now = new Date();
@@ -3754,7 +3759,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (await stillHeldByRecovery(db, wake, issueKeyId)) continue;
       const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
       const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } = parseObject(wake.payload);
+      // Carry the server's binding through resume too, including the quiet-turn brake.
+      const [tracked] = wake.requestedByActorType === "agent" && typeof context.wakeCommentId === "string" && isUuidLike(context.wakeCommentId)
+        ? await db.select({ id: agentMessages.commentId }).from(agentMessages).where(and(
+          eq(agentMessages.issueId, issueKeyId), eq(agentMessages.commentId, context.wakeCommentId))) : [];
       await enqueueWakeup(wake.agentId, {
+        agentMessageId: tracked?.id,
         source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
         reason: wake.reason ?? undefined, payload, contextSnapshot: context,
         requestedByActorType: wake.requestedByActorType as WakeupOptions["requestedByActorType"],
@@ -5679,6 +5689,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const isPersonAnswer = () => (opts.idempotencyKey ?? "").startsWith("question-response:");
     const isNewUserMessage = () => !executionWaitRequestId && !durableRequest && !!issueId && isUuidLike(issueId) &&
       opts.requestedByActorType === "user" && (!!wakeCommentId || isPersonAnswer());
+    // Fork: another agent's message to a paused agent waits for the pause as a person's does. The pause-lifted pass sends it, and needs no earlier run.
+    const isAgentMessage = () => !executionWaitRequestId && !receiptRequest && !!issueId && isUuidLike(issueId) &&
+      source === "automation" && triggerDetail === "system" && payload?.mutation === "comment" &&
+      opts.requestedByActorType === "agent" && !!wakeCommentId && isUuidLike(wakeCommentId) &&
+      ["issue_commented", "issue_reopened_via_comment"].includes(reason ?? "");
     // The early holds use the release drain behind the task's latest run.
     const canSaveDeferredMessage = async () => {
       if (!isNewUserMessage()) return false;
@@ -5710,6 +5725,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const savedIssueId = issueId!;
       await db.transaction(async tx => {
         await tx.execute(sql`select id from issues where id = ${savedIssueId} and company_id = ${agent.companyId} for update`);
+        if (isAgentMessage()) {
+          // Serialize the duplicate check with the insert, even across controllers.
+          const [saved] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${savedIssueId}`, eq(agentWakeupRequests.agentId, agentId),
+            sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${wakeCommentId}`)).limit(1);
+          if (saved) return;
+          const [target] = await tx.select({ id: issues.id }).from(issues).innerJoin(issueComments, and(
+            eq(issueComments.issueId, issues.id), eq(issueComments.companyId, issues.companyId),
+            eq(issueComments.id, wakeCommentId!), sql`${issueComments.authorAgentId}::text = ${opts.requestedByActorId ?? ""}`,
+            isNull(issueComments.deletedAt))).where(and(eq(issues.id, savedIssueId),
+            eq(issues.companyId, agent.companyId), eq(issues.assigneeAgentId, agentId), notInArray(issues.status, ["done", "cancelled"])));
+          if (!target) return;
+        }
         await insertDeferredMessage(tx, savedIssueId, refusal, message, details);
       });
       publishQueuedCommentsUpdated(savedIssueId);
@@ -5973,7 +6002,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (invokability.reason === "paused" && admission?.onAgentPaused) { admission.onAgentPaused(); return null; }
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.
-      if (invokability.reason === "paused" && (await canSaveDeferredMessage()))
+      const agentMessageWaits = invokability.reason === "paused" && isAgentMessage();
+      if (agentMessageWaits) opts.onSkip?.("paused");
+      if (agentMessageWaits || (invokability.reason === "paused" && (await canSaveDeferredMessage())))
         throw await saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
       let waitSaved = false;
@@ -6143,7 +6174,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // system wake. Admission validates the saved user comment or board click.
               (opts.queuedCommentInterruptId ?? opts.queuedCommentRequestId) === executionWaitRequestId
                 ? undefined : eq(agentWakeupRequests.requestedByActorType,
-                    durableRequest ? opts.requestedByActorType ?? "" : "user"),
+                    durableRequest || opts.requestedByActorType === "agent" ? opts.requestedByActorType ?? "" : "user"),
               opts.queuedCommentInterruptId === executionWaitRequestId
                 ? sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt'->>'actorId' = ${opts.requestedByActorId ?? ""}`
                 : opts.queuedCommentRequestId === executionWaitRequestId ? undefined
@@ -8160,6 +8191,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               });
 
               if (throttleDecision.blocked) {
+                // Fork: the refusal ends the saved message itself. Left waiting, it would be refused again every 30 seconds.
+                if (executionWaitRequestId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: throttleNow, updatedAt: throttleNow,
+                  error: "issue_rewake_throttled" }).where(and(eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
+                  eq(agentWakeupRequests.status, "deferred_issue_execution"), eq(agentWakeupRequests.requestedByActorType, "agent")));
                 await tx.insert(agentWakeupRequests).values({
                   ...durableReceiptFields,
                   companyId: agent.companyId,
