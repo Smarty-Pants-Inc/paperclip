@@ -82,11 +82,15 @@ export async function waitForClosedTaskNote(status: Promise<string | null>, canc
 // Return this on the write only; a later read cannot reconstruct the wake decision.
 export function withClosedTaskNoteReceipt<T>(comment: T, status: string | null, canResume: boolean, cancellation?: string) {
   if (status !== "done" && status !== "cancelled") return comment;
+  return { delivery: closedTaskNoteDelivery(status, canResume, cancellation), ...comment };
+}
+
+export function closedTaskNoteDelivery(status: "done" | "cancelled", canResume: boolean, cancellation?: string) {
   const next = status === "cancelled" ? "Ask the task's human owner or another authorized board user to restore it if work should continue."
     : canResume ? "Only if the owner must act or answer: if authorized, send a follow-up with resume: true to reopen the task, or ask the task owner."
     : "Ask the task owner to reopen it if work should continue.";
   // First, because a long tool result is cut at its end.
-  return { delivery: { woken: false, reason: `issue_${status}`,
+  return { woken: false, reason: `issue_${status}`,
     message: cancellation ? `Saved as a note, not delivered: nobody was woken. ${cancellation} ${next}`
-      : `Saved as a note. The task is ${status}, so nobody was woken. ${next}` }, ...comment };
+      : `Saved as a note. The task is ${status}, so nobody was woken. ${next}` };
 }

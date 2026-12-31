@@ -176,6 +176,7 @@ import {
   afterTransactionCommit,
   agents,
   agentWakeupRequests,
+  agentMessages,
   activityLog,
   budgetIncidents,
   chatConversations,
@@ -6066,6 +6067,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Check the locked task on every attempt, before handing off or queuing the message.
           if (issue.status === "cancelled" && !receiptRequest && isNewUserMessage()) return skippedWake("issue_cancelled");
 
+          if (opts.agentMessageId) {
+            const [pending] = await tx.select({ id: agentMessages.commentId }).from(agentMessages).where(and(
+              eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.issueId, issue.id),
+              eq(agentMessages.receiverAgentId, agentId), eq(agentMessages.state, "waiting")));
+            if (!pending || issue.assigneeAgentId !== agentId || ["done", "cancelled"].includes(issue.status)) {
+              return skippedWake("message_target_changed");
+            }
+          }
           // Fork: a person wrote to this task's holder, and the task was handed on before this start was saved. Whoever holds it now hears them.
           if (issue.assigneeAgentId !== agentId && isForTheHolder(opts.requestedByActorType, payload) && !isConversation(issue) &&
               !durableRequest && !executionWaitRequestId && !taskRetryActorId && !opts.issueStateGuard) {
@@ -7648,7 +7657,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   idempotencyKey: opts.idempotencyKey ?? null,
                   finishedAt: throttleNow,
                 });
-                return skippedWake("issue_rewake_throttled");
+                // Don't let a crash between admission and the HTTP reply defeat the brake.
+                if (opts.agentMessageId) await tx.update(agentMessages).set({ state: "returned",
+                  reason: "issue_rewake_throttled", dueAt: null }).where(and(eq(agentMessages.commentId, opts.agentMessageId),
+                  eq(agentMessages.state, "waiting")));
+                return { ...skippedWake("issue_rewake_throttled"), nextAllowedAt: throttleDecision.nextAllowedAt };
               }
             }
           }
@@ -8088,6 +8101,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         },
         {
           saved: () => admission?.saved?.(),
+          skipped: opts.onAdmissionSkip,
           publishIssueActivity() {
             for (const publication of issueActivityPublications) publishActivity(publication);
           },
@@ -8370,7 +8384,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return { kind: "queued" as const, run: newRun };
     });
 
-    if (queueOutcome.kind === "skipped") return null;
+    if (queueOutcome.kind === "skipped") {
+      opts.onAdmissionSkip?.(queueOutcome.reason);
+      return null;
+    }
     admission?.saved?.();
     const newRun = queueOutcome.run;
 

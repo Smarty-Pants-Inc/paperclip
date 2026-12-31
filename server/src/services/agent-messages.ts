@@ -67,8 +67,8 @@ export async function agentMessage(db: Pick<Db, "select">, commentId: string): P
   try {
     const [message] = await db.select().from(agentMessages).where(eq(agentMessages.commentId, commentId));
     return message;
-  } catch (err) {
-    logger.warn({ err, commentId }, "could not read saved message receipt");
+  } catch {
+    logger.warn({ commentId }, "could not read saved message receipt");
     return undefined;
   }
 }

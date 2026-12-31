@@ -55,10 +55,11 @@ export type IssueWakeAdmissionOutcome<Run> =
   | { kind: "durable"; receipt: { runId: string | null } }
   | { kind: "deferred"; admitted?: boolean }
   // Internal to the locked admission. The handoff still returns null, not a receipt.
-  | { kind: "skipped"; reason: string };
+  | { kind: "skipped"; reason: string; nextAllowedAt?: Date };
 
 export type IssueWakeAdmissionEffects<Run> = {
   saved?(): void;
+  skipped?(reason: string, nextAllowedAt?: Date): void;
   publishIssueActivity(): void;
   /** Tells open task pages that a deferred message was saved; runs only after commit. */
   publishQueuedComments?(): void;
@@ -79,7 +80,8 @@ export async function admitIssueWake<Run extends RunSummary & { status: string }
   const outcome = await commit();
   if (!outcome) return null;
 
-  if (outcome.kind !== "deferred" && outcome.kind !== "skipped") effects.saved?.();
+  if (outcome.kind === "skipped") effects.skipped?.(outcome.reason, outcome.nextAllowedAt);
+  else if (outcome.kind !== "deferred") effects.saved?.();
   effects.publishIssueActivity();
   if (outcome.kind === "deferred") effects.publishQueuedComments?.();
   await effects.executeIssueActions();

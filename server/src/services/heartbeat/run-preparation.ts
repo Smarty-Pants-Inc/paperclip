@@ -810,6 +810,10 @@ export interface WakeupOptions {
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
   onSkip?: (reason: string) => void;
+  /** After commit only. A refusal inside locked admission isn't a preflight skip. */
+  onAdmissionSkip?: (reason: string, nextAllowedAt?: Date) => void;
+  /** Server-authored receipt; never read from a wake payload. */
+  agentMessageId?: string;
   /** The issue queue committed this wake without assigning a run yet. */
   onDeferredIssueWake?: () => void;
   /** Internal resume of a queue with persisted board interruption intent. */

@@ -50,8 +50,8 @@ import {
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { authorizationService } from "../services/authorization.js";
-import { agentMessage, canStartMessage, messageWake } from "../services/agent-messages.js";
-import { logger } from "../middleware/logger.js";
+import { agentMessage } from "../services/agent-messages.js";
+import { messageAnswer, startAgentMessage } from "../services/agent-message-delivery.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   addChannelMember,
@@ -966,11 +966,8 @@ export function headlessChannelsSchemasRoutes(
       }
 
       const message = agentInput ? await agentMessage(db, txResult.comment.id) : undefined;
-      if (txResult.created && message?.receiverAgentId && canStartMessage(message)) {
-        await heartbeat.wakeup(message.receiverAgentId, messageWake(message)).catch(err =>
-          logger.warn({ err, commentId: message.commentId }, "headless comment wake deferred"));
-      }
-      res.status(txResult.created ? 201 : 200).json(txResult.comment);
+      const attempt = txResult.created && message ? startAgentMessage(db, heartbeat.wakeup, message) : undefined;
+      res.status(txResult.created ? 201 : 200).json(await messageAnswer(db, txResult.comment, message, attempt));
     },
   );
 
