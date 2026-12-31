@@ -11,6 +11,7 @@ import type { EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { prepareOwedWarmSandboxStop } from "../sandbox-stop-and-retain.js";
 import { homeLeftOutHeld } from "../home-left-out.fork.js";
+import { hasFolderWithoutItsBase } from "../remote-workspace-lost-base.fork.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { errorWord } from "./native-harness-backup-store-check.fork.js";
 import { fail } from "./native-harness-object.js";
@@ -56,12 +57,12 @@ export async function hasLostConversation(db: Pick<Db, "execute">, lease: Pick<S
 export const LAST_COPY_OF_LOST_CONVERSATION_KEY = "lastCopyOfLostConversation";
 
 /** Such a sandbox is only stopped. That stop is owed and tried again like any other; once it is confirmed, nothing asks for the sandbox any more. */
-async function stopInstead(db: Db, lease: Sandbox, removal: string): Promise<void> {
+async function stopInstead(db: Db, lease: Sandbox, removal: string, folder: boolean): Promise<void> {
   const [row] = await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [LAST_COPY_OF_LOST_CONVERSATION_KEY]: true })}::jsonb` })
     .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId))).returning();
   const stopping = row && await prepareOwedWarmSandboxStop(db, row, { claimAttemptId: lease.metadata?.pendingCleanupAttemptId });
   logger.warn({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId, runId: lease.heartbeatRunId, companyId: lease.companyId, removal, stopping: Boolean(stopping) },
-    "a sandbox is kept: it has the last copy of a conversation whose save is gone");
+    folder ? "a sandbox is kept: it has the last copy of a task's folder whose save needs a base that is gone" : "a sandbox is kept: it has the last copy of a conversation whose save is gone");
 }
 
 /** Whether the lease is still the one that the caller decided about, and nobody else has begun to use its sandbox. */
@@ -77,7 +78,7 @@ async function unchanged(db: Db, lease: Sandbox): Promise<boolean> {
 }
 
 /**
- * `go`: nothing in the sandbox is the only copy that was ever opened. `keep`: it has the last copy of a lost conversation, or a save
+ * `go`: nothing in the sandbox is the only copy that was ever opened. `keep`: it has the last copy of a lost conversation or folder, or a save
  * could not be fetched or opened; the log names it.
  * `changed`: while a save was read, which takes seconds or minutes, the lease changed hands. The caller's decision is no longer true.
  * `home`: every save opens, and one of them left folders out that only this sandbox has: it is to be stopped (keepSandboxForHomeLeftOut).
@@ -85,8 +86,9 @@ async function unchanged(db: Db, lease: Sandbox): Promise<boolean> {
 export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: string, /** Somebody gave the sandbox up, or it is gone. */ givenUp = false): Promise<"go" | "keep" | "changed" | "home"> {
   let saves: Awaited<ReturnType<typeof unopenedSavesOfSandbox>> = [];
   try {
-    if (!givenUp && await hasLostConversation(db, lease)) {
-      await stopInstead(db, lease, removal);
+    const folder = !givenUp && await hasFolderWithoutItsBase(db, lease);
+    if (folder || !givenUp && await hasLostConversation(db, lease)) {
+      await stopInstead(db, lease, removal, folder);
       return "keep";
     }
     for (let round = 0; ; round += 1) {

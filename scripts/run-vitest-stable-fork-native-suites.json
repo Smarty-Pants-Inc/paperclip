@@ -14,6 +14,7 @@
   "server/src/services/native-runtime/native-lost-claim-warm-start.fork.integration.test.ts",
   "server/src/services/native-runtime/native-blocked-task-comment-wait.fork.integration.test.ts",
   "server/src/services/native-runtime/native-blocked-task-waiting-answer.fork.integration.test.ts",
+  "server/src/services/native-runtime/lost-delta-base.fork.integration.test.ts",
   "server/src/services/native-runtime/pre-turn-busy-upload.fork.integration.test.ts",
   "server/src/services/native-runtime/pre-turn-upload-takeover.fork.integration.test.ts",
   "server/src/services/native-runtime/pre-turn-busy-upload.part-2.fork.integration.test.ts",
