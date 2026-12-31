@@ -486,6 +486,12 @@ const touchDeferredWakeupStatement = preparedStatement<any, Db>((db) =>
     .prepare("heartbeat_touch_deferred_wakeup"),
 );
 
+// Only the board comments explicitly saved at a tree pause use the pause resumer.
+// It adopts the existing receipt through normal admission, including any remaining ancestor hold.
+const pauseResumeTrigger = sql`(${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')
+  or (${agentWakeupRequests.payload}#>>'{executionWait,trigger}' = 'tree_hold_released'
+    and ${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb))`;
+
 const deferredPauseLiftedStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
   db
     .select({ wake: agentWakeupRequests })
@@ -503,7 +509,7 @@ const deferredPauseLiftedStatements = preparedStatements<DeferredScopeShape, any
       shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
       isNull(agentWakeupRequests.runId),
-      sql`${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')`,
+      pauseResumeTrigger,
       sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('company.inactive', 'agent.not_invokable', 'wake_lost') or coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false))`,
       sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
       sql`(${issues.conversationAgentId} is null or ${issues.conversationUserId} = ${agentWakeupRequests.requestedByActorId} or coalesce(${agentWakeupRequests.payload}->>'mutation', '') <> 'annotation_reaction')`,
@@ -3420,7 +3426,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // receipt's reason, so it never retries in a loop here.
               // A message the reconciler saved after its wake was lost waits on no
               // hold, so the same explicit wake sends it.
-              sql`${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')`,
+              pauseResumeTrigger,
               sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('company.inactive', 'agent.not_invokable', 'wake_lost') or coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false))`,
               eq(agentWakeupRequests.requestedByActorType, "user"),
               sql`(${issues.conversationAgentId} is null or ${issues.conversationUserId} = ${agentWakeupRequests.requestedByActorId} or coalesce(${agentWakeupRequests.payload}->>'mutation', '') <> 'annotation_reaction')`,
@@ -3852,7 +3858,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const resumerPick = pick && !pick.predatesStop ? pick.wake : undefined;
     const pauseOwned = (wake: (typeof people)[number]) => {
       const wait = parseObject(wake.payload?.executionWait);
-      return wait.savedAtPauseStop === true && ["pause_lifted", "reconciler_backstop"].includes(String(wait.trigger));
+      return wait.savedAtPauseStop === true && ["pause_lifted", "tree_hold_released", "reconciler_backstop"].includes(String(wait.trigger));
     };
     const barriers = people.filter(wake => passedOver(wake) && owed(wake) && (pauseOwned(wake) || wake.id === resumerPick?.id));
     if (!barriers.length) return false;
@@ -5598,7 +5604,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               issueId,
             );
       if (activePauseHold) {
-        const treeHoldInteractionWake =
+        // A resumed receipt is not a new interaction. This gate is shared by
+        // pause release and recovery settlement, which can finish in either order.
+        const treeHoldInteractionWake = !executionWaitRequestId &&
           await isVerifiedIssueTreeControlInteractionWake(db, {
             companyId: agent.companyId,
             issueId,
