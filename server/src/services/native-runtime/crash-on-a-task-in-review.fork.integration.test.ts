@@ -7,6 +7,7 @@ import { expect } from "vitest";
 import { activityLog } from "@paperclipai/db";
 import { ANSWER, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewHeardOnce, inReviewRefused, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, times, WORDS, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
+import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js";
 
 const LIMIT = 900_000, minutes = (count: number) => new Date(Date.now() + count * 60_000);
 const monitor = (at: Date) => ({ executionPolicy: { monitor: { nextCheckAt: at.toISOString(), notes: "Look at the March file again", scheduledBy: "assignee" } } });
@@ -173,6 +174,18 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     await s.goesOn(12);
     await heardFor(s, comment, s.second, false);
     expect(await s.savedConversation(), "the first person's own conversation stands, untouched").toEqual(good);
+  }, LIMIT);
+
+  // Six times an hour the server goes on with a task by itself. Only a person does not wait for that limit, and only for their own words.
+  boxIt.each([["an agent's", false], ["a person's", true]] as const)("the limit an hour holds for an agent's comment, whoever else waits, and not for a person's: %s", async (_, byPerson) => {
+    const s = await review();
+    await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
+    const comment = await s.crashes(() => byPerson ? s.says(WORDS) : s.colleagueSays(WORDS));
+    if (!byPerson) await s.says(OTHER_WORDS, s.second);
+    await s.goesOn(12);
+    if (byPerson) return void await heardOnce(s, comment, "latestRequest");
+    expect((await s.nextRuns()).length, await s.story()).toBe(0);
+    expect((await s.holds()).map(hold => (hold.evidence.freshContinuationCheck as { kind?: string } | undefined)?.kind), await s.story()).toContain("backoff");
   }, LIMIT);
 
   boxIt("is heard while a question to a person stays open", async () => {

@@ -111,7 +111,8 @@ export async function takeCrashedConversation(tx: Db, run: Run, issueId: string)
   const contextSnapshot = { ...before, recoveryActionId: hold.id, previousRunId: crashedId, requireSameSession: true };
   // From here on it is recorded for that person, and readKeptPiCrash opens the conversation for nobody else.
   await tx.update(heartbeatRuns).set({ contextSnapshot, retryOfRunId: crashedId, responsibleUserId: fallen.person }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
-  await tx.update(issueRecoveryActions).set({ evidence: { ...hold.evidence, continuationDelivery: "delivered", continuationRunId: run.id } }).where(eq(issueRecoveryActions.id, hold.id));
+  await tx.update(issueRecoveryActions).set({ evidence: { ...hold.evidence, continuationDelivery: "delivered", continuationRunId: run.id } })
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
   Object.assign(run, { contextSnapshot, retryOfRunId: crashedId, responsibleUserId: fallen.person });
 }
 

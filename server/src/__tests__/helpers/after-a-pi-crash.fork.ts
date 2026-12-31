@@ -11,7 +11,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect } from "vitest";
-import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions,
+import { activityLog, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions,
   nativeHarnessBackups, runIdentityContexts, createDb, type Db } from "@paperclipai/db";
 import { advanceStoredTimeBesideWork } from "./advance-stored-time-beside-work.fork.js";
 import { nativeRestartFixture, realProcessIt } from "./native-restart.js";
@@ -33,6 +33,7 @@ import type { heartbeatService } from "../../services/heartbeat.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed, resetProcessRunAdmissionForTests } from "../../services/heartbeat/run-admission.js";
 import { durableNativeHarnessStorage, restoreDurableNativeHarnessBackup } from "../../services/native-runtime/native-harness-backup-storage.js";
 import { closeWarmNativeSessionsForEnvironment } from "../../services/native-runtime/native-session-executor.js";
+import { ASSIGNED_WORK_CONTINUED_ACTION } from "../../services/recovery/continuation-ledger.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../../services/recovery/ownership-invariant-report.js";
 import { reconcileRetainedWorkspaces } from "../../services/workspace-recovery.js";
 
@@ -497,6 +498,11 @@ export async function crashScene(stage: Stage) {
     pauses: async () => { ok(await admin().post(`/api/agents/${agentId}/pause`).send({})); await lifecycle().process(agentId); },
     resumes: async () => { ok(await admin().post(`/api/agents/${agentId}/resume`).send({})); await lifecycle().process(agentId); },
     /** The task has gone to another person. No route changes only that, so its record is written here. */
+    /** So many times in this hour the server has gone on with the task by itself. */
+    wentOnByItself: async (times: number) => {
+      for (let time = 0; time < times; time++) await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "heartbeat", action: ASSIGNED_WORK_CONTINUED_ACTION,
+        entityType: "issue", entityId: issueId, details: { outcome: "queued" } });
+    },
     /** Another agent's run for this person was the last one on the task. */
     goesOnFor: async (person: Person) => {
       const id = randomUUID(), { runId } = await colleagueOf(person);

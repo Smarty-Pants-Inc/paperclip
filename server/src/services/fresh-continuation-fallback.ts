@@ -1463,7 +1463,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: an earlier failed upload may now be a refused controller
   // recovery. Use the first attempt's timing, never as permission to retry.
   const transfer = coordinator?.failureDetail?.transferRetryAfterMs;
-  const personDelivery = personInput && delivery === "saved_input";
+  // Fork: for comments that go the ordinary way once more, their own writers count, not who else waits.
+  const personDelivery = (again ? again.some(one => one.writer.type === "user") : personInput) && delivery === "saved_input";
   if (signIn || ((typeof transfer === "number" || failedAtRunnerStageUpload(run))
     && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started")) {
     // Fork: a waiting person owes the provider's delay, not our spread.
@@ -1631,7 +1632,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     ...(restart ? { restartWithoutSavedInput: true } : {}),
     ...(newWork ? { awaitedTasksDone: true } : {}),
     ...(again ? { commentAgain: again.map(one => one.wakeId) } : {}),
-    failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
+    failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && (again ? personDelivery : personInput) ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     ...(preTurnWriter && !otherAnswer ? { preTurnWriter } : {}),
     ...(answer ? { resumesAnswer: true } : {}),
