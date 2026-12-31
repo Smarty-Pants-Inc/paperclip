@@ -478,6 +478,10 @@ export async function emergencyStopCompany(
   const step = (what: string, work: () => Promise<unknown>) => work()
     .catch((err: unknown) => logger.warn({ err, companyId }, `Emergency STOP could not ${what}`));
   const settle = async () => {
+    // A program can outlive its turn, so its agent need not be among the working ones below.
+    await step("stop the programs that run on after their turn", () => retryStopTransaction(() => db.transaction(async (tx) => {
+      if (await stopStands(tx, companyId, captured.stoppedAt)) await cancelPrograms(tx as unknown as Db, companyId, { pause: true });
+    })));
     // One agent a transaction: his row, and nothing of another agent's.
     await mapWithConcurrency([...new Set(captured.runsToCancel.map(({ agentId }) => agentId))], 4, agentId => step("mark a working agent as stopping",
       () => retryStopTransaction(() => db.transaction(async (tx) => {
