@@ -6,6 +6,7 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
+import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
 import { deliveredQueuedCommentIds } from "../../../services/queued-comment-delivery.js";
@@ -84,8 +85,12 @@ export async function handOverWaitingStarts(tx: Db, input: { companyId: string; 
       const stopped = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: HANDED_OVER, errorCode: "issue_reassigned",
         executionStatusDeliveryId: randomUUID(), // It never started: nothing of it is left to reconcile.
         resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"executionRecovery":{"kind":"bootstrap","providerWorkStarted":false}}'::jsonb`,
-      }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, run.status), isNull(heartbeatRuns.startedAt))).returning({ id: heartbeatRuns.id });
+      }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, run.status), isNull(heartbeatRuns.startedAt)))
+        .returning({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId });
       if (!stopped.length) continue;
+      // The run's own record says why it never began, as when the queue itself ends such a start.
+      await appendHeartbeatRunEvent(tx, { companyId, runId: run.id, agentId: stopped[0]!.agentId, eventType: "lifecycle", stream: "system", level: "warn", message: HANDED_OVER,
+        payload: { issueId, previousAssigneeAgentId: fromAgentId, currentAssigneeAgentId: toAgentId } });
     }
     ended.add(run.id);
   }

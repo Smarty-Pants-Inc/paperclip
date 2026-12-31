@@ -18,7 +18,9 @@ export async function captureInterruptionQuery(db: Db, reader: InterruptionReade
         const selection = from(...tables);
         selection.execute = async () => {
           const query = selection.toSQL() as CapturedQuery;
-          if (query.sql.includes('"heartbeat_runs"')) captured = query;
+          // The parallel wait lookup also checks heartbeat_runs. Capture the
+          // batched attempt projection, not whichever query happens to run last.
+          if (query.sql.includes('"requested_interruption_issues"')) captured = query;
           throw stop;
         };
         return selection;
