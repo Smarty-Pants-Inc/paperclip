@@ -2,7 +2,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { sessionUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lt, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lt, lte, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -49,6 +49,7 @@ import {
   sha256Digest,
 } from "./feedback-redaction.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "./run-secret-redaction.js";
+import { withoutVariableValues } from "../run-variable-values.fork.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 import { readRunSpanEvents, runSpanEventSnapshotColumns } from "./heartbeat/run-span-events.js";
 import { isObjectJournalBusyError } from "./object-byte-journal.js";
@@ -1632,7 +1633,7 @@ async function buildFeedbackTraceBundleFromRow(
       }));
 
       const sanitizedEvents = sanitizeFeedbackValue(
-        redactRun(events),
+        redactRun(events.map(withoutVariableValues)), // Fork: a run's start keeps the names of its variables only.
         state,
         "bundle.paperclipRun.events",
         MAX_TRACE_FILE_CHARS,
@@ -1810,8 +1811,10 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
       to?: Date;
       sharedOnly?: boolean;
       includePayload?: boolean;
+      readCondition?: SQL<boolean>; // Fork: the tasks the reader may open.
     }) => {
-      const filters = [eq(feedbackExports.companyId, input.companyId)];
+      const filters: SQL[] = [eq(feedbackExports.companyId, input.companyId)];
+      if (input.readCondition) filters.push(input.readCondition);
       if (input.issueId) filters.push(eq(feedbackExports.issueId, input.issueId));
       if (input.projectId) filters.push(eq(feedbackExports.projectId, input.projectId));
       if (input.targetType) filters.push(eq(feedbackExports.targetType, input.targetType));

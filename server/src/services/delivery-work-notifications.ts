@@ -39,6 +39,8 @@ export const DELIVERY_QUEUES = {
   runStartHandover: "run-start-handover",
   /** A run waits on a warm session another controller holds: that controller hands it over now. */
   nativeWarmOwnerHandover: "native-warm-owner-handover",
+  /** A company's Emergency STOP or its Resume. The hint names the company. */
+  emergencyStop: "emergency-stop",
   reattachPhase: "reattach-phase",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",
@@ -178,6 +180,7 @@ export const DELIVERY_QUEUES = {
   routineSchedules: "routine-schedules",
   coordinationDeadlines: "coordination-deadlines",
   issueMonitors: "issue-monitors",
+  githubMonitors: "github-monitors",
   agentTimers: "agent-timers",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",

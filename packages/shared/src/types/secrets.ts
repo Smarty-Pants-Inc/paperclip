@@ -408,8 +408,7 @@ export interface SecretProposalIssueRef {
 
 /**
  * Board-facing view of a secret/binding proposal. The proposed value is NEVER
- * included — secret-kind proposals expose only `valueFingerprintSha256` and
- * `valueLength`, mirroring the no-human-value-read posture (plan §Security 4).
+ * included, nor its hash or length: a short value can be guessed from either.
  */
 export interface SecretProposalView {
   id: string;
@@ -422,8 +421,6 @@ export interface SecretProposalView {
   proposedName: string | null;
   proposedKey: string | null;
   proposedDescription: string | null;
-  valueFingerprintSha256: string | null;
-  valueLength: number | null;
 
   // --- binding-kind ---
   /** Set when the binding references an existing live secret. */

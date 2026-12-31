@@ -27,6 +27,20 @@ export const createTaskKvLabelsSchema = {
   }
 } as const;
 
+export const assignmentWakeSchema = {
+  type: "object",
+  description: "The task was saved. This assignment did not start a run. A retry reports the original attempt, not the current task or what Resume will do.",
+  properties: {
+    status: { const: "not_started" },
+    reason: {
+      enum: ["assignee_paused", "budget_blocked"],
+      description: "assignee_paused: the agent was paused at the first attempt. budget_blocked: a budget limit or a project or company pause blocked that attempt. Check current status and budget before acting.",
+    },
+  },
+  required: ["status", "reason"],
+  additionalProperties: false,
+} as const;
+
 /** Canonical definition and documentation for `create_task`. */
 export const createTaskAction = {
   "id": "create_task",
@@ -264,6 +278,7 @@ export const createTaskAction = {
             "maxItems": 200,
             "uniqueItems": true
           },
+          "wake": assignmentWakeSchema,
           "task": {
             "type": "object",
             "properties": {

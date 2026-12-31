@@ -2028,22 +2028,28 @@ describePostgres("heartbeat recovery module ownership", () => {
         pluginLeaseCleanupMethod: "release",
       },
     });
-    const retriedIds: string[] = [];
+    // The first cleanups start together, in no promised order. So the capped ones hang until the fresh one is asked:
+    // it has to be asked beside them, not after them.
+    let freshAsked!: () => void;
+    let heldUp = false;
+    const fresh = new Promise<void>(resolve => { freshAsked = resolve; });
     const deps = callbacks(db);
     deps.environmentRuntime = {
       ...deps.environmentRuntime,
       isPendingCleanupWorkerReady: vi.fn(async () => true),
       retryPendingSandboxTeardown: vi.fn(async ({ lease }) => {
-        retriedIds.push(lease.id);
         if (lease.id === freshId) {
+          freshAsked();
           return { providerLeaseId: lease.providerLeaseId, state: "stopped" };
         }
+        const limit = setTimeout(() => { heldUp = true; freshAsked(); }, 5_000);
+        await fresh.finally(() => clearTimeout(limit));
         throw new Error("still unreachable");
       }),
     };
     try {
       await createHeartbeatRecovery(db, deps).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
-      expect(retriedIds[0]).toBe(freshId);
+      expect(heldUp).toBe(false);
       const [freshRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, freshId));
       expect(freshRow?.status).toBe("expired");
       expect(freshRow?.cleanupStatus).toBe("success");

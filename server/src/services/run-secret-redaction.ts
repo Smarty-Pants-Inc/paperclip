@@ -117,7 +117,9 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
   });
 }
 
+const CONVERSATION_SOURCE = "paperclipConversationSource";
 const STRIPPED_INTERNAL_RUN_KEYS = new Set<string>([
+  CONVERSATION_SOURCE,
   REGISTRY_KEY,
   OUTPUT_SECRET_KEY,
   "nativeControllerRecovery",
@@ -346,18 +348,19 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
 export function withRunRedactionHistory<T extends Record<string, unknown>>(next: T, current: unknown): T {
   const locked = asRecord(current) ?? {};
   const preserved = [REGISTRY_KEY, OUTPUT_SECRET_KEY].filter((key) => Array.isArray(locked[key]));
+  if (asRecord(locked[CONVERSATION_SOURCE])) preserved.push(CONVERSATION_SOURCE);
   return preserved.length === 0 ? next : { ...next, ...Object.fromEntries(preserved.map((key) => [key, locked[key]])) };
 }
 
 /**
- * `next` as the run's whole context, for a write that replaces it from an earlier read. Both encrypted arrays come from
- * the row as the update finds it (the update waits for a registration that holds the row), so a value registered since
- * the read is kept.
+ * `next` as the run's whole context, for a write that replaces it from an earlier read. Keep both encrypted
+ * arrays and the private conversation time bound as the update finds them, even after a concurrent registration.
  */
 export function runContextWithRedactionHistory(next: Record<string, unknown>): SQL<Record<string, unknown>> {
-  const keep = (key: string) => sql`case when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${key}'`)}) = 'array'
+  const keep = (key: string, kind: "array" | "object" = "array") => sql`case
+    when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${key}'`)}) = ${sql.raw(`'${kind}'`)}
     then jsonb_build_object(${sql.raw(`'${key}'`)}, ${heartbeatRuns.contextSnapshot} -> ${sql.raw(`'${key}'`)}) else '{}'::jsonb end`;
-  return sql<Record<string, unknown>>`(${JSON.stringify(next)}::jsonb || ${keep(REGISTRY_KEY)} || ${keep(OUTPUT_SECRET_KEY)})`;
+  return sql<Record<string, unknown>>`(${JSON.stringify(next)}::jsonb || ${keep(REGISTRY_KEY)} || ${keep(OUTPUT_SECRET_KEY)} || ${keep(CONVERSATION_SOURCE, "object")})`;
 }
 
 export function createRunOutputSecretStore(db: Db) {

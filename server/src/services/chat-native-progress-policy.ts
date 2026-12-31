@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, eq, ne, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { slackNativeProgressPolicy } from "./chat-channels/slack/native-progress.js";
 
@@ -28,7 +28,9 @@ export function nativeChatProgressPolicy(provider: string): NativeProgressPolicy
 }
 
 export function nativeProgressBaseEligible(provider: SQLWrapper, base: { state: SQLWrapper; redactedError: SQLWrapper }) {
-  return or(inArray(base.state, ["pending", "retry", "streaming", "published"]),
+  // Fork: these states never vary. Hiding them behind parameters makes PostgreSQL
+  // overestimate the global page and plan it again on every progress check.
+  return or(sql`${base.state} in ('pending', 'retry', 'streaming', 'published')`,
     and(eq(provider, "slack"), slackNativeProgressPolicy.additionalBaseEligibility(base)));
 }
 

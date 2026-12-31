@@ -95,7 +95,7 @@ export type CreateAgentData = Omit<typeof agents.$inferInsert, "companyId" | "li
 export type AgentConfigurationRecord = typeof agents.$inferSelect;
 export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions"] as const;
 export type AgentConfigurationPatch = Partial<Pick<typeof agents.$inferInsert, typeof AGENT_CONFIGURATION_FIELDS[number]>>;
-export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "permissions" | "metadata" | "status">;
+export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig" | "permissions" | "metadata" | "status">;
 
 export interface CreateAgentOptions {
   createdByAgentId?: string | null;
@@ -184,7 +184,7 @@ export function buildConfigSnapshot(
 }
 
 export function containsRedactedMarker(value: unknown): boolean {
-  if (value === REDACTED_EVENT_VALUE) return true;
+  if (typeof value === "string") return value.includes(REDACTED_EVENT_VALUE); // Fork: also inside a word.
   if (Array.isArray(value)) return value.some((item) => containsRedactedMarker(item));
   if (typeof value !== "object" || value === null) return false;
   return Object.values(value as Record<string, unknown>).some((entry) => containsRedactedMarker(entry));

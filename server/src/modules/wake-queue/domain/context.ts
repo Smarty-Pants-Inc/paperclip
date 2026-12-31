@@ -5,6 +5,7 @@
 // building the release half's promoted-run snapshot.
 
 import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
+import { HANDED_ON_FOR } from "../../../lib/queued-comment-context.js";
 import { parseObject, readNonEmptyString } from "./values.js";
 
 const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
@@ -84,6 +85,7 @@ export function wakeMustNotJoinActiveRun(
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
+    Boolean(parseObject(activeRunContext)[HANDED_ON_FOR]) || // Fork
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
     wakeChatConversationsConflict(activeRunContext, wakeContext);

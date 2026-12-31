@@ -3,8 +3,9 @@ import { chatActions, chatConversations, chatDeliveries, chatEndpointLeases, cha
   chatEndpoints, chatMessageLinks, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
+import { pinnedColumn } from "../../prepared-pins.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
-import { githubResponseExecution } from "./response-execution.js";
+import { githubResponseExecution, takesUpSettledRequest } from "./response-execution.js";
 import { readGitHubResponseRuns, runRevisitsRequest, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubResponseReconstructionIntervalMs, type GitHubResponseSweepScope as Scope } from "./response-sweep-scope.js";
 import { HttpError } from "../../../errors.js";
@@ -63,8 +64,13 @@ export function registerGitHubTerminalResponseWork(
   const waitKey = sql<string>`${GITHUB_TERMINAL_RESPONSE_DECISION_VERSION} || '|' || coalesce(${latestIssueRun.version}, 'none')
     || '|' || ${issues.status} || '|' || ${actionVersion} || '|' || ${latestPublication}`;
   async function page(scope?: Scope, cursor?: string, actionId?: string) {
+    // Fork: keep the common task lookup prepared even when the ordinary slots have filled.
+    // Other filter combinations and continuation pages must not compete for pinned slots.
+    const byIssue = scope?.issueId && !scope.deliveryId && !scope.conversationId && !scope.endpointId
+      && !scope.repositoryId && !scope.number && !cursor && !actionId;
     return db.select({
-      id: chatActions.id, companyId: chatActions.companyId, endpointId: chatActions.endpointId,
+      id: byIssue ? pinnedColumn("github.terminal-by-issue", chatActions.id) : chatActions.id,
+      companyId: chatActions.companyId, endpointId: chatActions.endpointId,
       deliveryId: chatActions.deliveryId, conversationId: chatConversations.id, issueId: issues.id,
       agentId: chatEndpoints.assignedAgentId, issueStatus: issues.status,
       deliveryCreatedAt: chatDeliveries.createdAt, repositoryId, number,
@@ -114,6 +120,9 @@ export function registerGitHubTerminalResponseWork(
   async function entry(row: Row, read: GitHubResponseRunRead): Promise<Entry | { parkable: boolean }> {
     try {
       const execution = await githubResponseExecution(db, { ...row, agentId: row.agentId!, deliveryId: row.deliveryId! }, read);
+      // The acknowledgement leaves a settled request alone unless a finished run
+      // takes it up, so without one (a queued run, say) it would stay due for ever.
+      if (row.result?.final === true && !takesUpSettledRequest(row.result, execution.runCreatedAt)) return { parkable: false };
       if (execution.continuationDeadline !== undefined) {
         const entry = pending(row);
         return { ...entry, dueAt: Math.max(entry.dueAt, execution.continuationDeadline) };

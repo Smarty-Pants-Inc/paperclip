@@ -9,120 +9,49 @@ const HEARTBEAT_RUN_SUMMARY_SECRET_PREVIEW_MAX_CHARS = 8192;
 const csHasSecretRedactionsSql = sql`jsonb_typeof("cs"."paperclip_secret_redactions") = 'array' and jsonb_array_length("cs"."paperclip_secret_redactions") > 0`;
 
 export function buildContextSnapshotLateral(safeForLegacyEncoding: boolean) {
-  if (safeForLegacyEncoding) {
-    return sql`lateral (
-      select
-        max(e.value #>> '{}') filter (where e.key = 'issueId') as "issue_id",
-        max(e.value #>> '{}') filter (where e.key = 'taskId') as "task_id",
-        max(e.value #>> '{}') filter (where e.key = 'taskKey') as "task_key",
-        max(e.value #>> '{}') filter (where e.key = 'commentId') as "comment_id",
-        max(e.value #>> '{}') filter (where e.key = 'wakeCommentId') as "wake_comment_id",
-        max(e.value #>> '{}') filter (where e.key = 'wakeReason') as "wake_reason",
-        max(e.value #>> '{}') filter (where e.key = 'wakeSource') as "wake_source",
-        max(e.value #>> '{}') filter (where e.key = 'wakeTriggerDetail') as "wake_trigger_detail",
-        max(e.value #>> '{}') filter (where e.key = 'source') as "source"
-      from jsonb_each(
-        case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-          then ${heartbeatRuns.contextSnapshot}
-          else '{}'::jsonb
-        end
-      ) as e(key, value)
-      where e.key in (
-        'issueId', 'taskId', 'taskKey', 'commentId', 'wakeCommentId',
-        'wakeReason', 'wakeSource', 'wakeTriggerDetail', 'source'
-      )
-    ) as "cs"`;
-  }
-
+  // Fork: jsonb_each spools even the large fields the page discards. The empty path
+  // opens the context once below OFFSET 0; named lookups on non-objects return null.
   return sql`lateral (
     select
-      max(e.value #>> '{}') filter (where e.key = 'issueId') as "issue_id",
-      max(e.value #>> '{}') filter (where e.key = 'taskId') as "task_id",
-      max(e.value #>> '{}') filter (where e.key = 'taskKey') as "task_key",
-      max(e.value #>> '{}') filter (where e.key = 'commentId') as "comment_id",
-      max(e.value #>> '{}') filter (where e.key = 'wakeCommentId') as "wake_comment_id",
-      max(e.value #>> '{}') filter (where e.key = 'wakeReason') as "wake_reason",
-      max(e.value #>> '{}') filter (where e.key = 'wakeSource') as "wake_source",
-      max(e.value #>> '{}') filter (where e.key = 'wakeTriggerDetail') as "wake_trigger_detail",
-      max(e.value #>> '{}') filter (where e.key = 'source') as "source",
-      (array_agg(e.value) filter (where e.key = 'paperclipSecretRedactions'))[1] as "paperclip_secret_redactions"
-    from jsonb_each(
-      case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-        then ${heartbeatRuns.contextSnapshot}
-        else '{}'::jsonb
-      end
-    ) as e(key, value)
-    where e.key in (
-      'issueId', 'taskId', 'taskKey', 'commentId', 'wakeCommentId',
-      'wakeReason', 'wakeSource', 'wakeTriggerDetail', 'source',
-      'paperclipSecretRedactions'
-    )
+      doc ->> 'issueId' as "issue_id",
+      doc ->> 'taskId' as "task_id",
+      doc ->> 'taskKey' as "task_key",
+      doc ->> 'commentId' as "comment_id",
+      doc ->> 'wakeCommentId' as "wake_comment_id",
+      doc ->> 'wakeReason' as "wake_reason",
+      doc ->> 'wakeSource' as "wake_source",
+      doc ->> 'wakeTriggerDetail' as "wake_trigger_detail",
+      doc ->> 'source' as "source"
+      ${safeForLegacyEncoding ? sql`` : sql`, doc -> 'paperclipSecretRedactions' as "paperclip_secret_redactions"`}
+    from (select ${heartbeatRuns.contextSnapshot} #> '{}' as doc offset 0) snapshot
   ) as "cs"`;
 }
 
 export function buildResultJsonLateral(summary: boolean, safeForLegacyEncoding: boolean) {
-  if (safeForLegacyEncoding) {
-    return sql`lateral (
-      select
-        max(e.value #>> '{}') filter (where e.key = 'costUsd') as "cost_usd",
-        max(e.value #>> '{}') filter (where e.key = 'cost_usd') as "cost_usd_snake",
-        max(e.value #>> '{}') filter (where e.key = 'total_cost_usd') as "total_cost_usd"
-      from jsonb_each(
-        case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
-          then ${heartbeatRuns.resultJson}
-          else '{}'::jsonb
-        end
-      ) as e(key, value)
-      where e.key in ('costUsd', 'cost_usd', 'total_cost_usd')
-    ) as "rj"`;
-  }
-
-  if (summary) {
-    const previewBound = sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_SECRET_PREVIEW_MAX_CHARS + 1);
-    return sql`lateral (
-      select
-        max(left(e.value #>> '{}', ${previewBound})) filter (where e.key = 'summary') as "summary",
-        max(left(e.value #>> '{}', ${previewBound})) filter (where e.key = 'result') as "result",
-        max(left(e.value #>> '{}', 32)) filter (where e.key = 'billingType') as "billing_type",
-        max(e.value #>> '{}') filter (where e.key = 'cacheAdjustedCostUsd') as "cache_adjusted_cost_usd",
-        max(left(e.value #>> '{}', 64)) filter (where e.key = 'costUsdExact') as "cost_usd_exact",
-        max(e.value #>> '{}') filter (where e.key = 'costUsd') as "cost_usd",
-        max(e.value #>> '{}') filter (where e.key = 'cost_usd') as "cost_usd_snake",
-        max(e.value #>> '{}') filter (where e.key = 'total_cost_usd') as "total_cost_usd",
-        (array_agg(e.value) filter (where e.key = 'providerAccounting'))[1] as "provider_accounting",
-        (array_agg(e.value) filter (where e.key = 'sourceResolvedWatchdogFold'))[1] as "source_resolved_watchdog_fold"
-      from jsonb_each(
-        case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
-          then ${heartbeatRuns.resultJson}
-          else '{}'::jsonb
-        end
-      ) as e(key, value)
-      where e.key in (
-        'summary', 'result', 'billingType', 'cacheAdjustedCostUsd', 'costUsdExact',
-        'costUsd', 'cost_usd', 'total_cost_usd', 'providerAccounting', 'sourceResolvedWatchdogFold'
-      )
-    ) as "rj"`;
-  }
-
-  const listSummaryBound = sqlPositiveIntLiteral(HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS);
+  // Fork: a result can also carry large unrelated fields. Read just the requested keys
+  // from one opened document and keep the preview bounds before the outer projection.
+  const bound = sqlPositiveIntLiteral(summary
+    ? HEARTBEAT_RUN_SUMMARY_SECRET_PREVIEW_MAX_CHARS + 1
+    : HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS);
+  const preview = safeForLegacyEncoding ? sql`` : sql`,
+    left(doc ->> 'summary', ${bound}) as "summary",
+    left(doc ->> 'result', ${bound}) as "result",
+    ${summary ? sql`
+      left(doc ->> 'billingType', 32) as "billing_type",
+      doc ->> 'cacheAdjustedCostUsd' as "cache_adjusted_cost_usd",
+      left(doc ->> 'costUsdExact', 64) as "cost_usd_exact",
+      doc -> 'providerAccounting' as "provider_accounting",
+      doc -> 'sourceResolvedWatchdogFold' as "source_resolved_watchdog_fold"` : sql`
+      left(doc ->> 'message', ${bound}) as "message",
+      left(doc ->> 'error', ${bound}) as "error"`}`;
   return sql`lateral (
     select
-      max(left(e.value #>> '{}', ${listSummaryBound})) filter (where e.key = 'summary') as "summary",
-      max(left(e.value #>> '{}', ${listSummaryBound})) filter (where e.key = 'result') as "result",
-      max(left(e.value #>> '{}', ${listSummaryBound})) filter (where e.key = 'message') as "message",
-      max(left(e.value #>> '{}', ${listSummaryBound})) filter (where e.key = 'error') as "error",
-      max(e.value #>> '{}') filter (where e.key = 'costUsd') as "cost_usd",
-      max(e.value #>> '{}') filter (where e.key = 'cost_usd') as "cost_usd_snake",
-      max(e.value #>> '{}') filter (where e.key = 'total_cost_usd') as "total_cost_usd"
-    from jsonb_each(
-      case when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
-        then ${heartbeatRuns.resultJson}
-        else '{}'::jsonb
-      end
-    ) as e(key, value)
-    where e.key in (
-      'summary', 'result', 'message', 'error', 'costUsd', 'cost_usd', 'total_cost_usd'
-    )
+      doc ->> 'costUsd' as "cost_usd",
+      doc ->> 'cost_usd' as "cost_usd_snake",
+      doc ->> 'total_cost_usd' as "total_cost_usd"
+      ${preview}
+    from (select ${heartbeatRuns.resultJson} #> '{}' as doc offset 0) result
+    offset 0
   ) as "rj"`;
 }
 

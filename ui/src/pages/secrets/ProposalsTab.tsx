@@ -19,7 +19,6 @@ import { deliveryModeForConfigPath } from "../../lib/secret-delivery";
 import { cn, relativeTime } from "../../lib/utils";
 import { EmptyState } from "../../components/EmptyState";
 import {
-  FingerprintChip,
   ProposalJustification,
   bindingEnvKey,
   bindingSecretLabel,
@@ -255,13 +254,7 @@ function PendingProposal({
                 .{" "}
               </>
             ) : null}
-            The value stays hidden and is saved exactly as the agent recorded it. Its fingerprint
-            lets you confirm it with the agent:{" "}
-            <FingerprintChip
-              fingerprint={proposal.valueFingerprintSha256}
-              length={proposal.valueLength}
-              className="align-middle text-foreground"
-            />
+            The value stays hidden and is saved exactly as the agent recorded it.
           </p>
         </div>
       ) : (

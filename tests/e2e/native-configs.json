@@ -28,6 +28,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-agent-retry-switch.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict"
     },
@@ -49,6 +53,15 @@
     {
       "config": "playwright-reasoning-display.config.ts",
       "mode": "strict"
+    },
+    {
+      "config": "playwright-no-computer-wait.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-stop-then-send.config.ts",
+      "mode": "strict",
+      "native": true
     },
     {
       "config": "playwright-composer-stop.config.ts",

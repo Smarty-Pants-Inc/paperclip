@@ -1,4 +1,5 @@
 import { piTaskChoices } from "./hire-agent.js";
+import { assignmentWakeSchema } from "./create-task.js";
 /** Canonical definition and documentation for `reassign_task`. */
 export const reassignTaskAction = {
   "id": "reassign_task",
@@ -162,6 +163,17 @@ export const reassignTaskAction = {
             },
             "maxItems": 200,
             "uniqueItems": true
+          },
+          "wake": assignmentWakeSchema,
+          "task": {
+            "type": "object",
+            "description": "The task and assignee at the committed handoff revision.",
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "assigneeActorId": { "type": "string", "minLength": 1 }
+            },
+            "required": ["id", "assigneeActorId"],
+            "additionalProperties": false
           },
           "scheduledWakeIds": {
             "type": "array",

@@ -3,9 +3,10 @@ import { cn } from "@/lib/utils";
 import { TaskChatComposerDock } from "./TaskChatComposerDock";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 
-export function TaskChatLoadingShell({ mobile, streamlined }: {
+export function TaskChatLoadingShell({ mobile, streamlined, status }: {
   mobile: boolean;
   streamlined: boolean;
+  status?: string;
 }) {
   return <div
     data-testid="task-chat-loading-frame"
@@ -34,6 +35,7 @@ export function TaskChatLoadingShell({ mobile, streamlined }: {
       <Skeleton className="h-24 w-4/5 shrink-0 self-end" />
       <Skeleton className="h-16 w-3/4 shrink-0" />
     </div>
+    {status && <div className="mx-auto w-full max-w-(--tc-shell-max-w) shrink-0 px-4 py-2 text-sm text-muted-foreground">{status}</div>}
     <TaskChatComposerDock mobile={mobile} streamlined={streamlined} placeholder>
       {mobile ? <div aria-hidden="true" data-composer-layout="phone-row" className={taskChatComposerSurfaceClasses(mobile, streamlined, true)}>
         <div className="task-chat-composer-row min-h-(--sz-44px)">

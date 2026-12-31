@@ -26,7 +26,7 @@ const REAL_GIT = "/usr/bin/git";
 // A hang guard far above the normal event-driven run; never a performance bound.
 const EVENT_HANG_GUARD_MS = 60_000;
 
-// A real Git executable whose additional checkout clone waits at an event gate
+// A real Git executable whose primary and additional clones wait at an event gate
 // the test controls, then delegates to the system Git. It records "start"
 // before waiting and records "end" only after the real Git process exits. The
 // server still sees the real Git protocol, exit statuses, and error text.
@@ -47,7 +47,7 @@ for (let i = 0; i < args.length; i += 1) {
   }
   break;
 }
-const gated = clone && target.includes(path.sep + ".paperclip-repositories" + path.sep)
+const gated = clone
   && process.env.PARALLEL_FIXTURE_DIR && process.env.PARALLEL_GATE_SOCKET;
 if (!gated) {
   const result = spawnSync(realGit, args, { stdio: "inherit", env: process.env });
@@ -110,6 +110,10 @@ type CloneEvent = {
 // it announces its end. Tests wait on these events with one hang-guard deadline.
 class CloneGate {
   readonly events: CloneEvent[] = [];
+  readonly probes: string[] = [];
+  holdProbe?: (root: string) => boolean;
+  private failures = 0;
+  private opened = false;
   private readonly sockets = new Map<number, net.Socket>();
   private readonly waiters = new Set<() => void>();
   private constructor(private readonly server: net.Server, readonly socketPath: string) {}
@@ -140,8 +144,10 @@ class CloneGate {
         if (!line) continue;
         const event = JSON.parse(line) as CloneEvent;
         this.events.push(event);
-        if (event.event === "start") this.sockets.set(event.pid, socket);
-        else if (this.sockets.get(event.pid) === socket) this.sockets.delete(event.pid);
+        if (event.event === "start") {
+          this.sockets.set(event.pid, socket);
+          if (this.opened) this.release(event);
+        } else if (this.sockets.get(event.pid) === socket) this.sockets.delete(event.pid);
         this.notify();
       }
     });
@@ -199,6 +205,30 @@ class CloneGate {
     socket.write("release\n");
   }
 
+  open() {
+    this.opened = true;
+    for (const socket of this.sockets.values()) socket.write("release\n");
+  }
+
+  async probed(root: string) {
+    this.probes.push(root);
+    this.notify();
+    if (this.holdProbe?.(root)) await this.waitForFailure(1);
+  }
+
+  waitForHeldProbe() {
+    return this.waitFor("held clone probe", () => this.probes.find(root => this.holdProbe?.(root)) ?? null);
+  }
+
+  commandFailed() {
+    // Let the caller consume the real command rejection before releasing a paused probe.
+    setImmediate(() => { this.failures++; this.notify(); });
+  }
+
+  waitForFailure(count: number) {
+    return this.waitFor(`command failure ${count}`, () => this.failures >= count ? true : null);
+  }
+
   async close() {
     for (const socket of this.sockets.values()) socket.destroy();
     this.sockets.clear();
@@ -247,7 +277,7 @@ async function origins(directory: string) {
   }
 }
 
-function sandbox(remoteCwd: string, lease: EnvironmentLease, fixtureDir: string, binDir: string, gateSocketPath: string) {
+function sandbox(remoteCwd: string, lease: EnvironmentLease, fixtureDir: string, binDir: string, gateSocketPath: string, observer?: CloneGate) {
   const transfer: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => {
     const results = [];
     for (const { operationId, files } of operations) {
@@ -269,8 +299,10 @@ function sandbox(remoteCwd: string, lease: EnvironmentLease, fixtureDir: string,
           PARALLEL_FIXTURE_DIR: fixtureDir, PARALLEL_GATE_SOCKET: gateSocketPath,
           PARALLEL_REAL_GIT: REAL_GIT, ...input.env },
         timeout: input.timeoutMs });
+      if (stdout === '{"cloneRequired":true}') await observer?.probed(input.args![2]!);
       return { ...receipt, stdout, stderr, exitCode: 0 };
     } catch (error) {
+      observer?.commandFailed();
       const { code, stdout, stderr } = error as { code?: number; stdout?: string; stderr?: string };
       return { ...receipt, exitCode: typeof code === "number" ? code : 1, stdout: stdout ?? "", stderr: stderr ?? "" };
     }
@@ -339,7 +371,7 @@ describe("parallel remote workspace repository preparation", () => {
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
 
-  async function fresh(input: { urls: string[]; refs?: Array<string | null> }) {
+  async function fresh(input: { urls: string[]; refs?: Array<string | null>; primary?: string; primaryRef?: string }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), environmentId = randomUUID(), runId = randomUUID();
     const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(directory, companyId))), provider: "s3" as const };
     await db.insert(companies).values({ id: companyId, name: "TEST workspaces", issuePrefix: `P${companyId.slice(0, 7)}` });
@@ -354,7 +386,7 @@ describe("parallel remote workspace repository preparation", () => {
     await fs.mkdir(path.join(fixtureDir, "active"), { recursive: true });
     const gate = await CloneGate.listen(path.join(fixtureDir, "gate.sock"));
     gates.push(gate);
-    const target = sandbox(await fs.mkdtemp(path.join(directory, "worker-")), lease, fixtureDir, binDir, gate.socketPath);
+    const target = sandbox(await fs.mkdtemp(path.join(directory, "worker-")), lease, fixtureDir, binDir, gate.socketPath, gate);
     const repositories = input.urls.map((repoUrl, index) => {
       const id = randomUUID();
       const ref = input.refs?.[index] ?? null;
@@ -364,14 +396,187 @@ describe("parallel remote workspace repository preparation", () => {
     });
     const workspace = await reserveRemoteWorkspace({ db, storage, companyId, issueId, agentId, runId, environmentId,
       projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
-      source: { kind: "empty" as const, repositories } });
+      source: input.primary ? { kind: "git" as const, repoUrl: input.primary, ref: input.primaryRef ?? null, repositories }
+        : { kind: "empty" as const, repositories } });
     const workspaceInput = { db, storage, runId, target, workspace, lease, deferInitialSave: true };
-    return { input: workspaceInput, target, fixtureDir, gate, repositories, companyId, issueId, agentId, environmentId, storage };
+    const workspaceParent = path.join(target.remoteCwd, ".paperclip-workspaces");
+    return { input: workspaceInput, target, fixtureDir, gate, repositories, companyId, issueId, agentId, environmentId, storage, workspaceParent };
   }
 
   async function settleInitialStaging(ready: Awaited<ReturnType<typeof prepareRemoteWorkspace>>, runId: string) {
     await joinInitialSave({ workspace: ready.workspace, runId }, readRemoteWorkspaceAuthority(ready.workspace.metadata)!);
   }
+
+  async function outcome(fixture: Awaited<ReturnType<typeof fresh>>, assertOwned?: () => Promise<void>) {
+    return prepareRemoteWorkspace({ ...fixture.input, assertOwned }).then(async ready => {
+      await settleInitialStaging(ready, fixture.input.runId);
+      return null;
+    }, (error: unknown) => error);
+  }
+
+  async function expectStagingGone(fixture: Awaited<ReturnType<typeof fresh>>) {
+    const siblings = await fs.readdir(fixture.workspaceParent);
+    expect(siblings.filter(name => name.includes(".staging-"))).toEqual([]);
+  }
+
+  const missingRef = "remote_workspace_operation_failed: operation=repository exit=1; " +
+    "remote_workspace_repository_failed: stage=checkout_ref git=ref_not_found exit=128 program=git";
+
+  it("puts no staged clone into place once ownership is lost after its clone ended", async () => {
+    const fixture = await fresh({ primary: source.urls[0], urls: [source.urls[1]!] });
+    const { gate } = fixture;
+    const lost = new Error("ownership lost between clone and install");
+    const result = outcome(fixture, async () => {
+      if (gate.ends().some(event => event.name === "two")) throw lost;
+    });
+    const starts = await gate.waitForStarts(2);
+    const other = starts.find(event => event.name === "two")!;
+    gate.release(other);
+    expect((await gate.waitForEnd(other.pid)).exitCode).toBe(0);
+    gate.open();
+    expect(await result).toBe(lost);
+    await expectStagingGone(fixture);
+    const roots = await fs.readdir(fixture.workspaceParent);
+    expect(roots).toHaveLength(1);
+    const final = path.join(fixture.workspaceParent, roots[0]!, fixture.repositories[0]!.relativePath);
+    await expect(fs.lstat(final)).rejects.toHaveProperty("code", "ENOENT");
+  }, 120_000);
+
+  it("starts no early clone that is still being probed when the primary fails", async () => {
+    const fixture = await fresh({ primary: source.urls[0], primaryRef: "missing", urls: [source.urls[1]!] });
+    const { gate } = fixture;
+    gate.holdProbe = root => root.includes(".staging-");
+    const result = outcome(fixture);
+    await gate.waitForHeldProbe();
+    gate.open();
+    expect(await result).toHaveProperty("message", "remote_workspace_operation_failed: operation=prepare exit=1; " +
+      "remote_workspace_prepare_failed: stage=checkout_ref git=ref_not_found exit=128 program=git");
+    expect(gate.starts().map(event => event.name)).toEqual(["one"]);
+    await expectStagingGone(fixture);
+  }, 120_000);
+
+  it("checks ownership after the early probe and before starting Git", async () => {
+    const fixture = await fresh({ primary: source.urls[0], urls: [source.urls[1]!] });
+    const lost = new Error("owner_lost");
+    fixture.gate.open();
+    const error = await outcome(fixture, async () => {
+      if (fixture.gate.probes.some(root => root.includes(".staging-"))) throw lost;
+    });
+    expect(error).toBe(lost);
+    expect(fixture.gate.starts().map(event => event.name)).toEqual(["one"]);
+    await expectStagingGone(fixture);
+  }, 120_000);
+
+  it("overlaps the primary with three clones and publishes all six clean at their configured commits", async () => {
+    // Only main has this blob. Inspect missing objects without asking the promisor to fetch them.
+    const blobs: string[] = [];
+    for (const repo of source.paths.slice(0, 2)) {
+      await git(repo, "branch", "selected");
+      await fs.writeFile(path.join(repo, "default-only"), "not selected");
+      await git(repo, "add", "default-only");
+      await git(repo, "commit", "-m", "default only");
+      blobs.push(await git(repo, "rev-parse", "HEAD:default-only"));
+    }
+    const fixture = await fresh({ primary: source.urls[0], primaryRef: "selected", urls: source.urls.slice(1), refs: ["selected"] });
+    const preparation = prepareRemoteWorkspace(fixture.input);
+    const first = await fixture.gate.waitForStarts(4);
+    fixture.gate.open();
+    const ready = await preparation;
+    await settleInitialStaging(ready, fixture.input.runId);
+    const events = await readEvents(fixture.fixtureDir);
+    expect(first.map(event => event.name).sort()).toEqual(["four", "one", "three", "two"]);
+    expect(maxConcurrent(events)).toBe(4);
+    expect(events.filter(event => event.event === "start")).toHaveLength(6);
+    await expectStagingGone(fixture);
+    const roots = [ready.remoteRoot, ...fixture.repositories.map(repo => path.join(ready.remoteRoot, repo.relativePath))];
+    for (const [index, root] of roots.entries()) {
+      expect(await git(root, "rev-parse", "--show-toplevel")).toBe(root);
+      expect(await git(root, "rev-parse", "HEAD")).toBe(source.heads[REPO_NAMES[index]!]);
+      expect(await git(root, "status", "--porcelain")).toBe("");
+      if (index < blobs.length) {
+        const objects = await git(root, "rev-list", "--objects", "--missing=print", "origin/main");
+        expect(objects.split("\n"), REPO_NAMES[index]).toContain(`?${blobs[index]}`);
+      }
+    }
+  }, 120_000);
+
+  it("rejects a staged clone whose place is tracked by the primary at the same URL", async () => {
+    const fixture = await fresh({ primary: source.urls[0], urls: [source.urls[0]!] });
+    const root = source.paths[0]!, place = fixture.repositories[0]!.relativePath;
+    await fs.mkdir(path.join(root, place), { recursive: true });
+    await fs.writeFile(path.join(root, place, "tracked"), "belongs to the primary");
+    await git(root, "add", "-f", place);
+    await git(root, "commit", "-m", "occupied");
+    fixture.gate.open();
+    const error = await outcome(fixture);
+    expect(error, "the staged destination was already occupied").toBeInstanceOf(Error);
+    expect(error).toHaveProperty("message", "remote_workspace_operation_failed: operation=repository exit=1; " +
+      "remote_workspace_repository_failed: stage=inspect reason=repository_place_taken");
+    expect(fixture.gate.starts()).toHaveLength(2);
+    await expectStagingGone(fixture);
+  }, 120_000);
+
+  it("waits for started clones and reports the primary failure ahead of another failure", async () => {
+    const fixture = await fresh({ primary: source.urls[0], primaryRef: "missing", urls: source.urls.slice(1, 3), refs: ["missing"] });
+    const { gate } = fixture;
+    const result = outcome(fixture).then(error => ({ error, active: gate.activeCount() }));
+    const starts = await gate.waitForStarts(3);
+    gate.release(starts.find(event => event.name === "two")!);
+    await gate.waitForFailure(1);
+    gate.release(starts.find(event => event.name === "one")!);
+    await gate.waitForFailure(2);
+    gate.open();
+    const { error, active } = await result;
+    await gate.waitForEnd(starts.find(event => event.name === "three")!.pid);
+    expect(active).toBe(0);
+    expect(error).toHaveProperty("message", "remote_workspace_operation_failed: operation=prepare exit=1; " +
+      "remote_workspace_prepare_failed: stage=checkout_ref git=ref_not_found exit=128 program=git");
+    await expectStagingGone(fixture);
+  }, 120_000);
+
+  it("stops the first early clone after its probe without hiding or retrying the second failure", async () => {
+    const fixture = await fresh({ primary: source.urls[0], urls: source.urls.slice(1, 3), refs: [null, "missing"] });
+    const { gate } = fixture;
+    gate.holdProbe = root => root.includes(".staging-") && root.endsWith("/0");
+    const result = outcome(fixture);
+    const starts = await gate.waitForStarts(2);
+    await gate.waitForHeldProbe();
+    gate.release(starts.find(event => event.name === "three")!);
+    await gate.waitForFailure(1);
+    gate.open();
+    expect(await result).toHaveProperty("message", missingRef);
+    expect(gate.starts().map(event => event.name).sort()).toEqual(["one", "three"]);
+    await expectStagingGone(fixture);
+  }, 120_000);
+
+  it("stops a later clone between probe and launch when its next sibling fails", async () => {
+    const fixture = await fresh({ primary: source.urls[0], urls: source.urls.slice(1), refs: [null, null, null, null, "missing"] });
+    const { gate } = fixture;
+    gate.holdProbe = root => root.endsWith(fixture.repositories[3]!.relativePath);
+    const result = outcome(fixture);
+    const starts = await gate.waitForStarts(4);
+    // Finish the primary first. The initial three are still at the gate, so five and six must start later.
+    gate.release(starts.find(event => event.name === "one")!);
+    await gate.waitForHeldProbe();
+    gate.open();
+    expect(await result).toHaveProperty("message", missingRef);
+    expect(gate.starts().map(event => event.name).sort()).toEqual(["four", "one", "six", "three", "two"]);
+    await expectStagingGone(fixture);
+  }, 120_000);
+
+  it("keeps the first real error in list order and starts no queued clone after failure", async () => {
+    const fixture = await fresh({ primary: source.urls[0], urls: [source.urls[1]!, "git://127.0.0.1:1/absent", ...source.urls.slice(3)],
+      refs: ["missing"] });
+    const { gate } = fixture;
+    const result = outcome(fixture);
+    const starts = await gate.waitForStarts(4);
+    gate.release(starts.find(event => event.name === "absent")!);
+    await gate.waitForFailure(1);
+    gate.open();
+    expect(await result).toHaveProperty("message", missingRef);
+    expect(gate.starts().map(event => event.name).sort()).toEqual(["absent", "four", "one", "two"]);
+    await expectStagingGone(fixture);
+  }, 120_000);
 
   it("clones four repositories concurrently and keeps their pins in source order", async () => {
     const fixture = await fresh({ urls: source.urls.slice(0, 4) });

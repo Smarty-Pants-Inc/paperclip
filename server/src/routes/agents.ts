@@ -16,6 +16,7 @@ import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
+import { shownAgentSettings } from "../lib/hidden-agent-settings.fork.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
@@ -99,6 +100,7 @@ import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
+import { stopContinuationOf } from "../services/native-runtime/cap-start.fork.js";
 import { settleStartupStop as settlePersonStartupStop, returnWakeComments as returnPersonWakeComments, returnQueuedStopInput, confirmNeverStartedStop, withdrawScheduledRetry, stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { RunsNotStoppedError } from "../services/heartbeat/run-stop-errors.js";
 import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
@@ -183,6 +185,7 @@ import { withStoredContinuationProjection } from "../services/withheld-answers.j
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
+import { unreadableTaskIds, withoutUnreadableGoals } from "./task-reader-gate.fork.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -3469,19 +3472,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!agent || typeof agent !== "object") return agent;
     // A raw row must not carry the server-only harness verification digest.
     const { harnessVerifiedDigest: _digest, harnessVerifiedAt: _verifiedAt, ...publicAgent } = agent as Record<string, unknown>;
-    if (!agent.adapterConfig || typeof agent.adapterConfig !== "object") return publicAgent as T;
-    return {
-      ...publicAgent,
-      adapterConfig: redactAgentAdapterConfig(agent.adapterConfig as Record<string, unknown>),
-    } as T;
+    return shownAgentSettings(publicAgent) as T;
   }
 
   function redactAgentConfiguration(agent: Awaited<ReturnType<typeof svc.getById>>) {
     if (!agent) return null;
+    const shown = shownAgentSettings(agent);
     return {
       ...agentConfigurationSpec(agent),
       configurationRevision: agentConfigurationRevision(agent),
-      metadata: redactEventPayload(agent.metadata),
+      metadata: shown.metadata,
       id: agent.id,
       companyId: agent.companyId,
       name: agent.name,
@@ -3490,33 +3490,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
       status: agent.status,
       reportsTo: agent.reportsTo,
       adapterType: agent.adapterType,
-      adapterConfig: redactAgentAdapterConfig(agent.adapterConfig),
-      runtimeConfig: redactEventPayload(agent.runtimeConfig),
+      adapterConfig: shown.adapterConfig,
+      runtimeConfig: shown.runtimeConfig,
       permissions: agent.permissions,
       updatedAt: agent.updatedAt,
     };
   }
 
-  function restoreRedactedAgentEnv(
-    requestedConfig: Record<string, unknown>,
-    existingConfig: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const requestedEnv = asRecord(requestedConfig.env);
-    const existingEnv = asRecord(existingConfig.env);
-    if (!requestedEnv || !existingEnv) return requestedConfig;
-
-    const restoredEnv = { ...requestedEnv };
-    for (const [key, value] of Object.entries(requestedEnv)) {
-      const binding = asRecord(value);
-      if (
-        binding?.type === "plain"
-        && binding.value === REDACTED_EVENT_VALUE
-        && Object.prototype.hasOwnProperty.call(existingEnv, key)
-      ) {
-        restoredEnv[key] = existingEnv[key];
-      }
+  // Fork: settings that a page showed come back with each hidden value as it is saved; a mark that stands for none is refused.
+  function restoreShownSettings(input: Record<string, unknown>, saved: Parameters<typeof shownAgentSettings>[0] | null, sameHarness = true) {
+    const shown = saved && shownAgentSettings(saved);
+    for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
+      if (!hasOwn(input, key)) continue;
+      const known = key !== "adapterConfig" || sameHarness;
+      input[key] = restoreAgentConfigurationRedactions(input[key], known ? saved?.[key] : undefined, known ? shown?.[key] : undefined);
     }
-    return { ...requestedConfig, env: restoredEnv };
   }
 
   function redactRevisionSnapshot(snapshot: unknown): Record<string, unknown> {
@@ -3891,21 +3879,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // agent test, restore those display-only placeholders from the
       // server-side config before validating or resolving secrets; otherwise
       // the probe treats "***REDACTED***" as a value to persist.
-      let adapterConfigForTest = inputAdapterConfig;
-      if (savedAgent) {
-        const canRestoreEnv = agentHarnessType(savedAgent.adapterType, savedAgent.adapterConfig) === agentHarnessType(type, inputAdapterConfig);
-        // Permit testing a prospective adapter switch, but do not transfer
-        // hidden values from the saved adapter into an unrelated harness.
-        if (!canRestoreEnv && Object.values(parseObject(inputAdapterConfig.env)).some(value => {
-          const binding = asRecord(value);
-          return binding?.type === "plain" && binding.value === REDACTED_EVENT_VALUE;
-        })) {
-          throw unprocessable("Re-enter environment values when testing a different adapter");
-        }
-        adapterConfigForTest = canRestoreEnv
-          ? restoreRedactedAgentEnv(inputAdapterConfig, savedAgent.adapterConfig)
-          : inputAdapterConfig;
+      const canRestoreEnv = !!savedAgent && agentHarnessType(savedAgent.adapterType, savedAgent.adapterConfig) === agentHarnessType(type, inputAdapterConfig);
+      // Permit testing a prospective adapter switch, but do not transfer
+      // hidden values from the saved adapter into an unrelated harness.
+      if (savedAgent && !canRestoreEnv && Object.values(parseObject(inputAdapterConfig.env)).some(value => {
+        const binding = asRecord(value);
+        return binding?.type === "plain" && binding.value === REDACTED_EVENT_VALUE;
+      })) {
+        throw unprocessable("Re-enter environment values when testing a different adapter");
       }
+      const tested: Record<string, unknown> = { adapterConfig: inputAdapterConfig };
+      restoreShownSettings(tested, savedAgent, canRestoreEnv);
+      let adapterConfigForTest = tested.adapterConfig as Record<string, unknown>;
       // A saved adapter that cannot run on the requested environment re-resolves
       // its runner, so testing a Claude agent on a Runner-only environment
       // tests the Runner configuration a save would produce.
@@ -4709,7 +4694,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.json(result.map((agent) => redactAgentRowForResponse(agent)));
       return;
     }
-    res.json(result.map((agent) => redactForRestrictedAgentView(agent)));
+    res.json(result.map((agent) => redactAgentRowForResponse(redactForRestrictedAgentView(agent))));
   });
 
   router.get("/instance/scheduler-heartbeats", async (req, res) => {
@@ -5184,7 +5169,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
     if (!agent || !(await canReadAgentSessions(req, res, agent))) return;
 
-    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent, closedTasks: (ids) => closedLinkThreads(req.actor, agent.companyId, ids) });
+    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent, closedTasks: (ids) => unreadableTaskIds(db, req, ids) });
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, req.actor.type === "agent" ? {
       ...state, lastError: null, stateJson: redactEventPayload(state.stateJson),
       sessionParamsJson: redactEventPayload(state.sessionParamsJson),
@@ -5201,12 +5186,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const closed = await closedLinkThreads(req.actor, agent.companyId, listed.map((session) => session.taskKey));
     const sessions = listed.filter((session) => !closed.has(session.taskKey)).map((session) => withoutSavedRunTextForSupportSession(req.actor, session));
     res.json(
-      sessions.map((session) => ({
+      await withoutUnreadableGoals(db, req, sessions.map((session) => ({
         ...session,
         ...(req.actor.type === "agent" ? { lastError: null, goalJson: redactEventPayload(session.goalJson),
           goalCapabilityJson: redactEventPayload(session.goalCapabilityJson) } : {}),
         sessionParamsJson: redactEventPayload(session.sessionParamsJson ?? null),
-      })),
+      }))),
     );
   });
 
@@ -5223,7 +5208,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Fork: what is left of the agent's last run is not told when that run was on a link thread the caller may not read.
     const [lastRun] = reset?.lastRunId ? await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, reset.lastRunId), eq(heartbeatRuns.companyId, agent.companyId))) : [];
-    const state = reset && (await closedLinkThreads(req.actor, agent.companyId, [lastRun?.issueId])).size > 0
+    const state = reset && (await unreadableTaskIds(db, req, [lastRun?.issueId])).size > 0 // Nor on any other task he may not read.
       ? { ...reset, lastRunId: null, lastRunStatus: null, stateJson: {} } : reset;
 
     await logActivity(db, {
@@ -5318,11 +5303,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(200).json({ agent: redactAgentRowForResponse(setupAgent), approval, idempotent: true });
         return;
       }
-      if (hireInput.adapterConfig && agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig)
-        === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig)) {
-        hireInput.adapterConfig = restoreRedactedAgentEnv(hireInput.adapterConfig, setupAgent.adapterConfig);
-      }
-    }
+      restoreShownSettings(hireInput, setupAgent, agentHarnessType(hireInput.adapterType ?? "process", hireInput.adapterConfig ?? {})
+        === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig));
+    } else restoreShownSettings(hireInput, null);
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
@@ -5727,6 +5710,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       runner: createRunner,
       ...createInput
     } = req.body;
+    restoreShownSettings(createInput, null);
     const agentId = setupId ?? randomUUID();
     const requestedCreateConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     if ((createInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
@@ -6464,13 +6448,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (expectedConfigurationRevision) {
       if (primaryPeer) await assertCanUpdateAgent(req, existing, "profile");
       else await assertCanConfigureAgentSetup(req, existing);
-      const displayed = redactAgentConfiguration(existing)!;
-      for (const key of ["adapterConfig", "runtimeConfig", "metadata"] as const) {
-        if (hasOwn(patchData, key)) {
-          patchData[key] = restoreAgentConfigurationRedactions(patchData[key], existing[key], displayed[key]);
-        }
-      }
     }
+    restoreShownSettings(patchData, existing);
     const requestedStatus = patchData.status;
     delete patchData.status;
     if (requestedStatus !== undefined && !["paused", "idle", "terminated"].includes(String(requestedStatus))) throw badRequest("Use an agent lifecycle command to change status");
@@ -6617,7 +6596,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         await assertCanManageInstructionsPath(req, existing);
       }
       let rawEffectiveAdapterConfig = requestedAdapterConfig
-        ? restoreRedactedAgentEnv(requestedAdapterConfig, existingAdapterConfig)
+        ? requestedAdapterConfig
         : changingAdapterOrHarness ? {} : existingAdapterConfig;
       if (requestedAdapterConfig && !changingAdapterOrHarness && !replaceAdapterConfig) {
         rawEffectiveAdapterConfig = { ...existingAdapterConfig, ...rawEffectiveAdapterConfig };
@@ -8367,7 +8346,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!requestId && !["running", "queued"].includes(existing.status)) {
       // A visible scheduled retry is still withdrawable. The locked startup reread below
       // separately fences retirement renewal if the failed run still owns the task claim.
-      if (existing.status === "failed") await withdrawRetry(existing);
+      // Fork: also of a run that ended otherwise. The server continues a turn that a limit ended, whatever its status.
+      if (["failed", "cancelled", "succeeded"].includes(existing.status)) {
+        const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
+        const withdrawn = await withdrawRetry(existing);
+        // The same Stop pressed again: the first one is written and told already.
+        if (taken === "standing" && !withdrawn) { res.json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
+        // Its continuation is opening already and ends at its start. The other two statuses are recorded below.
+        if (taken && !withdrawn && existing.status === "succeeded") await logStopActivity(existing);
+      }
       const settled = await settleStartupStop();
       if (settled) {
         // The same accepted Stop of an already-failed run that the ordinary door below records in Activity.
@@ -8391,7 +8378,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
         await db.transaction(async tx => {
-          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("update");
+          // Fork: not for update. An event append that holds the run row can need a key share of the task row.
+          if (typeof stopIssueId === "string") await tx.select({ id: issuesTable.id }).from(issuesTable).where(and(eq(issuesTable.id, stopIssueId), eq(issuesTable.companyId, existing.companyId))).for("no key update");
           // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
           const [owed] = settlement === "missed" ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
@@ -8400,7 +8388,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
               then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
           if (owed?.deferred && released) replay = released;
-          if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
+          // Fork: the turn's end was saved while this press waited for the run, and the run carries no mark of it. The receipt says that a person pressed.
+          const [late] = settlement === "release" || (confirmed && released) ? [] : await tx.select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "cancelled")));
+          if (late || (receipt && released)) await tx.insert(personStopReceipts).values({ runId })
             .onConflictDoNothing({ target: personStopReceipts.runId });
         });
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
@@ -8521,6 +8512,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const retry = await withdrawScheduledRetry(db, stopped, retryRunId => heartbeat.cancelRun(retryRunId, "Cancelled by a user", {
         expectedStatus: "scheduled_retry", resultJson: { cancelledByActorType: "user", cancelledByUserId: req.actor.userId ?? null } }));
       if (retry) await logStopActivity(retry);
+      return retry;
     }
     async function cancelStoppedRun() { if (!existing) return;
     // Re-read under the same ownership locks if setup/runtime selection changed
@@ -8571,6 +8563,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         "Heartbeat run not found",
       );
       if (!existing) return;
+      if (!(await assertRunReadAllowed(req, res, existing))) return; // Fork: as Stop asks.
       if (existing.runtimeMode !== "native" || existing.status !== "running") {
         throw conflict(
           "This runner session is no longer accepting runtime responses.",
