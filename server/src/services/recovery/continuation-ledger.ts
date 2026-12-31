@@ -1,8 +1,9 @@
-import { and, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { REFUSED_INPUT_ERRORS } from "../provider-input-codes.fork.js";
+import { runOfTaskSql } from "./task-runs.fork.js";
 import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
@@ -85,15 +86,28 @@ export async function consecutiveFreshContinuationCount(
   now = new Date(),
 ): Promise<number> {
   if (limit <= 0) return 0;
-  const runForIssue = or(
-    eq(heartbeatRuns.nativeIssueId, issueId),
-    eq(heartbeatRuns.issueId, issueId),
-    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-  );
-  const [[succeededRun], [humanComment], [humanWake], [humanRetryRun]] = await Promise.all([
+  // Fork: the caller holds the task's row. The newest records come first: without one there is nothing to count, and only what came
+  // after the oldest of them can end the series. So a task that never continued costs one look at its own records.
+  const recordedAt = sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`;
+  const records = (await db.select({ recordedAt }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId),
+    eq(issueRecoveryActions.sourceIssueId, issueId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
+    sql`${recordedAt} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'`,
+    sql`not ((${recordedAt})::timestamptz > ${new Date(now.getTime() - UNSTARTED_CONTINUATION_PATIENCE_MS).toISOString()}::timestamptz
+      and exists (select 1 from ${heartbeatRuns} unstarted where unstarted.company_id = ${companyId}
+        and unstarted.id = ${textAsUuid(sql`${issueRecoveryActions.evidence}->>'continuationRunId'`)}
+        and unstarted.status = 'failed' and ${setupFailureBeforeProviderWorkSql("unstarted")}
+        and coalesce(unstarted.error, '') not in (${sql.join(REFUSED_INPUT_ERRORS.map(code => sql`${code}`), sql`, `)})))`,
+  )).orderBy(sql`${recordedAt} desc`).limit(limit)).map(row => Date.parse(row.recordedAt)).filter(Number.isFinite);
+  if (!records.length) return 0;
+  let lastResetMs = -Infinity;
+  const left = () => records.filter(at => at > lastResetMs);
+  const reset = (raw: unknown) => { lastResetMs = Math.max(lastResetMs, toValidDate(raw)?.getTime() ?? -Infinity); };
+  const since = new Date(Math.min(...records));
+  const [[succeededRun], [humanComment], [humanWake]] = await Promise.all([
     db.select({ at: sql<Date | string | null>`max(${heartbeatRuns.finishedAt})` }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId),
-      runForIssue,
+      runOfTaskSql(companyId, issueId),
       eq(heartbeatRuns.status, "succeeded"),
       isNotNull(heartbeatRuns.finishedAt),
     )),
@@ -103,40 +117,40 @@ export async function consecutiveFreshContinuationCount(
       eq(issueComments.authorType, "user"),
       isNull(issueComments.deletedAt),
     )),
-    db.select({ at: sql<Date | string | null>`max(${agentWakeupRequests.requestedAt})` }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId),
-      eq(agentWakeupRequests.requestedByActorType, "user"),
-      ne(agentWakeupRequests.status, "cancelled"),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-    )),
-    db.select({ at: sql<Date | string | null>`max(${heartbeatRuns.createdAt})` }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId),
-      runForIssue,
-      or(
-        sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry'`,
-        sql`coalesce(${heartbeatRuns.contextSnapshot} ? 'explicitUserContinuation', false)`,
-      ),
-    )),
+    // "offset 0": the task's requests first, for the same reason (runOfTaskSql).
+    db.execute<{ at: Date | string | null }>(sql`select max(wake.requested_at) as at from (select ${agentWakeupRequests.requestedAt}
+      from ${agentWakeupRequests} where ${and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.requestedByActorType, "user"),
+        ne(agentWakeupRequests.status, "cancelled"),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      )} offset 0) wake`),
   ]);
-  let lastResetMs: number | null = null;
-  for (const raw of [succeededRun?.at, humanComment?.at, humanWake?.at, humanRetryRun?.at]) {
-    const parsed = toValidDate(raw);
-    if (parsed && (lastResetMs === null || parsed.getTime() > lastResetMs)) {
-      lastResetMs = parsed.getTime();
-    }
-  }
-  const recordedAtSql = sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`;
-  const rows = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, companyId),
-    eq(issueRecoveryActions.sourceIssueId, issueId),
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
-    sql`${recordedAtSql} ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'`,
-    lastResetMs !== null ? sql`(${recordedAtSql})::timestamptz > ${new Date(lastResetMs).toISOString()}::timestamptz` : undefined,
-    sql`not ((${recordedAtSql})::timestamptz > ${new Date(now.getTime() - UNSTARTED_CONTINUATION_PATIENCE_MS).toISOString()}::timestamptz
-      and exists (select 1 from ${heartbeatRuns} unstarted where unstarted.company_id = ${companyId}
-        and unstarted.id = ${textAsUuid(sql`${issueRecoveryActions.evidence}->>'continuationRunId'`)}
-        and unstarted.status = 'failed' and ${setupFailureBeforeProviderWorkSql("unstarted")}
-        and coalesce(unstarted.error, '') not in (${sql.join(REFUSED_INPUT_ERRORS.map(code => sql`${code}`), sql`, `)})))`,
-  )).limit(limit);
-  return rows.length;
+  for (const at of [succeededRun?.at, humanComment?.at, humanWake?.at]) reset(at);
+  if (!left().length) return 0;
+  // A person's Retry, and a run that went on for a person's message, say so only in the run's saved context, which can be megabytes.
+  // The small rows name them first: each such run has a request of that person, and an automatic repeat of one has its
+  // receipt among the task's records. Only those contexts are opened ("case" keeps that order), and only of runs since the last reset.
+  // The mark "task_retry" doesn't prove a person: an agent or a plugin can send it, alone or into a waiting run that a person's older
+  // message started, and the queue copies it onto requests of its own. It counts only when the person's request is itself a Retry.
+  // The server saves its own Retry after a restart, and an agent's Retry under a person's grant, as that person's request.
+  // The server saves no run without a request. One that has none is older history: nothing says who asked, so its context still counts.
+  const askedByAPerson = (forA?: "task_retry") => {
+    const through = (request: SQL) => sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId} and ${request}
+      and ${agentWakeupRequests.requestedByActorType} = 'user' ${forA ? sql`and ${agentWakeupRequests.reason} = ${forA}` : sql``})`;
+    return sql`(${through(sql`${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId}`)} or ${through(sql`${agentWakeupRequests.runId} = ${heartbeatRuns.id}`)})`;
+  };
+  const withoutRequest = sql`(${heartbeatRuns.wakeupRequestId} is null and not exists (select 1 from ${agentWakeupRequests}
+    where ${agentWakeupRequests.companyId} = ${companyId} and ${agentWakeupRequests.runId} = ${heartbeatRuns.id}))`;
+  const [humanRetryRun] = await db.select({ at: sql<Date | string | null>`max(${heartbeatRuns.createdAt})` }).from(heartbeatRuns).where(and(
+    runOfTaskSql(companyId, issueId, new Date(Math.max(since.getTime(), lastResetMs))),
+    sql`case when ${askedByAPerson()} or ${withoutRequest}
+        or ${heartbeatRuns.id}::text = any(array(select ${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,runId}' from ${issueRecoveryActions}
+          where ${issueRecoveryActions.companyId} = ${companyId} and ${issueRecoveryActions.sourceIssueId} = ${issueId}))
+      then coalesce(${heartbeatRuns.contextSnapshot} ? 'explicitUserContinuation', false)
+        or (${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry' and (${withoutRequest} or ${askedByAPerson("task_retry")}))
+      else false end`,
+  ));
+  reset(humanRetryRun?.at);
+  return left().length;
 }
