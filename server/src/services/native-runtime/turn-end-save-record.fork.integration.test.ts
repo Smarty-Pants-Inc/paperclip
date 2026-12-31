@@ -1,12 +1,14 @@
-// Fork: the save of a run's files at the end of its turn stands among the run's events. Real queue,
-// PostgreSQL, object store, executor, Runner and save. Only the provider and the model are stand-ins.
+// Fork: the save of a run's files at the end of its turn stands among the run's events, and the page is told that the run saves.
+// Real queue, PostgreSQL, object store, executor, Runner and save; the other server is a process of its own. Only the provider
+// and the model are stand-ins.
 import { and, asc, eq, sql } from "drizzle-orm";
-import { afterEach, expect } from "vitest";
+import { afterEach, expect, vi } from "vitest";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { activityService } from "../activity.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { executionProjectionForRun } from "../execution-projection.js";
 import { attemptNativeWorkspaceFinalization, recordNativeWorkspaceFinalizationFailure } from "./native-workspace-finalizer.js";
 
 describeEmbeddedPostgres("the save at the end of a turn", () => {
@@ -19,6 +21,11 @@ describeEmbeddedPostgres("the save at the end of a turn", () => {
   const last = async () => (await t.runs()).at(-1)!;
   const events = async (runId: string) => t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
     eq(heartbeatRunEvents.eventType, "native.workspace_save"))).orderBy(asc(heartbeatRunEvents.seq));
+  const page = async (runId: string) => {
+    const { saving, phase, label, cause } = (await executionProjectionForRun(t.db, t.companyId, runId))!;
+    return { saving, phase, label, cause };
+  };
+  const SAVING = { saving: true, phase: "finishing", label: "Saving…", cause: null };
   /** Each save takes the files out of the box in one archive, named by its operation. This is asked for the one at the end of a turn. */
   function atSave(answer: (runId: string) => Promise<boolean>) {
     t.provider.refuse = async ({ direction, from }) => {
@@ -45,16 +52,19 @@ describeEmbeddedPostgres("the save at the end of a turn", () => {
 
   boxIt("has a start and an end with the save's own times, and is no act of the agent's", async () => {
     t = await refusingSandboxTask(fixture);
-    let begun: unknown[] = [], before = 0;
-    atSave(async runId => { before = (await last()).lastOutputAt?.getTime() ?? 0; begun = await outcomes(runId); return false; });
+    let during: Awaited<ReturnType<typeof page>> | undefined, begun: unknown[] = [], before = 0;
+    atSave(async runId => { before = (await last()).lastOutputAt?.getTime() ?? 0; begun = await outcomes(runId); during = await page(runId); return false; });
     // The clock of these events is an hour ahead: whoever counts one as the agent's then says so.
     const run = await turnWith("new.created_at := new.created_at + interval '1 hour'; return new;");
     expect(begun, "the start stands before the files travel").toEqual(["started"]);
+    expect(during).toEqual(SAVING);
     const [start, end, ...more] = await events(run.id);
     expect(more).toEqual([]);
     expect(end!.payload).toMatchObject({ state: "ended", outcome: "saved", durationMs: expect.any(Number), timing: { captureMs: expect.any(Number),
       transferMs: expect.any(Number), uploadMs: expect.any(Number), publishMs: expect.any(Number), entries: expect.any(Number), byteSize: expect.any(Number) } });
     expect(JSON.stringify([start, end].map(event => [event!.message, event!.payload]))).not.toMatch(/\/|month|March|pcws/);
+    expect(await page(run.id)).toMatchObject({ phase: "completed" });
+    expect(await page(run.id)).not.toHaveProperty("saving", true);
     const after = await last();
     // The server may still write down the agent's last output. Its hour is the output's own.
     expect(after.lastOutputAt!.getTime()).toBeLessThanOrEqual(Date.parse(String(start!.payload!.startedAt)));
@@ -76,11 +86,12 @@ expect(after.lastUsefulActionAt!.getTime(), "the save is no useful act of the ag
   boxIt("says that it failed, and a second try has a start and an end of its own", async () => {
     t = await refusingSandboxTask(fixture);
     await t.writeMonthOnNextTurn();
-    let refuse = true;
-    atSave(async () => refuse);
+    let refuse = true, during: Awaited<ReturnType<typeof page>> | undefined;
+    atSave(async runId => { during = await page(runId); return refuse; });
     await t.wake();
     const { id } = await last();
     expect(await outcomes(id)).toEqual(["started", "failed"]);
+    expect(during).toEqual(SAVING);
     const again = async () => {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, id));
       const result = await attemptNativeWorkspaceFinalization({ db: t.db, runId: id,
@@ -90,9 +101,12 @@ expect(after.lastUsefulActionAt!.getTime(), "the save is no useful act of the ag
       return result.operation.status;
     };
     expect(await again()).toBe("failed");
-    refuse = false;
+    expect(await page(id), "between two tries nothing is saved").toMatchObject({ saving: undefined, label: expect.not.stringContaining("Saving") });
+    refuse = false; during = undefined;
     expect(await again()).toBe("succeeded");
+    expect(during, "the earlier failure is not the state of a try that runs").toEqual(SAVING);
     expect(await outcomes(id)).toEqual(["started", "failed", "started", "failed", "started", "saved"]);
+    expect(await page(id)).not.toHaveProperty("saving", true);
   }, 240_000);
 
   boxIt("changes nothing in the closing when it cannot be written", async () => {
@@ -104,5 +118,32 @@ expect(after.lastUsefulActionAt!.getTime(), "the save is no useful act of the ag
     expect(await outcomes(run.id)).toEqual([]);
     expect(await t.db.select({ saved: sql<string>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state'` }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, run.id))).toEqual([{ saved: "saved" }]);
+  }, 240_000);
+
+  boxIt.each([["alone", false], ["beside others", true]] as const)("is over on the page when its server dies, the server %s", async (_how, shared) => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", String(shared));
+    // A server that is gone is known to be gone after this time, instead of 90 seconds.
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "4000");
+    t = await refusingSandboxTask(fixture);
+    const other = await t.otherServer();
+    let during: Awaited<ReturnType<typeof page>> | undefined;
+    atSave(async runId => {
+      if (during) return false;
+      during = await page(runId);
+      other.child.kill("SIGKILL");
+      return false;
+    });
+    await t.writeMonthOnNextTurn();
+    void t.say("Check March.", {}, other.wakeup).catch(error => console.log("OTHER", String(error).slice(0, 600)));
+    await expect.poll(() => during !== undefined, { timeout: 120_000 }).toBe(true);
+    const { id } = await last();
+    expect(await outcomes(id), "no end was written").toEqual(["started"]);
+    // Alone, a server never has another one's save beside it: what an earlier one began is over.
+    expect(during!.saving).toBe(shared ? true : undefined);
+    await expect.poll(async () => (await page(id)).saving, { timeout: 30_000 }).toBe(undefined);
+    // Nobody stands behind this run any more. It ends here, or the next case's servers take it up.
+    await t.db.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, leaseOwner: null, leaseExpiresAt: null })
+      .where(eq(nativeRunFinalizations.runId, id));
+    await t.db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
   }, 240_000);
 });
