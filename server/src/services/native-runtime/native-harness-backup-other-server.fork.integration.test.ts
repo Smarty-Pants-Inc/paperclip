@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { nativeHarnessBackups } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
@@ -98,6 +99,30 @@ describeEmbeddedPostgres("the full read before a sandbox goes, when another serv
       scopeDigest: second.sessionScopeSha256, backupRoot })).toBe(true);
     expect(await readFile(join(backupRoot, "current", "runner", "session.jsonl"), "utf8") === last).toBe(true);
   }, 120_000);
+
+  it("goes on with a slow upload for as long as the store takes bytes, and ends one that stands still", async () => {
+    // All 17 MiB are one part, so nothing is answered before its last byte, and that takes much longer than the limit. This slow,
+    // the last blocks alone can take longer than the limit, too: nothing is read from the file any more while they go out.
+    const f = await fixture(), limitMs = 5_000, bytesPerMs = 0.6 * 1024 * 1024 / 1000;
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_FILE_PART_MIB", "128");
+    const conversation = () => randomBytes(17 * 512 * 1024).toString("hex"), kept = conversation();
+    let first = 0, last = 0;
+    f.store.taking = async (taken, part) => {
+      if (part === null) return;
+      first ||= performance.now(); last = performance.now();
+      await delay(Math.max(0, taken / bytesPerMs - (last - first)));
+    };
+    const { stamp } = await takeOverAndSave(f.db, f.binding, kept, limitMs);
+    expect(last - first).toBeGreaterThan(limitMs);
+    expect(f.store.sent()).toEqual(["POST start sum", "PUT part sum", "POST complete", "HEAD version sum"]);
+    f.store.taking = (taken, part) => part !== null && taken > 4 * 1024 * 1024 ? new Promise(() => {}) : Promise.resolve();
+    await expect(takeOverAndSave(f.db, f.binding, conversation(), limitMs)).rejects.toThrow("native_harness_storage_upload_stalled");
+    expect(Object.values(await f.receipts()).map(([status]) => status).sort()).toEqual(["current", "pending"]);
+    const backupRoot = join(f.runtimeRoot, randomUUID(), "failover-backups");
+    expect(await restoreDurableNativeHarnessBackup({ db: f.db, storage: durableNativeHarnessStorage()!, companyId: f.binding.companyId,
+      scopeDigest: stamp.sessionScopeSha256, backupRoot })).toBe(true);
+    expect(await readFile(join(backupRoot, "current", "runner", "session.jsonl"), "utf8") === kept).toBe(true);
+  }, 180_000);
 
   it("does not take the read of the old save for one of the new save that another server makes meanwhile", async () => {
     const f = await fixture(), first = await takeOverAndSave(f.db, f.binding, "turn 1\n");
