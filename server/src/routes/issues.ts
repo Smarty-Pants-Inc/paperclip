@@ -438,6 +438,7 @@ import {
 } from "../services/cloud-trial-inference.js";
 import { describeTaskCancellation, shouldWakeAssigneeForIssueComment, waitForClosedTaskNote, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
 import { refusedTaskAwaitsPerson } from "../services/refused-task-hold.fork.js";
+import { RepeatedTaskTextSave, taskTextSave } from "../services/task-text-save.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -16862,12 +16863,22 @@ export function issueRoutes(
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
+        expectedTitle,
+        expectedDescription,
+        textSaveId,
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         onBehalfOfUserId: _requestedOnBehalfOfUserId,
         ...updateFields
       } = req.body;
+      // Fork: a repeat answers without doing anything, so a save with an id is a person's and carries only the text.
+      const textSave = textSaveId === undefined ? undefined : taskTextSave(textSaveId, updateFields);
+      if (textSave && (actor.actorType !== "user" ||
+        (updateFields.title === undefined && updateFields.description === undefined) ||
+        Object.keys(req.body).some(key => !["title", "description", "expectedTitle", "expectedDescription", "textSaveId"].includes(key)))) {
+        throw unprocessable("textSaveId goes with a person's title or description only", { code: "validation_error" });
+      }
       if (
         rawCommentBody !== undefined &&
         rawSummaryBody !== undefined &&
@@ -17804,7 +17815,7 @@ export function issueRoutes(
       // A dependency block's issue.updated is its release authority. Make it
       // visible with the block so a later board decision can retire it.
       const persistTransitionActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId) ||
+        enteringReviewRequested || Boolean(reviewInteractionId) || Boolean(textSave) ||
         (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
@@ -18232,6 +18243,9 @@ export function issueRoutes(
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
+        expectedTitle,
+        expectedDescription,
+        ...(textSave ? { textSave } : {}),
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         ...(issueMutationAccess === "left_free" ? { expectedFreeTask: existing } : {}),
         actorAgentId: actor.agentId ?? null,
@@ -18315,6 +18329,15 @@ export function issueRoutes(
         const previous = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
         );
+        // Fork: only a starting text checked under the lock can safely
+        // extend the receipt's clipped value. The earlier route read can be stale.
+        if (changes.description && expectedDescription != null && previous.description != null) {
+          previous.description = expectedDescription;
+        }
+        // Fork: a text saved with an id also names the tasks it mentions now or no longer, as the later entry does.
+        if (textSave) await issueReferencesSvc.syncIssue(id, tx);
+        const mentions = textSave && updateReferenceSummaryBefore ? issueReferencesSvc.diffIssueReferenceSummary(
+          updateReferenceSummaryBefore, await issueReferencesSvc.listIssueReferenceSummary(id, tx)) : null;
         await logActivity(
           tx as unknown as Db,
           {
@@ -18340,6 +18363,12 @@ export function issueRoutes(
                 ? { resumeIntent: true, followUpRequested: true }
                 : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
+              ...(textSave ? { textSave } : {}),
+              ...summarizeIssueReferenceActivityDetails(mentions && {
+                addedReferencedIssues: mentions.addedReferencedIssues.map(summarizeIssueRelationForActivity),
+                removedReferencedIssues: mentions.removedReferencedIssues.map(summarizeIssueRelationForActivity),
+                currentReferencedIssues: mentions.currentReferencedIssues.map(summarizeIssueRelationForActivity),
+              }),
               _previous: Object.keys(changes).length > 0 ? previous : undefined,
             },
           },
@@ -18515,6 +18544,13 @@ export function issueRoutes(
           issue = await updateIssue();
         }
       } catch (err) {
+        if (err instanceof RepeatedTaskTextSave) {
+          // Fork: the page gets the task as it stands now, which can hold somebody else's later text.
+          const current = await svc.getById(id);
+          if (!current) throw notFound("Issue not found");
+          res.json({ ...stripIssueClaimTokenHash(current), changes: {}, comment: null, textSaveRepeated: true });
+          return;
+        }
         if (err instanceof HttpError && err.status === 422) {
           logger.warn(
             {
@@ -18666,7 +18702,7 @@ export function issueRoutes(
       }
 
       if (titleOrDescriptionChanged) {
-        await issueReferencesSvc.syncIssue(issue.id);
+        if (!textSave) await issueReferencesSvc.syncIssue(issue.id);
         await externalObjectsSvc.syncIssueSafely(issue.id);
       }
       const updateReferenceSummaryAfter = titleOrDescriptionChanged
@@ -18721,6 +18757,10 @@ export function issueRoutes(
         Object.entries(issueChanges).map(([key, change]) => [key, change.from]),
       );
       const hasFieldChanges = Object.keys(issueChanges).length > 0;
+      // Fork: as above, keep the locked receipt unless we checked the full starting text.
+      if (issueChanges.description && expectedDescription != null && previous.description != null) {
+        previous.description = expectedDescription;
+      }
       let workspaceChange = null;
       if (hasIssueWorkspaceAuditChange(previous)) {
         try {

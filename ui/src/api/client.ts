@@ -301,8 +301,8 @@ export const api = {
       signal: options?.signal,
       headers: { "Content-Type": "application/octet-stream", ...(options?.headers ?? {}) },
     }),
-  patch: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, { method: "PATCH", body: JSON.stringify(body), signal: options?.signal }),
+  patch: <T>(path: string, body: unknown, options?: RequestOptions & Pick<RequestInit, "keepalive">) =>
+    request<T>(path, { method: "PATCH", body: JSON.stringify(body), signal: options?.signal, keepalive: options?.keepalive }),
   delete: <T>(path: string, bodyOrOptions?: unknown, options?: RequestOptions) => {
     const requestOptions = isRequestOptions(bodyOrOptions) ? bodyOrOptions : options;
     const body = bodyOrOptions === undefined || isRequestOptions(bodyOrOptions) ? undefined : JSON.stringify(bodyOrOptions);

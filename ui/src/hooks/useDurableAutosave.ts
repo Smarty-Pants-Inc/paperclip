@@ -336,7 +336,11 @@ export function useDurableAutosave<T>(options: DurableAutosaveOptions<T>): Durab
     generations.current.set(target, job.id); jobs.current.set(target, job);
     reportPendingJobs();
     refresh(value => value + 1);
-    return execute(job);
+    const result = execute(job);
+    // A task view waits until the next microtask to distinguish a handoff
+    // from departure. Its first job may arrive after effect cleanup.
+    if (!mounted.current && !detachedWake.current) detachedWork.current();
+    return result;
   }, [client, execute, readOwner]);
   const waitingJobs = [...jobs.current.values()].filter(job => !job.saving).length;
   const auto = useAutoResend({ sourceId: options.sourceId, active: waitingJobs > 0, pendingCount: jobs.current.size,
