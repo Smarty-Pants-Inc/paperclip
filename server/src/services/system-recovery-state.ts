@@ -74,6 +74,8 @@ export const systemRecoverySchema = z.object({
     code: z.enum(recoveryFailureCodes),
     retryClass: z.enum(recoveryRetryClasses),
     evidenceFingerprint: z.string(),
+    /** Same UTC format as the lease receipt; older waits have only the action's write time. */
+    failedAt: z.string().optional(),
     sourceVerification: workspaceSourceVerificationFailureSchema.optional(),
     cause: recoveryFailureCauseSchema.optional(),
     refusal: recoveryRefusalSchema.optional().catch(undefined),
@@ -157,6 +159,7 @@ export function failSystemRecovery(
     state: retry ? failure.retryClass === "recheck_evidence" ? "awaiting_evidence" : "scheduled" : "exhausted",
     nextAttemptAt: retry ? nextAttemptAt : null,
     failure: { code: failure.code, retryClass: failure.retryClass,
+      ...(failure.code === STOP_PROOF_WAIT_CODE ? { failedAt: new Date(now).toISOString() } : {}),
       ...(sourceVerification.success ? { sourceVerification: sourceVerification.data } : {}),
       ...(cause.success ? { cause: cause.data } : {}),
       ...(refusal.success ? { refusal: refusal.data } : {}),

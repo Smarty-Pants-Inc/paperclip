@@ -37,7 +37,7 @@ import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd, resu
 import { classifyNativeWorkspaceFailure, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
 
 import { handOffExhaustedSystemRecovery, adoptSystemRecovery, loadSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
-import { SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
+import { STOP_PROOF_WAIT_CODE, SYSTEM_RECOVERY_MAX_RETRIES, createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure, type SystemRecoveryState } from "./system-recovery-state.js";
 import { saveWaitsOnEmergencyStop, stoppedForHolder } from "./own-sandbox-stop.fork.js";
 import { inspectWorkspaceRecoverySource, workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, workspaceSourceBindingFailure } from "./workspace-recovery-source.js";
 import { preserveWorkspaceSnapshot } from "./workspace-recovery-snapshot.js";
@@ -224,6 +224,33 @@ async function newerSiblingOwnsSave(db: Db, input: Source) {
   return Boolean(newer);
 }
 
+/** A stop wakes the worker. Only a new receipt on a source lease can shorten this wait;
+ * a failed recheck stamps a new lower bound, even if the same receipt is still there.
+ * This changes timing only. The save still checks the live lease before opening it. */
+function newStopReceipt(now: number) {
+  const recovery = sql`(${issueRecoveryActions.evidence}->'systemRecovery')`;
+  const confirmed = sql`l.metadata#>>'{remoteExecutionTermination,confirmedAt}'`;
+  return sql`(${recovery}->>'state' = 'awaiting_evidence'
+    and ${recovery}#>>'{failure,code}' = ${STOP_PROOF_WAIT_CODE} and ${recovery}#>>'{failure,retryClass}' = 'recheck_evidence'
+    and ${recovery}->'retriesUsed' < to_jsonb(${SYSTEM_RECOVERY_MAX_RETRIES}::int)
+    and ${recovery}->'deadlineAt' > to_jsonb(${now}::bigint)
+    and (${recovery}->>'providerCooldownAt' is null or ${recovery}->'providerCooldownAt' < ${recovery}->'nextAttemptAt')
+    and exists (select 1 from environment_leases l where l.company_id = ${heartbeatRuns.companyId}
+      and l.heartbeat_run_id = ${heartbeatRuns.id} and l.issue_id = ${issueRecoveryActions.sourceIssueId}
+      and coalesce(${heartbeatRuns.resultJson}#>'{workspaceRestoreRecovery,leaseIds}',
+        case when ${inArray(issueRecoveryActions.cause, exportCauses)} then jsonb_build_array(coalesce(
+          ${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,leaseId}', ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}')) end,
+        ${issueRecoveryActions.evidence}#>'{historicalWorkspaceSource,leaseIds}') ? l.id::text
+      and l.status = 'released' and l.cleanup_status = 'success' and l.released_at is not null
+      and l.provider <> 'local' and l.provider_lease_id is not null
+      and l.metadata->'remoteExecutionTermination' @> jsonb_build_object('schema', 'paperclip.remote-termination.v1',
+        'companyId', l.company_id, 'runId', l.heartbeat_run_id, 'leaseId', l.id, 'provider', l.provider,
+        'providerLeaseId', l.provider_lease_id, 'state', 'stopped')
+      and ${confirmed} > coalesce(${recovery}#>>'{failure,failedAt}',
+        to_char(${issueRecoveryActions.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+      and ${confirmed} <= ${new Date(now).toISOString()}))`;
+}
+
 /** Physical repair remains serialized by the existing source ownership lock.
  * Neither preservation nor cleanup creates an agent turn. */
 export async function recoverRetainedWorkspace(input: Source & { db: Db; environmentRuntime: EnvironmentRuntimeService }) {
@@ -250,8 +277,18 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
     await handOffExhaustedSystemRecovery(db, input, initial);
     return;
   }
-  if (!initial || initial.state === "complete" ||
-      (initial.nextAttemptAt !== null && initial.nextAttemptAt > Date.now())) return;
+  if (!initial || initial.state === "complete") return;
+  const now = Date.now();
+  if (initial.nextAttemptAt !== null && initial.nextAttemptAt > now) {
+    if (initial.state !== "awaiting_evidence" || initial.failure?.code !== STOP_PROOF_WAIT_CODE) return;
+    const [receipt] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId), eq(heartbeatRuns.id, input.runId)))
+      .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId),
+        workspaceRecoverySourceEligible(), not(saveWaitsOnEmergencyStop()), newStopReceipt(now)));
+    const due = Math.max(now, initial.providerCooldownAt ?? 0);
+    if (!receipt || !await updateSystemRecovery(db, input, initial, { ...initial, revision: initial.revision + 1, nextAttemptAt: due })) return;
+    if (due > now) return;
+  }
   // One physical save per source run: a newer hold of the same run whose own
   // generation is still to run or running owns the save; this one waits (R53).
   if (await newerSiblingOwnsSave(db, input)) return;
@@ -770,7 +807,8 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
       dueOnly ? dueHold : undefined,
       sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence', 'complete', 'exhausted')
         and (${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}' = 'null'::jsonb
-          or ${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}' <= to_jsonb(${now}::bigint)))`,
+          or ${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}' <= to_jsonb(${now}::bigint)
+          or ${newStopReceipt(now)}))`,
       sql`(${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' is distinct from 'recovered' or
         ${cleanup} or ${waitingInput} or ${interruptedPreparation} or ${pendingResult})`,
       cursor ? gt(issueRecoveryActions.id, cursor) : undefined,
