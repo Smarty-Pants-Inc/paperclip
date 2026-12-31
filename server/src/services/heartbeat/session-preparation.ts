@@ -330,6 +330,21 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: older servers compare the complete catalog. Keep their exact writer;
   // list-free fingerprints are read candidates only.
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
+  // Pi already applies its own account and model rules. For other managed adapters
+  // save a second exact comparison without the connection's menus. The selected
+  // model, provider, endpoint, credentials and every other setting still matter.
+  if (managedAiRuntime && !piSession) {
+    const routing = parseObjectValue(runtimeConfig.managedAiRouting);
+    if (Array.isArray(routing.models) || Array.isArray(routing.harnesses)) {
+      const selected = { ...routing };
+      if (Array.isArray(selected.models)) delete selected.models;
+      if (Array.isArray(selected.harnesses)) delete selected.harnesses;
+      const comparison = await buildEffectiveRunSessionConfigMetadata({
+        ...sessionConfigMetadataInput, effectiveAdapterConfig: { ...runtimeConfig, managedAiRouting: selected },
+      });
+      sessionConfigMetadata.offersExcludedFingerprint = comparison.fingerprint;
+    }
+  }
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
   // Fork: the switch "only managed sandboxes" decides where an agent may run, before its environment is chosen. The chosen one

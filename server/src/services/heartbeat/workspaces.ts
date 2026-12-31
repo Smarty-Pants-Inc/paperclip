@@ -2167,6 +2167,7 @@ export function sessionCatalogDigest(models: readonly unknown[]) {
   return createHash("sha256").update(stableStringifyForFingerprint(models)).digest("hex");
 }
 
+const SESSION_OFFERS_EXCLUDED_KEY = "__paperclipOffersExcludedFingerprint";
 const SESSION_CONFIG_FINGERPRINT_KEY = "__paperclipConfigFingerprint";
 
 const SESSION_CONFIG_FINGERPRINT_VERSION_KEY =
@@ -2200,6 +2201,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_OMITTED_CATALOG_KEY,
+  SESSION_OFFERS_EXCLUDED_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
@@ -2246,6 +2248,8 @@ export type EffectiveRunSessionConfigMetadata = {
   connectionSourceRunId?: string;
   /** Comparison only: the precise model list this writer left out of the fingerprint. */
   omittedCatalogDigest?: string;
+  /** Secondary comparison for managed adapters. The full fingerprint stays readable on rollback. */
+  offersExcludedFingerprint?: string;
   aiCredentialIdentity?: string;
   /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
   sharedAudience?: SharedAudienceCarry;
@@ -3424,6 +3428,8 @@ export function attachPaperclipSessionMetadataToSessionParams(
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
     if (configMetadata.omittedCatalogDigest) next[SESSION_OMITTED_CATALOG_KEY] = configMetadata.omittedCatalogDigest;
     else delete next[SESSION_OMITTED_CATALOG_KEY];
+    if (configMetadata.offersExcludedFingerprint) next[SESSION_OFFERS_EXCLUDED_KEY] = configMetadata.offersExcludedFingerprint;
+    else delete next[SESSION_OFFERS_EXCLUDED_KEY];
     next[SESSION_CONFIG_FINGERPRINT_KEY] = configMetadata.fingerprint;
     next[SESSION_CONFIG_FINGERPRINT_VERSION_KEY] = configMetadata.version;
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
@@ -3551,6 +3557,8 @@ export function resolveTaskSessionConfigFreshness(input: {
     } else if (
       storedConfig &&
       storedConfig.fingerprint !== input.configMetadata.fingerprint &&
+      !(input.configMetadata.offersExcludedFingerprint &&
+        input.taskSessionParams?.[SESSION_OFFERS_EXCLUDED_KEY] === input.configMetadata.offersExcludedFingerprint) &&
       !input.compatibleConfigMetadata?.some(candidate => candidate.version === storedConfig.version && candidate.fingerprint === storedConfig.fingerprint)
     ) {
       changedCategories = changedEffectiveRunSessionConfigCategories({
