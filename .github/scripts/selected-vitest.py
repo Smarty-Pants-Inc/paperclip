@@ -115,8 +115,10 @@ def test():
             while package != root and not (package / "package.json").is_file():
                 package = package.parent
             report = Path(tmp) / f"{index}.json"
-            code = run("pnpm", "exec", "vitest", "run", "--maxWorkers=2", "--reporter=verbose",
-                       "--reporter=json", f"--outputFile.json={report}", str(root / path), cwd=package)
+            # Positional CLI filters also match siblings such as .test.tsx.
+            code = run("node", str(root / "scripts/ci/run-selected-vitest.mjs"), "--maxWorkers=2",
+                       "--reporter=verbose", "--reporter=json", f"--outputFile.json={report}",
+                       str(root / path), cwd=package)
             try:
                 suites = json.loads(report.read_text())["testResults"]
                 tests = [t for suite in suites if Path(suite["name"]) == root / path for t in suite["assertionResults"]]
