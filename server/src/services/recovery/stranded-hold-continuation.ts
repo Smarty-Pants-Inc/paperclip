@@ -1,4 +1,5 @@
 import { continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
+import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { STALE_BLOCK_MS } from "./assigned-work-invariant.js";
 
 export const STRANDED_CONTINUATION_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -59,6 +60,10 @@ export function strandedHoldContinuesAutomatically(
   return strandedRunCauseIsTemporary(run);
 }
 
+export function failedReconciledRestore(run: Pick<StrandedHoldRun, "errorCode" | "contextSnapshot">): boolean {
+  return run.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE && run.contextSnapshot?.source === "execution.reconciled";
+}
+
 export function strandedRunCauseIsTemporary(
   run: Pick<
     StrandedHoldRun,
@@ -77,6 +82,9 @@ export function strandedRunCauseIsTemporary(
     | "runnerProfileJson"
   >,
 ): boolean {
+  // A replacement already had its bounded restore retries. Once the owner has
+  // the card, the sweep must not take it back and start a second retry chain.
+  if (failedReconciledRestore(run)) return false;
   return continuesAutomatically({ status: run.status, errorCode: run.errorCode, error: run.error,
     retryOfRunId: run.retryOfRunId ?? null, scheduledRetryReason: run.scheduledRetryReason ?? null,
     contextSnapshot: run.contextSnapshot ?? null, runnerProfileJson: run.runnerProfileJson,

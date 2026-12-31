@@ -42,7 +42,10 @@ import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archi
 import { readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
 import { isStoppedOnRequest } from "./acknowledged-native-stop.js";
 import { userStopBoundaryAt } from "./run-cancellation.js";
-import { savedInputFollowsStops } from "./saved-receipt-authority.js";
+import { personStopPressedAt, savedInputFollowsStops } from "./saved-receipt-authority.js";
+import { stopUndecided } from "./native-runtime/crash-start-stop.fork.js";
+import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
+import { crashDecisionCurrent, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
 import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { STOPPED_RUN_INPUT_WAITS_KEY } from "./stopped-run-input-waits.fork.js";
 import { readWorkspaceRecovery, verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
@@ -456,6 +459,36 @@ async function messageFollowsStop(tx: Db, issue: typeof issues.$inferSelect, run
   return newest !== null && newest > stoppedAt && await savedInputFollowsStops(tx, issue, run.agentId, newest, run.id);
 }
 
+/** A lost sandbox can leave the watchdog for opening a saved conversation beside the
+ * folder recovery. The task has only one active recovery slot. Give it up for the
+ * replacement's failures only if this delivery replaces that exact opening.
+ * Called under the fallback's task, run and recovery locks, after generation validation. */
+async function coalesceOpeningCrash(tx: Db, current: Extract<Awaited<ReturnType<typeof inspectFallback>>, { kind: "eligible" }>,
+  nextAction: string, now: Date) {
+  const { issue, run, action, system } = current;
+  if (system.intentId || run.status !== "failed" || run.errorCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE
+    || !run.nativeSessionId || run.resultJson?.firstTurnDispatchCommitted
+    || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId || issue.executionRunId || issue.checkoutRunId
+    || stopUndecided(run.resultJson) || personStopPressedAt(run) !== null) return;
+
+  const [crash] = await tx.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence })
+    .from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), systemHeldProviderCrashCondition(),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
+      sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+    )).for("update");
+  if (!crash || object(crash.evidence.crashSession).nativeSessionId !== run.nativeSessionId
+    || !crashDecisionCurrent(issue, crash.evidence)
+    || await hasNewerIssueRun(tx, { companyId: issue.companyId, issueId: issue.id, runId: run.id })) return;
+
+  await tx.update(issueRecoveryActions).set({
+    status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now, nextAction,
+    resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME, wakePolicy: null, monitorPolicy: null,
+    evidence: { ...crash.evidence, continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: action.id },
+  }).where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, crash.id)));
+}
+
 /**
  * Settles a retained-file hold whose source can never be verified. In one
  * transaction it abandons the unverified workspace epoch, resolves the hold
@@ -559,6 +592,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
+    if (evidence.continuationDelivery === "pending") {
+      await coalesceOpeningCrash(tx as unknown as Db, current, userText, now);
+    }
     if (ownsBlock && dispatchable) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));

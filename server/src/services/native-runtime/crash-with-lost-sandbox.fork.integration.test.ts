@@ -7,12 +7,15 @@ import { eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect } from "vitest";
-import { agents, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import type { AttentionFeed } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { routeApp } from "../../__tests__/helpers/route-test-harness.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { attentionRoutes } from "../../routes/attention.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
@@ -94,6 +97,36 @@ describeEmbeddedPostgres("a crash at the opening of a conversation, and then its
     expect(await t.heard(WORDS)).toBe(0);
     return fallen;
   }
+
+  boxIt("when the replacement cannot restore the folder, its failure reaches the owner once", async () => {
+    const crash = await crashed("after");
+    const replies = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+      .filter(comment => comment.authorAgentId === t.agentId).map(comment => comment.id).sort();
+    const before = await replies();
+    expect(before).toHaveLength(2);
+    t.provider.refuse = transfer => transfer.direction === "in";
+    // Exhaust the restore retries within the crash's own waiting window. Its later timeout must not be needed.
+    await minutesUntil(async () => (await holds()).some(h => h.ownerType === "board" && h.status === "active"), 20);
+    const failed = await last();
+    expect(failed.id).not.toBe(crash.id);
+    expect(failed, await story()).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed" });
+
+    const app = routeApp(t.db, { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId],
+      memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false }, attentionRoutes);
+    const cards = async () => {
+      const { body } = await request(app).get(`/api/companies/${t.companyId}/attention?view=all`).expect(200);
+      return (body as AttentionFeed).items.map(item => item.subject)
+        .filter(subject => subject.id === t.issueId || subject.metadata?.sourceIssueId === t.issueId);
+    };
+    const shown = await cards();
+    expect(shown, await story()).toEqual([expect.objectContaining({ kind: "recovery_action", href: expect.stringContaining(t.issueId),
+      title: expect.stringMatching(/saved work.*sandbox.*retry/i) })]);
+    for (let again = 0; again < 35; again++) await minute();
+    expect(await cards()).toEqual(shown);
+    expect((await last()).id).toBe(failed.id);
+    expect(await replies()).toEqual(before);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 900_000);
 
   boxIt.each(["before", "after"] as const)("gone %s its files were saved: the message is answered by itself, once", async when => {
     await crashed(when);

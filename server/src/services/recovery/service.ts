@@ -153,7 +153,7 @@ import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitOf, setupWait
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
-import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
+import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, failedReconciledRestore, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
   isNativeRunnerOwnershipHeld,
@@ -240,6 +240,7 @@ import {
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
   buildWaitingForSetupNoticeSeed,
+  REMOTE_WORKSPACE_RESTORE_NEXT_ACTION,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryEscalationNotice,
   type StrandedRecoveryNoticeSeed,
@@ -3359,6 +3360,9 @@ export function recoveryService(
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
         : setupWait ? setupWaitText(setupWaitCard(setupWait))
+        : recoveryCause === "stranded_assigned_issue" && input.latestRun && input.latestRun.agentId === input.issue.assigneeAgentId
+          && failedReconciledRestore(input.latestRun) && !savedFilesMissing(input.latestRun.error)
+          ? REMOTE_WORKSPACE_RESTORE_NEXT_ACTION
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
