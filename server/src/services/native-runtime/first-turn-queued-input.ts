@@ -527,7 +527,6 @@ export function firstTurnWakePayloadFields(payload: typeof agentWakeupRequests.p
 /** The lean `_paperclipWakeContext` fields `deferredWakeJoinsFirstTurn` reads. */
 export function firstTurnWakeContextFields(payload: typeof agentWakeupRequests.payload) {
   return sql`'wakeReason', ${payload}->'_paperclipWakeContext'->'wakeReason',
-    'conversationSessionGeneration', ${payload}->'_paperclipWakeContext'->'conversationSessionGeneration',
     'interactionId', ${payload}->'_paperclipWakeContext'->'interactionId',
     'interactionStatus', ${payload}->'_paperclipWakeContext'->'interactionStatus',
     'resumeIntent', ${payload}->'_paperclipWakeContext'->'resumeIntent',
