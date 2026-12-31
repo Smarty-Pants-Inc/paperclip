@@ -7,8 +7,8 @@ import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.
 import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
-import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_REASON } from "../native-runtime/unsaved-last-turn.fork.js";
-import { SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { lastTurnWasNotSaved, unsavedLastTurnReason } from "../native-runtime/unsaved-last-turn.fork.js";
+import { FOLDER_RESET_REASON, SERVER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { managedAiSessionIdentityCompatible, sharedGrantOtherPerson } from "../ai-connection-session.js";
 
 export const WORKSPACE_SELECTION_RESET_REASON = "the task workspace selection changed";
@@ -186,8 +186,11 @@ export async function describeFreshSessionSelection(db: Db, input: {
   const refusedReason = reason === "checkpoint_rejected" && typeof admission.refusedReason === "string" ? admission.refusedReason : undefined;
   // Fork: the last turn could not be saved. That is the cause behind each general reason.
   const general = !credentialResetReason && !refusedReason && (reportedResetReason === undefined || reportedResetReason === SERVER_RESET_REASON);
-  const unsaved = general && isUuidLike(input.taskKey) && await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
-    issueId: input.taskKey, before: run.createdAt }) ? UNSAVED_LAST_TURN_REASON : undefined;
+  // A new folder was taken because the old one, with that turn in it, could never be saved.
+  const moved = !credentialResetReason && reportedResetReason === undefined && refusedReason === FOLDER_RESET_REASON;
+  const lost = (general || moved) && isUuidLike(input.taskKey) ? await lastTurnWasNotSaved(db, { companyId: run.companyId, agentId: run.agentId,
+    issueId: input.taskKey, before: run.createdAt }) : null;
+  const unsaved = lost && (general || lost === "files") ? unsavedLastTurnReason(lost) : undefined;
   return { freshWithPriorConversation: true, reason: unsaved ?? reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }

@@ -43,14 +43,15 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
   afterEach(async () => { await t?.close(); });
 
-  /** The first box refuses the calls this names, until the returned function lets it work again. */
+  /** The first box refuses the calls this names, or every other one does, until the returned function lets it work again. */
   function refuse(when: (method: string, params: Record<string, unknown>) => boolean,
-    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" })) {
+    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" }), others = false) {
     const [box] = [...t.boxes.keys()], call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager);
     let refusing = true;
     t.pluginWorkerManager.call = (async (plugin: string, method: string, params: Record<string, unknown>, ...rest: never[]) => {
       const lease = params.lease as { providerLeaseId?: string } | undefined;
-      if (refusing && (lease?.providerLeaseId ?? params.providerLeaseId) === box && when(method, params))
+      const asked = lease?.providerLeaseId ?? params.providerLeaseId;
+      if (refusing && asked !== undefined && (asked === box) !== others && when(method, params))
         throw refusal();
       return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest);
     }) as never;
@@ -304,7 +305,9 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   async function unsavedFolder(retry: "automatic" | "button") {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-    const working = refuse(transfers);
+    // The next start gets another box at once, and fails there before any Runner exists.
+    const transfersAgain = refuse(transfers), setupAgain = refuse(writesInSetup, retry === "automatic" ? pluginRestarts : undefined, true);
+    const working = () => { transfersAgain(); setupAgain(); };
     await t.writeMonthOnNextTurn();
     await t.say("The second turn, never saved.");
     await t.drain();
@@ -317,6 +320,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     const second = runs[1]!;
     expect(second).toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId });
     const failed = retry === "automatic" ? firstMiss() : runs.slice(2).at(-1);
+    process.stdout.write(`SETUP ${JSON.stringify({ retry, heard: await t.heard(WORDS), runs: runs.map(run => [run.status, run.errorCode, run.runtimeMode, run.nativeSessionId?.slice(0, 6) ?? null, run.contextSnapshot?.forceFreshSession ?? null, (run.resultJson as any)?.executionRecovery?.kind ?? null, run.error?.slice(0, 120) ?? null]) })}\n`);
     expect(failed, "setup failed before the message reached the conversation").toMatchObject({ status: "failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     expect(await t.heard(WORDS)).toBe(0);
@@ -350,6 +354,26 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     await expect(month(fresh)).rejects.toMatchObject({ code: "ENOENT" });
   }
 
+  boxIt("answers at once in a new conversation, and both are told what is missing, when the unsaved folder stays behind", async () => {
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    refuse(transfers);
+    await t.writeMonthOnNextTurn();
+    await t.say("The second turn, never saved.");
+    await t.drain();
+    await t.finalAnswer(answer);
+    await t.say(WORDS);
+    let runs = await t.drain();
+    for (let n = 0; n < 12 && (runs.length < 3 || await waiting()); n++) runs = await oneMinuteLater();
+    const [, second, answered] = runs;
+    process.stdout.write(`ATONCE ${JSON.stringify({ notes: await newSessionNotes(answered!), runs: runs.map(run => [run.status, run.errorCode, run.runtimeMode, run.nativeSessionId?.slice(0, 6) ?? null]), continuity: answered!.runnerProfileJson?.sessionContinuity ?? null })}\n`);
+    expect(second).toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId });
+    expect(answered!.status, answered!.error ?? "the next turn").toBe("succeeded");
+    expect(await newSessionNotes(answered!)).toEqual([LOST]);
+    expect(await t.heard("look at what is there before you go on")).toBe(1);
+    await answeredOnce(second!, answered!);
+  }, 240_000);
+
   boxIt("the server's own next run answers in a new conversation when the unsaved folder stays behind", async () => {
     const { second, failed, working } = await unsavedFolder("automatic");
     working();
@@ -364,7 +388,17 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
 
   boxIt.each(["the person", "another person"])("answers the first press of %s in a new conversation when the unsaved folder stays behind", async who => {
     const { first, second, failed, working } = await unsavedFolder("button");
-    if (who === "the person") await onlyAnotherFolderLetsGo(first, failed);
+    if (who === "the person") {
+      // Here the failed start had asked for the old box and then had one of its own. Once that one has stopped, only the folder counts.
+      const its = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, failed.id)).orderBy(environmentLeases.acquiredAt);
+      const own = its.at(-1)!, set = (id: string, values: Partial<typeof environmentLeases.$inferInsert>) =>
+        t.db.update(environmentLeases).set(values).where(eq(environmentLeases.id, id));
+      process.stdout.write(`LEASES ${JSON.stringify(its.map(lease => [lease.status, lease.providerLeaseId?.slice(0, 6), Object.keys(lease.metadata ?? {})]))}\n`);
+      for (const lease of its) if (lease !== own) await set(lease.id, { heartbeatRunId: null });
+      await set(own.id, { metadata: { ...own.metadata, remoteExecutionTermination: remoteTerminationReceipt(own, { providerLeaseId: own.providerLeaseId, state: "stopped" }) } });
+      await onlyAnotherFolderLetsGo(first, failed);
+      for (const lease of its) await set(lease.id, { heartbeatRunId: failed.id, metadata: lease.metadata });
+    }
     working();
 
     let presser = t.owner;
