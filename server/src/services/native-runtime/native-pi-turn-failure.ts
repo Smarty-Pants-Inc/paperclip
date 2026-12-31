@@ -45,6 +45,7 @@ export function piRetryOutcome(decision: { applicationState: string; reasonCode:
 }
 
 const PI_ENDED = "Pi, the program that runs the agent, ended in the middle of the turn";
+const DRIVER_FOR = "The driver for ";
 const HISTORY_UNVERIFIED = "The history store did not confirm this turn, so the turn was ended";
 const SCHEDULED = " Paperclip scheduled one automatic retry.";
 const EXHAUSTED = " Paperclip does not try again by itself, because this was already its second try. The saved work is kept. ";
@@ -53,7 +54,7 @@ const CHAT_EXHAUSTED = EXHAUSTED + "Check the run, then try again in the chat.";
 
 /** The continuation document and session handoff can copy the stored error into a prompt. */
 export function withoutPiRetryNote(error: string | null): string | null {
-  if (!error || !(error.startsWith(PI_ENDED) || error.startsWith(HISTORY_UNVERIFIED))) return error;
+  if (!error || ![PI_ENDED, DRIVER_FOR + PI_ENDED, HISTORY_UNVERIFIED].some(text => error.startsWith(text))) return error;
   const note = [SCHEDULED, TASK_EXHAUSTED, CHAT_EXHAUSTED].find(text => error.endsWith(text));
   return note ? error.slice(0, -note.length) : error;
 }
@@ -100,7 +101,7 @@ export function describeNativePiTurnFailure(evidence: unknown, { during, check }
   }
   if (kind !== "ended") return null;
   const how = howEnded(reason);
-  return `${driver === true ? "The driver for " : ""}${PI_ENDED}${how ? ` (${how})` : ""}${during}. `
+  return `${driver === true ? DRIVER_FOR : ""}${PI_ENDED}${how ? ` (${how})` : ""}${during}. `
     + "That turn did not finish, so its work may be incomplete. "
     + `Before you run the same thing again, ${check}. `
     + "If it was a large script, split it into smaller ones.";

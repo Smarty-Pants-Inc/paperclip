@@ -155,6 +155,17 @@ export function createNativeRunnerLossObservation() {
   };
 }
 
+/** Keep why the turn failed on its running run, for whatever settles the run later. A failed write never fails the turn's end. */
+export async function storeNativeTurnLoss(db: Pick<Db, "update">, run: { runId: string; companyId: string },
+  { runnerLost, piTurnFailure }: { runnerLost: NativeRunnerLostEvidence | null; piTurnFailure: NativePiTurnFailure | null }): Promise<void> {
+  const loss = runnerLost ? { nativeRunnerLost: runnerLost } : piTurnFailure ? { nativePiTurnFailure: piTurnFailure } : null;
+  if (loss) await db.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(loss)}::jsonb`,
+  }).where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId),
+    eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'nativeRunnerLost')`))
+    .catch(() => undefined);
+}
+
 /** Count and name the same calls whether the whole Runner or only Pi ended. */
 function nativeOpenToolCallsText(evidence: unknown) {
   const labels = nativeRunnerLostToolCalls(evidence);

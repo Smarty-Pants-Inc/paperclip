@@ -18,7 +18,7 @@ import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
-import { createNativeRunnerLossObservation, nativePiTurnFailureMessage, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
+import { createNativeRunnerLossObservation, nativePiTurnFailureMessage, nativeRunnerLostTurnMessage, storeNativeTurnLoss } from "./native-runner-lost.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
@@ -21152,12 +21152,7 @@ async function executePaperclipNativeSessionAttempt(
       const driverLost = !sandboxDiskFullObserved && !runnerLost && input.execution.provider.kind === "pi_rpc"
         && error instanceof NativeProviderTerminalFailure && error.providerCode === "provider_turn_lost_on_restore"
         ? runnerLoss.piDriverLoss() : null;
-      const loss = runnerLost ? { nativeRunnerLost: runnerLost } : driverLost ? { nativePiTurnFailure: driverLost } : null;
-      if (loss) await input.db.update(heartbeatRuns).set({
-        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(loss)}::jsonb`,
-      }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-        eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'nativeRunnerLost')`))
-        .catch(() => undefined);
+      await storeNativeTurnLoss(input.db, input.execution.binding, { runnerLost, piTurnFailure: driverLost });
       // Ours: the Runner can die on a full disk after the run's result was accepted (its process exit names ENOSPC and
       // its restored turn fails with no provider cause). Such a failure is finalized from the accepted result, not from
       // this error, so mark the run for that finalizer to name the full disk (native-run-finalizer.ts).
@@ -22463,6 +22458,8 @@ async function executePaperclipNativeSessionAttempt(
   const piTurnFailure = input.execution.provider.kind === "pi_rpc" && terminal.runTerminalState === "failed"
     && terminal.turnTerminalState === "failed" && !sandboxDiskFull && !runnerLost && !providerExplanation
     && !unclassifiedTurnFailure && !terminalFailureOutcome.errorCode ? runnerLoss.piTurnFailure(native.turnId) : null;
+  // Fork: the save of the work folder comes next. When it fails, the run is settled later from its record, without this result.
+  await storeNativeTurnLoss(input.db, input.execution.binding, { runnerLost, piTurnFailure });
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,

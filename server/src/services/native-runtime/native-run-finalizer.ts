@@ -1785,7 +1785,7 @@ export async function finalizeNativeRun(input: {
   workspaceFinalizeStatus: "succeeded" | "failed";
 
   onlyWhenDue?: boolean;
-  /** The live heartbeat stores the adapter result only after the decision. */
+  /** The live heartbeat knows it also when the reason could not be stored on the run. */
   piTurnFailed?: boolean;
   /** Reconciliation owns terminal run projection; the live heartbeat does it afterward. */
   projectRunStatus?: boolean;
