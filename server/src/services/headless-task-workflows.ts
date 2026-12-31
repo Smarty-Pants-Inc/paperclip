@@ -210,6 +210,7 @@ export async function assignTask(
     if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: resolvedAgentId, status: nextStatus }, opts?.actorRunId ?? null);
 
     if (clearingLease) {
+      if (issue.executionRunId && issue.monitorNextCheckAt) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
     }
     if (resolvedAgentId === null && nextStatus === "todo" && issue.channelId) {

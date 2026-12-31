@@ -1099,6 +1099,11 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       }
 
       const row = await db.transaction(async (tx) => {
+        // A recovery deadline parked in an archived private project can
+        // become actionable with no change to its task or the run holding it.
+        if (updates.archivedAt !== undefined || updates.visibility !== undefined) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+        }
         if (updates.visibility !== undefined) {
           await notifyStatusCardIssueChange(tx, existingProject.companyId);
           await notifyChatInboundWakeNotices(tx, { companyId: existingProject.companyId });
