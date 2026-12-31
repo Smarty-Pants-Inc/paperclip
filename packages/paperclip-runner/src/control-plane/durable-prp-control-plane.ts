@@ -458,7 +458,7 @@ export interface DurablePrpCheckpoint {
   /** First write for a run, or retry after a failed write, replaces the checkpoint atomically. */
   readonly reset: boolean;
   readonly workCommandIds: readonly string[];
-  restoreSessionDirectory(root: string): void;
+  restoreSessionDirectory(root: string, onProjection?: JournalProjection): void;
 }
 
 type CheckpointHeader = {
@@ -768,16 +768,26 @@ function buildCheckpointWithDelta(
     recoveryEvidence: snapshot.recoveryEvidence,
     predecessor: snapshot.predecessor,
     workCommandIds: snapshot.workCommandIds,
-    restoreSessionDirectory(root) {
+    restoreSessionDirectory(root, onProjection) {
       mkdirSync(root, { recursive: true, mode: 0o700 });
       verifyPrivateDirectory(root);
       const directory = resolve(root, "control-plane");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       verifyPrivateDirectory(directory);
-      atomicPrivateWrite(resolve(directory, "control-plane-state.json"), JSON.stringify(checkpointState(materialized()).state));
+      writeProjection(directory, checkpointState(materialized()).state, onProjection);
     },
   };
   return { checkpoint, written: delta.written };
+}
+
+// A receipt is evidence about this writer's inode, not whatever happens to be at
+// the destination afterwards. Only ordinary (non-transition) journals qualify.
+type JournalProjection = (stats: import("node:fs").BigIntStats, identity: DurableRecoveryIdentity) => void;
+
+function writeProjection(directory: string, state: StoredCoreState, onProjection?: JournalProjection): void {
+  atomicPrivateWrite(resolve(directory, "control-plane-state.json"), JSON.stringify(state),
+    onProjection && state.schema === coreStateSchema && !state.warmTransition && !state.stagedRunAttachment
+      ? stats => onProjection(stats, state.identity) : undefined);
 }
 
 function sameHeaderMetadata(previous: StoredCoreState, candidate: StoredCoreState): boolean {
@@ -1170,13 +1180,13 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
     predecessor: state.identity.runId === runId ? null
       : { runId: state.identity.runId, normalizedSessionId: state.identity.normalizedSessionId },
     workCommandIds,
-    restoreSessionDirectory(root) {
+    restoreSessionDirectory(root, onProjection) {
       mkdirSync(root, { recursive: true, mode: 0o700 });
       verifyPrivateDirectory(root);
       const directory = resolve(root, "control-plane");
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       verifyPrivateDirectory(directory);
-      atomicPrivateWrite(resolve(directory, "control-plane-state.json"), JSON.stringify(checkpointState(records).state));
+      writeProjection(directory, checkpointState(records).state, onProjection);
     },
   };
 }
@@ -2828,7 +2838,7 @@ function syncParentDirectory(path: string): void {
   }
 }
 
-export function atomicPrivateWrite(path: string, contents: string): void {
+export function atomicPrivateWrite(path: string, contents: string, onWrite?: (stats: import("node:fs").BigIntStats) => void): void {
   const temporary = resolve(
     dirname(path),
     `.${path.split(/[\\/]/).at(-1)}.${randomUUID()}.tmp`,
@@ -2849,11 +2859,17 @@ export function atomicPrivateWrite(path: string, contents: string): void {
     verifyPrivateRegularFile(fstatSync(descriptor), temporary);
     writeFileSync(descriptor, contents, "utf8");
     fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = null;
+    if (!onWrite || process.platform === "win32") {
+      closeSync(descriptor);
+      descriptor = null;
+    }
     renameSync(temporary, path);
     created = false;
     syncParentDirectory(path);
+    if (descriptor !== null && onWrite) {
+      // The optional fast path must never turn a successful commit into a failure.
+      try { onWrite(fstatSync(descriptor, { bigint: true })); } catch { /* no receipt */ }
+    }
   } finally {
     if (descriptor !== null) closeSync(descriptor);
     if (created) {
@@ -3047,7 +3063,7 @@ class DurableCoreStore {
     return result;
   }
 
-  useExternalPersistence(): void {
+  useExternalPersistence(onMarker?: (stats: import("node:fs").BigIntStats) => void): void {
     this.assertWritable();
     this.#pendingEvent = null;
     ++this.#writeRevision;
@@ -3055,7 +3071,7 @@ class DurableCoreStore {
       atomicPrivateWrite(this.path, JSON.stringify({
         schema: externalCoreStateSchema,
         identity: this.#state.identity,
-      }));
+      }), onMarker);
     } catch (error) {
       this.#writeIndeterminate = true;
       throw error;
@@ -3405,6 +3421,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
 }
 
 class AuthorityConnection {
+  readonly attachment = Symbol();
   pendingChallenge: PendingChallenge | null = null;
   secureChannel: SecureChannel | null = null;
   authStage: PrpAuthStage | null = null;
@@ -4033,11 +4050,12 @@ export class DurablePrpControlPlane {
   }
 
   setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
-    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null> }): void {
+    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null>;
+      onMarker?: (stats: import("node:fs").BigIntStats) => void }): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
-    this.#store.useExternalPersistence();
+    this.#store.useExternalPersistence(options?.onMarker);
     this.#persistCheckpoint = persist;
     this.#loadPersistedRecord = options?.loadRecord ?? null;
     this.#publishedState = this.#captureCheckpointAndPublication().published;
@@ -4442,6 +4460,15 @@ export class DurablePrpControlPlane {
 
   activeRunnerProtocolVersion(): number | null {
     return this.#eventOwner?.lease?.protocolVersion ?? null;
+  }
+
+  /** In-memory identity of the authenticated writer. Even a reconnect gets a new token. */
+  activeRunnerAttachment(): symbol | undefined {
+    const owner = this.#eventOwner;
+    if (!owner?.secureChannel || !owner.lease || owner.replayOnly || !this.#connections.has(owner)
+      || this.#protocolIntegrityError || owner.lease.revokedAt !== null || owner.lease.expiresAtUnixMs <= Date.now()
+      || !canonicalJsonEqual(this.#store.state.leases[owner.lease.credentialId], owner.lease)) return undefined;
+    return owner.attachment;
   }
 
   activeRunnerConnectionCount(): number {

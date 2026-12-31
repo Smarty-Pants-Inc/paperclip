@@ -1,3 +1,4 @@
+import { liveRunnerProjectionMiss } from "./live-runner-projection.js";
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
@@ -1445,6 +1446,8 @@ export function canFastPathWarmSessionAttach(input: Parameters<typeof explainFas
 }
 
 type WarmNativeSession = {
+  responsibleUserId?: string | null;
+  liveConnection?: symbol;
   ingressOwner?: NativeWarmIngressOwner;
   onReleased: () => void;
   sessionCheckpointPersisted?: (snapshot: PersistedNativeSession) => void;
@@ -11001,6 +11004,77 @@ export function nativeControllerMigrationDescriptor(execution: NativeExecutionIn
   };
 }
 
+// The session map is keyed by company, agent, workspace, provider and session.
+// Neither the issue nor the responsible person is part of that key.
+const liveRunnerPlanes = new WeakMap<NativeSession, DurablePrpControlPlane>();
+
+async function liveRunnerMigration(input: {
+  db: Db; execution: NativeExecutionInput; runnerExecutionTarget?: AdapterExecutionTarget | null;
+}, ownerRunId: string | undefined) {
+  const { db, execution, runnerExecutionTarget: target } = input;
+  const { companyId, agentId, issueId, runId } = execution.binding;
+  const scope = nativeSessionScopeKey(execution);
+  const entry = warmNativeSessions.get(scope);
+  if (!ownerRunId || !entry || ownerRunId === runId || entry.runId !== ownerRunId) return "no_live_owner";
+  if (!issueId || entry.issueId !== issueId) return "task_changed";
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || !entry.providerLeaseId
+    || entry.providerLeaseId !== sandboxProviderLeaseId(target) || !entry.environmentId || entry.environmentId !== target.environmentId
+    || entry.sandboxProcessRestartKey !== sandboxProcessRestartKey(target) || entry.companyId !== companyId
+    || entry.agentId !== agentId || entry.normalizedSessionId !== nativeSessionKey(execution)) return "scope_changed";
+
+  const root = scopedRunnerdStateRoot(execution);
+  const { ownerToken, session } = entry;
+  const plane = liveRunnerPlanes.get(session);
+  if (!plane || entry.released || entry.controllerDetachedForRestart) return "not_attached";
+  // Preserve the archive fence. A cleanup marker, local Runner state or a
+  // plugin receipt always belongs to the ordinary verifier.
+  await assertRetainedNativeSourceArchiveSettled(db, { companyId, issueId, stateKey: basename(root) });
+  // Keep migration's invalidation of any earlier claim's bootstrap evidence.
+  await captureClaimTimeRemoteBootstrapProof(input);
+  const rows = await db.select({
+    id: heartbeatRuns.id, status: heartbeatRuns.status, person: heartbeatRuns.responsibleUserId,
+    runner: heartbeatRuns.runnerInstanceId,
+    saved: sql<unknown>`case when ${heartbeatRuns.id} = ${ownerRunId} then ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput' end`,
+    enabled: sql<boolean>`coalesce((${agents.adapterConfig}->'runnerLiveStateReuse') = 'true'::jsonb, true)`,
+  }).from(heartbeatRuns).innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
+    .where(and(inArray(heartbeatRuns.id, [runId, ownerRunId]), eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.nativeSessionId, entry.normalizedSessionId), eq(heartbeatRuns.runtimeMode, "native")));
+  const next = rows.find(row => row.id === runId);
+  const prior = rows.find(row => row.id === ownerRunId);
+  if (!prior || !next || next.status !== "running" || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status)) return "run_unverified";
+  if (!next.enabled) return "disabled";
+  if (!entry.responsibleUserId?.trim() || prior.person !== entry.responsibleUserId || next.person !== entry.responsibleUserId) return "person_changed";
+  const saved = parseNativeExecutionInput(prior.saved);
+  if (saved.binding.issueId !== issueId || saved.binding.runId !== ownerRunId || nativeSessionScopeKey(saved) !== scope) return "saved_scope_changed";
+
+  // Last check after all awaits: this exact attachment and writer, not a
+  // reconnect, a parked session, or a replacement under the same scope key.
+  if (entry !== warmNativeSessions.get(scope) || ownerToken !== entry.ownerToken || session !== entry.session
+    || ownerRunId !== idleWarmNativeSessionOwnerRunId(input) || entry.released || entry.controllerDetachedForRestart
+    || entry.closeOnReleaseReason || entry.retirementUnproven || entry.companyStopped || closingWarmNativeSessions.has(scope)
+    || settlingNativeSessionScopes.has(scope) || (entry.preparingRunId && entry.preparingRunId !== runId)
+    || (entry.instructionPreparationRunId && entry.instructionPreparationRunId !== runId)) return "owner_changed";
+  const writer = registeredNativeRunnerCheckpointOwner(plane, ownerRunId);
+  const state = plane.store.state;
+  const identity = state.identity;
+  if (!writer || writer.companyId !== companyId || writer.issueId !== issueId || writer.authorityRunId !== ownerRunId
+    || writer.bootId !== currentControllerBootId() || writer.generation !== entry.controllerGeneration
+    || identity.runId !== ownerRunId || identity.runnerInstanceId !== prior.runner
+    || identity.normalizedSessionId !== entry.normalizedSessionId || !identity.environmentLeaseId) return "writer_changed";
+  if (!entry.liveConnection || entry.liveConnection !== plane.activeRunnerAttachment()
+    || liveRunnerPlanes.get(session) !== plane || nativeSessionDiagnostics(session)?.transportClosedItself() !== false) return "not_attached";
+  const miss = liveRunnerProjectionMiss(plane, root, NATIVE_CONTROL_PLANE_STATE_MAX_BYTES);
+  if (miss) return miss;
+  const runner = resolve(root, "runner");
+  if (lstatSync(resolve(root, CLEANUP_ACTIVATION_FILE), { throwIfNoEntry: false })
+    || lstatSync(resolve(root, "plugin-runner-state.json"), { throwIfNoEntry: false })
+    || (lstatSync(runner, { throwIfNoEntry: false }) && (!isSafeNativeStateDirectory(runner) || readdirSync(runner).length))) {
+    return "other_state";
+  }
+  return { runnerInstanceId: identity.runnerInstanceId, environmentLeaseId: identity.environmentLeaseId };
+}
+
 function idleWarmNativeSessionOwnerRunId(input: {
   execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
@@ -11697,7 +11771,8 @@ async function restoreWarmRunnerdController(input: {
   // checkpoint; current-run state still belongs to the active controller.
   if (identity?.runId !== runId || (!retainedRunId && runId !== input.execution.binding.runId)) {
     const restored = await restoreNativeRunnerCheckpoint(input.db,
-      { companyId: input.execution.binding.companyId, issueId, runId }, root, nativeSessionKey(input.execution));
+      { companyId: input.execution.binding.companyId, issueId, runId }, root, nativeSessionKey(input.execution),
+      retainedRunId ? liveRunnerPlanes.get(warmNativeSessions.get(nativeSessionScopeKey(input.execution))!.session) : undefined);
     // A legacy file-backed root still follows its existing prior-owner checks.
     if (!restored && !identity) throw new Error("native_runner_checkpoint_missing");
   }
@@ -12969,6 +13044,9 @@ async function releaseWarmNativeSession(
     }
     return;
   }
+  // Losing evidence costs a full verification, never a failed release.
+  try { entry.liveConnection = liveRunnerPlanes.get(entry.session)?.activeRunnerAttachment(); }
+  catch { entry.liveConnection = undefined; }
   armWarmNativeSessionIdleTimer(sessionId, entry, entry.companyStopped ? WARM_HANDOFF_CLOSE_DELAY_MS : warmIdleCloseDelay(idleTimeoutMs), "turn_release");
   startWarmNativeCheckpoint(sessionId, entry);
 }
@@ -15932,6 +16010,7 @@ async function executePaperclipNativeSessionAttempt(
     ? await verifyStagedAttachmentRestart(input) : null;
   const rawTimeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   let activeControllerTrace: NativeRunTrace | null = null;
+  let migrationMiss: string | null = "recovery";
   let lastFastPathOutcome: { hit: boolean; missReason?: string } | null = null;
   const pendingControllerSpans: Array<{
     name: string;
@@ -16008,6 +16087,10 @@ async function executePaperclipNativeSessionAttempt(
         }
         return result;
       } finally {
+        if (phase === "state_migration") {
+          attributes = { fastPathHit: migrationMiss === null, ...(migrationMiss ? { fastPathMissReason: migrationMiss } : {}) };
+          migrationMiss = "recovery";
+        }
         const endedAtMs = Date.now();
         if (scope && activeControllerTrace) {
           void activeControllerTrace.end(scope, { endedAtMs, outcome, ...(attributes ? { attributes } : {}), deferRunLog: true }).catch(() => undefined);
@@ -16488,33 +16571,46 @@ async function executePaperclipNativeSessionAttempt(
       }
     }
   }
+  let liveBinding: { runnerInstanceId: string; environmentLeaseId: string } | undefined;
   if (input.useRunnerd) {
-    const migration = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
-      db: input.db,
-      execution: input.execution,
-      preparedExecutionAdmission: input.preparedExecutionAdmission,
-      allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
-      retainedWarmOwnerRunId: idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) ?? remoteWarmRecovery?.identity.runId,
-      allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
-      codeModeEnabled: input.codeModeEnabled === true,
-      onLog: input.onLog,
-      restartRecovery: input.restartRecovery,
-      runnerExecutionTarget: input.runnerExecutionTarget,
-      bootstrapRetryLeaseOwner: input.leaseOwner,
-      pluginCheckpointUnavailableConfirmed,
-      convertedRetiredRunner,
-      onUnsentAttachProven,
-      onSavedConversationKept: () => { returnsToSavedConversation = true; },
-      skipWarmRestore: true,
-      pluginCheckpointRecoveryAttempted,
-      pluginTaskDescribed: pluginTaskDescription !== undefined,
-      onPluginTaskDescribed: description => { pluginTaskDescription = description; },
-    }));
+    const migration = await timeController("state_migration", async () => {
+      const owner = () => idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded });
+      if (!input.restartRecovery && !remoteWarmRecovery && !convertedRetiredRunner && !input.backend && !portableSource) {
+        const result = await liveRunnerMigration(input, owner()).catch(() => "proof_unavailable" as const);
+        if (typeof result !== "string") {
+          migrationMiss = null;
+          liveBinding = result;
+          return { binding: undefined, priorOwnerRetired: false };
+        }
+        migrationMiss = result;
+      }
+      return migrateRunnerdStateRootForExecution({
+        db: input.db,
+        execution: input.execution,
+        preparedExecutionAdmission: input.preparedExecutionAdmission,
+        allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
+        retainedWarmOwnerRunId: owner() ?? remoteWarmRecovery?.identity.runId,
+        allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
+        codeModeEnabled: input.codeModeEnabled === true,
+        onLog: input.onLog,
+        restartRecovery: input.restartRecovery,
+        runnerExecutionTarget: input.runnerExecutionTarget,
+        bootstrapRetryLeaseOwner: input.leaseOwner,
+        pluginCheckpointUnavailableConfirmed,
+        convertedRetiredRunner,
+        onUnsentAttachProven,
+        onSavedConversationKept: () => { returnsToSavedConversation = true; },
+        skipWarmRestore: true,
+        pluginCheckpointRecoveryAttempted,
+        pluginTaskDescribed: pluginTaskDescription !== undefined,
+        onPluginTaskDescribed: description => { pluginTaskDescription = description; },
+      });
+    });
     retainedTransition = migration.binding;
     priorOwnerRetired = priorOwnerRetired || migration.priorOwnerRetired;
   }
   let durableRunnerBinding = input.useRunnerd
-    ? loadRunnerdDurableBinding(input.execution, retainedTransition)
+    ? liveBinding ?? loadRunnerdDurableBinding(input.execution, retainedTransition)
     : null;
   let effectiveRunnerInstanceId =
     durableRunnerBinding?.runnerInstanceId ?? input.runnerInstanceId;
@@ -16562,6 +16658,7 @@ async function executePaperclipNativeSessionAttempt(
   let claimedStartupContext: NativeExecutionContext | undefined;
   let freshClaimAttempt: number | undefined;
   let scheduledResumeContinuation = false;
+  let responsibleUserId: string | null = null;
   let requireSameSession = false;
   let preTurnRetrySession: unknown;
   let replacesSavedSession: unknown;
@@ -16618,6 +16715,7 @@ async function executePaperclipNativeSessionAttempt(
             throw new NativeResultPendingFinalizationError();
           const boundRun = await tx
             .select({
+              responsibleUserId: heartbeatRuns.responsibleUserId,
               retryOfRunId: heartbeatRuns.retryOfRunId,
               requireSameSession: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'requireSameSession' = 'true'::jsonb, false)`,
               preTurnRetrySession: sql<unknown>`${heartbeatRuns.contextSnapshot}->'preTurnRetrySession'`,
@@ -16645,6 +16743,7 @@ async function executePaperclipNativeSessionAttempt(
           ) {
             throw new Error("native_execution_binding_changed");
           }
+          responsibleUserId = boundRun.responsibleUserId;
           requireSameSession = boundRun.requireSameSession === true;
           preTurnRetrySession = boundRun.preTurnRetrySession;
           // Once its turn is admitted, this run is the saved conversation's writer itself.
@@ -19478,6 +19577,7 @@ async function executePaperclipNativeSessionAttempt(
                     lastActivityAt: new Date().toISOString(),
                   });
                 const owner = warmNativeSessions.get(warmSessionId);
+                if (owner) owner.responsibleUserId = responsibleUserId;
                 if (owner && input.instructionWorkingCopy?.runId && input.instructionWorkingCopy.checkpointWarm) owner.instructionCopy = {
                   runId: input.instructionWorkingCopy.runId, root: input.instructionWorkingCopy.root, targetIdentity: instructionTargetIdentity(input.runnerExecutionTarget),
                   collectStopped: input.instructionWorkingCopy.collectStopped,
@@ -29289,6 +29389,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let backend = buildBackend();
   const boundManagedSessions = new WeakSet<NativeSession>();
   const wrapManagedSession = (session: NativeSession): NativeSession => {
+    if (runnerControlPlane) liveRunnerPlanes.set(session, runnerControlPlane);
     credentialUpdates?.bindSession(session);
     if (cursorCloudRuntime && !boundManagedSessions.has(session)) {
       boundManagedSessions.add(session);

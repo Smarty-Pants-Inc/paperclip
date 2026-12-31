@@ -1,5 +1,6 @@
 import { MovedCheckpoint } from "./checkpoint-file.fork.js";
 import { restoreMovedRun, withRestoredCheckpoint } from "./checkpoint-restore.fork.js";
+import { projectLiveRunnerCheckpoint, rememberRunnerMarker } from "./live-runner-projection.js";
 import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { hasDatabaseRequestFence } from "@paperclipai/db/request-fence";
@@ -733,6 +734,7 @@ export async function registerNativeRunnerCheckpoint(input: {
       if (!writer) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       await writer.write(snapshot);
     }, {
+      onMarker: file => rememberRunnerMarker(input.authority, file),
       // The control plane keeps an acknowledged tool answer as a digest in memory and rewrites the whole record from here.
       loadRecord: async (runId, part) => {
         const writer = boundWriters.get(runId);
@@ -940,13 +942,15 @@ async function readBootstrapControllerState(
   }
 }
 
-export async function restoreNativeRunnerCheckpoint(db: Db, binding: Binding, root: string, normalizedSessionId?: string) {
+export async function restoreNativeRunnerCheckpoint(db: Db, binding: Binding, root: string, normalizedSessionId?: string,
+  livePlane?: DurablePrpControlPlane) {
   const checkpoint = await withRestoredCheckpoint(db, () => loadNativeRunnerCheckpoint(db, binding));
   if (!checkpoint) return null;
   if (normalizedSessionId !== undefined && checkpoint.recoveryEvidence.normalizedSessionId !== normalizedSessionId) {
     throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
   }
-  checkpoint.restoreSessionDirectory(root);
+  if (livePlane) projectLiveRunnerCheckpoint(livePlane, checkpoint, root);
+  else checkpoint.restoreSessionDirectory(root);
   return checkpoint;
 }
 
