@@ -429,6 +429,51 @@ suite("the cleanup sweep stops many sandboxes at once", () => {
     expect(Number(retried.metadata?.pendingCleanupRetryAfterMs)).toBeGreaterThan(Date.now() + 25 * MINUTE);
   }, 30_000);
 
+  it("lets one more capped stop through after a minute, never a third", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = Date.now();
+    await warmSandboxesPastWindow(3);
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+      pendingCleanupRetryAttempts: PENDING_CLEANUP_SWEEP_ATTEMPT_CAP })}::jsonb` });
+    const slow = gate(), provider = gatedProvider(() => slow.wait);
+    const sweep = () => provider.worker().sweepPendingCleanupLeases();
+    const first = sweep();
+    let second: Promise<unknown> | undefined;
+    try {
+      await until("first stop not tried", () => provider.starts.length === 1);
+      vi.setSystemTime(start + MINUTE - 1);
+      await within("second stop entered early", sweep());
+      expect(provider.starts).toHaveLength(1);
+      vi.setSystemTime(start + MINUTE);
+      second = sweep();
+      await until("one hung retry blocked the second capped stop", () => provider.starts.length === 2);
+      vi.setSystemTime(start + 2 * MINUTE);
+      await within("third capped stop entered", sweep());
+      expect(new Set(provider.starts).size).toBe(2);
+    } finally { slow.open(); await Promise.all([first, second]); }
+  }, 20_000);
+
+  it("bounds manual waits for a busy capped place without claiming the waiting lease", async () => {
+    const [a, b] = await warmSandboxesPastWindow(2);
+    const runId = (await leaseRow(b!)).heartbeatRunId!;
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+      pendingCleanupRetryAttempts: PENDING_CLEANUP_SWEEP_ATTEMPT_CAP })}::jsonb` });
+    await setRetryAfter(b!, Date.now() + MINUTE);
+    const slow = gate(), provider = gatedProvider(id => id === a ? slow.wait : Promise.resolve());
+    const service = provider.worker(), first = service.sweepPendingCleanupLeases();
+    let retries: Promise<unknown> | undefined;
+    try {
+      await until("first stop not tried", () => provider.starts.includes(a!));
+      retries = Promise.all(Array.from({ length: 35 }, () => service.sweepPendingCleanupLeases({
+        explicitRetry: { companyId, runId, actorId: randomUUID() } })));
+      await within("manual retries waited for an unrelated stop", retries);
+      expect(provider.starts).toEqual([a]);
+      expect((await leaseRow(b!)).metadata?.pendingCleanupRetryAttempts).toBe(PENDING_CLEANUP_SWEEP_ATTEMPT_CAP);
+    } finally { slow.open(); await Promise.all([first, retries]); }
+    await service.sweepPendingCleanupLeases({ explicitRetry: { companyId, runId, actorId: randomUUID() } });
+    expect(await remoteExecutionHasStopped(db, companyId, runId)).toBe(true);
+  }, 20_000);
+
   it("respects another server's capped claim and takes it over after its last renewal expires", async () => {
     const [lost, waiting, fresh] = await warmSandboxesPastWindow(3);
     const cap = PENDING_CLEANUP_SWEEP_ATTEMPT_CAP, attemptId = randomUUID(), expires = Date.now() + 15 * MINUTE;

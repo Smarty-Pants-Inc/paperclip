@@ -571,7 +571,8 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     }
 
     it("wakes for a stop finished 17 seconds later and dispatches the queued retry within 30 seconds", async () => {
-      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      // Let setup and the first dispatch use real timers. Only advance the cleanup worker's clock.
+      vi.useFakeTimers({ toFake: ["Date"] });
       const f = await stopping("retry", 17_000);
       const id = f.next!.runId;
       mockAdapterExecute.mockImplementation(async () => {
@@ -582,6 +583,8 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(await heartbeat.getRun(id)).toMatchObject({ status: "queued", startedAt: null });
       expect(await nextEnvironmentCleanupAt(db)).toBe(f.first + 5_000);
       // A new worker must reconstruct the deadline, even with the normal 30s burst spacing.
+      vi.useRealTimers();
+      vi.useFakeTimers({ now: f.first, toFake: ["Date", "setTimeout", "clearTimeout"] });
       const errors: unknown[] = [];
       const work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
       const worker = registerEnvironmentCleanupWork(db, work, { canRun: () => true,
@@ -649,6 +652,25 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(true);
       expect(f.stop.mock.calls.map(([input]) => input.providerLeaseId)).toEqual(Array(3).fill(f.providerLeaseId));
       expect(f.release).not.toHaveBeenCalled(); expect(f.destroy).not.toHaveBeenCalled(); expect(f.resume).not.toHaveBeenCalled();
+    });
+
+    it("keeps the first ordinary try at five minutes after six slow refusals", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const f = await stopping("retry", 200_000);
+      for (const seconds of [5, 14, 28, 52, 96, 180]) {
+        const due = f.first + seconds * 1_000;
+        expect(await nextEnvironmentCleanupAt(db)).toBe(due);
+        vi.setSystemTime(due);
+        f.stop.mockImplementationOnce(async () => {
+          vi.setSystemTime(due + 4_000);
+          throw new Error("Still stopping");
+        });
+        await sweep();
+      }
+      expect(await nextEnvironmentCleanupAt(db)).toBe(f.first + ordinary);
+      vi.setSystemTime(f.first + ordinary);
+      await sweep();
+      expect(hasConfirmedSandboxStopAndRetain(await f.lease())).toBe(true);
     });
 
     it("keeps all five ordinary attempts, the first at its usual time, after the six unanswered stop checks", async () => {
