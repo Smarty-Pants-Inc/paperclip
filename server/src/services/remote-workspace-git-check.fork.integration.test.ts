@@ -435,6 +435,41 @@ exec "${realGit}" "$@"
     await expect(fs.access(archive)).rejects.toMatchObject({ code: "ENOENT" });
   }, 120_000);
 
+  it("name the damaged repository, although the capture was looking at a healthy one's entry when they failed", async () => {
+    const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
+    const first = path.join(root, "first"), second = path.join(root, "second"), failed = path.join(directory, randomUUID());
+    await fs.mkdir(first, { recursive: true }); await fs.mkdir(second); await fs.mkdir(scratch); await repository(first); await repository(second);
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    // Only the pack check reads this checksum.
+    await damage(await only(path.join(first, ".git/objects/pack"), ".idx"), size => size - 10);
+    const realGit = (await exec("which", ["git"])).stdout.trim(), archive = path.join(directory, `${randomUUID()}.pcws`), slow = path.join(directory, `${randomUUID()}.cjs`);
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case "$*" in
+  *"/tree/first index-pack "*) tries=0; while [ ! -s "$FAILED.reading" ]; do tries=$((tries + 1)); [ "$tries" -gt 600 ] && exit 99; sleep 0.1; done
+    "${realGit}" "$@"; code=$?; echo "$code" >> "$FAILED"; exit "$code" ;;
+esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    // The second look at the folder, once the archive is written, waits before the healthy repository until that check has failed.
+    await fs.writeFile(slow, `const fs = require("node:fs"), files = require("node:fs/promises"), lstat = files.lstat;
+files.lstat = async (file, ...rest) => {
+  if (file === ${JSON.stringify(path.join(second, ".git"))} && fs.statSync(process.env.ARCHIVE, { throwIfNoEntry: false })?.size) {
+    fs.writeFileSync(process.env.FAILED + ".reading", "reading\\n");
+    for (let tries = 0; !fs.existsSync(process.env.FAILED) && tries < 600; tries++) await new Promise(resolve => setTimeout(resolve, 100));
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  return lstat(file, ...rest);
+};
+require("node:module").syncBuiltinESMExports();
+`);
+    await expect(exec(process.execPath, ["--require", slow, helper, "capture", root, archive], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch,
+      ARCHIVE: archive, FAILED: failed } })).rejects.toMatchObject({ stderr: "remote_workspace_archive_git_repository_unreadable: repo=first" });
+    // Git failed on it, and once more when it was asked again.
+    expect((await fs.readFile(failed, "utf8")).trim().split("\n")).toHaveLength(2);
+    expect(await fs.readdir(scratch)).toEqual([]);
+    await expect(fs.access(archive)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 120_000);
+
   it("know an index in every form that Git writes, and check one split over two files each time", async () => {
     const helper = path.join(directory, `${randomUUID()}.cjs`);
     await fs.writeFile(helper, remoteWorkspaceArchiveScript());
