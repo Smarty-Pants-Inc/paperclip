@@ -130,10 +130,12 @@ export function AgentChat() {
   const breadcrumbs = useOptionalBreadcrumbs();
   const setBreadcrumbs = breadcrumbs?.setBreadcrumbs;
   const effectiveAgentName = effectiveAgent?.name?.trim();
+  // Fork: the same trail as the open chat's own in IssueDetail. Whichever effect runs last sets the header.
   useEffect(() => {
     setBreadcrumbs?.([
+      { label: "All chats", href: "/chats" },
       {
-        label: "Chat",
+        label: effectiveAgentName || "Chat",
         documentTitle: effectiveAgentName
           ? `${effectiveAgentName}${DOCUMENT_TITLE_SEPARATOR}Chat`
           : undefined,
