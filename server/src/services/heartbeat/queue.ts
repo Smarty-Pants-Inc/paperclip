@@ -219,6 +219,7 @@ import {
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { calledOffAfter } from "../native-runtime/called-off-start.fork.js";
 import { answerCameBack, liftBlockForReturnedAnswer, messageAfterStoppedFallKeepsConversation, returnedMessageKeepsConversation, returnedMessageMayStart, mayStartAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
@@ -8672,7 +8673,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             stoppedFall = Boolean(startupStopper) && await messageAfterStoppedFallKeepsConversation(tx as unknown as Db,
               { id: explicitContinuation.previousRunId, companyId: issue.companyId, agentId }, issue.id,
               { personId: opts.requestedByActorId, byPerson: true, commentId: explicitContinuation.commentId ?? null });
-            if (!taskRetryKeepsSession && !startRefused && !stoppedFall
+            // Fork: nor for the person's message after an opening that Pi did not answer, once the server's own start was called off. While
+            // the computer saves files, that message is an explicit continuation, too.
+            const keepsOpening = samePerson && startupStopper !== null && reason === "issue_commented" && !opts.queuedCommentInterruptId && !durableRequest
+              && !deliveryId && !recovery.conversationResetCommentId && agent.adapterType === "paperclip_runner"
+              && await calledOffAfter(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId });
+            if (!taskRetryKeepsSession && !startRefused && !stoppedFall && !keepsOpening
               && !(samePerson && await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId }))
               && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
@@ -8814,6 +8820,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               companyId: issue.companyId, issueId: issue.id, agentId, userId, byAgent,
             }) : null;
             if (interrupted) {
+              if (interrupted.fresh) Object.assign(enrichedContextSnapshot, freshAfterUnfinishedRun(enrichedContextSnapshot)); // Fork: nobody asked for it.
               liveRestartIds = interrupted.ids;
               liveAgentIds = interrupted.agentIds ?? [];
               heldRunId = interrupted.heldRunId;

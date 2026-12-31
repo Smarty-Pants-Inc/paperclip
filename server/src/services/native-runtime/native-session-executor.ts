@@ -148,6 +148,7 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
+import { lastTryInConversation } from "./called-off-start.fork.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
@@ -31611,7 +31612,9 @@ async function createRunnerdBackendWithinSessionClaim(
           const crashesBefore = nativeProviderCrashesOnSandbox(earlier, providerLeaseId);
           // A kept session has no replacement budget, including on a host without a sandbox lease.
           // Fork: the same for a run's second try that went back to the saved conversation.
-          const repeated = (crashesBefore >= allowed || input.returnsToSavedConversation === true) && snapshot.providerRecoveryPolicy !== "same_session_only";
+          // And for the second fall in a row after which nothing would answer the person by itself.
+          const repeated = snapshot.providerRecoveryPolicy !== "same_session_only" && (crashesBefore >= allowed || input.returnsToSavedConversation === true
+            || await lastTryInConversation(input.db, { ...input.execution.binding, normalizedSessionId: snapshot.identity.sessionId }));
           logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
             providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
             providerFailedStage: result.providerFailedStage ?? null,

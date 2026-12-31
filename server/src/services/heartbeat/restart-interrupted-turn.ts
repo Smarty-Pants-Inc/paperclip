@@ -176,7 +176,7 @@ export async function agentWroteInRun(db: Pick<Db, "select">, companyId: string,
  * the latest failure in history. This transfers input, never Retry authority. */
 export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; userId: string; byAgent?: boolean;
-}): Promise<{ ids: string[]; agentIds?: string[]; heldRunId: string | null } | null> {
+}): Promise<{ ids: string[]; agentIds?: string[]; heldRunId: string | null; fresh?: true } | null> {
   const { companyId, issueId, agentId, userId } = input;
   const latest = (await loadLatestAttemptRunIdsForIssues(db, companyId, [issueId])).get(issueId);
   if (!latest) return null;
@@ -210,7 +210,11 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
   // once, and the server then has no start left to make: nobody else would bring this person's messages of the ended one.
   if (!isReattachmentLoss(source.error)) {
     const { preTurnFailure } = await import("../native-runtime/pre-turn-session.js");
-    if (source.person !== userId || !await preTurnFailure(db, { companyId, issueId, agentId, runId: latest })) return null;
+    const binding = { companyId, issueId, agentId, runId: latest };
+    // Fork: without files to save there is no explicit continuation that would ask for a new conversation after a second fallen opening.
+    const fresh = await (await import("../native-runtime/called-off-start.fork.js")).fellOpeningTwice(db, binding) ? { fresh: true as const } : null;
+    if (source.person !== userId) return fresh && { ids: [], heldRunId: null, ...fresh };
+    if (!fresh && !await preTurnFailure(db, binding)) return null;
     const named = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, source.payload?.commentId])]
       .filter((id): id is string => typeof id === "string" && !!id);
     const comments = named.length ? await db.select({ id: issueComments.id, author: issueComments.authorType }).from(issueComments).where(and(
@@ -219,7 +223,7 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
         and(eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, userId), isNull(issueComments.createdByRunId)),
         and(eq(issueComments.authorType, "agent"), isNotNull(issueComments.createdByRunId))))) : [];
     const authors = new Map(comments.map(comment => [comment.id, comment.author])), ids = named.filter(id => authors.has(id));
-    return ids.length ? { ids, agentIds: ids.filter(id => authors.get(id) === "agent"), heldRunId: null } : null;
+    return ids.length || fresh ? { ids, agentIds: ids.filter(id => authors.get(id) === "agent"), heldRunId: null, ...fresh } : null;
   }
   if (!source.asked || input.byAgent) return null;
   const reason = typeof context.wakeReason === "string" ? context.wakeReason : source.reason;
