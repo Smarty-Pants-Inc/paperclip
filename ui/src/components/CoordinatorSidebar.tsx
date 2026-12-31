@@ -18,6 +18,7 @@ import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation"
 import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { isFloat } from "@/float/float";
+import { useGiveToPhone } from "@/float/places";
 import {
   buildCoordinatorRecents,
   recordProjectRecentVisit,
@@ -230,8 +231,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   } = useRecentTasks({ companyId: session.isSuccess ? companyId : null, userId, pinnedTaskIds });
   const recentTasksSettled = settled !== false;
   const { isMobile, setSidebarOpen } = useSidebar();
-  // With Float on a computer the organization and Search stand above this list, and New task on the pages themselves.
-  const floatFrame = isFloat() && !isMobile;
+  // With Float the organization and Search stand above this list, and New task on the pages themselves. On a phone the
+  // pages and pins are on its bar and behind the bar's round button.
+  const floatFrame = isFloat();
+  const floatPhone = floatFrame && isMobile;
   // Warm opens only while the Recents list is on screen. Switching between
   // agent chat threads keeps a stable navigation key so it does not tear down
   // and re-fire a background recent-task warmup.
@@ -323,6 +326,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       ?? primaryNavRef.current?.querySelector<HTMLAnchorElement>("a");
     pinnedLink?.focus();
   }, [unpinnedDestinations, orderedPins]);
+  useGiveToPhone({ pins: orderedPins, pages: destinations, unread: unreadChatAgentIds });
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
   const scope = `${companyId}:${userId}`;
@@ -415,7 +419,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       {unreadWithoutMark > 0 && <div className="design-sidebar-primary">
         <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to="/chats" icon={MessageCircle} label={`${unreadWithoutMark} unread chats`} />
       </div>}
-      {short ? (
+      {floatPhone ? null : short ? (
         <div role="group" aria-label="Pages">{pages}</div>
       ) : (
         <SidebarSection label="Smarts" collapsible={{ open: appsOpen, onOpenChange: setAppsOpen }}>

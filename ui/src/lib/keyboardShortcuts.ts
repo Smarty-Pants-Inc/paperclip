@@ -88,7 +88,8 @@ export function isKeyboardShortcutTextInputTarget(target: EventTarget | null): b
 }
 
 export function hasBlockingShortcutDialog(root: ParentNode = document): boolean {
-  return !!root.querySelector("[role='dialog'][aria-modal='true']");
+  // What Float opens over the page on a phone holds the keys too (float/over.tsx).
+  return !!root.querySelector("[role='dialog'][aria-modal='true'], [data-float-over]");
 }
 
 function isVisibleShortcutTarget(element: HTMLElement): boolean {

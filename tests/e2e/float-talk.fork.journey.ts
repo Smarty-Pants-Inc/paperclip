@@ -232,6 +232,7 @@ test("a person reads a task's details, changes its status and writes, and all of
     await expect(details(page)).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^(Show|Hide) (details|properties)$/ })).toHaveCount(0);
     await expectForFinger(properties);
+    for (const name of [/^Change status/, "Open title and text", "More task actions"]) await expectForFinger(page.getByTestId("issue-detail-header").getByRole("button", { name }));
     await expectForFinger(talk(page).getByRole("link", { name: "Open prices.md" }));
     // Closing the list gives the keyboard back to the button that opened it.
     await properties.press("Enter");

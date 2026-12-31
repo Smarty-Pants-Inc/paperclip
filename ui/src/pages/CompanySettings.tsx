@@ -48,6 +48,8 @@ import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { useShortMenus } from "../hooks/useShortMenus";
 import { SERVER_GENERAL_PATH, SERVER_PATH, SETTINGS_HOME_PATH } from "../lib/settings-short";
 import { Link } from "@/lib/router";
+import { isFloat } from "@/float/float";
+import { FloatOrg } from "@/float/settings-org";
 
 /**
  * Today one page. In the short Settings it is two: "Org" keeps what an owner decides,
@@ -382,6 +384,71 @@ export function CompanySettings({ part: asked }: { part?: "server" } = {}) {
       name: companyName.trim(),
       description: description.trim() || null
     });
+  }
+
+  if (isFloat() && part === "org") {
+    const said = (error: unknown) => (error ? describeError(error).body : null);
+    return (
+      <FloatOrg
+        name={companyName}
+        onName={setCompanyName}
+        description={description}
+        onDescription={setDescription}
+        renameWarning={isCloudManaged}
+        logo={{
+          companyName: companyName || selectedCompany.name,
+          url: logoUrl || null,
+          onFile: handleLogoFileChange,
+          onRemove: handleClearLogo,
+          uploading: logoUploadMutation.isPending,
+          removing: clearLogoMutation.isPending,
+          errors: [logoUploadError ?? said(logoUploadMutation.error), said(clearLogoMutation.error)],
+        }}
+        save={generalDirty ? {
+          onSave: handleSaveGeneral,
+          saving: generalMutation.isPending,
+          ready: !!companyName.trim(),
+          saved: generalMutation.isSuccess,
+          error: said(generalMutation.error),
+        } : null}
+        approval={{ checked: !!selectedCompany.requireBoardApprovalForNewAgents, onChange: (v) => settingsMutation.mutate(v) }}
+        crossOrg={{
+          checked: selectedCompany.primaryAgentsCrossCompanyEnabled !== false,
+          allowed: canSetCrossCompany,
+          pending: crossCompanyMutation.isPending,
+          onChange: (enabled) => crossCompanyMutation.mutate(enabled),
+          error: said(crossCompanyMutation.error),
+        }}
+        owner={<>
+          {membersView.kind === "error" ? <QueryErrorState error={membersView.error} onRetry={membersView.retry} /> : null}
+          <DecisionOwnerField
+            label="Default decision owner"
+            hint="When a card needs a person but has no explicit owner, it goes to this user's For you list. Leave as Unassigned to keep ownerless cards in the claimable pool."
+            testId="company-settings-default-decision-owner"
+            unsetLabel="Unassigned (no default owner)"
+            savedUserId={selectedCompany.defaultDecisionOwnerUserId ?? null}
+            memberOptions={memberOptions}
+            membersLoading={membersQuery.isLoading}
+            fallbackError="Couldn't save the default decision owner."
+            save={saveDefaultDecisionOwner}
+          />
+        </>}
+        stop={stopStatusQuery.data ? {
+          companyName: selectedCompany.name,
+          status: stopStatusQuery.data,
+          onEmergencyStop: (reason) => emergencyStopMutation.mutate(reason),
+          onResume: () => emergencyResumeMutation.mutate(),
+          onRefresh: () => stopStatusQuery.refetch(),
+          isStopping: emergencyStopMutation.isPending,
+          isResuming: emergencyResumeMutation.isPending,
+          isRefreshing: stopStatusQuery.isFetching,
+          error: said(emergencyStopMutation.error) ?? said(emergencyResumeMutation.error),
+        } : null}
+        serverDoor={door.show}
+        serverAdmin={door.serverAdmin}
+        ownerName={membersView.kind === "error" && membersView.errorKind === "forbidden" ? { companyId: selectedCompanyId!, userId: selectedCompany.defaultDecisionOwnerUserId ?? null } : null}
+      />
+    );
   }
 
   return (

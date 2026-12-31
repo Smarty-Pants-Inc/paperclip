@@ -124,6 +124,7 @@ export function IssueFiltersPopover({
   creators,
   presentation = "legacy",
   inboxScopeFilters,
+  modal = false,
 }: {
   state: IssueFilterState;
   onChange: (patch: Partial<IssueFilterState>) => void;
@@ -141,6 +142,7 @@ export function IssueFiltersPopover({
   creators?: CreatorOption[];
   presentation?: "legacy" | "streamlined" | "refreshed";
   inboxScopeFilters?: InboxScopeFilters;
+  modal?: boolean;
 }) {
   const streamlined = presentation === "streamlined";
   const refreshed = presentation === "refreshed";
@@ -198,7 +200,7 @@ export function IssueFiltersPopover({
   };
 
   const popover = (
-    <Popover>
+    <Popover modal={modal}>
       <PopoverTrigger asChild>
         <Button
           aria-label={activeFilterCount > 0 ? `Filter, ${activeFilterCount} active` : "Filter"}

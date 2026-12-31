@@ -25,6 +25,7 @@ import {
   bindingSecretLabel,
   useProposalDecision,
 } from "./proposal-review";
+import { useKeyWords } from "@/float/key-words";
 
 const DECIDED_STATUSES = ["approved", "rejected", "expired"] as const satisfies readonly SecretProposalStatus[];
 const DECIDED_LIMIT = 10;
@@ -47,11 +48,12 @@ function normalizeSecretName(value: string): string {
 
 /** "<Agent> wants to save a new secret, <Name>" and its access equivalents. */
 function RequestSentence({ proposal }: { proposal: SecretProposalView }) {
+  const say = useKeyWords();
   const proposer = <span className="font-medium">{proposal.proposedBy.name}</span>;
   if (proposal.kind === "secret") {
     return (
       <>
-        {proposer} wants to save a new secret,{" "}
+        {proposer} {say("wants to save a new secret,")}{" "}
         <span className="break-all font-medium">{proposal.proposedName ?? "unnamed"}</span>
       </>
     );
@@ -104,6 +106,7 @@ function PendingProposal({
   /** Environment variable names that pending access requests would expose this new secret as. */
   readAs: string[];
 }) {
+  const say = useKeyWords();
   const fieldId = useId();
   const isSecret = proposal.kind === "secret";
   const canDecide = proposal.viewerCanApprove;
@@ -283,12 +286,10 @@ function PendingProposal({
                 checked={alsoSaveSecret}
                 onCheckedChange={(checked) => setAlsoSaveSecret(checked === true)}
                 disabled={!canDecide || decision.isBusy}
-                aria-label="Also save the new secret"
+                aria-label={say("Also save the new secret")}
               />
               <span>
-                <span className="font-medium text-foreground">{secretLabel}</span> is a new secret
-                that hasn’t been saved yet. Save it as part of this approval. Access can’t be
-                approved without it.
+                <span className="font-medium text-foreground">{secretLabel}</span> {say("is a new secret that hasn’t been saved yet. Save it as part of this approval. Access can’t be approved without it.")}
               </span>
             </label>
           ) : null}
@@ -352,7 +353,7 @@ function PendingProposal({
           </div>
           <p className="text-xs text-muted-foreground">
             A reason is required. It is sent to {proposal.proposedBy.name}.
-            {isSecret ? " Requests to use this secret are rejected too." : null}
+            {isSecret ? say(" Requests to use this secret are rejected too.") : null}
           </p>
         </form>
       ) : (
@@ -372,9 +373,9 @@ function PendingProposal({
             {decision.approving
               ? "Approving…"
               : isSecret
-                ? "Approve and save secret"
+                ? say("Approve and save secret")
                 : alsoSaveSecret
-                  ? "Approve access and save secret"
+                  ? say("Approve access and save secret")
                   : "Approve access"}
           </Button>
         </div>
@@ -403,6 +404,7 @@ export function ProposalsTab({
   companyId: string;
   providerConfigs: CompanySecretProviderConfig[];
 }) {
+  const say = useKeyWords();
   const proposalsQuery = useQuery({
     queryKey: queryKeys.secrets.proposals(companyId, "pending"),
     queryFn: () => secretsApi.listProposals(companyId, "pending"),
@@ -483,7 +485,7 @@ export function ProposalsTab({
         <EmptyState placement="upper"
           icon={Inbox}
           title="Nothing to review"
-          message="When an agent asks to save a new secret, or to use one that needs a person, the request appears here."
+          message={say("When an agent asks to save a new secret, or to use one that needs a person, the request appears here.")}
         />
         <AgentAccessPolicy companyId={companyId} />
       </div>
@@ -494,8 +496,7 @@ export function ProposalsTab({
     <div className="flex flex-col gap-6">
       <section aria-label="Waiting for a decision" className="flex flex-col gap-2">
         <p className="max-w-xl text-sm text-muted-foreground">
-          Agents ask here before they save a new secret, and before they use one that needs a
-          person. Nothing in a request changes until you approve it.
+          {say("Agents ask here before they save a new secret, and before they use one that needs a person. Nothing in a request changes until you approve it.")}
         </p>
         {pending.length > 0 ? (
           <ul className="divide-y divide-border border-y border-border">

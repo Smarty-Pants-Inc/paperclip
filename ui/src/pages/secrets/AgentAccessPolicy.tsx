@@ -8,6 +8,7 @@ import { ApiError } from "../../api/client";
 import { secretsApi } from "../../api/secrets";
 import { queryKeys } from "../../lib/queryKeys";
 import { agentAccessPolicyChange } from "./agent-access-policy-change";
+import { useKeyWords } from "@/float/key-words";
 
 const MODE_LABELS: Record<AgentSecretBindingPolicyMode, string> = {
   automatic: "It applies with no person (after the target’s open conversations end)",
@@ -23,6 +24,7 @@ const MODE_LABELS: Record<AgentSecretBindingPolicyMode, string> = {
  * nothing.
  */
 export function AgentAccessPolicy({ companyId }: { companyId: string }) {
+  const say = useKeyWords();
   const fieldId = useId();
   const queryClient = useQueryClient();
   const policyQuery = useQuery({
@@ -107,15 +109,13 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
   };
 
   return (
-    <section aria-label="Agent access to secrets" className="flex flex-col gap-3">
-      <h2 className="text-xs font-medium text-muted-foreground">Agent access to existing secrets</h2>
+    <section aria-label={say("Agent access to secrets")} className="flex flex-col gap-3">
+      <h2 className="text-xs font-medium text-muted-foreground">{say("Agent access to existing secrets")}</h2>
       {saved.unsortedSecrets.length > 0 ? (
         <div className="flex max-w-xl flex-col gap-2">
-          <p className="text-sm font-medium">Sort these secrets once</p>
+          <p className="text-sm font-medium">{say("Sort these secrets once")}</p>
           <p className="text-xs text-muted-foreground">
-            No admin has sorted these secrets yet. Until you sort one, every agent request to use it waits for a
-            person. Sort each as fine for agents, or as holding a client’s or another party’s data, which always
-            asks a person first.
+            {say("No admin has sorted these secrets yet. Until you sort one, every agent request to use it waits for a person. Sort each as fine for agents, or as holding a client’s or another party’s data, which always asks a person first.")}
           </p>
           <ul className="flex flex-col gap-1.5">
             {saved.unsortedSecrets.map((secret) => (
@@ -154,7 +154,7 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
         </div>
       ) : null}
       <label htmlFor={`${fieldId}-mode`} className="flex max-w-xl flex-col gap-1.5 text-sm font-medium">
-        When an agent gives one of the company’s secrets to itself or to one of its reports
+        {say("When an agent gives one of the company’s secrets to itself or to one of its reports")}
         <NativeSelect
           id={`${fieldId}-mode`}
           value={currentMode}
@@ -167,11 +167,9 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
         </NativeSelect>
       </label>
       <div className="flex max-w-xl flex-col gap-2">
-        <p className="text-sm font-medium">Always ask a person first for these secrets</p>
+        <p className="text-sm font-medium">{say("Always ask a person first for these secrets")}</p>
         <p className="text-xs text-muted-foreground">
-          Tick every secret that holds a client’s or another party’s data. You decide this, for the
-          secrets you have now and each one you add; agents never do. A new secret starts unticked.
-          A secret you have not sorted yet is listed above instead.
+          {say("Tick every secret that holds a client’s or another party’s data. You decide this, for the secrets you have now and each one you add; agents never do. A new secret starts unticked. A secret you have not sorted yet is listed above instead.")}
         </p>
         {secrets.length > 0 ? (
           <ul className="flex flex-col gap-1.5">
@@ -191,7 +189,7 @@ export function AgentAccessPolicy({ companyId }: { companyId: string }) {
           </ul>
         ) : (
           <p className="text-xs text-muted-foreground">
-            {secretsQuery.isPending ? "Loading secrets…" : "No company secrets yet."}
+            {say(secretsQuery.isPending ? "Loading secrets…" : "No company secrets yet.")}
           </p>
         )}
       </div>

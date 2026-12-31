@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Command } from "cmdk";
-import { ArrowUp, Bot, DollarSign, Folder, History, Inbox, Search, Settings, SquarePen, Target } from "lucide-react";
+import { ArrowUp, Bot, DollarSign, Folder, History, Inbox, Search, Settings, SquarePen, Target, X } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import type { Agent } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
@@ -12,6 +12,7 @@ import { StatusIcon } from "@/components/StatusIcon";
 import { Dialog, DialogPortal } from "@/components/ui/dialog";
 import { useDialogActions } from "@/context/DialogContext";
 import { useToastActions } from "@/context/ToastContext";
+import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { useAgentChatNavigation, useStartAgentChat } from "@/hooks/useAgentChatNavigation";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
 import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation";
@@ -65,13 +66,14 @@ export default function FloatSearch({ onClose, takeEarly }: { onClose: () => voi
   const close = () => { returning = opener; onClose(); };
   // A notice over the whole app moves everything down, and Search with it.
   const [top] = useState(() => document.querySelector(".app-main-row")?.getBoundingClientRect().top ?? 0);
+  const viewport = useMobileEntityPickerViewportStyle();
   return (
     <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
       <DialogPortal>
         <DialogPrimitive.Overlay className="fl-veil" />
         <DialogPrimitive.Content
           className="fl-search"
-          style={{ "--fl-main-top": `${top}px` } as CSSProperties}
+          style={{ ...viewport, "--fl-main-top": `${top}px` } as CSSProperties}
           aria-describedby={undefined}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
@@ -85,6 +87,7 @@ export default function FloatSearch({ onClose, takeEarly }: { onClose: () => voi
         >
           <DialogPrimitive.Title className="sr-only">Search</DialogPrimitive.Title>
           <SearchBody onClose={close} takeEarly={takeEarly} />
+          <DialogPrimitive.Close className="fl-search-close" aria-label="Close"><X size={22} aria-hidden /></DialogPrimitive.Close>
         </DialogPrimitive.Content>
       </DialogPortal>
     </Dialog>

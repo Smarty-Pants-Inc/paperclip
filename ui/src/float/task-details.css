@@ -80,7 +80,9 @@ html[data-ui-float][data-float-talk] [data-task-chat-shell] [data-testid="task-c
 /* On a phone, what one presses in a conversation is as large as a finger. Weak on purpose: a theme may place these its own way. */
 @media (width < 48rem) {
   :where(html[data-ui-float][data-float-talk]) {
-    & :where([data-testid="issue-detail-header"]) .min-h-6 button { min-width: 44px; min-height: 44px; }
+    & :where([data-testid="issue-detail-header"]) .min-h-6 button, & :where([data-testid="task-chat-scroller"]) .min-h-6 [aria-label="Properties"] { min-width: 44px; min-height: 44px; }
+    /* On the pinned card they reach into the room beside them, so that the title keeps its width. */
+    & [data-testid="task-title-card"] :is([aria-label^="Change status"], [aria-label="Open title and text"]) { min-width: 44px; min-height: 44px; margin-inline: -10px; }
     & [data-testid="task-chat-bubble-actions"] button, & .group\/message-toolbar button { min-width: 44px; }
     & [data-testid="task-chat-resource-document-open"] { min-height: 44px; }
     & a[data-testid="task-chat-agent-identity"] { min-height: 44px; margin-block: -8px; }

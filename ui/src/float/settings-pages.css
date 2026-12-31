@@ -1,0 +1,185 @@
+/* You, Org, People and Keys as the drawing lays them out: a title, then groups of lines. Only pages that carry
+   data-float-set, which they do only with the Float look on. */
+[data-float-set] {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 544px;
+  min-width: 0;
+  font: 400 var(--float-text) var(--float-font);
+  color: var(--float-fg);
+}
+.fl-set { display: flex; flex-direction: column; gap: 16px; }
+.fl-set .fl-title { margin-bottom: 0; }
+/* The drawing's lines are a fixed height. Here they grow with the letters, so that large letters don't stand on each
+   other. At the drawing's sizes this is the same height. */
+[data-float-set] :is(.fl-field, .fl-field > span, .fl-foot, .fl-h, .fl-btn, .fl-row-main b, .fl-row-main small, .fl-set-note, .fl-set-owner > div > :first-child, b, label, p, summary, small) { line-height: 1.4; }
+[data-float-set] .fl-btn { height: auto; min-height: var(--float-control); max-width: 100%; white-space: normal; }
+.fl-set [data-testid="change-password-form"] > button { height: auto !important; min-height: var(--float-control); padding-block: 6px; line-height: 1.3; }
+[data-float-set="people"] .fl-row-main :is(b, small) { display: block; overflow: visible; -webkit-line-clamp: none; }
+[data-float-set] h1 { margin: 0; font: 700 var(--float-title) var(--float-font); letter-spacing: var(--float-title-track); }
+.fl-set .fl-foot { padding: 0; margin-top: -8px; }
+.fl-set p { margin-block: 0; }
+.fl-set-problem { font: 400 var(--float-note) var(--float-font); color: var(--float-problem-text); }
+
+/* The "?" beside a name. On a phone it is as large as every other button, without making its line wider. */
+.fl-hint { display: inline-flex; flex: none; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: var(--float-r-full); background: none; color: var(--float-muted-fg); }
+@media (width < 48rem) {
+  .fl-hint { width: 44px; height: 44px; margin-inline: -10px; }
+}
+
+/* A line: what it is at the left, its field or switch at the right. */
+.fl-set .fl-field { flex-wrap: wrap; row-gap: 0; }
+.fl-set .fl-field > span { display: inline-flex; align-items: center; gap: 8px; }
+.fl-set .fl-field > span button { flex: none; align-items: center; justify-content: center; }
+.fl-set .fl-field input { flex: 1 1 8em; min-width: 0; text-overflow: ellipsis; }
+.fl-set .fl-field input[readonly] { color: var(--float-muted-fg); }
+.fl-set .fl-field > .fl-set-value { flex: 1; justify-content: flex-end; color: var(--float-muted-fg); }
+.fl-set .fl-field > .fl-set-name { display: flex; flex: 1 1 0; min-width: 0; min-height: 36px; }
+/* The question mark stands in the middle of its line, also where a phone makes its button tall. */
+.fl-set :is(.fl-set-name, .fl-set-owner > div > :first-child) button { flex: none; align-items: center; justify-content: center; }
+.fl-set .fl-field > .fl-set-note { flex: 1 0 100%; padding-bottom: 6px; font: 400 var(--float-note) var(--float-font); color: var(--float-muted-fg); }
+.fl-set-buttons { display: flex; flex: 1; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.fl-set-under { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+
+/* Today's owner picker as one line: its name, then the list at the right. */
+.fl-set-owner > div { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 14px; margin: 0; padding: 4px var(--float-row-x); }
+.fl-set-owner > div > :first-child { display: flex; align-items: center; gap: 6px; min-height: var(--float-row-h); margin: 0; }
+.fl-set-owner label { font: inherit; color: inherit; }
+.fl-set-owner select { width: 100%; height: var(--float-control); border: 0; background-color: transparent; box-shadow: none; text-align: right; text-align-last: right; }
+.fl-set-owner select:focus-visible { outline: 2px solid var(--float-ring); outline-offset: -2px; border-radius: var(--float-r-item); }
+.fl-set-owner > div > p { grid-column: 1 / -1; margin: 0; text-align: right; }
+.fl-set-owner > div > p:empty { min-height: 0; }
+@media (width < 48rem) {
+  .fl-set-owner > div { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* The stop button and what it says afterwards */
+.fl-set-stop { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.fl-set-stop .fl-group { align-self: stretch; padding: 10px var(--float-row-x); }
+.fl-set-stop .fl-group b { display: block; font-weight: 600; }
+.fl-set-stop .fl-group small { display: block; font: 400 var(--float-note) var(--float-font); color: var(--float-muted-fg); overflow-wrap: anywhere; }
+.fl-set-stop details { align-self: stretch; }
+.fl-set-stop summary { display: inline-flex; align-items: center; min-height: var(--float-control); cursor: pointer; font: 500 var(--float-note) var(--float-font); color: var(--float-muted-fg); }
+.fl-set-stop details[open] summary { margin-bottom: 8px; }
+.fl-sheet-text { margin: 0 2px 12px; font: 400 var(--float-note) var(--float-font); color: var(--float-muted-fg); }
+.fl-sheet-text + .fl-sheet-text { color: var(--float-fg); }
+
+/* Today's password form as lines */
+.fl-set [data-testid="change-password-form"] { display: flex; flex-direction: column; max-width: none; margin: 0; }
+.fl-set [data-testid="change-password-form"] > * { margin: 0; }
+.fl-set [data-testid="change-password-form"] > :first-child { padding-bottom: 8px; }
+.fl-set [data-testid="change-password-form"] > :first-child svg { display: none; }
+.fl-set [data-testid="change-password-form"] > :first-child h2 { font: 600 var(--float-heading) var(--float-font); }
+.fl-set [data-testid="change-password-form"] > :is(:nth-child(2), :nth-child(3), :nth-child(4), :nth-child(5)) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+  min-height: var(--float-row-h);
+  padding: 4px var(--float-row-x);
+  background: var(--float-card);
+  color: var(--card-foreground);
+  border: 1px solid var(--float-hairline);
+  border-bottom-width: 0;
+}
+.fl-set [data-testid="change-password-form"] > :nth-child(2) { border-radius: var(--float-r-group) var(--float-r-group) 0 0; }
+.fl-set [data-testid="change-password-form"] > :nth-child(5) { border-bottom-width: 1px; border-radius: 0 0 var(--float-r-group) var(--float-r-group); }
+.fl-set [data-testid="change-password-form"] > div > * { margin: 0; }
+.fl-set [data-testid="change-password-form"] > div > label { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.fl-set [data-testid="change-password-form"] > div { flex-wrap: wrap; row-gap: 4px; }
+.fl-set [data-testid="change-password-form"] input[type="password"] { flex: 1 1 9rem; max-width: 15rem; min-width: 0; margin-left: auto; border: 0; border-radius: var(--float-r-full); background: var(--float-muted); box-shadow: none; }
+.fl-set [data-testid="change-password-form"] > div:focus-within:not(:nth-child(5)) { box-shadow: inset 0 0 0 2px var(--float-ring); }
+.fl-set [data-testid="change-password-form"] > :is(p, button) { align-self: flex-start; margin-top: 10px; }
+
+/* Lines of People. Where the letters are large or the name is long, the role goes under it and the name is read whole. */
+.fl-set .fl-row-end { white-space: nowrap; }
+[data-float-set="people"] .fl-row { flex-wrap: wrap; }
+[data-float-set="people"] .fl-row-main { flex: 1 1 9em; }
+[data-float-set="people"] .fl-row-main :is(b, small) { white-space: normal; overflow-wrap: anywhere; }
+/* Today's cards inside these pages: their rows of buttons break rather than leave the screen. */
+/* Today's card keeps its own layout. What large letters make wider than the screen is scrolled to, inside "Details". */
+.fl-set-stop details { min-width: 0; overflow-x: auto; }
+.fl-set-stop details [data-slot="card"] { overflow: visible; }
+[data-float-set] :is([data-float-join], .fl-set-stop details) :has(> button) { flex-wrap: wrap; }
+[data-float-set] :is([data-float-join], .fl-set-stop details, [data-testid="change-password-form"]) button:not([role]) { max-width: 100%; height: auto; min-height: var(--float-control); white-space: normal; }
+[data-float-join] { padding: 12px var(--float-row-x); }
+[data-float-set="people"] :is([data-float-join], section.rounded-xl) {
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--float-r-group);
+  background: var(--float-card);
+  color: var(--card-foreground);
+  box-shadow: var(--float-edge), var(--float-shadow-1);
+}
+
+/* Keys: what one can add stands right under the lines, not at the foot of the window. */
+[data-float-set="keys"] > [data-slot="tabs"] { flex: none; }
+
+/* Lines of Keys. The page is narrower than today's table needs, so today's short lines show, in one group. */
+[data-float-set="keys"] :is([data-testid="secrets-card-view"], [data-testid="managed-secrets"] [role="table"] + div):not(:empty) {
+  overflow: hidden;
+  border-radius: var(--float-r-group);
+  background: var(--float-card);
+  color: var(--card-foreground);
+  box-shadow: var(--float-edge), var(--float-shadow-1);
+  margin: 1px; /* today's list cuts off what stands outside it, and the group's edge is drawn outside */
+}
+[data-float-set="keys"] [data-testid="secrets-card-view"] > * { padding-inline: var(--float-row-x); }
+[data-float-set="keys"] [data-testid="secrets-card-view"] > :last-child { border-bottom: 0; }
+.fl-key { display: flex; align-items: center; gap: 12px; min-height: var(--float-row-h); padding: 6px var(--float-row-x); border-bottom: 1px solid var(--float-hairline); cursor: pointer; }
+.fl-key:last-child { border-bottom: 0; }
+.fl-key:hover, .fl-key[data-selected] { background: var(--float-muted); }
+.fl-key-main { flex: 1; min-width: 0; }
+.fl-key-main small { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; font: 400 var(--float-note) var(--float-font); color: var(--float-muted-fg); }
+.fl-key-main small * { font-size: inherit; }
+/* A long name is read whole. */
+.fl-key-main .truncate { white-space: normal; overflow-wrap: anywhere; }
+.fl-key-dots { flex: none; color: var(--float-muted-fg); letter-spacing: 1px; }
+
+/* The list of Settings pages has its own title; without this, "Back to app" would show over it. */
+html[data-ui-float] .float-settings [data-slot="settings-sidebar-header"] { display: none; }
+
+/* Today's windows that open from Settings, on a phone: their close mark and small buttons are as large as the others. */
+@media (width < 48rem) {
+  html[data-ui-float]:has(.float-settings) :is([data-slot="dialog-content"], [data-slot="sheet-content"]) > :is([data-slot="dialog-close"], button.absolute.top-4) {
+    display: flex; align-items: center; justify-content: center; top: 4px; right: 4px; width: 44px; height: 44px;
+  }
+  html[data-ui-float]:has(.float-settings) [data-testid="secret-details"] button { min-width: 44px; min-height: 44px; }
+  html[data-ui-float]:has(.float-settings) [data-slot="dialog-content"] button:not([role="switch"], [role="checkbox"], [role="radio"]) { min-height: 44px; }
+  html[data-ui-float]:has(.float-settings) :is([data-slot="dialog-content"], [data-slot="sheet-content"]) :has(> button + button) { flex-wrap: wrap; }
+  html[data-ui-float]:has(.float-settings) [data-testid="secret-details"] div:has(> dt) { align-items: center; }
+  html[data-ui-float]:has(.float-settings) :is([data-slot="dialog-content"], [data-slot="sheet-content"]) button[data-slot="button"] { max-width: 100%; white-space: normal; }
+  /* The tick on "You": its own size, with 44 px around it to press. */
+  .fl-set [data-testid="change-password-form"] [role="checkbox"] { position: relative; }
+  .fl-set [data-testid="change-password-form"] [role="checkbox"]::after { content: ""; position: absolute; inset: -14px; }
+  .fl-set [data-testid="change-password-form"] > div label { display: inline-flex; align-items: center; min-height: 44px; }
+}
+
+/* On a computer the pages of Settings and the Server pages stand where every page stands: the list at the pages' left edge, the title
+   260 px to its right (232 px of list and 28 px between), both as far down as a title. The row is as wide as the main
+   area of a page without a list; --fl-scrollbar is what that page's scrollbar would take from it. */
+@media (width >= 48rem) {
+  html[data-ui-float] .app-content-row[data-float-column]:has(> [data-secondary-sidebar]) {
+    --fl-edge: calc(max(0px, (100% - var(--fl-scrollbar, 0px) - var(--float-page-w)) / 2) + var(--float-page-x));
+  }
+  html[data-ui-float] .app-content-row[data-float-column] > [data-secondary-sidebar] {
+    padding-block-start: var(--float-page-top);
+    padding-inline-start: var(--fl-edge);
+    border: 0;
+    background: none;
+  }
+  html[data-ui-float] .app-content-row[data-float-column]:has(> [data-secondary-sidebar]) #main-content { padding-block-start: var(--float-page-top); }
+}
+/* A wide window: the list is beside the page. */
+@media (width >= 64rem) {
+  html[data-ui-float] .app-content-row[data-float-column] > [data-secondary-sidebar] {
+    box-sizing: border-box;
+    width: calc(var(--fl-edge) + 260px);
+    padding-inline-end: 28px;
+  }
+  html[data-ui-float] .app-content-row[data-float-column]:has(> [data-secondary-sidebar]) #main-content { padding-inline-start: 0; }
+}
+/* A narrow one: the pack lays the list above the page, and both begin at the pages' edge. */
+@media (48rem <= width < 64rem) {
+  html[data-ui-float] .app-content-row[data-float-column]:has(> [data-secondary-sidebar]) #main-content { padding-inline-start: var(--float-page-x); }
+}

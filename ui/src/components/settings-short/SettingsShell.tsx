@@ -5,7 +5,9 @@
 import { ArrowLeft, ChevronLeft, ServerCog } from "lucide-react";
 import { Link, useLocation, useParams } from "@/lib/router";
 import { classifyShellRoute } from "@/lib/shell-navigation";
-import { SERVER_PATH, SETTINGS_HOME_PATH, settingsRowFor } from "@/lib/settings-short";
+import { isShortSettingsAreaPath, SERVER_PATH, SETTINGS_HOME_PATH, settingsRowFor } from "@/lib/settings-short";
+import { useShortMenus } from "@/hooks/useShortMenus";
+import { isFloat } from "@/float/float";
 import { ContextualSidebarFrame } from "../ContextualSidebarFrame";
 import { primarySidebarStyles } from "../primary-sidebar-styles";
 import { SidebarNavItem } from "../SidebarNavItem";
@@ -14,8 +16,9 @@ import { useServerDoor, useSettingsRows } from "./useSettingsRows";
 function useSettingsPlace() {
   const { pathname, search } = useLocation();
   const { companyPrefix } = useParams<{ companyPrefix?: string }>();
-  const segments = classifyShellRoute(pathname, companyPrefix).companySegments;
-  return { segments, current: settingsRowFor(segments, search) };
+  const { companySegments: segments, builtInContextualSurface } = classifyShellRoute(pathname, companyPrefix);
+  const inSettings = builtInContextualSurface === "settings" || isShortSettingsAreaPath(segments);
+  return { segments, inSettings, current: settingsRowFor(segments, search) };
 }
 
 export function ShortSettingsSidebar() {
@@ -59,20 +62,34 @@ export function ShortSettingsSidebar() {
 }
 
 /** On the phone Settings is a list, and each page leads back to the list it came from. */
-export function ShortSettingsBack() {
+function useBackToList(): { label: string; href: string; onClick?: undefined } | null {
   const { segments, current } = useSettingsPlace();
   const door = useServerDoor();
   const path = `/${segments.join("/")}`.toLowerCase();
   if (path === SETTINGS_HOME_PATH) return null;
-  const behindDoor = door.show && current === "server" && path !== SERVER_PATH;
+  return door.show && current === "server" && path !== SERVER_PATH ? { label: "Server", href: SERVER_PATH } : { label: "Settings", href: SETTINGS_HOME_PATH };
+}
+
+/** The same for Float's button on top, which stands on every page. */
+export function useSettingsBack() {
+  const { short } = useShortMenus();
+  const { inSettings } = useSettingsPlace();
+  const back = useBackToList();
+  return short && inSettings ? back : null;
+}
+
+export function ShortSettingsBack() {
+  const back = useBackToList();
+  const onTop = useSettingsBack();
+  if (!back || (isFloat() && onTop)) return null;
   return (
     <nav aria-label="Settings" className="-ml-2">
       <Link
-        to={behindDoor ? SERVER_PATH : SETTINGS_HOME_PATH}
+        to={back.href}
         className="inline-flex min-h-11 items-center gap-1 rounded-md px-2 text-sm font-medium text-muted-foreground"
       >
         <ChevronLeft className="size-4" aria-hidden />
-        {behindDoor ? "Server" : "Settings"}
+        {back.label}
       </Link>
     </nav>
   );

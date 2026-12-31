@@ -104,6 +104,8 @@ export type IssueRowArchiveAction = {
   archived: boolean;
   disabled?: boolean;
   onClick: () => void;
+  /** Like onClick, and answers whether the server took it; nothing while the same change is on its way. */
+  submit: () => Promise<boolean | undefined>;
 };
 
 export function InboxArchiveButton({
@@ -641,7 +643,7 @@ export function IssueRow({
   );
 }
 
-function renderRecoveryChip(
+export function renderRecoveryChip(
   action: IssueRecoveryAction,
   selected: boolean,
   liveness: RecoveryLivenessContext,

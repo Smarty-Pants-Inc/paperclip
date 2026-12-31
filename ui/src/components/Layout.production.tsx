@@ -68,6 +68,7 @@ import { scheduleMainContentFocus } from "../lib/main-content-focus";
 import { pinDocumentScrollToZero } from "../lib/pin-document-scroll";
 import { cn } from "../lib/utils";
 import { classifyShellRoute } from "../lib/shell-navigation";
+import { floatSharedClass } from "../float/float";
 import { NotFoundPage } from "../pages/NotFound";
 import {
   PluginSlotMount,
@@ -147,7 +148,8 @@ export function Layout() {
   const navigate = useNavigate();
   const location = useLocation();
   const navigationType = useNavigationType();
-  const isTaskDetailRoute = classifyShellRoute(location.pathname, companyPrefix).isTaskDetail;
+  const shellRoute = classifyShellRoute(location.pathname, companyPrefix);
+  const isTaskDetailRoute = shellRoute.isTaskDetail;
   const isCompanySettingsRoute = [
     "/company/settings",
     "/company/export",
@@ -598,6 +600,7 @@ export function Layout() {
                 }
                 className={cn(
                   "flex-1 p-(--main-content-gutter) outline-none",
+                  floatSharedClass(shellRoute),
                   // Reserve the scrollbar gutter on desktop so pages whose height
                   // changes (e.g. switching skill-detail tabs) don't widen/shift
                   // when the vertical scrollbar appears or disappears (PAP-10907).

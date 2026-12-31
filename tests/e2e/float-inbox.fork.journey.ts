@@ -28,7 +28,7 @@ type Task = { id: string; identifier: string };
 type Card = { id: string; status: string; result: { answers?: { questionId: string; optionIds: string[]; otherText?: string }[] } | null };
 
 async function askAbout(float: Float, asker: Person, title: string, card: Record<string, unknown>) {
-  const task = await asker.ok<Task>("POST", `/api/companies/${float.company.id}/issues`, { title: `${title} (task)` });
+  const task = await asker.ok<Task>("POST", `/api/companies/${float.company.id}/issues`, { title: `${title} (task)`, status: "todo" });
   const made = await asker.ok<Card>("POST", `/api/issues/${task.id}/interactions`, { continuationPolicy: "none", title, ...card });
   return { task, id: made.id };
 }
@@ -70,6 +70,17 @@ async function openRow(page: Page, title: string) {
   await expect(button).toBeVisible(LONG);
   if (await button.getAttribute("aria-expanded") !== "true") await press(button);
   await expect(button).toHaveAttribute("aria-expanded", "true");
+  // Until it has opened all the way, a scroll of the test's own moves what it is about to press.
+  const inside = row(page, title).locator(".fl-in-card").first();
+  await expect(inside).toBeVisible(LONG);
+  await inside.evaluate(async (card) => {
+    for (let height = -1, same = 0; same < 5;) {
+      await new Promise(requestAnimationFrame);
+      const now = card.closest(".fl-in-item")!.getBoundingClientRect().height;
+      same = now === height ? same + 1 : 0;
+      height = now;
+    }
+  });
   return row(page, title);
 }
 /** The switch over the rows: all, what needs an answer, what is to read. */

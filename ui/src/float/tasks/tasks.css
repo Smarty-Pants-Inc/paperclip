@@ -1,0 +1,70 @@
+/* The Tasks page. Shared measures and parts come from ../tokens.css and ../parts.css. */
+.ft { min-width: 0; }
+
+/* Search, the filter and the switch between list and board */
+.ft-tools { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.ft-tools > .fl-seg { flex: none; }
+.ft-tools > .fl-seg button { height: calc(var(--float-control) - 4px); }
+.ft-search {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  min-width: 0;
+  height: var(--float-control);
+  padding: 0 var(--float-row-x);
+  border-radius: var(--float-r-full);
+  background: var(--float-muted);
+  color: var(--float-muted-fg);
+}
+.ft-search:focus-within { box-shadow: inset 0 0 0 2px var(--float-ring); }
+.ft-search svg { flex: none; }
+.ft-search input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: none; box-shadow: none; color: var(--float-fg); font: inherit; font-size: var(--float-field-text); }
+.fl-page .ft-search input:focus-visible { outline: 0; } /* the whole field shows it */
+.ft-search button { display: grid; flex: none; place-items: center; width: var(--float-control); height: var(--float-control); margin-right: calc(-1 * var(--float-row-x)); padding: 0; border: 0; border-radius: 50%; background: none; color: inherit; cursor: pointer; }
+.ft-filter { display: flex; flex: none; }
+.ft-filter > button[class] { width: var(--float-control); height: var(--float-control); border: 0; border-radius: var(--float-r-full); background: var(--float-muted); box-shadow: none; color: var(--float-fg); }
+.ft-filter > button[class] svg { width: 16px; height: 16px; }
+.ft-filter[data-on] > button[class] { color: var(--float-primary); }
+
+/* A row: one line of title, the project under it */
+.ft-row { padding-block: 6px; }
+.fl-page .ft-row:focus-visible { outline-offset: -2px; border-radius: var(--float-r-group); }
+.ft-row .fl-row-main b { font-weight: 500; overflow-wrap: anywhere; }
+/* The lines grow with the letters, also when the browser's smallest letters are large. */
+.ft-row .fl-row-main b { line-height: 1.43; }
+.ft-row .fl-row-main small { line-height: 1.385; }
+.ft .fl-group { color: var(--card-foreground); }
+.ft-glyph { width: 18px; }
+.ft-glyph svg { width: 18px; height: 18px; }
+.ft-who { display: grid; place-items: center; width: 24px; height: 24px; }
+.ft-row .fl-row-end { gap: 10px; }
+.ft-row time { min-width: 4.5em; text-align: right; white-space: nowrap; }
+/* The blue dot of an unread task stands left of the status sign, and in Mine it is pressed to mark the task read. */
+.ft-unread { position: absolute; top: 50%; left: 4px; width: 7px; height: 7px; border-radius: 50%; background: var(--float-live); translate: 0 -50%; }
+.ft-row { position: relative; }
+.ft-mark-read { position: absolute; inset-block: 0; left: 0; width: calc(var(--float-row-x) + 6px); padding: 0; border: 0; background: none; cursor: pointer; }
+.fl-page .ft-mark-read:focus-visible { outline-offset: -2px; border-radius: var(--float-r-item); }
+/* The row that the keys act on */
+.ft-item[data-selected], .ft-item[data-selected] [data-inbox-row-surface] { background: var(--float-muted); } /* on a phone the part that slides lies over the row */
+.ft-ask { margin: 0; padding: 4px 4px 8px; color: var(--float-muted-fg); font: 400 var(--float-text) var(--float-font); overflow-wrap: anywhere; }
+/* Archive waits under the pointer, over the time, so that a row at rest is as drawn. */
+.ft-item .fl-item-line { position: relative; }
+.ft-archive { position: absolute; top: 50%; right: 34px; width: var(--float-control); height: var(--float-control); translate: 0 -50%; opacity: 0; pointer-events: none; }
+.ft-item:hover .ft-archive, .ft-item:focus-within .ft-archive { opacity: 1; pointer-events: auto; }
+.ft-item:is(:hover, :focus-within):has(.ft-archive) time { visibility: hidden; }
+
+/* The board keeps the page's left edge and scrolls sideways inside it. */
+.ft-board { min-width: 0; }
+.ft-more { display: flex; justify-content: center; padding: 12px 0; }
+.ft-alert { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 0 0 12px; color: var(--float-problem-text); }
+.ft-alert[data-quiet] { color: var(--float-muted-fg); }
+
+@media (width < 48rem) {
+  .ft-row { min-height: 60px; }
+  .ft-tools { margin-bottom: 12px; }
+  /* The filter lies outside the page. A finger needs 44 px for each of its lines. */
+  .ft-mark-read { width: var(--float-control); }
+  [data-ui-float] .task-filters-popover :is(label, input) { min-height: 44px; }
+}

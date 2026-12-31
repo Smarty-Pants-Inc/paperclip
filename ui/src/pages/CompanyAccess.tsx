@@ -37,6 +37,8 @@ import { useShortMenus } from "@/hooks/useShortMenus";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
+import { isFloat } from "@/float/float";
+import { FloatPeople } from "@/float/settings-people";
 
 const reassignmentIssueStatuses = "backlog,todo,in_progress,in_review,blocked,failed,timed_out";
 type EditableMemberStatus = "pending" | "active" | "suspended";
@@ -297,11 +299,13 @@ export function CompanyAccess() {
   const activeReassignmentAgents = (agentsQuery.data ?? []).filter(isAssignableAgent);
   const assignedIssues = assignedIssuesQuery.data ?? [];
 
+  const floatList = isFloat() && short;
+
   return (
-    <div className="min-w-0 max-w-6xl space-y-8">
+    <div className="min-w-0 max-w-6xl space-y-8" data-float-set={floatList ? "people" : undefined}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <ShieldCheck className="h-5 w-5 text-muted-foreground" />
+          {floatList ? null : <ShieldCheck className="h-5 w-5 text-muted-foreground" />}
           <h1 className="text-lg font-semibold">{short ? "People" : "Organization Members"}</h1>
         </div>
         {hasPluginMembersHeaderAction ? (
@@ -321,7 +325,7 @@ export function CompanyAccess() {
       </div>
 
       <Tabs value={activeTab} onValueChange={handleTabChange} className="flex min-w-0 max-w-full flex-col gap-4">
-        {!hideInvitesTab && (
+        {!hideInvitesTab && !(floatList && activeTab === "members") && (
           <PageTabBar
             items={[
               { value: "members", label: "Members" },
@@ -405,7 +409,24 @@ export function CompanyAccess() {
           </div>
         ) : null}
 
-        <div className="max-w-full overflow-x-auto">
+        {floatList ? (
+          <FloatPeople
+            people={members.map((member) => ({
+              id: member.id,
+              name: memberDisplayName(member),
+              email: member.user?.email || member.principalId,
+              image: member.user?.image ?? null,
+              initials: memberInitials(member),
+              role: member.membershipRole ? HUMAN_COMPANY_MEMBERSHIP_ROLE_LABELS[member.membershipRole] : "Unset",
+              status: member.status,
+              canRemove: member.removal?.canArchive ?? true,
+              whyNot: member.removal?.reason ?? null,
+            }))}
+            onEdit={setEditingMemberId}
+            onRemove={setRemovingMemberId}
+            onInvite={hideInvitesTab ? undefined : () => handleTabChange("invites")}
+          />
+        ) : <div className="max-w-full overflow-x-auto">
           <table className="w-full min-w-(--sz-44rem) text-left text-sm">
             <thead>
               <tr className="border-b border-border text-muted-foreground">
@@ -478,7 +499,7 @@ export function CompanyAccess() {
               })}
             </tbody>
           </table>
-        </div>
+        </div>}
       </section>
 
       <Dialog open={!!editingMember} onOpenChange={(open) => !open && setEditingMemberId(null)}>
@@ -752,7 +773,7 @@ function PendingJoinRequestCard({
   onReject: () => void;
 }) {
   return (
-    <div className="py-3">
+    <div className="py-3" data-float-join={isFloat() ? "" : undefined}>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-2">
           <div>

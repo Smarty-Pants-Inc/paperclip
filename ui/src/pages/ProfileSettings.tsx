@@ -22,6 +22,8 @@ import { Label } from "@/components/ui/label";
 import { describeError } from "@/api/errors";
 import { useShortMenus } from "@/hooks/useShortMenus";
 import { ThemeChoice } from "./settings-short/ThemeChoice";
+import { isFloat } from "@/float/float";
+import { FloatYou } from "@/float/settings-you";
 
 function deriveInitials(name: string) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -173,6 +175,33 @@ export function ProfileSettings() {
   const uploadHint = selectedCompany
     ? `Stored in Paperclip file storage for ${selectedCompany.name}.`
     : "Select an organization to upload an avatar into Paperclip storage.";
+
+  if (isFloat() && short) {
+    return (
+      <FloatYou
+        name={name}
+        onName={setName}
+        savedName={sessionQuery.data.user.name ?? ""}
+        email={sessionQuery.data.user.email ?? "No email"}
+        photo={{
+          url: currentImage,
+          initials,
+          hint: uploadHint,
+          canUpload: !!selectedCompanyId,
+          uploading: uploadAvatarMutation.isPending,
+          removing: removeAvatarMutation.isPending,
+          onFile: (file) => uploadAvatarMutation.mutate(file),
+          onRemove: () => removeAvatarMutation.mutate(),
+        }}
+        onSave={() => updateMutation.mutate({ name: resolveProfileName(), image: image.trim() || null })}
+        busy={isSavingProfile}
+        saving={updateMutation.isPending}
+        error={actionError}
+        password={canChangePassword ? <ChangePasswordSection /> : null}
+        inbox={<InboxAgentPolicyControl companyId={selectedCompanyId} />}
+      />
+    );
+  }
 
   return (
     <div className="min-w-0 max-w-6xl space-y-6">

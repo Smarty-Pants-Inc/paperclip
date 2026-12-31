@@ -35,6 +35,7 @@ import {
 import { cn } from "../../lib/utils";
 import { SecretPathName } from "./SecretPathName";
 import { describeError } from "@/api/errors";
+import { useKeyWords } from "@/float/key-words";
 
 /* -------------------------------------------------------------------------- */
 /* Presentation helpers (shared by the tab + agent-settings surfaces)         */
@@ -205,6 +206,7 @@ export function useProposalDecision(
   companyId: string | null,
   callbacks: { onApproved?: () => void; onRejected?: () => void } = {},
 ): UseProposalDecision {
+  const say = useKeyWords();
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [error, setError] = useState<string | null>(null);
@@ -221,10 +223,10 @@ export function useProposalDecision(
       secretsApi.approveProposal(companyId!, proposal.id, input),
     onSuccess: (result) => {
       pushToast({
-        title: result.kind === "secret" ? "Secret approved" : "Access approved",
+        title: result.kind === "secret" ? say("Secret approved") : "Access approved",
         body:
           result.kind === "secret"
-            ? (result.proposedName ?? "Secret created")
+            ? (result.proposedName ?? say("Secret created"))
             : `${result.target?.name ?? "Agent"} · ${bindingEnvKey(result) || "access"}`,
         tone: "success",
       });
@@ -401,6 +403,7 @@ function ApproveDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const say = useKeyWords();
   const isSecret = draft?.proposal.kind === "secret";
   const previewName = draft
     ? draft.folder.trim()
@@ -417,12 +420,12 @@ function ApproveDialog({
           <>
             <DialogHeader>
               <DialogTitle>
-                {isSecret ? "Approve and save secret" : "Approve access"}
+                {isSecret ? say("Approve and save secret") : "Approve access"}
               </DialogTitle>
               <DialogDescription>
                 {isSecret
                   ? "The value stays hidden and is saved exactly as the agent recorded it. You can rename it or move it to another folder first."
-                  : "Give the agent access to this secret. Access is granted with your permissions."}
+                  : say("Give the agent access to this secret. Access is granted with your permissions.")}
               </DialogDescription>
             </DialogHeader>
 
@@ -519,9 +522,9 @@ function ApproveDialog({
                 {pending
                   ? "Approving…"
                   : isSecret
-                    ? "Approve and save secret"
+                    ? say("Approve and save secret")
                     : draft.cascade
-                      ? "Approve access and save secret"
+                      ? say("Approve access and save secret")
                       : "Approve access"}
               </Button>
             </DialogFooter>
@@ -539,6 +542,7 @@ function BindingApproveBody({
   draft: ApproveDraft;
   onChange: (next: ApproveDraft) => void;
 }) {
+  const say = useKeyWords();
   const { proposal } = draft;
   const secret = bindingSecretLabel(proposal);
   const envKey = bindingEnvKey(proposal);
@@ -561,7 +565,7 @@ function BindingApproveBody({
           </span>
         </div>
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs text-muted-foreground">Secret</span>
+          <span className="text-xs text-muted-foreground">{say("Secret")}</span>
           <span className="flex items-center gap-1.5">
             <KeyRound className="size-3.5 text-muted-foreground" />
             <span className="font-medium">{secret.name}</span>
@@ -577,10 +581,10 @@ function BindingApproveBody({
             checked={draft.cascade}
             onCheckedChange={(checked) => onChange({ ...draft, cascade: checked === true })}
             className="mt-0.5"
-            aria-label="Also approve the proposed secret"
+            aria-label={say("Also approve the proposed secret")}
           />
           <span className="text-foreground/90">
-            Also approve the proposed secret{" "}
+            {say("Also approve the proposed secret")}{" "}
             <span className="font-medium">{secret.name}</span> and save it in the same step. Access
             can’t be approved without it.
           </span>
@@ -611,6 +615,7 @@ function RejectDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const say = useKeyWords();
   const canConfirm = reason.trim().length > 0;
   return (
     <Dialog open={Boolean(proposal)} onOpenChange={(open) => !open && onCancel()}>
@@ -621,8 +626,7 @@ function RejectDialog({
               <DialogTitle>Reject proposal</DialogTitle>
               <DialogDescription>
                 The reason is sent back to{" "}
-                <AgentRefChip agent={proposal.proposedBy} className="text-foreground" />. Requests to
-                use this secret are rejected too.
+                <AgentRefChip agent={proposal.proposedBy} className="text-foreground" />{say(". Requests to use this secret are rejected too.")}
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-1">

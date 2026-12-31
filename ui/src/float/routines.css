@@ -1,0 +1,150 @@
+/* Routines and one routine in Float. Only Float's own pages use these classes; every value comes from tokens.css. */
+
+/* The list. On the narrowest phones the button goes under the title, so that no word breaks. */
+.fl-routines .fl-title { flex-wrap: wrap; }
+.fl-routines .fl-title-text { min-width: auto; }
+.fl-routines .fl-title h1 { overflow-wrap: normal; }
+.fl-routines .fl-title p { white-space: nowrap; }
+.fl-group > .fl-routine + .fl-routine { border-top: 1px solid var(--float-hairline); }
+.fl-routine[data-off] .fl-row { opacity: 0.6; }
+.fl-routine a.fl-row .fl-chev { display: none; } /* the switch stands there; the whole line opens the routine */
+.fl-state { white-space: nowrap; }
+.fl-state[data-tone="waiting"] { color: color-mix(in oklab, var(--float-todo) 60%, var(--card-foreground)); }
+.fl-state[data-tone="problem"] { color: var(--float-problem-text); }
+.fl-routines-archived { display: flex; justify-content: center; padding: 16px 0 12px; }
+.fl-narrowed { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding-bottom: 12px; }
+.fl-narrowed p { flex: 1 1 min(14ex, 100%); min-width: 0; margin: 0; font: 400 var(--float-note) var(--float-font); line-height: 1.4; color: var(--float-muted-fg); overflow-wrap: anywhere; }
+
+.fl-onoff {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin: 0 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.fl-onoff::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  right: 2px;
+  left: 2px;
+  height: 24px;
+  border-radius: var(--float-r-full);
+  background: color-mix(in oklab, var(--float-fg) 18%, transparent);
+  transition: background var(--float-fast);
+}
+.fl-onoff i {
+  position: absolute;
+  top: 12px;
+  left: 4px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 2px color-mix(in oklab, black 25%, transparent);
+  transition: transform var(--float-fast);
+}
+.fl-onoff[aria-checked="true"]::before { background: var(--float-done); }
+.fl-onoff[aria-checked="true"] i { transform: translateX(16px); }
+.fl-onoff:disabled { opacity: 0.45; cursor: default; }
+
+/* On a phone what starts it and the agent's name may need a second line. */
+@media (width < 48rem) {
+  .fl-starts > button > span:first-of-type { white-space: normal; }
+  .fl-routine .fl-row-main small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
+}
+
+/* One routine */
+.fl-one { padding: 1rem; }
+@media (width >= 48rem) { .fl-one { padding: 1.5rem; } }
+.fl-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+  min-height: var(--float-row-h);
+  padding: 6px var(--float-row-x);
+  color: inherit;
+  text-decoration: none;
+}
+a.fl-line:hover { background: var(--float-muted); }
+a.fl-line:focus-visible { outline-offset: -2px; border-radius: var(--float-r-group); }
+.fl-line > span { display: grid; min-width: 0; }
+.fl-line > span small { font: 400 var(--float-note) var(--float-font); color: var(--float-muted-fg); }
+/* A line holds a name and its value. When they don't fit beside each other, the value goes below with the whole width. */
+.fl-line:has(> div) { flex-wrap: wrap; }
+.fl-line > div {
+  display: flex;
+  flex: 1 1 min(14ex, calc(100% - 28px));
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--float-muted-fg);
+  text-align: right;
+}
+.fl-line > .fl-onoff { margin: 0 -4px 0 auto; }
+
+/* The product's trigger rows, at the group's edge and as high as a row. */
+.fl-starts { display: flex; flex-direction: column; padding: 4px var(--float-row-x); }
+.fl-starts > button { box-sizing: border-box; min-height: var(--float-row-h); margin: 0; padding-inline: 0; }
+.fl-starts > button:hover { background: none; text-decoration: underline; text-underline-offset: 3px; }
+.fl-removed { display: flex; align-items: center; gap: 8px; min-height: var(--float-row-h); margin: 0; color: var(--float-muted-fg); }
+.fl-removed > span { flex: 1; min-width: 0; }
+.fl-runs > .fl-removed { padding: 0 var(--float-row-x); }
+.fl-text { margin-top: 16px; padding: 12px var(--float-row-x) 14px; }
+.fl-text h2 { font: 600 var(--float-heading) var(--float-font); color: var(--card-foreground); }
+.fl-runs { padding: 4px 0; }
+
+/* A finger needs 44 px, also on the small buttons of the instructions and on a task's status. */
+@media (width < 48rem), (pointer: coarse) {
+  .fl-text button { min-width: 44px; min-height: 44px; }
+  .fl-runs a.task-row-status-link { display: grid; place-items: center; min-width: 44px; min-height: 44px; margin: -14px; }
+}
+
+/* Large letters and narrow phones: nothing shrinks to nothing or runs off the side. Widths in em stay with the size
+   written here, also when the browser makes the smallest letters large; widths in ex follow the drawn letters. */
+.fl-line > div > a, .fl-line > div > button, .fl-text [data-slot="button"]:not([data-size^="icon"]) { box-sizing: border-box; max-width: 100%; height: auto; padding-block: 0.5rem; white-space: normal; }
+.fl-starts > button { flex-wrap: wrap; }
+.fl-starts > button > span { flex-shrink: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.fl-starts > button > span:first-of-type { min-width: min(14ex, 100%); }
+
+/* Today's windows and popovers of a routine, under Float: words and buttons wrap, chosen values stay whole. */
+[data-ui-float] [data-routine-window] { overflow-wrap: anywhere; }
+[data-ui-float] [data-routine-window] :is([data-slot="button"]:not([data-size^="icon"]), [data-slot="select-trigger"]) { max-width: 100%; height: auto; min-height: 2.25rem; padding-block: 0.375rem; white-space: normal; }
+[data-ui-float] [data-routine-window] [data-slot="select-trigger"] { min-width: min-content; overflow-wrap: normal; }
+[data-ui-float] [data-routine-window] [aria-label="Time zone"] { min-width: min(14ex, 100%); overflow-wrap: anywhere; }
+/* A long name keeps inside its window: the fields may be narrower than their words. */
+[data-ui-float] [data-routine-window] button:has(.truncate) { height: auto; min-height: 2.25rem; }
+[data-ui-float] [data-routine-window] button .truncate { white-space: normal; }
+[data-ui-float] [data-routine-window] [aria-label^="Configure "] { flex-wrap: wrap; }
+[data-ui-float] [data-routine-window] [aria-label^="Configure "] > span { flex-shrink: 1; min-width: min(14ex, 100%); white-space: normal; }
+[data-ui-float] [data-routine-window] div:has(> [data-slot="button"]) { flex-wrap: wrap; }
+/* When the letters outgrow the screen, the whole window scrolls: its middle keeps room, and nothing lies on anything. */
+[data-ui-float] [data-routine-window][data-slot="dialog-content"] { overflow-y: auto; }
+[data-ui-float] [data-routine-window][data-slot="dialog-content"] > .overflow-y-auto:not(fieldset) { flex-shrink: 1; min-height: min(12rem, 50dvh); }
+/* A fieldset doesn't scroll what it can't fit, so the webhook's takes its full height and the window scrolls. */
+[data-ui-float] [data-routine-window][data-slot="dialog-content"] > fieldset { flex: none; overflow: visible; }
+[data-ui-float] [data-routine-window][data-slot="popover-content"] { max-height: var(--radix-popover-content-available-height); overflow-y: auto; }
+
+/* A finger needs 44 px, also without a theme's styles: the routine's header buttons, the windows' close button, the
+   menu's entries and the small buttons of the form. */
+@media (width < 48rem), (pointer: coarse) {
+  [data-ui-float] [data-routine-actions] > button,
+  [data-ui-float] [data-routine-window] > button,
+  [data-ui-float] [data-routine-window] [role="menuitem"],
+  [data-ui-float] [data-routine-window] [data-slot="button"] { min-width: 44px; min-height: 44px; }
+  /* The same selectors as above, so the finger's height wins over the pointer's. A choice box is wider than 44 px anyway
+     and keeps room for its value. */
+  [data-ui-float] [data-routine-window] :is([data-slot="button"]:not([data-size^="icon"]), [data-slot="select-trigger"]),
+  [data-ui-float] [data-routine-window] button:has(.truncate) { min-height: 44px; }
+  [data-ui-float] [data-routine-window] > button { display: grid; place-items: center; }
+}
+
+/* A webhook is removed at once, so its button is always seen: nothing that removes waits to be pointed at. */
+[data-ui-float] [data-remove-webhook] { opacity: 1; }

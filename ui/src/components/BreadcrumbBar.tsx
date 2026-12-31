@@ -1,5 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { isFloat } from "@/float/float";
+import { PhoneTop } from "@/float/PhoneTop";
 import { Link } from "@/lib/router";
 import { Menu, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -124,6 +125,8 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
       <Menu className="h-5 w-5" />
     </Button>
   ));
+
+  if (isMobile && coordinatorEnabled && isFloat()) return <PhoneTop tools={<>{globalToolbarSlots}{propertiesToggle}</>} />;
 
   if (isMobile && mobileToolbar) {
     return (

@@ -17,6 +17,7 @@ import { secretsApi } from "../../api/secrets";
 import { queryKeys } from "../../lib/queryKeys";
 import { useToastActions } from "../../context/ToastContext";
 import { describeError } from "@/api/errors";
+import { useKeyWords } from "@/float/key-words";
 
 // Hides the pasted value like a password field while keeping a multi-line box.
 
@@ -40,6 +41,7 @@ export function SetMyUserSecretDialog({
   onOpenChange: (open: boolean) => void;
   onSaved?: (secret: CompanySecret) => void;
 }) {
+  const say = useKeyWords();
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [value, setValue] = useState("");
@@ -133,8 +135,7 @@ export function SetMyUserSecretDialog({
                   autoFocus
                 />
                 <p className="text-xs text-muted-foreground">
-                  Points to your own secret in your organization's vault. Paperclip saves the
-                  reference, not the value.
+                  {say("Points to your own secret in your organization's vault. Paperclip saves the reference, not the value.")}
                 </p>
               </div>
             ) : (

@@ -6,6 +6,7 @@ import { AgentInstructions, CopyField } from "@/components/routine-triggers/Webh
 import { WebhookUrlWarning } from "@/components/routine-triggers/WebhookUrlWarning";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useGiveBackFocus } from "@/float/give-back-focus";
 import { cn } from "@/lib/utils";
 import { WEBHOOK_STATUS_COPY, webhookStatusKey, webhookTitle, type WebhookStatusKey } from "./routine-summary";
 
@@ -69,6 +70,7 @@ export function RoutineWebhookDialog({
   onStartTest,
   onFinishTest,
 }: RoutineWebhookDialogProps) {
+  const giveBack = useGiveBackFocus(open);
   const [sender, setSender] = useState<WebhookSender>("custom");
   useEffect(() => {
     if (open && !trigger) setSender("custom");
@@ -87,7 +89,7 @@ export function RoutineWebhookDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
+      <DialogContent data-routine-window {...giveBack} className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
         <DialogHeader className="px-6 pb-4 pt-6">
           <DialogTitle>{trigger ? webhookTitle(trigger) : "Add webhook"}</DialogTitle>
           <DialogDescription>

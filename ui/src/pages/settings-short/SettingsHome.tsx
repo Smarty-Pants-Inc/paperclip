@@ -3,6 +3,7 @@ import { ServerCog } from "lucide-react";
 import { useServerDoor, useSettingsRows } from "@/components/settings-short/useSettingsRows";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { FloatPageTitle } from "@/float/page-titles";
 import { Navigate } from "@/lib/router";
 import { SERVER_PATH } from "@/lib/settings-short";
 import { SettingsList } from "./SettingsList";
@@ -25,9 +26,10 @@ export function SettingsHome() {
 
   return (
     <div className="space-y-4">
+      <FloatPageTitle>Settings</FloatPageTitle>
       <SettingsList label="Settings" items={rows} />
       {door.show ? (
-        <div className="border-t border-border pt-4">
+        <div className="border-t border-border pt-4" data-float-door="">
           <SettingsList
             label="Administrators only"
             items={[{ key: "server", label: "Server", hint: "Administrators only", to: SERVER_PATH, icon: ServerCog }]}

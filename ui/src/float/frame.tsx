@@ -15,7 +15,7 @@ const FloatSearch = lazy(loadSearch);
 let openings = 0;
 
 /** The Search button and the keys do the same: both arrive as this one key press, as everywhere else in the app. */
-const openSearch = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
+export const openSearch = () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
 const warmSearch = { onPointerEnter: () => void loadSearch(), onFocus: () => void loadSearch() };
 
 /** The top of the sidebar on a computer: the organization, and Search under it. It stays when a page brings its own list. */
@@ -50,7 +50,7 @@ function ShowSidebar() {
 
 /** Search on a computer, and the way back to a hidden sidebar. Ctrl K and Cmd K open Search from anywhere. */
 export function FloatDesk() {
-  const { sidebarOpen } = useSidebar();
+  const { sidebarOpen, isMobile } = useSidebar();
   const [open, setOpen] = useState(0);
   // Which opening of Search is asked for, 0 is none; and what is typed before it stands there, null while nobody waits.
   const wanted = useRef(0);
@@ -121,7 +121,7 @@ export function FloatDesk() {
   }, [close]);
   return (
     <>
-      {sidebarOpen ? null : <ShowSidebar />}
+      {sidebarOpen || isMobile ? null : <ShowSidebar />}
       {open ? <Suspense fallback={null}><FloatSearch key={open} onClose={close} takeEarly={takeEarly} /></Suspense> : null}
     </>
   );

@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { accessApi } from "@/api/access";
 import { useCompany } from "@/context/CompanyContext";
+import { useRowsThatAnswer } from "@/float/settings-rows";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
@@ -77,7 +78,7 @@ export function useSettingsRows(): SettingsRow[] {
       })),
     { key: "activity", label: "Activity and costs", to: "/activity", icon: History },
   ];
-  return rows.filter((row): row is SettingsRow => row !== false);
+  return useRowsThatAnswer(rows.filter((row): row is SettingsRow => row !== false));
 }
 
 /**

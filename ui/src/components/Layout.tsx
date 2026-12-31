@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Outlet, useLocation, useNavigate, useNavigationType, useParams } from "@/lib/router";
 import { Sidebar } from "./Sidebar";
 import { isShortSettingsAreaPath } from "../lib/settings-short";
+import { FloatSettingsFrame } from "../float/settings-frame";
 import { appsRouteHasMobileNav, appsRouteHasRail, hasAppsDeveloperTabs } from "../pages/apps/apps-rail";
 import { BreadcrumbBar } from "./BreadcrumbBar";
 import { PropertiesPanel } from "./PropertiesPanel";
@@ -41,6 +42,8 @@ import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
 import { isFloat } from "@/float/float";
 import { FloatDesk, FloatHead } from "@/float/frame";
+import { PhoneBar } from "@/float/PhoneBar";
+import { PhoneChats, PhoneHead, PhoneTitle } from "@/float/PhoneTop";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { standsAloneAgentPage } from "../pages/agent-detail/stands-alone";
@@ -62,6 +65,7 @@ import {
 import { queryKeys } from "../lib/queryKeys";
 import { scheduleMainContentFocus } from "../lib/main-content-focus";
 import { pinDocumentScrollToZero } from "../lib/pin-document-scroll";
+import { floatSharedClass } from "../float/float";
 import {
   classifyShellRoute,
   getCompanyPathSegments,
@@ -191,7 +195,9 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const { enabled: classicStreamlinedUiEnabled } = useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, userId: workspacePreferenceUserId } = useCoordinatorWorkspaceEnabled();
   const { short: shortNavigation } = useShortMenus();
-  const floatFrame = isFloat() && coordinatorWorkspaceEnabled && !isMobile;
+  const float = isFloat() && coordinatorWorkspaceEnabled;
+  const floatFrame = float && !isMobile;
+  const floatPhone = float && isMobile;
   useBrowserTimeZoneSync(selectedCompanyId, workspacePreferenceUserId);
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
   const shellRoute = classifyShellRoute(location.pathname, companyPrefix);
@@ -378,12 +384,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     hasSecondarySidebar && mobileContextualNav == null ? "contextual" : "workspace";
   const [mobileDrawerPane, setMobileDrawerPane] = useState<"workspace" | "contextual">(defaultMobileDrawerPane);
   const showMobileContextualSidebar = hasSecondarySidebar && mobileDrawerPane === "contextual";
-  const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && (
+  const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && ((
     isAgentChatRoute
     || shellRoute.builtInContextualSurface === "agent"
     || isAppsRoute
     || isToolsRoute
-  ) && !inShortSettingsArea;
+  ) && !inShortSettingsArea
+    // Float: the sidebar stays, and the settings list stands beside the page.
+    || isFloat() && isCompanySettingsRoute);
   const replacesPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && !keepsPrimarySidebar;
   const showsAdjacentSecondarySidebar = hasSecondarySidebar && (!streamlinedUiEnabled || keepsPrimarySidebar);
   const contextualSurface: ContextualSidebarSurface | null = !streamlinedUiEnabled || !hasSecondarySidebar
@@ -662,6 +670,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         Skip to Main Content
       </a>
       <WorktreeBanner />
+      {isFloat() && isCompanySettingsRoute ? <FloatSettingsFrame segments={companyPathSegments} search={location.search} /> : null}
       <DevRestartBanner devServer={health?.devServer} />
       <div className={cn("app-main-row min-h-0 flex-1", isMobile ? "w-full" : "flex overflow-clip")}>
         {!isMobile ? (
@@ -705,13 +714,15 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               isMobile && "sticky top-0 z-20 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/85",
             )}
           >
-            <StandaloneBrowserControls mobile={isMobile} />
+            {floatPhone ? null : <StandaloneBrowserControls mobile={isMobile} />}
             <BreadcrumbBar showPropertiesToggle={chatOpen} toolbarAction={<>{chatListCollapsed ? <AgentConversationsSidebar compact /> : null}{chatListToggle}</>} />
-            {mobileContextualNav}
+            {floatPhone ? null : mobileContextualNav}
           </div>
+          {floatPhone ? <PhoneTitle>{isAgentChatRoute ? null : mobileContextualNav}</PhoneTitle> : null}
           <div className={cn(
             "app-content-row",
             isMobile ? "block" : "flex flex-1 min-h-0",
+            isFloat() && isCompanySettingsRoute && "float-settings",
             !isMobile && useStreamlinedTaskDetailShell && "streamlined-task-detail-surface",
           )}>
             {!isMobile && keepsPrimarySidebar && !isAgentChatRoute ? (
@@ -761,6 +772,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               }
               className={cn(
                 "flex-1 p-(--main-content-gutter) outline-none",
+                floatSharedClass(shellRoute),
                 desktopAgentChat && "min-w-0",
                 // The task thread owns its scrollable top spacing. Leaving the
                 // page shell's top padding in place creates a stationary dark
@@ -792,7 +804,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           </div>
         </div>
       </div>
-      {isMobile && <MobileBottomNav visible={mobileNavVisible && !sidebarOpen} />}
+      {floatPhone ? <PhoneBar visible={mobileNavVisible} /> : isMobile && <MobileBottomNav visible={mobileNavVisible && !sidebarOpen} />}
       {isMobile && sidebarOpen && (
         <button
           type="button"
@@ -812,6 +824,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             sidebarOpen ? "translate-x-0" : "-translate-x-full",
           )}
         >
+          {floatPhone ? <PhoneHead /> : null}
           {hasSecondarySidebar ? (
             <div
               data-slot="mobile-drawer-switcher"
@@ -855,16 +868,17 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 secondarySidebar={secondarySidebar}
                 visibleClassName="h-full w-full min-h-0 min-w-0"
               >
-                <Sidebar>{sidebarSections}</Sidebar>
+                <Sidebar>{floatPhone ? <PhoneChats /> : null}{sidebarSections}</Sidebar>
               </PrimarySidebarSlot>
             </div>
           </div>
+          {floatPhone ? <div className="fl-browser"><StandaloneBrowserControls mobile /></div> : null}
           <SidebarAccountMenu
             deploymentMode={health?.deploymentMode}
           />
         </div>
       ) : null}
-      {floatFrame ? <FloatDesk /> : <DeferredCommandPalette />}
+      {float ? <FloatDesk /> : <DeferredCommandPalette />}
       <BoardDialogs />
       <CloudTrialGate />
       <AiProviderConnectHostDialog />

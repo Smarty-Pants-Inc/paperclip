@@ -5,6 +5,7 @@ import { AgentAvatar } from "../../components/AgentAvatar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "../../lib/utils";
 import type { SecretOriginGroup } from "./secret-origin";
+import { useKeyWords } from "@/float/key-words";
 
 /** Which agents hold the secret; falls back to other places it is set, then to "Not used yet". */
 export function SecretUsedBy({ agents, otherUseCount = 0 }: { agents: readonly Agent[]; otherUseCount?: number }) {
@@ -44,17 +45,18 @@ export function SecretProvidedBy({ perUser, coverage }: { perUser: boolean; cove
 }
 
 export function HowSecretsWork() {
+  const say = useKeyWords();
   return (
     <Popover>
       <PopoverTrigger asChild>
         <button type="button" className="inline-flex items-center gap-1 underline underline-offset-4 hover:text-foreground">
           <CircleHelp className="h-3.5 w-3.5" aria-hidden />
-          How secrets work
+          {say("How secrets work")}
         </button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-80 text-sm">
         <ol className="flex list-decimal flex-col gap-2 pl-4 text-muted-foreground">
-          <li>Add a secret once. The organization provides one shared value, or each user adds their own.</li>
+          <li>{say("Add a secret once. The organization provides one shared value, or each user adds their own.")}</li>
           <li>Choose which agents can use it, here or in an agent&apos;s settings. A project can set it for every task in that project.</li>
           <li>
             When a run starts, the agent finds it as an environment variable, such as{" "}

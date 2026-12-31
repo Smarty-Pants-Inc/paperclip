@@ -51,15 +51,17 @@ export function useTaskArchiveAction(companyId: string | null, userId: string | 
     onSettled: (_result, _error, { companyId }) => invalidateTaskArchiveQueries(client, companyId),
   });
 
+  /** Answers whether the server took it; nothing while the same change is on its way. */
   async function submit(input: ArchiveChange) {
     const key = changeKey(input);
-    if (inFlight.current.has(key)) return;
+    if (inFlight.current.has(key)) return undefined;
     inFlight.current.add(key);
     setPending(new Set(inFlight.current));
     try {
       await change.mutateAsync(input);
+      return true;
     } catch {
-      return;
+      return false;
     } finally {
       inFlight.current.delete(key);
       setPending(new Set(inFlight.current));
@@ -73,6 +75,7 @@ export function useTaskArchiveAction(companyId: string | null, userId: string | 
       archived: issue.isArchivedForMe,
       disabled: pending.has(changeKey(input)),
       onClick: () => void submit(input),
+      submit: () => submit(input),
     };
   };
 }
