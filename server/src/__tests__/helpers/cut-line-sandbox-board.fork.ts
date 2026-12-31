@@ -20,6 +20,7 @@ export function sandboxBoard(db: Db, pluginWorkerManager: PluginWorkerManager,
   const path = `/api/issues/${task.issueId}`;
   return {
     close: (status: "done" | "cancelled") => request(app).patch(path).send({ status }).expect(200),
+    remove: () => request(app).delete(path).expect(200),
     comment: (body: string, reopen = false) => request(app).post(`${path}/comments`)
       .send({ body, reopen }).expect(res => {
         if (res.status !== 201) throw new Error(`Comment refused: ${res.status} ${res.body.error}`);
