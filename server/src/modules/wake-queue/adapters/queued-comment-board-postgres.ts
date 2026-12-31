@@ -401,10 +401,11 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
         and not ${w.payload} ? 'chatCompletionDeliveryIds' and (${c.id} is null or ${currentConversationCommentCondition()}) and not exists (select 1 from ${issueAttachments}
         where ${issueAttachments.companyId} = ${c.companyId} and ${issueAttachments.issueCommentId} = ${c.id})))`)).orderBy(c.createdAt, c.id);
+  // Several receipts of the opening can belong to this run (a delivery tried again merges into it). One that still waits would steer the opening in twice.
   const [opening] = rows;
   if (rows.some(row => row.changed)) return rows.some(row => row.held) ? Infinity : created;
   return opening?.user && opening.at && opening.run === activeRun.id && opening.id === activeRun.contextSnapshot?.wakeCommentId &&
-    rows.every(row => row.ordinary && row.user === opening.user && (row === opening || row.id !== opening.id)) ? opening.at.getTime() : created;
+    rows.every(row => row.ordinary && row.user === opening.user && (row.run === activeRun.id || row.id !== opening.id)) ? opening.at.getTime() : created;
 }
 
 // Same binding as steerableCopy's last check. Read just the attachment registry once for
