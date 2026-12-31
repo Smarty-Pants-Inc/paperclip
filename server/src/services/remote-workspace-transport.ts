@@ -374,6 +374,9 @@ export function sandboxProviderFailureLabel(error: unknown): { label: string; co
 }
 
 const WORKSPACE_COMMAND_TIMEOUT_MS = 300_000;
+/** Fork: a short command that is sent once more when no answer came (`repeatAfterMs`) waits so long for the first one. A sandbox that just
+ * woke up has needed 47 seconds for a look at its folder. */
+const WORKSPACE_FIRST_ANSWER_MS = 60_000;
 
 /** Environment variable that sets the most time one workspace archive command (capture or restore) may take. */
 export const REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_ENV = "PAPERCLIP_REMOTE_WORKSPACE_ARCHIVE_TIMEOUT_MS";
@@ -499,9 +502,10 @@ const TREE_SIZE_SCRIPT = String.raw`const treeBytes=(root,limit,ms)=>new Promise
   done(Math.min(bytes,limit));})().catch(()=>done(null));});`;
 
 async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspaceOperation,
-  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) {
+  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS, repeatable = false) {
   const execute = () => target.runner!.execute({ command: "node", args, cwd: target.remoteCwd,
-    env: { NODE_OPTIONS: "", NODE_PATH: "", ...env, NODE_NO_WARNINGS: "1" }, timeoutMs, bypassSession: true });
+    env: { NODE_OPTIONS: "", NODE_PATH: "", ...env, NODE_NO_WARNINGS: "1" }, timeoutMs, bypassSession: true,
+    ...(repeatable ? { repeatAfterMs: Math.min(timeoutMs, WORKSPACE_FIRST_ANSWER_MS) } : {}) });
   // Copy-back and restore record why the provider refused the command.
   const result = operation === "capture" || operation === "archive_helper" || operation === "restore"
     ? await execute().catch((error: unknown) => { noteProviderRefusal(operation, error); throw error; })
@@ -570,7 +574,7 @@ export async function hasRemoteRecoveryAttachment(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; provenance: string;
 }) {
   const output = await command(input.target, "recovery_attachment", ["-e", RECOVERY_ATTACHMENT,
-    input.remoteCwd, JSON.stringify({ operationId: input.operationId, provenance: input.provenance })], undefined, 30_000);
+    input.remoteCwd, JSON.stringify({ operationId: input.operationId, provenance: input.provenance })], undefined, 30_000, true);
   if (output !== "present" && output !== "missing") throw new Error("remote_workspace_recovery_attachment_invalid");
   return output === "present";
 }
@@ -694,7 +698,7 @@ export async function prepareRemoteWorkspaceDirectory(input: {
   if (input.source.kind === "git") {
     const prior = JSON.parse(await command(input.target, "prepare", ["-e", PREPARE, input.remoteCwd,
       JSON.stringify({ ...input.source, preparationIdentity: input.preparationIdentity,
-        authArgs: [], authEnvKeys: [], probeOnly: true })])) as { cwd?: string; cloneRequired?: boolean };
+        authArgs: [], authEnvKeys: [], probeOnly: true })], undefined, undefined, true)) as { cwd?: string; cloneRequired?: boolean };
     if (prior.cwd === input.remoteCwd) return;
     if (prior.cloneRequired !== true) throw new Error("remote_workspace_root_changed");
   }
@@ -704,7 +708,7 @@ export async function prepareRemoteWorkspaceDirectory(input: {
       blobless: input.source.kind === "git" && bloblessCloneSource(input.source.repoUrl),
       authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}),
       ...(input.pushedBranch ? { pushedBranch: input.pushedBranch } : {}),
-      ...(input.reportCreated ? { reportCreated: true } : {}) })], auth?.env);
+      ...(input.reportCreated ? { reportCreated: true } : {}) })], auth?.env, undefined, input.source.kind === "empty"); // A second one finds the first one's folder.
   const result = JSON.parse(output) as { cwd: string; created?: unknown };
   if (result.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
   return input.reportCreated && input.source.kind === "empty" && result.created === true ? true : undefined;
@@ -855,7 +859,7 @@ export async function prepareRemoteRepository(input: {
   })().catch(error=>{process.stderr.write(setupFailure('remote_workspace_repository_failed',stage,error));process.exitCode=1});`;
   const payload = { ...input, target: undefined, resolveGitAuth: undefined };
   const prior = JSON.parse(await command(input.target, "repository", ["-e", script, input.remoteCwd,
-    JSON.stringify({ ...payload, authArgs: [], authEnvKeys: [], probeOnly: true })])) as {
+    JSON.stringify({ ...payload, authArgs: [], authEnvKeys: [], probeOnly: true })], undefined, undefined, true)) as {
       cwd?: string; pinnedCommit?: string; branchName?: string | null; cloneRequired?: boolean;
     };
   if (prior.cloneRequired !== true) {
@@ -898,7 +902,7 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
   const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),
-    ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])]);
+    ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])], undefined, undefined, true); // A second one writes the same file.
   let treeBytes: number | null = null;
   if (options.measureTree) {
     try {
