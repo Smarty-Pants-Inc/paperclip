@@ -407,10 +407,11 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
   const waiting = await waitingFileCommentIds(executor, issue, activeRun.id, all.flatMap(row => row.filed && row.id ? [row.id] : []));
   const rows = all.filter(row => !row.filed || !waiting.has(row.id!));
   // Several receipts of the opening can belong to this run (a delivery tried again merges into it). One that still waits would steer the opening in twice.
-  const [opening] = rows;
-  if (rows.some(row => row.changed)) return rows.some(row => row.held) ? Infinity : created;
+  // A text put aside or changed only after this reply began moves nobody else's line: the older ones still join in their order.
+  const counted = rows.filter(row => !row.changed || row.held || row.run === activeRun.id), [opening] = counted;
+  if (counted.some(row => row.changed)) return counted.some(row => row.held) ? Infinity : created;
   return opening?.user && opening.at && opening.run === activeRun.id && opening.id === activeRun.contextSnapshot?.wakeCommentId &&
-    rows.every(row => row.ordinary && row.user === opening.user && (row.run === activeRun.id || row.id !== opening.id)) ? opening.at.getTime() : created;
+    counted.every(row => row.ordinary && row.user === opening.user && (row.run === activeRun.id || row.id !== opening.id)) ? opening.at.getTime() : created;
 }
 
 // The messages whose files the live turn can't take, by steerableCopy's own check. Read the attachment registry

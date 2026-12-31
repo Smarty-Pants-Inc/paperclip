@@ -433,6 +433,20 @@ if (process.argv[2] === "--report-server") {
       expect((await settled()).slice(1)).toEqual([words.slice(0, 3)]);
     }, 120_000);
 
+    it("a text put aside with Queue while the next reply starts holds nobody else up", async () => {
+      const finish = await ending(), next = hold(1);
+      for (const word of words.slice(0, 2)) await send(word);
+      finish();
+      let starting = "";
+      await waitForCondition("the next reply's run", async () => {
+        const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")));
+        return !!run && run.id !== turns[0]!.run && !!(starting = run.id);
+      }, 30_000);
+      await send(words[2]!, starting); await send(words[3]!);
+      await turn(1); await look(); next();
+      expect((await settled()).slice(1)).toEqual([[words[0], words[1], words[3]], [words[2]]]);
+    }, 120_000);
+
     it("does not steer the opening a second time when a deferred receipt still names it", async () => {
       const finish = hold(0); await start();
       const id = await send(words[0]!); await turn(0);
