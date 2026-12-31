@@ -2049,7 +2049,7 @@
           "description": "The task was saved. This assignment did not start a run. A retry reports the original attempt, not the current task or what Resume will do.",
           "properties": {
             "reason": {
-              "description": "assignee_paused: the agent is paused. budget_blocked: a budget stop on the agent, the task's project or the company. Waiting for the agent or resuming it does not lift a budget stop.",
+              "description": "assignee_paused: the agent was paused at the first attempt. budget_blocked: a budget limit or a project or company pause blocked that attempt. Check current status and budget before acting.",
               "enum": [
                 "assignee_paused",
                 "budget_blocked"
@@ -4478,7 +4478,7 @@
           "description": "The task was saved. This assignment did not start a run. A retry reports the original attempt, not the current task or what Resume will do.",
           "properties": {
             "reason": {
-              "description": "assignee_paused: the agent is paused. budget_blocked: a budget stop on the agent, the task's project or the company. Waiting for the agent or resuming it does not lift a budget stop.",
+              "description": "assignee_paused: the agent was paused at the first attempt. budget_blocked: a budget limit or a project or company pause blocked that attempt. Check current status and budget before acting.",
               "enum": [
                 "assignee_paused",
                 "budget_blocked"
