@@ -6,7 +6,8 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
-import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
+import { isContinuationWait, pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
+import { CONTINUATION_WAIT_LABEL } from "@/lib/runRetryState";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity, TaskChatNewestMessage, TaskChatOwnMessageActions, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
 import { TaskChatSendCountdown, TaskChatSendWaitingMessage, TaskChatWaitingMessageActions } from "./task-chat/TaskChatWaitingMessageActions";
@@ -2672,6 +2673,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return inputs;
   }, [runs, linkedRunMetaById, deliveryPointsByRun, requestCommentByRun, comments, commentsById, conversationMode]);
 
+  // A scheduled run may have no live record or transcript yet. Give the wait to the
+  // single status line, not to each segment of the preceding turn or the live tail.
+  const continuationRun = useMemo(() => {
+    const run: LinkedRun | undefined = liveRun
+      ? linkedRunMetaById.get(liveRun.id) ?? { ...liveRun, runId: liveRun.id } : newestLinkedRun;
+    if (!run || liveRun?.status === "running" || liveRun?.startedAt || terminalStatuses.has(run.runId) ||
+      statusRelevance.isHistoricalRun(run.runId) || isUserStop(run.runId)) return null;
+    const scheduled = props.scheduledRetry?.runId === run.runId ? props.scheduledRetry : null;
+    const interruption = props.interruption?.observedRunId === run.runId ? props.interruption : null;
+    const execution = run.execution ?? liveRun?.execution;
+    const parentId = run.retryOfRunId ?? execution?.predecessorRunId ?? scheduled?.retryOfRunId;
+    if (scheduled?.status === "running" || (parentId && isUserStop(parentId))) return null;
+    const parentStatus = parentId ? terminalStatuses.get(parentId) ?? linkedRunMetaById.get(parentId)?.status : undefined;
+    return isContinuationWait({ ...run, execution }, parentStatus, interruption, scheduled?.scheduledRetryReason) ? run : null;
+  }, [liveRun, linkedRunMetaById, newestLinkedRun, terminalStatuses, statusRelevance, isUserStop, props.scheduledRetry, props.interruption]);
+
+  const waitForRun = useCallback((id: string, status: string, execution: LinkedRun["execution"]) => {
+    if (id === continuationRun?.runId) return null;
+    const run = linkedRunMetaById.get(id);
+    const started = (status === "queued" || status === "scheduled_retry" || status === "retry_scheduled") &&
+      (run?.startedAt || run?.status === "running" || (props.scheduledRetry?.runId === id && props.scheduledRetry.status === "running"));
+    return pendingRunWaitLabel(started ? "running" : status, execution,
+      props.interruption?.observedRunId === id ? props.interruption : null);
+  }, [continuationRun, linkedRunMetaById, props.scheduledRetry, props.interruption]);
+
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
   // durable provenance on reload; never latch a browser-local delivery guess.
@@ -3856,8 +3882,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               entry.kind === "run_result" && entry.disposition === "yielded",
           )) &&
         !sourceAcceptedResponseWake;
-      const sourcePendingWait = pendingRunWaitLabel(source.status, meta?.execution,
-        props.interruption?.observedRunId === source.id ? props.interruption : null);
+      const sourcePendingWait = waitForRun(source.id, source.status, meta?.execution);
       const sourceWaitLabel = sourcePendingWait ?? (source.status === "succeeded" && sourceYielded ? runWaitLabel(
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
         (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), source.id, currentUserId,
@@ -4929,6 +4954,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     nativeTaskCardsByRun,
     coveredAttemptIds,
     endingOwnedElsewhereIds,
+    waitForRun,
     failureNoticeIds,
     isUserStop,
     compactNativeRunIds,
@@ -5104,8 +5130,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           interaction.status === "pending",
       )),
   );
-  const tailPendingWait = pendingRunWaitLabel(tailRunSource?.status ?? "", tailRunId ? linkedRunMetaById.get(tailRunId)?.execution : null,
-    props.interruption?.observedRunId === tailRunId ? props.interruption : null);
+  const tailPendingWait = tailRunId ? waitForRun(tailRunId, tailRunSource?.status ?? "",
+    linkedRunMetaById.get(tailRunId)?.execution ?? liveRun?.execution) : null;
   const tailContinuationLabel = tailRunId ? runWaitLabel(
     acceptedSemanticResult(linkedRunMetaById.get(tailRunId)?.resultJson),
     linkedRunMetaById.get(tailRunId)?.resultJson,
@@ -5157,7 +5183,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (transcriptByRun.get(observedRunId) ?? []).some((entry) => entry.kind === "run_terminal");
   // The run list the page polls carries the freshest execution projection;
   // the live-run record can hold its first value for the whole run.
-  const liveExecution = (liveRun ? linkedRunMetaById.get(liveRun.id)?.execution : undefined) ?? liveRun?.execution ?? null;
+  const projectedExecution = (liveRun ? linkedRunMetaById.get(liveRun.id)?.execution : undefined) ?? liveRun?.execution ?? null;
+  const liveExecution = liveRun?.status === "running" && projectedExecution?.phase === "retry_scheduled" ? null : projectedExecution;
   const tailEnded = tailEntries.some((entry) => entry.kind === "run_terminal") || liveExecution?.phase === "finishing";
   // A slot reserved at send time for one of this run's own opening inputs is not a steer.
   const tailBeforeTurn = !!liveRun && (!paperclipRunnerTail || !steeringSlotsByRun.get(tailRunId ?? "")?.some(slot =>
@@ -6067,7 +6094,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId && !statusInputSealed &&
     toMs(latestUserComment.serverCreatedAt ?? latestUserComment.createdAt) > toMs(liveRun.createdAt) &&
     queuedMessageQueue.entries.some(entry => !entry.source && entry.comment.id === latestUserComment.id);
-  const statusLine = (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending || queuedBehindFinish ? <TaskChatStatusLine
+  const continuationLabel = useMemo(() => {
+    if (!continuationRun || !currentUserId) return CONTINUATION_WAIT_LABEL;
+    // A saved queue row proves receipt, not that the agent has read it. A draft or an
+    // earlier message inherited from the previous turn proves neither.
+    const received = (answer: boolean) => `${answer ? "Your answer is in." : "Your message is in."} ${CONTINUATION_WAIT_LABEL}`;
+    const own = queuedMessageQueue?.queueId && queuedMessageQueue.entries.find(({ comment }) =>
+      comment.authorType === "user" && comment.authorUserId === currentUserId && !comment.deletedAt);
+    if (own) return received(own.source?.interactionKind === "ask_user_questions");
+    const previous = continuationRun.retryOfRunId ?? continuationRun.execution?.predecessorRunId;
+    for (const id of openingInputsByRun.get(continuationRun.runId)?.questionIds ?? []) {
+      const comment = commentsById.get(id);
+      if (comment?.authorType !== "user" || comment.authorUserId !== currentUserId || comment.deletedAt ||
+        (comment.consumedByRunId && comment.consumedByRunId !== continuationRun.runId) ||
+        (previous && openingInputsByRun.get(previous)?.questionIds.has(id))) continue;
+      return received(Boolean(comment.questionReceipt));
+    }
+    return CONTINUATION_WAIT_LABEL;
+  }, [continuationRun, currentUserId, queuedMessageQueue, openingInputsByRun, commentsById]);
+  const statusLine = continuationRun && !stoppingReply ? <TaskChatStatusLine
+    clockKey={continuationRun.runId} startedAtMs={null} agent={agentMap?.get(continuationRun.agentId)} agentName={continuationRun.agentName}
+    state={{ label: continuationLabel, working: false }}
+  /> : (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending || queuedBehindFinish ? <TaskChatStatusLine
     clockKey={`send:${latestUserComment!.id}`}
     startedAtMs={null}
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
