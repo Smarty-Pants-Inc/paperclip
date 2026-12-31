@@ -82,6 +82,28 @@ describe("saved-work recovery stop time", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("shows the saved copy and one enabled Retry when the task hands the unconfirmed stop to the board", async () => {
+    const message = "A copy of the files was saved, but the computer's stop could not be confirmed. Press Retry to check again.";
+    const blocker = recovering("", { cause: "native_continuation_requires_reconciliation", savedMessageCount: 0,
+      workspaceRepairRequired: true, canRetry: true, nextAction: message,
+      workspaceRecovery: { status: "blocked", stage: "saving_receipts", canRetry: true, message } });
+    const onRetry = vi.fn();
+    const retry = () => container.querySelector<HTMLButtonElement>('[data-testid="task-execution-retry"]');
+    const props = { blocker, onRetry, observedStatus: "failed", observedErrorCode: "native_provider_process_crashed" };
+    // Neither a blocker read ahead of the task nor a paused task grants permission.
+    await render({ ...props, presentation: { ...pausedConversation, state: "retry_scheduled", nextRetryAt: inMinutes(1) } });
+    expect(status()).not.toContain("Press Retry");
+    expect(retry()).toBeNull();
+    await render({ ...props, presentation: { ...pausedConversation, responsibility: "user", state: "waiting_for_user", userAction: "resume" } });
+    expect(retry()).toBeNull();
+    await render({ ...props, presentation: { ...pausedConversation, canRetry: true } });
+    expect(status()).toContain(message);
+    expect(container.querySelectorAll("button")).toHaveLength(1);
+    expect(retry()?.disabled).toBe(false);
+    await act(async () => retry()!.click());
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
   it("shows the server's overdue state without the open-ended calm line", async () => {
     const overdue = "Still recovering saved work; this is taking longer than expected.";
     await render({ conversationMode: true, observedStatus: "failed", presentation: pausedConversation,

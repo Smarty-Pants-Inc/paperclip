@@ -12,6 +12,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
+  agentWakeupRequests,
   approvals,
   toolActionRequests,
   toolInvocations,
@@ -44,6 +45,7 @@ import { browserUseViewports } from "../services/browser-use-viewport.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerBrowserUseCleanup } from "../services/browser-use-work.js";
 import { browserUseService } from "../services/browser-use.js";
+import { emergencyResumeCompany, emergencyStopCompany } from "../services/company-emergency-stop.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../services/connector-runtime.js";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { listPaperclipSkillEntries } from "@paperclipai/adapter-utils/server-utils";
@@ -1356,6 +1358,33 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         )[0].status,
       ).toBe("closed");
     });
+    it("does not sell a new browser turn on an idle session still owed to Emergency STOP", async () => {
+      const f = await fixture();
+      const { companyId, agentId, issueId } = f.binding;
+      const { sessionId } = await f.service.execute(f.binding, f.grant, randomUUID(), "browser_start", { task: "Read" }) as { sessionId: string };
+      f.ready();
+      f.complete();
+      await f.tick();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", status: "queued" }).returning();
+      const press = { actor: { ...actor, agentId: null, runId: null } };
+      // Delay STOP's browser work behind a waiting request until the resumed agent tries to continue.
+      let stopping!: ReturnType<typeof emergencyStopCompany>;
+      const outcome = await db.transaction(async tx => {
+        await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)).for("update");
+        stopping = emergencyStopCompany(db, companyId, press);
+        await expect.poll(async () => (await db.select().from(companies).where(eq(companies.id, companyId)))[0]?.status).toBe("paused");
+        await emergencyResumeCompany(db, companyId, press);
+        const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running",
+          responsibleUserId: actor.actorId, contextSnapshot: { issueId } }).returning();
+        return f.service.execute({ ...f.binding, runId: next.id }, f.grant, randomUUID(), "browser_continue",
+          { sessionId, task: "Follow up" }).catch((error: unknown) => error);
+      });
+      await stopping;
+      expect(outcome).toMatchObject({ message: expect.stringContaining("busy or has ended") });
+      expect(f.request.mock.calls.filter(([url, init]) => url.endsWith("/runs") && init.method === "POST")).toHaveLength(1);
+    }, 20_000);
+
     it("continues an idle conversation and bounds Keep open with idle cleanup", async () => {
       const f = await fixture();
       const start = (await f.service.execute(

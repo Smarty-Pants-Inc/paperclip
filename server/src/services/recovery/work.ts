@@ -273,6 +273,8 @@ export function registerIssueRecoveryWork(
       beforeChecks: entries => { pass = createRecoveryPassReads(entries.map(entry => entry.id)); },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
+      // Fork: only a single-task hint can name the entry directly.
+      scopeEntryId: scope => scope?.issueId || undefined,
       ...(isStrandedQueue
         ? { priority: (entry: Entry) => -(entry.updatedAt ?? 0) }
         : {}),
@@ -360,6 +362,7 @@ export function registerIssueRecoveryWork(
       },
       decodeScope: decodeIssueRecoveryHint,
       matches: issueRecoveryScopeMatches,
+      scopeEntryId: scope => scope?.issueId || undefined,
       priority: entry => entry.updatedAt,
       mergeEntry: (pending, loaded) => pending.unchanged && !loaded.fromBackstop ? loaded
         : { ...loaded, dueAt: Math.max(pending.dueAt, loaded.dueAt), ...(pending.unchanged ? { unchanged: true as const } : {}) },

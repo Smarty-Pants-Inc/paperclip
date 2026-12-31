@@ -1,9 +1,10 @@
 // Fork: a conversation goes on in the sandbox it had, and the server has a newer provider pack for it. The sandbox deletes the old
 // pack, unpacks the new one and then reads the saved conversation, all on one slow disk. Real queue, PostgreSQL, executor, Runner,
 // tar and rm; the provider is a stand-in at its plug-in RPC edge, and it cuts a command that needs longer than its limit.
-import { and, eq } from "drizzle-orm";
+// The last cases unpack the pack in a sandbox that was made for the start.
+import { and, asc, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -30,11 +31,14 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  beforeEach(async () => {
-    if (!boxSupported) return;
+  const newTask = async () => {
     t = await refusingSandboxTask(fixture);
     [orders, slow] = [[], () => 0];
     t.provider.needs = async (command, limit) => { orders.push({ command, limit }); return await slow(command) * 1_000; };
+  };
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    await newTask();
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
@@ -77,13 +81,14 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
     expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000], [60_000]]);
-    // The next message in the same sandbox finds its pack there. Only the check of it keeps the longer limit.
+    // The next message in the same sandbox finds its pack there. Only the check of it keeps the longer limit,
+    // and moving the last Runner's state away has as long as Pi may take to open the conversation.
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     orders.length = 0;
     await t.say("And May.", {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], [...new Set(limits(isLook))]]).toEqual([[], [], [120_000], [10_000]]);
-    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [10_000], [10_000]]);
+    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [10_000], [48_000]]);
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {
@@ -112,6 +117,67 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     await t.say(WORDS, {});
     const failed = (await t.drain()).at(-1)!;
     expect(failed.status).toBe("failed");
+    expect([limits(isUnpacking), limits(isDelete), limits(isLook)]).toEqual([[300_000], [300_000], []]);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 240_000);
+
+  /** The next start gets a sandbox that the provider makes for it. */
+  const inANewSandbox = {
+    /** A task that never ran has none yet. */
+    created: async () => { await t.close(); await newTask(); await t.upgradePack(); },
+    /** The one of the last turn is gone. */
+    replacement: async () => { t.provider.resume = () => "expired"; },
+  };
+  const outcomes = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, t.environmentId))
+    .orderBy(asc(environmentLeases.createdAt))).map(lease => (lease.metadata?.sandboxLeaseAcquisition as { outcome: string } | undefined)?.outcome);
+
+  boxIt.each(["created", "replacement"] as const)("goes on in the same run when the unpacking in a new sandbox needs 200 seconds (%s)", async outcome => {
+    await inANewSandbox[outcome]();
+    const before = (await t.runs()).length;
+    slow = command => isUnpacking(command) ? 200 : 0;
+    await t.say(WORDS, {});
+    const runs = await t.drain(), last = runs.at(-1)!;
+    expect(last.status, last.error ?? "turn").toBe("succeeded");
+    expect(runs).toHaveLength(before + 1);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect((await outcomes()).at(-1)).toBe(outcome);
+    // Only the delete and the unpacking have the longer limit here.
+    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isProbe)]).toEqual([[300_000], [300_000], [30_000], [10_000]]);
+  }, 240_000);
+
+  boxIt.each(["created", "replacement"] as const)("ends the run when an unpacking in a new sandbox never ends, and starts nothing beside it (%s)", async outcome => {
+    await inANewSandbox[outcome]();
+    slow = command => isUnpacking(command) ? Infinity : 0;
+    await t.say(WORDS, {});
+    const failed = (await t.drain()).at(-1)!;
+    expect(failed.status).toBe("failed");
+    expect((await outcomes()).at(-1)).toBe(outcome);
+    expect([limits(isUnpacking), limits(isDelete), limits(isLook)]).toEqual([[300_000], [300_000], []]);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 240_000);
+
+  boxIt.each(["created", "replacement"] as const)("starts nothing after a Stop during an unpacking in a new sandbox that never ends (%s)", async outcome => {
+    await inANewSandbox[outcome]();
+    let cut!: () => void, begun!: () => void;
+    const limitIsOver = new Promise<void>(resolve => { cut = resolve; }), unpacking = new Promise<void>(resolve => { begun = resolve; });
+    slow = async command => {
+      if (!isUnpacking(command)) return 0;
+      begun(); await limitIsOver;
+      return Infinity;
+    };
+    await t.say(WORDS, {});
+    const working = t.drain();
+    await unpacking;
+    const [run] = await t.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "running")));
+    const stopped = t.heartbeat.cancelRun(run!.id, "Stopped by a person");
+    // The Stop is on record while the sandbox is still at it. Then the limit is over.
+    await expect.poll(async () => (await t.runs()).at(-1)!.resultJson, { timeout: 15_000 }).toHaveProperty("nativeCancellation");
+    cut();
+    await stopped; await working;
+    // The run is over, and none follows it.
+    const ended = (await t.drain()).at(-1)!;
+    expect(ended).toMatchObject({ id: run!.id, finishedAt: expect.any(Date), resultJson: { cancellation: { reason: "Stopped by a person" } } });
+    expect((await outcomes()).at(-1)).toBe(outcome);
     expect([limits(isUnpacking), limits(isDelete), limits(isLook)]).toEqual([[300_000], [300_000], []]);
     expect(await t.heard(WORDS)).toBe(0);
   }, 240_000);

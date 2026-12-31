@@ -238,7 +238,7 @@ export function Connections() {
   const actionCountByConnection = useMemo(() => {
     const map = new Map<string, number>();
     for (const profile of profilesQuery.data?.profiles ?? []) {
-      map.set(profile.profileKey, enabledActionCount(profile));
+      if (profile.status === "active") map.set(profile.profileKey, enabledActionCount(profile)); // Fork: archived rules turn nothing on.
     }
     return map;
   }, [profilesQuery.data]);

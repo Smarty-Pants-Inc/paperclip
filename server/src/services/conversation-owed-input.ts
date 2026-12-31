@@ -15,6 +15,9 @@ function committedDeliveryOwner() {
       where w.company_id = issues.company_id and w.agent_id = issues.assignee_agent_id
         and w.payload->>'issueId' = issues.id::text
         and w.status in ('queued', 'deferred_issue_execution')
+        -- A start left from before the chat began anew owes nothing to this conversation.
+        and (issues.conversation_agent_id is null or w.payload#>>'{_paperclipWakeContext,conversationSessionGeneration}' is null
+          or w.payload#>>'{_paperclipWakeContext,conversationSessionGeneration}' = issues.conversation_session_generation::text)
         and coalesce(w.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
         -- The report wake itself owns no person input. Any joined message keeps its own wake.
         and not (w.requested_by_actor_type = 'system' and coalesce(w.payload ? 'chatCompletionDeliveryIds', false)))

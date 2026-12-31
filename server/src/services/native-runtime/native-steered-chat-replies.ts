@@ -122,6 +122,10 @@ export async function readSteeredChatReplies(tx: Db, input: {
     } else if (continuing) {
       // The tail of the answer to the steered messages: its own block, presented with them, never a separate answer.
       questionCommentIds = continuing;
+    } else if (!openIds.length && firstTurn?.id === input.turnId) {
+      // No message opened this turn: a card's answer, a check or a plain start did. What it answers has no message to name, so
+      // the reply is posted without one. A joined message it may have meant stays unanswered and comes back.
+      questionCommentIds = [];
     } else {
       // ACK can precede the opening answer. The actual user item, not the ACK, changes attribution.
       if (firstTurn?.id !== input.turnId || openIds.length !== 1 || !person.has(openIds[0]) || row.seq >= nextInputSeq) return null;

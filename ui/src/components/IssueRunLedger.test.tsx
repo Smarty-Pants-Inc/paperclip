@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ActivityEvent, Agent, HeartbeatRun } from "@paperclipai/shared";
+import { waitingRun } from "@/fixtures/modelWait";
 import { accessApi } from "../api/access";
 import { activityApi, type RunForIssue } from "../api/activity";
 import { heartbeatsApi } from "../api/heartbeats";
@@ -60,6 +61,19 @@ function makeLedgerRun(overrides: Partial<RunForIssue> & { runId: string; status
 }
 
 const agentMap = new Map<string, Pick<Agent, "name">>([["agent-1", { name: "Codie" }]]);
+
+it.each(["live", "active", "merged live", "merged active", "history"])("explains a model wait on the %s run card", (source) => {
+  const run = waitingRun("task");
+  const history = makeLedgerRun({ runId: run.id, status: "queued", startedAt: null, finishedAt: null,
+    execution: source === "history" ? run.execution : null });
+  const container = render(<IssueRunLedgerContent
+    runs={source.startsWith("merged") || source === "history" ? [history] : []}
+    liveRuns={source.endsWith("live") ? [run] : []}
+    activeRun={source.endsWith("active") ? { ...run, runModel: null } : null}
+    issueStatus="in_progress" childIssues={[]} agentMap={agentMap}
+  />);
+  expect(container.querySelector("article")?.textContent).toContain("This task waits for a free place on Claude.");
+});
 
 describe("IssueRunLedgerContent self-healed retry folding", () => {
   it("folds intermediate failed attempts under their succeeding retry and expands full diagnostics on click", () => {

@@ -154,12 +154,36 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
   return { recent, personAsked };
 }
 
+/** Fork: an answered turn's own save, spent by a provider outage (spentProviderSave), with a person's saved input behind it, whenever that
+ * was written. With nobody waiting the hold is in no list: its files stay for a Retry. Neither is one whose task already went on. */
+function spentSaveAwaitedSql() {
+  const evidence = issueRecoveryActions.evidence;
+  // Probe the source-run index for the decision on this hold. Older holds
+  // can lack runId; the nested decision must still name this exact run.
+  const runId = heldRunIdSql();
+  return sql`coalesce(${issueRecoveryActions.cause} = 'native_workspace_sync_out_retry_exhausted'
+    and ${evidence}#>>'{systemRecovery,state}' = 'exhausted'
+    and ${evidence}#>>'{systemRecovery,failure,retryClass}' = 'retry_transient'
+    and ${evidence}#>>'{systemRecovery,failure,code}' in ('export_interrupted', 'provider_unavailable')
+    and ${evidence}#>>'{systemRecovery,freshAttemptRunId}' is null
+    and exists (select 1 from ${agentWakeupRequests} asked where asked.company_id = ${issueRecoveryActions.companyId}
+      and asked.status = 'deferred_issue_execution' and asked.requested_by_actor_type = 'user'
+      and asked.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text)
+    and exists (select 1 from ${heartbeatRuns} writer where writer.company_id = ${issueRecoveryActions.companyId}
+      and writer.id = ${sourceRunKey(heldRunIdSql())} and writer.native_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and writer.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared')
+    and not exists (select 1 from ${issueRecoveryActions} gone_on where gone_on.company_id = ${issueRecoveryActions.companyId}
+      and gone_on.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and (gone_on.evidence->>'runId' = ${runId} or gone_on.evidence->>'runId' is null)
+      and gone_on.evidence#>>'{freshContinuation,sourceRunId}' = ${runId}), false)`;
+}
+
 /** The backlog pass's eligibility: the one predicate its listing and its deadline query share. */
 export function recentInterruptionSourceSql(now: Date) {
   const { recent, personAsked } = interruptionEligibility({ now, companyId: sql`${issueRecoveryActions.companyId}`,
     issueId: sql`${issueRecoveryActions.sourceIssueId}`,
     sourceRunId: heldRunIdSql(), heldReview: true });
-  return sql`(${recent} or ${personAsked})`;
+  return sql`(${recent} or ${personAsked} or ${spentSaveAwaitedSql()})`;
 }
 
 export async function runsAwaitingSystemContinuation(db: Db, companyId: string, issueIds: string[], runIds: string[],
@@ -208,7 +232,7 @@ export function gitStateRetryHoldSql() {
   return and(eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = 'user_action_required'`,
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' in ('git_operation_in_progress', 'unsupported_git_setting')`,
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' in ('git_operation_in_progress', 'git_object_missing', 'git_repository_unreadable', 'unsupported_git_setting')`,
     sql`exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = ${issueRecoveryActions.companyId}
       and retry.reason = 'task_retry' and retry.status = 'deferred_issue_execution' and retry.requested_by_actor_type = 'user'
       and retry.run_id is null and retry.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
@@ -217,7 +241,7 @@ export function gitStateRetryHoldSql() {
 
 export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
   return and(
-      or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), gitStateRetryHoldSql()),
+      or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), gitStateRetryHoldSql(), spentSaveAwaitedSql()),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
       sql`${issueRecoveryActions.evidence}->'freshContinuation' is null`,
       sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') is not null`,

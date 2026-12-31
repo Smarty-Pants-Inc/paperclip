@@ -1,5 +1,6 @@
-import { and, asc, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { readProviderFailure } from "@paperclipai/shared";
 import { parseNativeExecutionInput, validatePrpEvent, type PrpEvent, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import { createNativeProviderFailureObservation, isPiPolicyRefusal, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
@@ -94,13 +95,57 @@ export async function readPersistedNativeFailureEvidence(
   const [db, run, turnId, terminal] = args;
   const observed = await observePersistedNativeTurnFailure(...args);
   const providerExplanation = observed?.providerFailureForTerminal(turnId, terminal) ?? null;
+  const piRefusal = run.driverKind === "pi_rpc" && isPiPolicyRefusal(providerExplanation);
   return {
     providerFailure: observed?.forTerminal(turnId, terminal) ?? null,
     turnFailure: observed?.unclassifiedTurnFailure(turnId, terminal) ?? null,
     providerExplanation,
-    initialPiRefusal: !!observed && run.driverKind === "pi_rpc" && isPiPolicyRefusal(providerExplanation)
-      && await refusedBeforeWork(db, run, observed.event),
+    piRefusal,
+    initialPiRefusal: !!observed && piRefusal && await refusedBeforeWork(db, run, observed.event),
   };
+}
+
+/** Newest first, read in steps: a long row of failed starts hides nothing. */
+async function* inSteps<T>(read: (offset: number, limit: number) => Promise<T[]>) {
+  for (let offset = 0, limit = 20; ; offset += limit) {
+    const step = await read(offset, limit);
+    yield* step;
+    if (step.length < limit) return;
+  }
+}
+
+/** Whether a turn of this run, other than the named one, gave any output. */
+export async function hasOutput(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, exceptTurnId: string | null) {
+  const e = heartbeatRunEvents;
+  const [output] = await db.select({ id: e.id }).from(e).where(and(
+    eq(e.companyId, run.companyId), eq(e.runId, run.id), sql`${e.payload}#>>'{prpEvent,sourceKind}' = 'runner'`,
+    exceptTurnId === null ? undefined : sql`${e.payload}#>>'{prpEvent,turnId}' is distinct from ${exceptTurnId}`,
+    or(inArray(e.eventType, ["tool.execution.started", "tool.execution.progressed", "tool.execution.completed", "semantic_tool.input"]),
+      and(inArray(e.eventType, ["item.delta", "item.completed"]),
+        sql`${e.payload}#>>'{prpEvent,payload,kind}' in ('agentMessage', 'reasoning', 'commandExecution', 'builtinToolCall', 'dynamicToolCall', 'mcpToolCall')`),
+      and(inArray(e.eventType, ["usage.reported", "item.completed"]),
+        sql`coalesce(${e.payload}#>'{prpEvent,payload,usage,runDelta,outputTokens}', ${e.payload}#>'{prpEvent,payload,runDelta,outputTokens}') > '0'::jsonb`)),
+  )).limit(1);
+  return output !== undefined;
+}
+
+type AgentsTask = { companyId: string; issueId: string; agentId: string };
+
+/**
+ * Fork: this agent's last turn on the task that did anything, when the provider refused it. Runs that ended with neither a
+ * refusal nor output are passed over, as above. Null when that turn was not refused.
+ */
+export async function lastTurnRefused(db: Db, task: AgentsTask) {
+  const ended = and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId),
+    eq(heartbeatRuns.agentId, task.agentId), eq(heartbeatRuns.runtimeMode, "native"), isNotNull(heartbeatRuns.finishedAt));
+  for await (const run of inSteps((offset, limit) => db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
+    nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId, createdAt: heartbeatRuns.createdAt, failure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'` }).from(heartbeatRuns)
+    .where(ended).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).offset(offset).limit(limit))) {
+    if (run.status === "succeeded") return null;
+    if (isPiPolicyRefusal(readProviderFailure(run.failure))) return run;
+    if (await hasOutput(db, run, null)) return null;
+  }
+  return null;
 }
 
 const TURN_LIFECYCLE_EVENT_TYPES = [
