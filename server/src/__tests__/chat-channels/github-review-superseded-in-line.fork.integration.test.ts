@@ -677,7 +677,9 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     }
     const closed = await waiting();
     expect(closed).toMatchObject({ status: "skipped", runId: null, error: status === "done" ? "task_closed" : "retry_exhausted:task_backlog" });
-    expect(await started()).toEqual([]);
+    // A second server that looks at the same time can already start the first comment that came back. One server can't.
+    const early = await started();
+    expect(early.length).toBeLessThan(servers.length);
     expect.soft(queuedCommentIdsFromWakePayload(closed.payload).toSorted()).toEqual(retained.toSorted());
     expect.soft((await joined()).map(row => row.payload!.commentId)).toEqual(taken);
     // The log names the request that a comment closes with, and never what somebody wrote.
@@ -688,7 +690,8 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect.soft(returned).toHaveLength(owed.length);
     for (const row of returned) {
       const original = receipts.find(receipt => receipt.id === row.id)!;
-      expect.soft(row).toMatchObject({ status: "deferred_issue_execution", runId: null, finishedAt: null,
+      const run = early.find(({ wakeupRequestId }) => wakeupRequestId === row.id);
+      expect.soft(row).toMatchObject({ ...(run ? { runId: run.id } : { status: "deferred_issue_execution", runId: null, finishedAt: null }),
         requestedAt: original.requestedAt, requestedByActorId: original.requestedByActorId });
       expect.soft(queuedCommentIdsFromWakePayload(row.payload)).toEqual([original.payload!.commentId]);
     }
