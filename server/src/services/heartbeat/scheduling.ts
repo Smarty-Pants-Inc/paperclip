@@ -5,6 +5,7 @@ import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import {
   issues,
+  projects,
   issueComments,
   heartbeatRuns,
   companies,
@@ -43,7 +44,7 @@ import { RECOVERY_ORIGIN_KINDS } from "../recovery/index.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../recovery/review-path-recovery.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
-import { closedPlace } from "../new-private-root.js";
+import { closedPlace, isOperatorRefusal, newPrivateRootsDisabled } from "../new-private-root.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   normalizeIssueExecutionPolicy,
@@ -275,10 +276,16 @@ export function createHeartbeatScheduling(
     ].join("\n");
   }
 
-  async function findOpenIssueMonitorRecoveryIssue(
-    claimed: IssueMonitorDispatchRow,
-  ) {
-    return db
+  type MonitorTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+  type RecoveryIssue = Pick<typeof issues.$inferSelect, "id" | "identifier" | "assigneeAgentId">;
+
+  async function claimMonitorRecoveryIssue(
+    tx: MonitorTx,
+    input: Parameters<typeof clearIssueMonitorAndRecover>[0],
+    consume: (tx: MonitorTx) => Promise<void>,
+  ): Promise<RecoveryIssue> {
+    const { claimed } = input;
+    const existing = await tx
       .select()
       .from(issues)
       .where(
@@ -292,7 +299,45 @@ export function createHeartbeatScheduling(
       )
       .orderBy(desc(issues.createdAt))
       .limit(1)
+      .for("no key update")
       .then((rows) => rows[0] ?? null);
+    if (existing) {
+      await consume(tx);
+      return existing;
+    }
+
+    // Creation takes company, agent and privacy locks first. Consume only
+    // inside that transaction, so a refused insert rolls back the clear and a
+    // replaced claim stops before insertion. Keep archive changes serialized
+    // with create's own closed-place check, even for an archive-only edit.
+    return issuesSvc.create(claimed.companyId, {
+      assertCanCreateIssue: async createTx => {
+        if (claimed.projectId && newPrivateRootsDisabled()) {
+          await createTx.select({ id: projects.id }).from(projects)
+            .where(and(eq(projects.companyId, claimed.companyId), eq(projects.id, claimed.projectId))).for("share");
+        }
+        await consume(createTx);
+      },
+      title: `Recover external-service monitor for ${claimed.identifier ?? claimed.title}`,
+      description: monitorRecoveryComment({
+        issue: claimed,
+        clearReason: input.clearReason,
+        recoveryPolicy: input.recoveryPolicy,
+        nextAttemptCount: input.nextAttemptCount,
+      }),
+      status: "todo",
+      priority: "high",
+      parentId: claimed.id,
+      // Recovery work is structural system machinery tied to the stranded task.
+      parentDepthPolicy: "allow_nested",
+      projectId: claimed.projectId,
+      goalId: claimed.goalId,
+      assigneeAgentId: claimed.assigneeAgentId,
+      originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
+      originId: claimed.id,
+      originFingerprint: `issue_monitor:${input.clearReason}`,
+      billingCode: claimed.billingCode,
+    }, tx);
   }
 
   async function performIssueMonitorRecovery(input: {
@@ -308,7 +353,7 @@ export function createHeartbeatScheduling(
     runId: string | null;
     activitySource: "manual" | "scheduled";
     onExecutionDeferred?: (cause: string, recoveryActionId?: string | null) => void;
-  }) {
+  }, recoveryIssue?: RecoveryIssue) {
     const reviewPathLost =
       input.claimed.status === "in_review" &&
       (await issuesSvc
@@ -333,34 +378,7 @@ export function createHeartbeatScheduling(
       source: input.activitySource,
     });
 
-    if (input.recoveryPolicy === "create_recovery_issue") {
-      let recoveryIssue = await findOpenIssueMonitorRecoveryIssue(
-        input.claimed,
-      );
-      if (!recoveryIssue) {
-        recoveryIssue = await issuesSvc.create(input.claimed.companyId, {
-          title: `Recover external-service monitor for ${input.claimed.identifier ?? input.claimed.title}`,
-          description: monitorRecoveryComment({
-            issue: input.claimed,
-            clearReason: input.clearReason,
-            recoveryPolicy: input.recoveryPolicy,
-            nextAttemptCount: input.nextAttemptCount,
-          }),
-          status: "todo",
-          priority: "high",
-          parentId: input.claimed.id,
-          // Recovery work is structural system machinery tied to the stranded task.
-          parentDepthPolicy: "allow_nested",
-          projectId: input.claimed.projectId,
-          goalId: input.claimed.goalId,
-          assigneeAgentId: input.claimed.assigneeAgentId,
-          originKind: RECOVERY_ORIGIN_KINDS.strandedIssueRecovery,
-          originId: input.claimed.id,
-          originFingerprint: `issue_monitor:${input.clearReason}`,
-          billingCode: input.claimed.billingCode,
-        });
-      }
-
+    if (recoveryIssue) {
       if (recoveryIssue.assigneeAgentId) {
         await enqueueWakeup(recoveryIssue.assigneeAgentId, {
           source: "automation",
@@ -500,13 +518,13 @@ export function createHeartbeatScheduling(
   }) {
     let recoveryDeferredCause: string | null = null;
     let recoveryDeferredActionId: string | null = null;
-    const recover = () => performIssueMonitorRecovery({
+    const recover = (child?: RecoveryIssue) => performIssueMonitorRecovery({
       ...input,
       onExecutionDeferred: (cause, recoveryActionId) => {
         recoveryDeferredCause = cause;
         recoveryDeferredActionId = recoveryActionId ?? null;
       },
-    });
+    }, child);
     if (input.recoveryPolicy === "wake_owner") {
       try {
         if (!await recover()) {
@@ -532,19 +550,20 @@ export function createHeartbeatScheduling(
       }
     }
 
-
-
-
     const publications: ActivityPublication[] = [];
-    const cleared = await db.transaction(async tx => {
+    const claimChanged = new Error("Issue monitor claim changed");
+    const consume = async (tx: MonitorTx) => {
       await notifyIssueReviewState(tx, { companyId: input.claimed.companyId, issueId: input.claimed.id });
       const rows = await tx.update(issues).set({
         ...monitorOnlyDispatchPatch(buildIssueMonitorClearedPatch({
           issue: input.claimed, policy: input.policy, clearReason: input.clearReason, clearedAt: input.now,
         })),
         updatedAt: input.now,
-      }).where(issueMonitorClaimCondition(input.claimed)).returning({ id: issues.id });
-      if (rows.length && input.recoveryPolicy === "escalate_to_board") {
+      }).where(issueMonitorClaimCondition(input.claimed)).returning({ projectId: issues.projectId });
+      if (!rows.length || (input.recoveryPolicy === "create_recovery_issue" && rows[0]!.projectId !== input.claimed.projectId)) {
+        throw claimChanged;
+      }
+      if (input.recoveryPolicy === "escalate_to_board") {
         await insertIssueComment(tx, {
           companyId: input.claimed.companyId,
           issueId: input.claimed.id,
@@ -568,11 +587,36 @@ export function createHeartbeatScheduling(
           details: monitorRecoveryDetails({ ...input, source: input.activitySource }),
         }, publications);
       }
+    };
 
-      return rows;
-    });
+    let child: RecoveryIssue | undefined;
+    try {
+      if (input.recoveryPolicy === "create_recovery_issue") {
+        child = await db.transaction(tx => claimMonitorRecoveryIssue(tx, input, consume));
+      } else {
+        await db.transaction(consume);
+      }
+    } catch (error) {
+      const creating = input.recoveryPolicy === "create_recovery_issue";
+      if (error === claimChanged || (creating && isOperatorRefusal(error) &&
+          await closedPlace(db, input.claimed.companyId, { taskIds: [input.claimed.id] }))) {
+        // The project can close or the task can move while creation waits.
+        // Re-evaluate the original date without a failure backoff. A newer
+        // schedule or another worker's claim must be left untouched.
+        if (creating) await db.transaction(async tx => {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+          await tx.update(issues).set({ monitorWakeRequestedAt: null }).where(issueMonitorClaimCondition(input.claimed));
+        });
+        return { outcome: "skipped" as const, reason: error === claimChanged ? "monitor_replaced" : "monitor_recovery_deferred" };
+      }
+      if (creating) await releaseIssueMonitorWithDiagnostic(input.claimed, input, {
+        action: "issue.monitor_dispatch_failed",
+        reason: "monitor_recovery_failed",
+        timeoutAt: parseMonitorDate(input.monitor?.timeoutAt ?? null),
+      });
+      throw error;
+    }
     for (const publication of publications) publishActivity(publication);
-    if (cleared.length === 0) return { outcome: "skipped" as const, reason: "monitor_replaced" };
 
     await logActivity(db, {
       companyId: input.claimed.companyId,
@@ -594,7 +638,7 @@ export function createHeartbeatScheduling(
       }),
     });
 
-    if (input.recoveryPolicy === "create_recovery_issue") await recover();
+    if (child) await recover(child);
 
     return { outcome: "skipped" as const, reason: input.clearReason };
   }
