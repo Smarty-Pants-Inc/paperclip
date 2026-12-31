@@ -369,8 +369,9 @@ export class SmartStore {
     documentId: string,
     connectionId: string,
     liveConnectionIds: string[],
+    withdrawn: () => boolean,
   ): Promise<{ granted: boolean; done: boolean }> {
-    return this.asASave(documentId, async (client) => {
+    return this.asASave(documentId, withdrawn, async (client) => {
       const res = await client.query(
         `update smart_documents set seed_state = 'granted', seed_connection_id = $2
          where document_id = $1 and coalesce(seed_state, '') <> 'done'
@@ -385,8 +386,8 @@ export class SmartStore {
   }
 
   /** The holder says its seed is stored (every push acknowledged): the document is seeded for good. */
-  async markSeeded(documentId: string, connectionId: string): Promise<boolean> {
-    return this.asASave(documentId, async (client) => {
+  async markSeeded(documentId: string, connectionId: string, withdrawn: () => boolean): Promise<boolean> {
+    return this.asASave(documentId, withdrawn, async (client) => {
       const res = await client.query(
         `update smart_documents set seed_state = 'done'
          where document_id = $1 and seed_state = 'granted' and seed_connection_id = $2 returning document_id`,
@@ -396,8 +397,12 @@ export class SmartStore {
     });
   }
 
-  /** One write beside the edits, on the terms of a save (`mayWrite`): the right to write, and a document that is there and not locked. */
-  private async asASave<T>(documentId: string, write: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  /**
+   * One write beside the edits, on the terms of a save: the right to write, a document that is there and not locked (`mayWrite`),
+   * and `withdrawn`, asked last thing before COMMIT. If the connection ends during COMMIT, nobody is told that it was written; the
+   * page asks again, and what is stored by then answers.
+   */
+  private async asASave<T>(documentId: string, withdrawn: () => boolean, write: (client: pg.PoolClient) => Promise<T>): Promise<T> {
     metrics.recordOtherWrite();
     const client = await this.pool.connect();
     const ended = (err: Error) => console.error("[smarts] a write lost its database connection:", kindOf(err));
@@ -406,6 +411,7 @@ export class SmartStore {
       await client.query("begin");
       await this.mayWrite(client, documentId);
       const written = await write(client);
+      if (withdrawn()) throw new CommitWithdrawn("withdrawn before it was committed");
       await client.query("commit");
       return written;
     } catch (err) {

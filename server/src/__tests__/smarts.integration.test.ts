@@ -556,6 +556,23 @@ describe("when something is in the way", () => {
     expect(await asReader(w, "seeded")).toMatchObject({ t: "seeded", ok: false });
     expect(await seedOf(finished)).toBe("granted");
 
+    // Paperclip had said yes, and the claim waits for the document's row. By then she may only read.
+    const late = await newSmart("Too late for a claim");
+    const kims = await kim.open(late);
+    const refused = await sql(async (db, watch) => {
+      await db.query("begin");
+      await db.query("select 1 from documents where id = $1 for update", [late]);
+      const said = kims.request({ t: "seed" });
+      await until("the claim waits for the row", async () => (await watch.query("select 1 from pg_stat_activity where application_name = 'paperclip-smarts' and wait_event_type = 'Lock'")).rowCount);
+      await role("viewer");
+      await until("the page has heard that she may only read", () => kims.heard.some((m) => m.t === "may" && m.write === false));
+      await db.query("commit");
+      return said;
+    });
+    await role("operator");
+    expect(refused).toMatchObject({ t: "seed", granted: false, done: false });
+    expect(await seedOf(late)).toBeNull();
+
     // Locked at the same moment: the claim waits for the lock, then finds it.
     const locked = await newSmart("Locked meanwhile");
     const a = await ada.open(locked);

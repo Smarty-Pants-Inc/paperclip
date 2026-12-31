@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import type { DeploymentMode } from "@paperclipai/shared";
 import { redactSensitiveText } from "../redaction.js";
 import type { FromService, ToService } from "./messages.js";
+import { kindOf } from "./service/kind-of.js";
 
 export type SmartsState = "off" | "starting" | "ready" | "failed";
 /** Where the process answers, and the proof that a request comes from this server. */
@@ -149,7 +150,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       state = "off";
       failures = 0;
       await shut({ t: "switched-off" });
-    }).catch((err) => log.error({ err }, "the switch for Smarts could not be read"));
+    }).catch((err) => log.error({ why: kindOf(err) }, "the switch for Smarts could not be read"));
     return turn;
   }
 

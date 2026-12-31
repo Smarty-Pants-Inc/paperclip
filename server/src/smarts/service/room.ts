@@ -1173,7 +1173,7 @@ export class Room implements memory.Tenant {
     try {
       committed = await this.store.commit(
         effective.map((e) => e.stored),
-        () => effective.some(({ p: { conn } }) => conn.cut || conn.held?.() || conn.may?.().write === false),
+        () => effective.some(({ p: { conn } }) => withdrawn(conn)),
       );
     } catch (err) {
       if (err instanceof CommitWithdrawn) {
@@ -1464,7 +1464,8 @@ export class Room implements memory.Tenant {
       if (!mayClaim()) return;
       if (conn.may?.().write === false) return conn.send({ t: "seed", id: reqId, granted: false, done: false });
       const live = [...this.conns].map((c) => c.id);
-      const r = await this.store.claimSeed(this.id, conn.id, live).catch((err) => this.closedMeanwhile(err));
+      const r = await this.store.claimSeed(this.id, conn.id, live, () => withdrawn(conn)).catch((err) => this.notWritten(err));
+      if (r === "withdrawn") return this.seed(conn, reqId);
       if (!r) return conn.send({ t: "seed", id: reqId, granted: false, done: false });
       if (r.granted && !this.conns.has(conn)) {
         // Gone while it was written: the grant goes back, as when a holder leaves.
@@ -1483,20 +1484,29 @@ export class Room implements memory.Tenant {
         if (this.conns.has(conn)) this.parkedSeeds.push({ conn, again: () => this.seeded(conn, reqId) });
         return;
       }
-      const ok = conn.may?.().write !== false && ((await this.store.markSeeded(this.id, conn.id).catch((err) => this.closedMeanwhile(err))) ?? false);
+      const marked = conn.may?.().write !== false && (await this.store.markSeeded(this.id, conn.id, () => withdrawn(conn)).catch((err) => this.notWritten(err)));
+      if (marked === "withdrawn") return this.seeded(conn, reqId);
+      const ok = marked === true;
       if (ok && this.seedHolder === conn.id) this.seedHolder = null;
       conn.send({ t: "seeded", id: reqId, ok });
       if (ok) this.notify({ t: "seed-changed", done: true }, conn);
     }).catch(() => this.nack(conn, reqId, "seed mark failed"));
   }
 
-  /** Locked or deleted in Paperclip before this was written: nothing was, and nobody is told that it was. */
-  private closedMeanwhile(err: unknown): null {
+  /**
+   * Nothing was written, and nobody is told that it was. Null: the document was locked or deleted in Paperclip.
+   * "withdrawn": something changed about the person while it waited, and what holds for them now decides.
+   */
+  private notWritten(err: unknown): null | "withdrawn" {
+    if (err instanceof CommitWithdrawn) return "withdrawn";
     if (!(err instanceof DocumentClosed)) throw err;
     if (err.why === "gone") this.cutAll(CLOSE.deleted);
     return null;
   }
 }
+
+/** Asked last thing before a write is committed: whether this person may still write, as far as is known by then. */
+const withdrawn = (conn: Conn): boolean => conn.cut || Boolean(conn.held?.()) || conn.may?.().write === false;
 
 function editMessage(docId: string, data: string, seq: number, by: string): string {
   return `{"t":"update","doc":${JSON.stringify(docId)},"data":"${data}","seq":"${seq}","by":${JSON.stringify(by)}}`;
