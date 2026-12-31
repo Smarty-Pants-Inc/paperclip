@@ -135,6 +135,7 @@ import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, re
 import { remeasureRunnerApiCaptures, runnerApiCaptureCertainlyFits } from "./runner-api-capture-room.fork.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_READ_CAPTURE_LIMITS, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
+import { pinnedColumn } from "../prepared-pins.js";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { whileRunContinues } from "./waiting-result-runs.fork.js";
@@ -3324,7 +3325,13 @@ export class PaperclipRunnerToolAuthority {
     // user the previous bind saw, and uses its value only if the actor it
     // decides has the same privacy identity; otherwise it reads privacy itself.
     const privacySelection = issueReadPrivacySelection(this.#privacyActor({ responsibleUserId: this.#boundResponsibleUserId ?? null }));
+    // Fork: reserve one plan for the common repeat bind. The membership and privacy
+    // predicates still run on every call, including after a change of responsible user.
+    const ordinaryBind = this.#boundResponsibleUserId && privacySelection && !this.binding.museRuntime
+      && !this.binding.nativeReview && !options.includeChatWake && !options.includeResultJson
+      && !options.omitTaskText && options.tool !== "get_task_context";
     const [row] = await this.db.select({ issue: { ...getTableColumns(issues),
+      id: ordinaryBind ? pinnedColumn("native.tool-binding", issues.id) : issues.id,
       description: options.omitTaskText ? sql<string | null>`null` : issues.description,
     }, actor: agents, run: {
       id: heartbeatRuns.id,

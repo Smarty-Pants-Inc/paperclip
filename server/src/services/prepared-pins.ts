@@ -16,6 +16,7 @@ export type PreparedPin =
   | "github.terminal-by-issue"
   | "native.response-presentation"
   | "native.run-projection"
+  | "native.tool-binding"
   | "recovery.assigned-batch"
   | "recovery.dispositions";
 
