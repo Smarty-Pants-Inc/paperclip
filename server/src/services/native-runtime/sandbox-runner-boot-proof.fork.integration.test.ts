@@ -382,6 +382,20 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       expect(alive(box.runner.pid)).toBe(true);
     });
 
+    it.each([1, 2])("a gone Runner's second look that stays unanswered %s time(s)", async unanswered => {
+      const { box, admit } = await portHolder("succeeded", "idle");
+      process.kill(box.runner.pid!, "SIGKILL");
+      await vi.waitFor(() => expect(alive(box.runner.pid)).toBe(false));
+      let looks = 0;
+      const start = admit({ execute: async input => {
+        if (input.args?.[2] === "paperclip-runner-port-holders" && ++looks > 1 && looks <= 1 + unanswered) throw new Error("transport closed");
+        return sandboxRunner.execute(input);
+      } });
+      if (unanswered === 1) expect(await start).toEqual([]);
+      else await expect(start).rejects.toThrow("runner_port_holder_recheck_unanswered");
+      expect(looks).toBe(3);
+    });
+
     it.each(["first try", "interrupted reap"])("stops a detached writer before admission: %s", async scenario => {
       const { box, runId, admit } = await portHolder("failed", "tool");
       const notes = path.join(root, "notes.txt");
