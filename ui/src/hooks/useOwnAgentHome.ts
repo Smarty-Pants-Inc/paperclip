@@ -1,11 +1,9 @@
-import { useContext } from "react";
-import { QueryClientContext, useQuery, type QueryClient } from "@tanstack/react-query";
+import { useContext, useRef } from "react";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { useCompanyListQuery } from "@/api/companies-query";
 import { useCompany } from "@/context/CompanyContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import type { OwnAgentHome } from "@/lib/company-home";
-import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
-import { queryKeys } from "@/lib/queryKeys";
 import { useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { usePrimaryAgent } from "./usePrimaryAgent";
@@ -14,7 +12,7 @@ import { useShortMenus } from "./useShortMenus";
 /** `action` names what could not be read, for the error page. */
 type Answer = OwnAgentHome & { error: unknown; action?: string; retry: () => void };
 
-function useAnswer(client: QueryClient, companyIdGiven: string | null | undefined, wanted: boolean): Answer | undefined {
+function useAnswer(companyIdGiven: string | null | undefined, wanted: boolean): Answer | undefined {
   const { short } = useShortMenus();
   const { selectedCompanyId, loading } = useCompany();
   const { companyPrefix } = useParams<{ companyPrefix?: string }>();
@@ -26,9 +24,15 @@ function useAnswer(client: QueryClient, companyIdGiven: string | null | undefine
       ? list.data?.companies.find((company) => company.issuePrefix.toUpperCase() === prefix)?.id ?? null
       : selectedCompanyId;
   const asked = short && wanted ? companyId : null;
-  const preference = usePrimaryAgent(asked);
+  // Another tab, another browser or an administrator can have changed the main agent a moment ago, and
+  // nothing tells this page while another company is open. So each redirect asks the server itself.
+  const preference = usePrimaryAgent(asked, { ask: true });
   const agentId = preference.data?.primaryAgentId ?? null;
-  const roster = useQuery({ ...companyAgentsQuery(asked!), enabled: !!asked && !!agentId });
+  const roster = useQuery({ ...companyAgentsQuery(asked!), enabled: !!asked, staleTime: 0 });
+  const question = `${asked}:${preference.userId}`;
+  const known = () => ({ question, preference: preference.dataUpdatedAt, roster: roster.dataUpdatedAt });
+  const before = useRef<ReturnType<typeof known>>(undefined);
+  if (before.current?.question !== question) before.current = known();
   if (!short || !wanted) return undefined;
   const retry = () => {
     void preference.retry();
@@ -44,16 +48,14 @@ function useAnswer(client: QueryClient, companyIdGiven: string | null | undefine
     }
   }
   if (!asked) return answer(!loading, null);
-  // The restored agent, its URL or "none" can have changed since the last visit, so what this browser
-  // saved never stands in for an answer that is under way, waits for the connection, or failed.
-  const undecided = (read: { isFetching: boolean; isPaused: boolean; data?: unknown }, key: readonly unknown[]) =>
-    read.isFetching || (read.isPaused && (!read.data || isRestoredSavedRead(client, key)));
-  if (undecided(preference, queryKeys.primaryAgent.mine(asked, preference.userId))
-    || (agentId && undecided(roster, queryKeys.agents.list(asked)))) return answer(false, null);
-  const error = preference.error ?? (agentId ? roster.error : null);
-  if (error || !preference.data || (agentId && !roster.data)) {
-    return { loaded: false, agentRef: null, error, action: "load your main agent", retry };
+  // What was known before never stands in for an answer that is under way, waits for the connection, or failed.
+  const undecided = (read: { isFetching: boolean; error: unknown; data?: unknown; dataUpdatedAt: number }, knownAt: number) =>
+    read.isFetching || (!read.error && (!read.data || read.dataUpdatedAt === knownAt));
+  if (undecided(preference, before.current.preference) || (agentId && undecided(roster, before.current.roster))) {
+    return answer(false, null);
   }
+  const error = preference.error ?? (agentId ? roster.error : null);
+  if (error) return { loaded: false, agentRef: null, error, action: "load your main agent", retry };
   const agent = roster.data?.find((item) => item.id === agentId && item.status !== "terminated");
   return answer(true, agent ? agentRouteRef(agent) : null);
 }
@@ -65,5 +67,5 @@ function useAnswer(client: QueryClient, companyIdGiven: string | null | undefine
 export function useOwnAgentHome(companyId: string | null | undefined, wanted: boolean): Answer | undefined {
   const client = useContext(QueryClientContext);
   // A component keeps its provider for its whole life, so the order of hooks does not change.
-  return client ? useAnswer(client, companyId, wanted) : undefined;
+  return client ? useAnswer(companyId, wanted) : undefined;
 }
