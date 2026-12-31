@@ -317,6 +317,8 @@ const support = await getEmbeddedPostgresTestSupport();
     ["a cancellation that the watchdog did not order", { startupCancellation: { requestedAt: at } }],
     ["no record of the watchdog's stop", { stallTurnStop: undefined }],
     ["a cancellation of unknown source", { cancellation: { ...stalledStop.cancellation, source: "unknown", expected: false } }],
+    ["a budget's Stop inside the watchdog's fence", { startupCancellation: { ...stalledStop.startupCancellation,
+      budgetEnforcement: { companyId: randomUUID(), scopeType: "agent", scopeId: randomUUID() } } }],
     ["another caller's cancel request", { executionCancellation: { state: "requested", requestedAt: at, request: { reason: "Cancelled by control plane" } } }],
     ["a cancel request that names no caller", { executionCancellation: { state: "requested", requestedAt: at } }],
     ["a native cancel intent from before the watchdog's stop", { nativeCancellation: { ...stalledStop.nativeCancellation, recordedAt: new Date(Date.parse(at) - 1_000).toISOString() } }],

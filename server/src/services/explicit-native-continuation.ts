@@ -153,10 +153,11 @@ function hasRequestedStopMark(run: Run): boolean {
 function onlyTheWatchdogStopped(run: Run): boolean {
   const { startupCancellation, executionCancellation, nativeCancellation, ...others } = run.resultJson ?? {};
   const cancellation = readRunCancellation(run.resultJson);
-  const fence = startupCancellation as { errorCode?: unknown; requestedAt?: unknown } | null | undefined;
+  const fence = startupCancellation as { errorCode?: unknown; requestedAt?: unknown; budgetEnforcement?: unknown } | null | undefined;
   const native = nativeCancellation as { recordedAt?: unknown } | null | undefined;
   const ownNative = Date.parse(String(native?.recordedAt)) >= Date.parse(String(fence?.requestedAt));
-  return readStallTurnStop(run.resultJson) !== null && fence?.errorCode === RUN_STALLED_CODE
+  // A budget's Stop that comes later keeps this fence and writes itself into it.
+  return readStallTurnStop(run.resultJson) !== null && fence?.errorCode === RUN_STALLED_CODE && fence.budgetEnforcement == null
     && cancellation?.expected === true && cancellation.source === "control_plane" && cancellation.initiator.type === "system"
     && !hasRequestedStopMark({ ...run, resultJson: { ...others, ...(ownNative ? {} : { nativeCancellation }),
       ...(recordedStopRequest(run)?.errorCode === RUN_STALLED_CODE ? {} : { executionCancellation }) } });
