@@ -877,6 +877,7 @@ type PaperclipWakePayload = {
   annotationDeltas: PaperclipWakeAnnotationDelta[];
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
+  childIssueSummaryOmittedCount?: number;
   blockerStall: PaperclipWakeBlockerStall | null;
   commentIds: string[];
   latestCommentId: string | null;
@@ -1997,6 +1998,10 @@ export function normalizePaperclipWakePayload(
       payload.childIssueSummaryTruncated,
       false,
     ),
+    ...(typeof payload.childIssueSummaryOmittedCount === "number" &&
+      Number.isSafeInteger(payload.childIssueSummaryOmittedCount) && payload.childIssueSummaryOmittedCount > 0
+      ? { childIssueSummaryOmittedCount: payload.childIssueSummaryOmittedCount }
+      : {}),
     blockerStall: normalizePaperclipWakeBlockerStall(payload.blockerStall),
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
@@ -2371,6 +2376,13 @@ export function selectPaperclipPromptSections(
       assignmentMarkdown: options.assignmentMarkdown ?? taskContextNote,
     }),
   };
+}
+
+export function childIssueSummaryNotice(omitted: number | undefined): string {
+  if (!omitted) return "[child issue summaries truncated]";
+  return omitted === 1
+    ? "1 more child issue ended; its summary is not shown."
+    : `${omitted} more child issues ended; their summaries are not shown.`;
 }
 
 // Runtime-only connector skills are supplied by the server after assignment resolution.
@@ -3458,7 +3470,7 @@ function renderPaperclipWakePromptBody(
       }
     }
     if (normalized.childIssueSummaryTruncated) {
-      lines.push("[child issue summaries truncated]");
+      lines.push(childIssueSummaryNotice(normalized.childIssueSummaryOmittedCount));
     }
   }
 
