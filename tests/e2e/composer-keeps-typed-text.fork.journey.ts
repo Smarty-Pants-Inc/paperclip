@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type Request } from "@playwright/test";
 import { json, send, setup } from "./agent-chat.shared";
 
 // Ours. What a person types into the message box while something of theirs is still on its way to the server stays theirs.
@@ -194,7 +194,8 @@ for (const [size, viewport] of SIZES) {
           await box(page).press("ControlOrMeta+a");
           await page.keyboard.type("Book the large room.");
 
-          const answered = page.waitForEvent(end === "breaks off" ? "requestfailed" : "requestfinished", request => request.method() === "PATCH");
+          const isSave = (sent: Request) => sent.method() === "PATCH";
+          const answered = end === "breaks off" ? page.waitForEvent("requestfailed", isSave) : page.waitForEvent("requestfinished", isSave);
           if (end !== "breaks off")
             await json(await request.patch(`${path}/${queue.entries[1].comment.id}`, { data: { queueId: queue.queueId, revision: queue.revision, body: "Invite everybody." } }));
           saving.open(end === "breaks off" ? "break" : undefined);

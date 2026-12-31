@@ -23,7 +23,7 @@ async function json(response: APIResponse) {
 
 /** A company with an agent whose run proposes each of `values` as a new secret, with the run's own key. */
 async function companyWithPlanner(request: APIRequestContext, origin: string, values: Record<string, string>) {
-  const api = async (method: "GET" | "POST", route: string, data?: object) =>
+  const api = async (method: "GET" | "POST" | "PATCH", route: string, data?: object) =>
     json(await request.fetch(`${origin}/api/${route}`, { method, headers: { Origin: origin }, ...(data ? { data } : {}) }));
   const company = await api("POST", "companies", { name: `Cleaning ${randomUUID().slice(0, 8)}` });
   const proposals = Object.entries(values).map(([name, value]) => ({ kind: "secret", name, value, justification: REASON }));
