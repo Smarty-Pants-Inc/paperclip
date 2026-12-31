@@ -914,3 +914,74 @@ fn acknowledging_a_tool_calls_events_adds_no_provider_state_save() {
     assert_eq!(saved["pendingEvents"], json!([]), "{saved}");
     let _ = fs::remove_dir_all(directory);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_due_tool_snapshot_goes_out_with_the_save_of_the_frames_just_read() {
+    let update = |output: &str| {
+        json!({"method": "item/updated", "params": {"threadId": "thread-1", "turnId": "turn-1",
+            "item": {"id": "command-1", "type": "commandExecution", "command": "build",
+                "status": "inProgress", "aggregatedOutput": output}}})
+        .to_string()
+    };
+    let marks = std::env::temp_dir().join(format!("paperclip-due-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&marks).unwrap();
+    let mark = |name: &str| marks.join(name).display().to_string();
+    let after = format!(
+        "printf '%s\\n' '{}'; touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; printf '%s\\n' '{}'; touch '{}'",
+        update("one two"), mark("second"), mark("go"), update("one two three"), mark("third"),
+    );
+    let (directory, mut executor) = streamed_turn_then(0, 0, &update("one"), &after, true, |_| {});
+    let wait_for = |name: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marks.join(name).exists() {
+            assert!(std::time::Instant::now() < deadline, "{name}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The frame is written before the mark; give its reader a moment.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let outputs = |events: &[PolledEvent]| -> Vec<Value> {
+        events
+            .iter()
+            .filter(|event| event.event_type == "tool.execution.progressed")
+            .map(|event| event.payload["output"].clone())
+            .collect()
+    };
+    wait_for("second");
+    let mut first = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while outputs(&first).is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        first = executor.poll_events().unwrap();
+        executor.acknowledge_events(first.len()).unwrap();
+    }
+    assert_eq!(
+        outputs(&first),
+        [json!("one")],
+        "the first report goes out at once"
+    );
+    assert!(
+        executor.poll_events().unwrap().is_empty(),
+        "the second one waits"
+    );
+
+    // Its time is up when the next frame has arrived, and nobody has polled in between.
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    fs::write(marks.join("go"), "").unwrap();
+    wait_for("third");
+    let before = executor.persist_count.get();
+    let events = executor.poll_events().unwrap();
+    assert_eq!(outputs(&events), [json!("one two three")]);
+    assert_eq!(
+        executor.persist_count.get() - before,
+        1,
+        "one save for both"
+    );
+    let saved = saved_provider_state(&executor);
+    assert_eq!(saved.pending_events.len(), events.len());
+
+    executor.provider.as_mut().unwrap().shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+    fs::remove_dir_all(marks).unwrap();
+}

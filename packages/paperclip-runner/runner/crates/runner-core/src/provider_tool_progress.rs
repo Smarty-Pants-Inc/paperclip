@@ -17,7 +17,7 @@ static INTERVAL: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
         .map(|v| v.trim().to_owned())
         .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(500);
+        .unwrap_or(300);
     Duration::from_millis(ms.min(2000))
 });
 const MAX_TOOLS: usize = 64;
@@ -194,13 +194,27 @@ impl CodexCommandExecutor {
     }
 
     pub(super) fn save_progress(&mut self, all: bool) -> Result<(), DurableRunnerError> {
-        if let Some(state) = &mut self.state {
-            if state.send_progress(all)? {
-                self.unsaved_frame_state.set(true);
-                self.save_unsaved_frame_state()?;
-                self.record_saved_trace_interpretations();
-            }
+        if self.publish_unsaved_progress(all)? {
+            self.save_unsaved_frame_state()?;
+            self.record_saved_trace_interpretations();
         }
         Ok(())
+    }
+
+    /// Give waiting snapshots their event numbers and leave the save to the caller,
+    /// who is about to save the frames it has just read. Each save syncs the disk
+    /// twice, so on a slow disk one of its own would keep a due snapshot waiting.
+    pub(super) fn publish_unsaved_progress(
+        &mut self,
+        all: bool,
+    ) -> Result<bool, DurableRunnerError> {
+        let Some(state) = &mut self.state else {
+            return Ok(false);
+        };
+        let published = state.send_progress(all)?;
+        if published {
+            self.unsaved_frame_state.set(true);
+        }
+        Ok(published)
     }
 }

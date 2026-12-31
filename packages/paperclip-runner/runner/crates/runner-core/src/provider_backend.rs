@@ -6460,8 +6460,10 @@ impl CodexCommandExecutor {
             provider.hold_courtesy_responses();
         }
         let polled = self.poll_provider_frames(allow_control, receipt_limit_terminal_poll);
+        let published = self.publish_unsaved_progress(false);
         let saved = self.save_before_provider_writes(false);
         polled?;
+        published?;
         saved?;
         // Check the durable deadline only after a complete provider poll. A
         // terminal that arrived after interruption acceptance but before this

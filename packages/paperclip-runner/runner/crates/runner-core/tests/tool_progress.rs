@@ -1,5 +1,5 @@
 // Fork: a command that runs reports up to ten times a second, each time with its whole output so far, and each report was one
-// event for good. Now at most one goes out every half second for each tool by default, the newest, and nothing is lost: a report that the
+// event for good. Now at most one goes out every 300 ms for each tool by default, the newest, and nothing is lost: a report that the
 // next one does not contain goes out, pieces of output go out as they come, and the last state goes out before the command
 // ends, before its turn ends, fails or is stopped, and before the Runner rests.
 // The real Runner executor and a provider process (tests/fixtures/tool-progress.fork.mjs) that writes down what it reports.
@@ -225,9 +225,12 @@ fn assert_nothing_missing(rows: &[String], reports: &[String]) {
     assert!(left.is_empty(), "rows nobody reported: {left:?}");
 }
 
-/// At most one row in half a second, the first at once and one more at the end, however slow the host is.
+/// The Runner's own default, in ms.
+const INTERVAL: u64 = 300;
+
+/// At most one row in each interval, the first at once and one more at the end, however slow the host is.
 fn allowed(took: Duration) -> usize {
-    2 + usize::try_from(took.as_millis() / 500).unwrap()
+    2 + usize::try_from(took.as_millis() / u128::from(INTERVAL)).unwrap()
 }
 
 /// So many rows have to come while the tool reports, less only by the pauses this host made.
@@ -239,7 +242,7 @@ fn needed(run: &Conversation, tool: &str, pause: Duration) -> usize {
         .map(|report| report["at"].as_u64().unwrap())
         .collect();
     let silence = at.windows(2).map(|two| two[1] - two[0]).max().unwrap();
-    let every = 500 + u64::try_from(pause.as_millis()).unwrap() + silence;
+    let every = INTERVAL + u64::try_from(pause.as_millis()).unwrap() + silence;
     usize::try_from((at[at.len() - 1] - at[0]) / every).unwrap()
 }
 
@@ -272,7 +275,7 @@ fn assert_unbroken(events: &[(Instant, PolledEvent)]) {
 }
 
 #[test]
-fn a_growing_output_goes_out_every_half_second_with_its_newest_state() {
+fn a_growing_output_goes_out_once_in_each_interval_with_its_newest_state() {
     let run = Conversation::new(
         "pi_rpc",
         json!({"tools": [{"id": "grows", "count": 110, "output": "grows"}], "end": "completed"}),
@@ -306,7 +309,7 @@ fn a_growing_output_goes_out_every_half_second_with_its_newest_state() {
 }
 
 #[test]
-fn an_output_that_does_not_change_still_goes_out_every_half_second() {
+fn an_output_that_does_not_change_still_goes_out_once_in_each_interval() {
     let run = Conversation::new(
         "pi_rpc",
         json!({"tools": [{"id": "same", "count": 105, "output": "same"}], "end": "completed"}),
