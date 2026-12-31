@@ -988,7 +988,7 @@ child.on('exit', code => process.exit(code ?? 0));
       await t.workers();
       expect(await t.read(run)).toMatchObject({ status: "running", resultJson: { stallTurnStop: { interrupt: { state: "acknowledged" } } } });
       // The wait for a stopped turn is over before the person presses Stop. It must not have begun with the watchdog's interrupt.
-      await new Promise(resolve => setTimeout(resolve, 2_500));
+      await new Promise(resolve => setTimeout(resolve, 2_500)); // test-budget:allow-sleep: a real deadline of 1.5 seconds has to run out, and nothing may happen in that time
       expect((await t.read(run)).status).toBe("running");
       expect((await t.stop(run, t.avery)).status).toBe(200);
       await waitForCondition("the stopped run is cancelled", async () => (await t.read(run)).status !== "running", 15_000);
