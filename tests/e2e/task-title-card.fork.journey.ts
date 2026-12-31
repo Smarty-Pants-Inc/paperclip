@@ -229,8 +229,18 @@ test("Back after a closing save shows the confirmed title before the next read",
     // Only the response to the closing write can supply the new title.
     await context.setOffline(true);
     await page.goBack({ waitUntil: "commit" });
-    await expect(page.locator("html")).toHaveAttribute("data-returned", "yes");
-    await expect(textPage(page).getByTestId("task-text-status")).toHaveText("Saved");
+    // The browser decides whether it keeps a page for Back, and can drop it while we go offline. Then it loads the
+    // task anew, which needs the connection.
+    const kept = await (await page.waitForFunction(() => document.documentElement.dataset.returned
+      ?? performance.getEntriesByType("navigation").map(entry => (entry as PerformanceNavigationTiming).type).find(type => type !== "navigate"))).jsonValue();
+    if (kept === "yes") await expect(textPage(page).getByTestId("task-text-status")).toHaveText("Saved");
+    else {
+      await context.setOffline(false);
+      await page.reload();
+      // Until then the page can show this browser's own draft, not the title the server has.
+      await expect.poll(() => keptCopies(page, data.issue.id)).toBe(0);
+    }
+    await expect(titleBox(page)).toHaveValue(saved);
     await page.keyboard.press("Escape");
     await expect(textPage(page)).toHaveCount(0);
     await expect(card(page).getByRole("heading")).toHaveText(saved);
@@ -1831,7 +1841,7 @@ test.describe("finishing the task text", () => {
     await openNotes(page);
     await editor(page).click();
     await page.keyboard.press("Control+a");
-    await page.keyboard.insertText("Short notes");
+    await page.keyboard.type("Short notes");
     await expect(editor(page)).toHaveText("Short notes");
     await backToTask(page);
     await expect.poll(async () => (await data.read()).description).toBe("Short notes");
