@@ -47,6 +47,7 @@ import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisiti
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
+import { borrowedOwnerDone, peerHoldingUnsavedSession, requestPeerClose, sessionRunOnBox } from "./unsaved-session-box.fork.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
@@ -326,7 +327,9 @@ export {
   type EnvironmentDriverCapabilitySupport,
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
-import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
+import { peerWarmCloseHoldEnds, WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
+import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, refuseStartOnEmergencyStop, StartRefusedByEmergencyStop,
+  stopWaitsOnEmergencyStop, wakeSandboxUnlessStopped } from "./own-sandbox-stop.fork.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
@@ -2580,7 +2583,8 @@ function createSandboxEnvironmentDriver(
             resumed = await measureRunPhase("environment.acquire.resume_rpc", async () => {
               while (true) {
                 try {
-                  return await pluginWorkerManager.call(
+                  const timeoutMs = Math.min(configuredResumeTimeoutMs, Math.max(1, resumeDeadline - Date.now()));
+                  return await wakeSandboxUnlessStopped(db, reusableLease, timeoutMs, () => pluginWorkerManager.call(
                     pluginProvider.resolved.plugin.id,
                     "environmentResumeLease",
                     {
@@ -2595,11 +2599,8 @@ function createSandboxEnvironmentDriver(
                       leaseStatus: reusableLease.status,
                       lastRun,
                     },
-                    Math.min(
-                      configuredResumeTimeoutMs,
-                      Math.max(1, resumeDeadline - Date.now()),
-                    ),
-                  );
+                    timeoutMs,
+                  ));
                 } catch (error) {
                   // The provider named when it starts sandboxes again. Repeating
                   // the resume before then cannot pass, so stop at once and let
@@ -2648,7 +2649,8 @@ function createSandboxEnvironmentDriver(
           } catch (error) {
             // The provider starts no sandbox before a named time: a new one
             // would be refused too. Keep the lease untouched for the wait.
-            if (error instanceof EnvironmentProviderUnavailableError) throw error;
+            if (error instanceof EnvironmentProviderUnavailableError || error instanceof StartRefusedByEmergencyStop) throw error;
+            await refuseStartOnEmergencyStop(db, input.companyId);
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await reusableSandboxReplacementPlan({
@@ -4890,13 +4892,15 @@ async function runStopRequested(db: Db, runId: string): Promise<boolean> {
  * a check for sessions without a newer backup still finds it.
  */
 export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
-  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">,
+  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata" | "status">,
   // Fork: also ask about the runs that held the sandbox before this lease. Only for a destroy: the expiry waits for a save.
-  options: { earlierRuns?: boolean } = {}): Promise<boolean> {
+  // closing: could the run's own server still be closing the session? A finished turn can be saved early, and the close still
+  // reads the sandbox after its own save, so then no save counts.
+  options: { earlierRuns?: boolean; closing?: boolean } = {}): Promise<boolean> {
   const window = lease.metadata?.[WARM_SANDBOX_IDLE_TIMEOUT_KEY];
   if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local" || typeof window !== "number" || window <= 0) return false;
-  const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode })
+  const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt, runtimeMode: heartbeatRuns.runtimeMode })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
   // Fork: the row says 'legacy' until the run's preparation has chosen its runtime. Before a destroy, such a run counts as
   // one that did nothing in the sandbox, and the runs before it are asked.
@@ -4911,9 +4915,16 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
     startedAt = options.earlierRuns ? await lastRunnerStartInSandbox(db, lease) : null;
     if (!startedAt) return false;
   }
+  if (options.closing) return true;
+  // Until the run's release has closed the session, a save from before the run's end can be the early one.
+  if (lease.status === "active" && !options.earlierRuns && run?.finishedAt) startedAt = run.finishedAt;
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
-  return !(Number.isFinite(completedAt) && completedAt >= startedAt.getTime());
+  if (!Number.isFinite(completedAt)) return true;
+  if (completedAt >= startedAt.getTime()) return false;
+  // Fork: a save that was kept because nothing had changed since is captured before the run's end, but holds everything up to its close.
+  const { backupSavedThrough } = await import("./native-runtime/native-backup-saved-through.fork.js");
+  return await backupSavedThrough(db, lease.companyId, stamp as unknown as import("./native-runtime/native-harness-backup-stamp.js").NativeHarnessBackupStamp) < startedAt.getTime();
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
@@ -5351,6 +5362,7 @@ export function environmentRuntimeService(
       cancelActiveWork?: boolean,
       releaseOptions?: { respectCleanupDeadlines?: boolean },
     ): Promise<EnvironmentRuntimeLeaseRecord[]> {
+      if (await stopWaitsOnEmergencyStop(db, heartbeatRunId)) return [];
       const leaseRows = await db
         .select()
         .from(environmentLeases)
@@ -5420,17 +5432,27 @@ export function environmentRuntimeService(
               let owed = readWarmCloseOwed(leaseRow);
               // A peer has no local session to inspect. Its empty registry is not proof the owner finished.
               if (owed?.borrowedCloseBootId && owed.borrowedCloseBootId !== currentControllerBootId()
-                && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) continue;
-              const borrowedClose = borrowed && executor.warmNativeSessionHeldOnSandbox({
+                && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()
+                && !await borrowedOwnerDone(db, leaseRow, owed.borrowedCloseBootId)) continue;
+              // Fork: the same for the run's own session, while its server is up and can still be closing it.
+              if (await peerWarmCloseHoldEnds(db, leaseRow) !== null) continue;
+              // Fork: a run that failed before its runtime was chosen has no session here, so the close it waits for is
+              // always an earlier run's. No release retry is recorded for such a run: the boot id is what brings the release
+              // back, at the end of the hold at the latest.
+              const borrowedClose = (borrowed || failedPreparationBorrow) && executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId, exceptRunId: heartbeatRunId,
-              });
-              if (!owed && (runnerCleanupPending() || executor.warmNativeSessionHeldOnSandbox({
+              }) || failedPreparationBorrow && runnerCleanupPending();
+              // The owner can be warm on a live peer: hold the sandbox for that peer's close, and ask for it now.
+              const peer = (borrowed || failedPreparationBorrow) && !owed && !borrowedClose ? await peerHoldingUnsavedSession(db, leaseRow) : null;
+              if (!owed && (peer || runnerCleanupPending() || executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId }))) {
                 // Before the close starts, record on this exact lease, as read, that its close
                 // is owed: the next run of this task waits for this sandbox (and resumes it)
                 // while the close runs, is busy or is retried. Its row is the stop's snapshot.
+                const borrowedCloseRunId = peer?.runId ?? (borrowedClose ? await sessionRunOnBox(db, leaseRow) : null);
                 owed = { leaseId: leaseRow.id, since: new Date().toISOString(), failedCloses: 0,
-                  ...(borrowedClose ? { borrowedCloseBootId: currentControllerBootId() } : {}) };
+                  ...(borrowedClose || peer ? { borrowedCloseBootId: peer?.controllerBootId ?? currentControllerBootId() } : {}),
+                  ...(borrowedCloseRunId ? { borrowedCloseRunId } : {}) };
                 const mark = (tx: Db) => tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
                   || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: owed })}::jsonb`, updatedAt: new Date() })
                   .where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId),
@@ -5439,7 +5461,12 @@ export function environmentRuntimeService(
                     sql`${environmentLeases.providerLeaseId} is not distinct from ${leaseRow.providerLeaseId}`,
                     sql`${environmentLeases.metadata} is not distinct from ${leaseRow.metadata === null ? null : JSON.stringify(leaseRow.metadata)}::jsonb`))
                   .returning();
-                const [marked] = await (borrowedClose ? writeEnvironmentCleanup(db, mark,
+                const [marked] = await (borrowedClose || peer ? writeEnvironmentCleanup(db, async tx => {
+                  const rows = await mark(tx);
+                  // Only a held sandbox asks: without the mark, nothing here waits for the peer's close.
+                  if (peer && rows.length > 0) await requestPeerClose(tx, leaseRow.companyId, peer);
+                  return rows;
+                },
                   { companyId: leaseRow.companyId, runId: heartbeatRunId, leaseId: leaseRow.id }) : mark(db));
                 if (!marked) {
                   logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId },
@@ -5448,6 +5475,11 @@ export function environmentRuntimeService(
                 }
                 leaseRow = marked;
                 leaseSnapshot = toEnvironmentLeaseSnapshot(marked);
+                if (peer) {
+                  logger.info({ leaseId: leaseRow.id, runId: heartbeatRunId, ownerRunId: peer.runId, providerLeaseId },
+                    "kept sandbox running until the peer controller that holds its warm session closes it");
+                  continue;
+                }
               }
               const warmSessions = await executor.closeWarmNativeSessionsForEnvironment({
                   environmentId: environment.id,
@@ -5499,7 +5531,8 @@ export function environmentRuntimeService(
                 }
               }
             }
-            const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot);
+            const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot)
+              ?? await prepareHoldersEmergencyStop(db, leaseSnapshot.id);
             if (!prepared) continue;
             leaseSnapshot = toEnvironmentLeaseSnapshot(prepared);
             preparedStopAttemptId = prepared.metadata?.pendingCleanupAttemptId;
@@ -6113,6 +6146,7 @@ export function environmentRuntimeService(
     async realizeWorkspace(
       input: EnvironmentDriverRealizeWorkspaceInput,
     ): Promise<PluginEnvironmentRealizeWorkspaceResult> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.realizeWorkspace) {
         throw new Error(`Environment driver "${driver.driver}" does not support workspace realization.`);
@@ -6125,6 +6159,7 @@ export function environmentRuntimeService(
     },
 
     async execute(input: EnvironmentDriverExecuteInput): Promise<PluginEnvironmentExecuteResult> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.execute) {
         throw new Error(`Environment driver "${driver.driver}" does not support command execution.`);
@@ -6158,6 +6193,7 @@ export function environmentRuntimeService(
     },
 
     async syncIn(input: EnvironmentDriverSyncInput): Promise<PluginEnvironmentSyncResult> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.syncIn) {
         throw new Error(`Environment driver "${driver.driver}" does not support native file sync.`);
@@ -6166,6 +6202,7 @@ export function environmentRuntimeService(
     },
 
     async syncOut(input: EnvironmentDriverSyncInput): Promise<PluginEnvironmentSyncResult> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.syncOut) {
         throw new Error(`Environment driver "${driver.driver}" does not support native file sync.`);
@@ -6176,6 +6213,7 @@ export function environmentRuntimeService(
     async openDuplexChannel(
       input: EnvironmentDriverOpenDuplexChannelInput,
     ): Promise<CommandManagedDuplexChannel> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(getLeaseDriverKey(input.lease, input.environment));
       if (!driver.openDuplexChannel) {
         throw new Error(`Environment driver "${driver.driver}" does not support duplex channels.`);
@@ -6197,6 +6235,7 @@ export function environmentRuntimeService(
     async getRunnerIngressEndpoint(
       input: EnvironmentDriverRunnerIngressInput,
     ): Promise<RunnerIngressEndpoint> {
+      await refuseAfterEmergencyStop(db, input.lease);
       const driver = requireDriverKey(
         getLeaseDriverKey(input.lease, input.environment),
       );

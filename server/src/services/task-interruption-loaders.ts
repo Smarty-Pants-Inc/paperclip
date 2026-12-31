@@ -183,6 +183,7 @@ export async function loadLatestInterruptionRuns(
     "cancelledByActorType" jsonb,
     "cancelledByUserId" jsonb,
     "personStop" jsonb,
+    "pauseStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "finalizationReasonCode" jsonb,
@@ -360,6 +361,8 @@ export async function loadLatestInterruptionRuns(
         'projectAccessDenied', ${rjCol("projectAccessDenied")},
         'cancelledByActorType', ${boundedJsonString(rjCol("cancelledByActorType"), 32)},
         'cancelledByUserId', ${boundedJsonString(rjCol("cancelledByUserId"), 160)},
+        'pauseStop', case when ${rjCol("pauseStop")} is not null then jsonb_build_object(
+          'companyPauseReason', left(${rjCol("pauseStop")}->>'companyPauseReason', 32)) end,
         'personStopped', coalesce(${rjCol("personStop")} is not null
           or (${rjCol("cancellation")}->>'source' = 'operator' and ${rjCol("cancellation")}#>>'{initiator,type}' = 'user'), false),
         'queuedCommentInterruptQueueId', ${boundedJsonString(rjCol("queuedCommentInterruptQueueId"), 160)},

@@ -4,7 +4,7 @@ import { requeueNativePreDispatchInput } from "../native-runtime/native-predispa
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
-import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { unnamedExecutionWait, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -22,6 +22,7 @@ import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { heldReleaseRetry } from "../warm-close-owed.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -34,6 +35,7 @@ import {
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
+import { firstPreparedSandboxLease } from "../native-runtime/native-workspace-finalization-state.js";
 import { settleStoppedSshWorkspace } from "../native-runtime/stopped-ssh-workspace.js";
 import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
@@ -57,6 +59,7 @@ import {
   isAcknowledgedNativeStop,
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
+  hasAcknowledgedNativeRunStopRequest,
 } from "../acknowledged-native-stop.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -89,7 +92,7 @@ import {
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
-import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
+import { isTransientLockContention, postgresErrorCode, retryDeadlockVictim } from "../transient-lock-contention.js";
 import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
 import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
@@ -871,6 +874,17 @@ export function runCancellationFenceSql(input: {
 }
 
 /** Run control binds cancellation, resource release, and saved-input resumption. */
+// Every end of a turn asks this, and nearly every time there is nothing.
+const givenBackMessagesStatement = preparedStatement((db: Db) =>
+  db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, sql.placeholder("companyId")), sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${sql.placeholder("issueId")}`, sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' = ${sql.placeholder("runId")}::text`,
+    sql`${agentWakeupRequests.payload}->'executionWait' is null`,
+    sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${sql.placeholder("runId")}::uuid and ${heartbeatRuns.status} = 'failed'
+      and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancellation', 'startupCancellation', 'nativeCancellation',
+        'executionCancellation', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))`))
+    .prepare("given_back_messages"));
+
 const releaseSourceRunStatement = preparedStatement((db: Db) =>
   db
     .select({
@@ -977,10 +991,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const runnerNeverLaunched = async () => neverLaunched ??= leaseOwnerRun?.runtimeMode === "native"
       && isHeartbeatRunTerminalStatus(status) && await nativeRunNeverLaunchedRunner(db, input.runId, input.companyId);
     const defer = (reason: string) => deferEnvironmentLeaseRelease(input, reason, providerResourceDisposition);
+    // Even without a launch, the first remote folder needs the unchanged proof or a save.
+    if (cancelledRun?.runtimeMode === "legacy" && status === "cancelled" && !cancelledRun.runtimeModeResolvedAt
+      && await firstPreparedSandboxLease(db, cancelledRun)) {
+      // The preparer settles the folder after giving up its controller lease.
+      providerResourceDisposition = "stop_and_retain";
+    }
     if (cancelledRun?.runtimeMode === "native" && status === "cancelled"
       && (readNativeWorkspaceSyncReference(cancelledRun.runnerProfileJson?.nativeWorkspaceSync)?.state === "prepared"
         || parseObject(cancelledRun.runnerProfileJson?.remoteWorkspace).state === "prepared")
-      && !nativeRunHasNoWorkspaceAccess(cancelledRun) && !await runnerNeverLaunched()) {
+      && !nativeRunHasNoWorkspaceAccess(cancelledRun) && (!await runnerNeverLaunched() || await firstPreparedSandboxLease(db, cancelledRun))) {
       let deferral: string | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
@@ -1143,9 +1163,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       });
     for (const lease of leases) {
       const previous = readLeaseReleaseDeferral(lease.metadata);
-      const attempts = (previous?.attempts ?? 0) + 1;
-      const deferral: LeaseReleaseDeferral = { reason, attempts,
-        retryAt: nextLeaseReleaseRetryAt(previous, attempts),
+      const { attempts, retryAt } = heldReleaseRetry(lease, previous?.attempts ?? 0, count => nextLeaseReleaseRetryAt(previous, count));
+      const deferral: LeaseReleaseDeferral = { reason, attempts, retryAt,
         failingSince: previous?.failingSince ?? new Date().toISOString(),
         triggers: nextLeaseReleaseTriggers(previous, input.trigger), attemptedByBootIds: nextLeaseReleaseBootIds(previous),
         providerResourceDisposition: providerResourceDisposition ?? null };
@@ -1278,7 +1297,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const stoppedBeforeFirstTurn = startup?.beforeFirstTurn && !coordinator?.resultId;
     // Ordinary admission still enforces task holds, ownership and session
     // cleanup. Neither branch may promote while the old executor owns work.
-    const stoppedNativeExecution = currentRun && isAcknowledgedNativeStop(currentRun) &&
+    // A start that fell while its Stop was under way left that Stop nothing to deliver, so the receipt says it was not
+    // dispatched. It counts as any other Stop once each of the run's sandboxes has confirmed its own end.
+    const acknowledgedStop = currentRun && (isAcknowledgedNativeStop(currentRun) || Boolean(stoppedBeforeFirstTurn &&
+      hasAcknowledgedNativeRunStopRequest(currentRun) && await remoteExecutionHasStopped(db, run.companyId, run.id)));
+    const stoppedNativeExecution = currentRun && acknowledgedStop &&
       !activeRunExecutions.has(run.id) && !coordinator?.leaseOwner &&
       ["terminal_failure", "applied"].includes(coordinator?.phase ?? "") &&
       (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
@@ -1375,7 +1398,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (!comment?.body.trim()) continue;
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
-        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+        let wait = unnamedExecutionWait((await getExecutionBlocker(db, run.companyId, issueId))?.recoveryActionId);
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
@@ -1679,6 +1702,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
+  /**
+   * A message that joined a turn comes back when the turn fails (steered-wake-release.ts). When that run's recovery still holds the task, it gets
+   * the wait that admission writes on a message arriving now: the page shows it with a reason, and resumeExecutionWaitComments tries it again by
+   * itself. Without it only her next message would bring it along. Never after a Stop: then the next step is hers.
+   */
+  async function markGivenBackMessagesWaiting(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, issueId: string) {
+    const waiting = await givenBackMessagesStatement(db).execute({ companyId: run.companyId, issueId, runId: run.id });
+    const blocker = waiting.length ? await getExecutionBlocker(db, run.companyId, issueId) : null;
+    // It doesn't name the recovery: a request that does was refused by it, and the ordinary release would then leave it until somebody settles that.
+    if (blocker) for (const { id } of waiting) await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: id },
+      unnamedExecutionWait(blocker.recoveryActionId));
+  }
+
   async function releaseIssueExecutionAndPromote(
     run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
     options: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string;
@@ -1705,6 +1741,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } else {
         await applyWakeQueuePostCommitEffects(postCommitEffects);
       }
+      if (source?.issueId && isUuidLike(source.issueId) && !options.resumeStrandedQueue) await markGivenBackMessagesWaiting(run, source.issueId)
+        .catch(err => logger.warn({ err, runId: run.id }, "a message the ended run gave back waits without its reason"));
       // A completion report held while this conversation turn had not reached the provider goes now, at run end.
       const conversationId = source?.issueId;
       if (conversationId && isUuidLike(conversationId)) await (await import("../chat-completion-delivery.js"))
@@ -2229,7 +2267,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await retryDeadlockVictim(() => db.transaction(tx => fence(tx as unknown as Db)));
       } catch (error) {
         stopOwnership?.release();
         throw error;
@@ -2656,7 +2694,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       /** Null when the run stopped, was kept by a pause, or is unsettled; otherwise why its Stop did not complete. */
       const attempt = async (runId: string, agentId: string, firstPass: boolean): Promise<{ error: unknown } | null> => {
         try {
-          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason)) {
+          // Only a single agent's Pause can hand a turn to its owner. Its deadline
+          // requests the same run Stop as this pass, never a new sweep of the agent.
+          const onExpiry = agentIds.length !== 1 ? undefined : () => cancelRunInternal(runId, reason, {
+            errorCode, expectedStatus: "running", nativeAckWaitMs: 0, deferNextRunStart: true,
+          }).catch(error => {
+            if (classifyRunStopFailure(error).reason !== "pending") throw error;
+          });
+          if (firstPass && await deferManualPauseForAcceptedResult(db, runId, reason, onExpiry)) {
             // A live Pi turn: the pause defers its turn handling instead of cancelling the run.
             // Nothing here confirms the turn or the run has stopped.
             unsettled.push({ runId, agentId, reason: "turn_deferred", error: undefined });

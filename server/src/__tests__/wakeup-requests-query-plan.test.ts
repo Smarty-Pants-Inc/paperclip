@@ -3,7 +3,8 @@ import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { holdsPersonsMessage } from "../services/refused-task-hold.fork.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -213,5 +214,50 @@ describe("wakeup requests deferred recovery query plans", () => {
     const checkNodes = await explainGenericPlan(planDb, checkQ!);
     expect(checkNodes.some((n) => n.index === "heartbeat_runs_legacy_interrupt_queue_idx")).toBe(true);
     expect(checkNodes.some((n) => n.index === "heartbeat_runs_company_status_process_started_idx")).toBe(false);
+  });
+
+  it("recognizes a person's exact merge target even on older receipts without a matching issue", async () => {
+    const foreign = randomUUID(), peer = randomUUID(), target = `a${randomUUID().slice(1)}`;
+    await db.execute(sql`insert into companies (id, name, issue_prefix) values (${foreign}, 'Other', 'OTH')`);
+    await db.execute(sql`insert into agents (id, company_id, name) values (${peer}, ${foreign}, 'Other')`);
+    await db.execute(sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, requested_by_actor_type, payload)
+      select ${companyId}, ${agentId}, 'on_demand', 'coalesced', 'user', p from (values
+        (null::jsonb), ('{}'::jsonb), ('{"coalescedIntoWakeupRequestId":null}'::jsonb),
+        (jsonb_build_object('coalescedIntoWakeupRequestId', ${target.toUpperCase()}::text)),
+        (jsonb_build_object('coalescedIntoWakeupRequestId', 'bad'))
+      ) missing(p)`);
+    const payload = JSON.stringify({ coalescedIntoWakeupRequestId: target });
+    await db.execute(sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, requested_by_actor_type, payload) values
+      (${foreign}, ${peer}, 'on_demand', 'coalesced', 'user', ${payload}::jsonb),
+      (${companyId}, ${agentId}, 'on_demand', 'completed', 'user', ${payload}::jsonb),
+      (${companyId}, ${agentId}, 'on_demand', 'coalesced', 'agent', ${payload}::jsonb)`);
+    expect(await holdsPersonsMessage(db, companyId, target)).toBe(false);
+    expect(await holdsPersonsMessage(db, foreign, target)).toBe(true);
+    for (const issueId of [undefined, randomUUID(), targetIssueId]) {
+      const wakeId = randomUUID();
+      await db.execute(sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, requested_by_actor_type, payload, requested_at)
+        select ${companyId}, ${agentId}, 'on_demand', 'coalesced', 'user',
+          ${JSON.stringify({ issueId, coalescedIntoWakeupRequestId: wakeId })}::jsonb, '2026-01-01' from generate_series(1, 2)`);
+      expect(await holdsPersonsMessage(db, companyId, wakeId)).toBe(true);
+    }
+  });
+
+  it("a missed merge target does not visit completed wakes", async () => {
+    await planDb.execute(sql`drop index if exists heartbeat_runs_company_bound_issue_updated_idx`);
+    await planDb.execute(sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, requested_by_actor_type, payload)
+      select ${companyId}, ${agentId}, 'on_demand', 'coalesced', 'user', jsonb_build_object('coalescedIntoWakeupRequestId', gen_random_uuid())
+      from generate_series(1, 1500)`);
+    await planDb.execute(sql`analyze agent_wakeup_requests`);
+    const { result, queries } = await captureClientQueries(planDb, () => holdsPersonsMessage(planDb, companyId, randomUUID()));
+    expect(result).toBe(false);
+    const read = queries.find(q => q.query.includes("coalescedIntoWakeupRequestId"))!;
+    const [row] = await planDb.$client.unsafe(`explain (analyze, format json) ${read.query}`, read.params as never[]);
+    const custom = (row!["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan;
+    for (const plan of [custom, await explainGenericPlanTree(planDb, read)]) {
+      const examined = flattenRawPlan(plan).filter(node => node["Relation Name"] === "agent_wakeup_requests").reduce((sum, node) =>
+        sum + Number(node["Actual Loops"]) * (Number(node["Actual Rows"]) + Number(node["Rows Removed by Filter"] ?? 0)), 0);
+      expect(examined).toBeGreaterThanOrEqual(1500);
+      expect.soft(examined).toBeLessThan(1600);
+    }
   });
 });

@@ -2,7 +2,7 @@ import type { Agent } from "@paperclipai/shared";
 import { PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentUrl } from "@/lib/utils";
-import { agentDisplayStatus } from "@/lib/agent-status-presentation";
+import { agentDisplayStatus, companyPauseControl } from "@/lib/agent-status-presentation";
 import { InlineBanner } from "./InlineBanner";
 import { Button } from "@/components/ui/button";
 
@@ -62,6 +62,18 @@ export function IssueAssigneePausedNotice({
           {stillPreparing
             ? "Its computer is being prepared. Runs start automatically when setup finishes."
             : "Its setup isn't finished yet. Finish setup to let it start runs."}
+        </InlineBanner>
+      </div>
+    );
+  }
+
+  // The roster projects the first hold as pauseReason; a manual hold may come first.
+  const reason: string | null = agent.pauseReason;
+  if (reason === "company_paused" || reason === "emergency_stop" || companyPauseControl(agent)) {
+    return (
+      <div data-testid="issue-assignee-paused-notice" className="mb-3">
+        <InlineBanner tone="warning" icon={PauseCircle} compact>
+          The company is stopped. Messages will wait until it resumes.
         </InlineBanner>
       </div>
     );
