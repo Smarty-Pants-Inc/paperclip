@@ -435,6 +435,20 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       expect(await t.heard(hers)).toBe(true);
     }, 60_000);
 
+  // Nobody waits yet, so the close goes through. Her request has read the task as open before that, and saves her message after it.
+  it("a run sets the task to done just before her message is saved: the task is opened again, and she is heard", async () => {
+    let closed: { status: number } | undefined;
+    const save = t.db.transaction.bind(t.db), through = Object.assign(Object.create(t.db) as typeof t.db, { transaction: async (...args: Parameters<typeof save>) => {
+      if (!closed) { closed = { status: 0 }; closed = await byY({ status: "done" }); }
+      return save(...args);
+    } });
+    const said = await request(t.asPerson(t.person, through as typeof t.db)).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." });
+    expect([said.status, closed?.status], JSON.stringify(said.body)).toEqual([201, 200]);
+    await expect.poll(async () => (await t.carrying(said.body.id)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
+    await isRefused(() => byY({ status: "done" }));
+    expect(await t.heard(said.body.id)).toBe(true);
+  }, 60_000);
+
   // The request takes the free task for its run first. Refused after that, it gives the task back, and what was put off behind that run starts by itself. On a
   // task that no run has worked on yet, nothing else would start it. The run on the other task is a real one.
   it.each((["a message", "an answer", "a yes"] as const).flatMap(what => (["sets it to done", "gives it back"] as const).map(way => [what, way] as const)))(
