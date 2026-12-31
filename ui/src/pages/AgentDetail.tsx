@@ -177,6 +177,9 @@ import { syncAgentRouteAfterRename } from "./agent-detail/agent-route";
 import { InstructionsBundleSettings } from "./agent-detail/InstructionsBundleSettings";
 import { AgentAllowedConnectors } from "./agent-detail/AgentAllowedConnectors";
 import { AgentAuditTab } from "./AgentAuditTab";
+import { useShortMenus } from "@/hooks/useShortMenus";
+import { AgentAdvancedDoor, AgentEditSheet, useAgentViewer } from "./agent-detail/AgentOnePage";
+import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentDirectReports } from "./agent-detail/AgentDirectReports";
 import { instructionFileDateLabel } from "./agent-detail/instruction-file-date";
 import { indexInstructionFiles } from "./agent-detail/instruction-file-index";
@@ -696,6 +699,11 @@ export function AgentDetail() {
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
   const [historyOpen, setHistoryOpen] = useState(false);
   const nameFixed = useAgentNameFixed(agent, { enabled: agentRouteCanonical });
+  // With the menus short, the agent's overview is its one page and today's other pages sit behind "Advanced".
+  const { short: shortMenus } = useShortMenus();
+  const onePage = shortMenus && activeView === "overview";
+  const viewer = useAgentViewer(agent, { enabled: onePage });
+  const [editOpen, setEditOpen] = useState(false);
   const headerUpdate = useMutation({
     mutationFn: ({ target, patch }: { target: AgentDetailRecord; patch: Record<string, unknown> }) =>
       agentsApi.update(target.id, patch, resolvedCompanyId ?? undefined),
@@ -721,6 +729,10 @@ export function AgentDetail() {
       setActionError(err instanceof Error ? err.message : "Could not save that change");
     }
   };
+  const saveLook = (appearance: AgentDetailRecord["appearance"]) => agentsApi.update(agent!.id, { appearance }, agent!.companyId).then((saved) => { // Not headerUpdate: after a rename elsewhere it moves the page and drops unsaved text.
+    queryClient.setQueriesData<AgentDetailRecord>({ queryKey: ["agents", "detail"] }, (old) => old?.id === saved.id ? { ...old, appearance: saved.appearance, avatarUrl: saved.avatarUrl } : undefined); // undefined leaves other pages alone, with any read they are due.
+    return queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(saved.id) });
+  });
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
   const overviewSkillNames = useMemo(
     () =>
@@ -1108,7 +1120,9 @@ export function AgentDetail() {
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
-            {nameFixed ? (
+            {onePage ? (
+              <h1 className="min-w-0 truncate text-2xl font-semibold leading-8 text-foreground">{agent.name}</h1>
+            ) : nameFixed ? (
               <h1 title={AGENT_NAME_FIXED_REASON} aria-label={`${agent.name}. ${AGENT_NAME_FIXED_REASON}`}
                 className="min-w-0 truncate px-1 -mx-1 text-2xl font-semibold leading-8 text-foreground">{agent.name}</h1>
             ) : (
@@ -1121,11 +1135,15 @@ export function AgentDetail() {
                 onSave={(name) => saveHeaderField({ name })}
               />
             )}
-            <PrimaryAgentCrownButton agent={agent} />
-            <AssignPrimaryAgentControl agent={agent} enabled={agentRouteCanonical} />
+            {onePage ? <PrimaryAgentIndicator agentId={agent.id} companyId={agent.companyId} /> : <>
+              <PrimaryAgentCrownButton agent={agent} />
+              <AssignPrimaryAgentControl agent={agent} enabled={agentRouteCanonical} />
+            </>}
             <AgentPausePill state={showPausePill ? pauseState : undefined} />
+            {onePage && currentAgent.status === "error" && <StatusBadge status="error" />}
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
+            {onePage ? <span className="min-w-0 truncate">{agent.title || (roleLabels[agent.role] ?? agent.role)}</span> : <>
             <Link
               to={agentDetailHref(canonicalAgentRef, "runtime")}
               aria-label={`Open ${headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label} harness settings`}
@@ -1154,6 +1172,7 @@ export function AgentDetail() {
               className="agent-header-custom-title min-w-0 truncate text-sm leading-5 text-muted-foreground"
               onSave={(title) => saveHeaderField({ title: title || null })}
             />
+            </>}
           </div>
           <AgentLifecycleStatus
             agent={currentAgent}
@@ -1187,7 +1206,10 @@ export function AgentDetail() {
           onBeforeNavigate={prepareAgentNavigation}
           onActionError={setActionError}
           onTerminateSuccess={() => navigate("/agents/all", { replace: true })}
-          hideTerminate={Boolean(builtInState)}
+          hideTerminate={onePage || Boolean(builtInState)}
+          // The one page keeps Pause, Resume and Clear error here. Run now, Duplicate, Terminate and Agent history
+          // are on the pages behind "Advanced".
+          {...(onePage ? { showRun: false, showDuplicate: false, menuItems: [], chatLabel: "Message", className: "flex items-center justify-end gap-2 max-md:w-full md:shrink-0" } : {})}
           pauseConfirm={
             builtInState
               ? {
@@ -1203,7 +1225,14 @@ export function AgentDetail() {
               : undefined
           }
         >
-          {mobileLiveRun && (
+          {onePage && (viewer.mayChange || viewer.isOwnSmarty) && (
+            <Button variant="ghost" className="mr-auto md:mr-0" onClick={() => setEditOpen(true)}>
+              <Pencil className="size-4" />
+              {/* A phone has room for the pencil alone beside the other three. */}
+              <span className="max-sm:sr-only">Edit</span>
+            </Button>
+          )}
+          {!onePage && mobileLiveRun && (
             <Link
               to={`/agents/${canonicalAgentRef}/runs/${mobileLiveRun.id}`}
               className={`sm:hidden flex items-center gap-1.5 px-2 py-0.5 rounded-full ${uiStyle("bg-blue-500/10 hover:bg-blue-500/20", "bg-info-surface hover:bg-selected")} transition-colors no-underline`}
@@ -1217,6 +1246,16 @@ export function AgentDetail() {
           )}
         </AgentActionButtons>}
       </header>
+      {onePage && <AgentEditSheet
+        agent={agent}
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        mayChange={viewer.mayChange}
+        nameFixed={nameFixed}
+        onRename={(name) => saveHeaderField({ name })}
+        onSaveLook={saveLook}
+        error={actionError && <p role="alert" className="text-xs text-destructive">{actionError}</p>}
+      />}
       <AgentHistoryDialog agent={agent} companyId={resolvedCompanyId ?? undefined} open={historyOpen} onOpenChange={setHistoryOpen} />
       <AlertDialog open={pendingLeave !== null} onOpenChange={(open) => (open ? undefined : setPendingLeave(null))}>
         <AlertDialogContent>
@@ -1249,7 +1288,7 @@ export function AgentDetail() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {builtInState && (
+      {!onePage && builtInState && (
         <InlineBanner
           tone="info"
           title="Built-in agent"
@@ -1270,7 +1309,7 @@ export function AgentDetail() {
         </InlineBanner>
       )}
 
-      {builtInState?.definition.bundle && (
+      {!onePage && builtInState?.definition.bundle && (
         <BuiltInBundlePanel
           state={builtInState}
           agentRef={canonicalAgentRef}
@@ -1298,7 +1337,7 @@ export function AgentDetail() {
       )}
 
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}
-      {isNeedsSetup && (
+      {isNeedsSetup && (!onePage || viewer.mayChange) && (
         <InlineBanner
           tone="info"
           title="Finish agent setup"
@@ -1365,16 +1404,16 @@ export function AgentDetail() {
           directReports={directReports}
           skillNames={overviewSkillNames}
           agentRouteId={canonicalAgentRef}
+          onePage={onePage}
+          mayChange={viewer.mayChange}
         />
       )}
       {activeView === "overview" && <PrimaryAgentLinks agent={agent} />}
+      {onePage && viewer.showAdvanced && <AgentAdvancedDoor agentRef={canonicalAgentRef} />}
 
       {activeView === "instructions" && (
-        <div><SmartiesListingControl agent={agent} />
-        <AgentLook agent={agent} onSave={(appearance) => agentsApi.update(agent.id, { appearance }, agent.companyId).then((saved) => { // Not headerUpdate: after a rename elsewhere it moves the page and drops unsaved text.
-          queryClient.setQueriesData<AgentDetailRecord>({ queryKey: ["agents", "detail"] }, (old) => old?.id === saved.id ? { ...old, appearance: saved.appearance, avatarUrl: saved.avatarUrl } : undefined); // undefined leaves other pages alone, with any read they are due.
-          return queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(saved.id) });
-        })} />
+        <div>{!shortMenus && <><SmartiesListingControl agent={agent} />
+        <AgentLook agent={agent} onSave={saveLook} /></>}
         <PromptsTab
           agent={agent}
           companyId={resolvedCompanyId ?? undefined}
@@ -1501,6 +1540,7 @@ export function AgentDetail() {
           selectedRunId={urlRunId ?? null}
           adapterType={agent.adapterType}
           adapterConfig={agent.adapterConfig}
+          detailOnly={shortMenus}
         />
       )}
 
@@ -1694,6 +1734,8 @@ export function AgentOverview({
   assignedIssues,
   directReports = [],
   skillNames,
+  onePage = false,
+  mayChange = false,
 }: {
   agent: AgentDetailRecord;
   runs: HeartbeatRun[];
@@ -1704,6 +1746,9 @@ export function AgentOverview({
   directReports?: Agent[];
   skillNames: string[];
   agentRouteId: string;
+  /** The one page: who it reports to and its recent tasks, without the tiles. */
+  onePage?: boolean;
+  mayChange?: boolean;
 }) {
   const agentRef = agentPageRef(agent);
   const { openNewIssue } = useDialogActions();
@@ -1716,7 +1761,7 @@ export function AgentOverview({
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(agent.companyId),
     queryFn: () => accessApi.listUserDirectory(agent.companyId),
-    enabled: hasHumanCreator,
+    enabled: hasHumanCreator && !onePage,
   });
   const creatorLabel = resolveAgentCreatorLabel(agent.createdByUserId, userDirectory.data?.users);
   const creatorFailed = hasHumanCreator && queryViewKind(userDirectory) === "error";
@@ -1724,7 +1769,7 @@ export function AgentOverview({
     agentOverviewActivitySummaryQueryOptions({
       companyId: agent.companyId,
       agentId: agent.id,
-      enabled: true,
+      enabled: !onePage,
     }),
   );
   const now = Date.now();
@@ -1741,7 +1786,11 @@ export function AgentOverview({
   const budgetPercent = budget > 0 ? Math.round((spent / budget) * 100) : null;
   return (
     <div className="flex flex-col gap-(--agent-detail-band-gap)">
-      <div className="grid grid-cols-1 gap-(--agent-detail-module-gap) sm:grid-cols-2 lg:grid-cols-4">
+      {onePage ? (
+        <AgentPanel aria-label="Reports to" className="py-1.5">
+          <AgentReportingManager key={agent.id} agent={agent} readOnly={!mayChange} />
+        </AgentPanel>
+      ) : <div className="grid grid-cols-1 gap-(--agent-detail-module-gap) sm:grid-cols-2 lg:grid-cols-4">
         <AgentMetricTile
           icon={ActivityIcon}
           value={activitySummary.isLoading ? "–" : formatWindowCount(activityThisWeek)}
@@ -1796,7 +1845,7 @@ export function AgentOverview({
             </Link>
           </div>
         </AgentPanel>
-      </div>
+      </div>}
 
       <section className="flex flex-col gap-3" aria-label="Recent tasks">
         <AgentSectionHeading
@@ -3456,6 +3505,7 @@ export function RunsTab({
   selectedRunId,
   adapterType,
   adapterConfig,
+  detailOnly = false,
 }: {
   runs: HeartbeatRun[];
   companyId: string;
@@ -3464,6 +3514,8 @@ export function RunsTab({
   selectedRunId: string | null;
   adapterType: string;
   adapterConfig: Record<string, unknown>;
+  /** One run on its own page, without the list of runs beside it. */
+  detailOnly?: boolean;
 }) {
   const { isMobile } = useSidebar();
   const [expandedWinnerIds, setExpandedWinnerIds] = useState<Record<string, boolean>>({});
@@ -3551,6 +3603,14 @@ export function RunsTab({
     return (
       <div className="border border-border rounded-lg overflow-x-hidden">
         {renderRunRows(false)}
+      </div>
+    );
+  }
+
+  if (detailOnly && selectedRun) {
+    return (
+      <div className="min-w-0">
+        <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} recoveredByRunId={selectedRecoveredByRunId} />
       </div>
     );
   }
