@@ -416,6 +416,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([owed.length, 0]);
   }, 60_000);
 
+  it("a file prepared in a first turn that ended answers the opening: a later turn's reply to KIWI doesn't ask for the file again", async () => {
+    const f = await ended({ status: "succeeded", reply: "after_ack", attribution: "steer_only", duringTool: true, laterTurn: true });
+    const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, f.alphaId));
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.runId,
+      body: "Prepared Spring.csv for this response.", createdAt: new Date(opening!.createdAt.getTime() + 1),
+      metadata: { version: 1, sections: [], attachmentPreparation: { attachmentId: randomUUID() } } });
+    expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual([]);
+    await f.end();
+    expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([0, 0]);
+  }, 60_000);
+
   it("a final naming only KIWI without an opening entry leaves the opening ALPHA actionable and does not redeliver KIWI", async () => {
     const f = await ended({ status: "succeeded", reply: "after_ack", attribution: "steer_only" });
     const state = await f.settle();
