@@ -45,17 +45,32 @@ export async function runEventColumns(db: Pick<Tx, "execute">): Promise<RunEvent
     .map(({ name, type }) => ({ name, type }));
 }
 
+/** Only use names and types resolved against the catalog. A new column
+ * is not evidence that an old file (or its remaining-row sum) changed. */
+export function fileColumns(table: RunEventCopyColumn[], requested: RunEventCopyColumn[]) {
+  const names = new Set(requested.map(c => c.name));
+  if (names.size !== requested.length || ["id", "seq", "company_id", "run_id", "agent_id", "event_type"].some(k => !names.has(k))) {
+    throw new RunEventCopyError("file_columns_differ");
+  }
+  return requested.map(({ name, type }) => {
+    const column = table.find(c => c.name === name && c.type === type);
+    if (!column) throw new RunEventCopyError("file_columns_differ");
+    return column;
+  });
+}
+
 /** The JSON text of one row: an array with the text of every column, or null. */
 export function runEventRowSql(alias: string, columns: RunEventCopyColumn[]) {
   return sql`to_json(array[${sql.join(columns.map(({ name }) => sql`${sql.identifier(alias)}.${sql.identifier(name)}::text`), sql`, `)}])::text`;
 }
 
 /** The file's lines, made from the rows of this snapshot. `content` is complete once the last line was taken. */
-async function* lines(tx: Tx, run: RunEventCopyRun, content: Partial<RunEventCopyContent>, signal: AbortSignal, beforeSeq?: number) {
+async function* lines(tx: Tx, run: RunEventCopyRun, content: Partial<RunEventCopyContent>, signal: AbortSignal,
+  beforeSeq?: number, projection?: RunEventCopyColumn[]) {
   // A marked prefix can acquire new, higher-numbered receipts. Restore
   // checks only that prefix; normal copies always sum the entire table.
   const range = beforeSeq === undefined ? sql.empty() : sql`and seq < ${beforeSeq}::bigint`;
-  const columns = await runEventColumns(tx);
+  const columns = projection ?? await runEventColumns(tx);
   const [found] = await tx.execute<{ next: string; revision: string }>(sql`
     select xmin::text as revision, next_event_seq::text as next from heartbeat_runs where id = ${run.runId}::uuid and company_id = ${run.companyId}::uuid`);
   if (!found) throw new RunEventCopyError("run_missing");
@@ -156,7 +171,8 @@ async function* largeRow(tx: Tx, run: RunEventCopyRun, seq: string, columns: Run
 }
 
 /** From an existing consistent snapshot to any byte sink. No file, store or note required. */
-export async function writeRunEventLines(tx: Tx, run: RunEventCopyRun, sink: Writable, signal: AbortSignal, beforeSeq?: number) {
+export async function writeRunEventLines(tx: Tx, run: RunEventCopyRun, sink: Writable, signal: AbortSignal,
+  beforeSeq?: number, projection?: RunEventCopyColumn[]) {
   const content: Partial<RunEventCopyContent> = {};
   // Explicit write completion, not just a high-water mark: the next
   // iteration can refill the very same slice buffer. Small rows travel
@@ -164,7 +180,7 @@ export async function writeRunEventLines(tx: Tx, run: RunEventCopyRun, sink: Wri
   const done = finished(addAbortSignal(signal, sink), { readable: false, cleanup: true });
   void done.catch(() => {}); // Also observed below if the sink fails while we read SQL.
   try {
-    for await (const chunk of lines(tx, run, content, signal, beforeSeq)) {
+    for await (const chunk of lines(tx, run, content, signal, beforeSeq, projection)) {
       signal.throwIfAborted();
       await new Promise<void>((resolve, reject) => {
         sink.write(chunk, error => error ? reject(error) : resolve());
@@ -253,7 +269,12 @@ const BATCH_ROWS = 500;
 const BATCH_CHARACTERS = 4 * 1024 * 1024;
 const scratch = sql.raw("pg_temp.run_event_copy_check");
 
-/** Caller supplies a fresh pg_temp.run_event_copy_check LIKE heartbeat_run_events and a local byte stream. */
+/** The scratch table has the current types but no constraints or defaults.
+ * Never evaluate a new column's default while verifying an old file. */
+export const createCopyCheck = sql`create temporary table run_event_copy_check on commit delete rows
+  as select * from heartbeat_run_events with no data`;
+
+/** Caller supplies a fresh pg_temp.run_event_copy_check and a local byte stream. */
 export async function restoreRunEventLines(tx: Tx, run: RunEventCopyRun, stream: AsyncIterable<Buffer>, expectedSha256?: string) {
   const table = await runEventColumns(tx);
   let columns: RunEventCopyColumn[] = [];
@@ -270,14 +291,7 @@ export async function restoreRunEventLines(tx: Tx, run: RunEventCopyRun, stream:
   };
   for await (const { head, row } of readRunEventLines(stream, run, expectedSha256)) {
     if (row === undefined) {
-      if (head.columns.length !== table.length || new Set(head.columns.map(c => c.name)).size !== table.length) {
-        throw new RunEventCopyError("file_columns_differ");
-      }
-      columns = head.columns.map(({ name, type }) => {
-        const column = table.find(entry => entry.name === name);
-        if (!column || column.type !== type) throw new RunEventCopyError("file_columns_differ");
-        return column;
-      });
+      columns = fileColumns(table, head.columns);
       continue;
     }
     batch.push(row);
@@ -292,6 +306,6 @@ export async function restoreRunEventLines(tx: Tx, run: RunEventCopyRun, stream:
     from ${scratch} stored
     full join (select * from heartbeat_run_events where run_id = ${run.runId}::uuid and company_id = ${run.companyId}::uuid) original on original.seq = stored.seq`);
   const different = Object.fromEntries(Object.entries(result!.different).filter(([, rows]) => rows > 0));
-  return { equal: result!.stored === result!.original && Object.keys(different).length === 0, rowsInFile: result!.stored,
+  return { columns, equal: result!.stored === result!.original && Object.keys(different).length === 0, rowsInFile: result!.stored,
     rowsInTable: result!.original, columnsCompared: columns.length, ...(Object.keys(different).length > 0 ? { different } : {}) };
 }

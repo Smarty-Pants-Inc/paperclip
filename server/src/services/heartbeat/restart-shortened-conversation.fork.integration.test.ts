@@ -8,7 +8,7 @@ import { issueService } from "../issues.js";
 describeEmbeddedPostgres("continuation without event storage", () => {
   const box = useRestartRecovery();
 
-  realProcessIt("resumes two shortened turns and retries an interruption with the store down", async () => {
+  realProcessIt.each([3, 14])("resumes and retries with the store down after shortening the last two turns at %i days", async days => {
     const { db, companyId, agentId, owner, heartbeat } = box.current();
     let fixture: RunEventCopyFixture | undefined;
     const open = async (issueId: string) => {
@@ -29,8 +29,8 @@ describeEmbeddedPostgres("continuation without event storage", () => {
         // real turns, even on configurations with performance logging off.
         await db.execute(sql`update issues set status='done', checkout_run_id=null, execution_run_id=null where id=${issueId}`);
         for (const { id } of history) {
-          await db.execute(sql`with aged as (update heartbeat_runs set created_at=created_at-interval '20 days',
-            started_at=started_at-interval '20 days', finished_at=finished_at-interval '20 days',
+          await db.execute(sql`with aged as (update heartbeat_runs set created_at=created_at-make_interval(days=>${days}::int),
+            started_at=started_at-make_interval(days=>${days}::int), finished_at=finished_at-make_interval(days=>${days}::int),
             next_event_seq=next_event_seq+1 where id=${id} returning *)
             insert into heartbeat_run_events(company_id,run_id,agent_id,seq,event_type,payload)
               select company_id,id,agent_id,next_event_seq-1,'run.performance.span','{"outcome":"ok"}' from aged`);
@@ -38,7 +38,7 @@ describeEmbeddedPostgres("continuation without event storage", () => {
         }
         const ids = history.map(r => r.id);
         const proof = await f.archiveCheck(companyId, ...ids);
-        expect((await f.command("run-event-copy.ts", ["shorten", companyId, ...ids, "--archive-check", proof, "--apply"]).done).summary)
+        expect((await f.command("run-event-copy.ts", ["shorten", companyId, ...ids, "--days", String(days), "--archive-check", proof, "--apply"]).done).summary)
           .toMatchObject({ results: [{ outcome: "shortened" }, { outcome: "shortened" }] });
         expect(await db.execute(sql`select 1 from heartbeat_run_event_shortenings where company_id=${companyId}`)).toHaveLength(2);
         vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");

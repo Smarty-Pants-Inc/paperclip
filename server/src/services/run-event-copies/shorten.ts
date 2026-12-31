@@ -6,7 +6,7 @@ import { queryWorkPreviewsForRuns } from "../heartbeat/run-work-preview.js";
 import { settledRunSql } from "../tool-access/connections/tool-invocation-liveness.js";
 import { runEventCopyCountsSql } from "./copies.js";
 import { inSnapshot, uncompress } from "./file.js";
-import { readRunEventLines, RunEventCopyError, type RunEventCopyRun, type Tx } from "./lines.js";
+import { fileColumns, readRunEventLines, runEventColumns, RunEventCopyError, type RunEventCopyColumn, type RunEventCopyRun, type Tx } from "./lines.js";
 import { downloadOriginal, lockRows, rowSum } from "./shortened.js";
 import type { CopyStore } from "./store.js";
 
@@ -19,10 +19,13 @@ export async function shortenOptions(args: string[]) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     apply: { type: "boolean" }, limit: { type: "string" }, "archive-check": { type: "string" },
     days: { type: "string", default: String(SHORTEN_DAYS.usual) },
+    "max-content-mb": { type: "string", default: "30" },
   } });
   const [companyId, ...ids] = positionals.map(id => id.toLowerCase());
   const limit = values.limit === undefined ? ids.length : Number(values.limit);
   const days = /^\d+$/.test(values.days) ? Number(values.days) : 0;
+  const maxBytes = /^\d+$/.test(values["max-content-mb"]) ? Number(values["max-content-mb"]) * 1_000_000 : 0;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new RunEventCopyError("usage");
   if (!companyId || !uuid.test(companyId) || ids.some(id => !uuid.test(id)) ||
       (values.limit !== undefined && (ids.length || !/^\d+$/.test(values.limit))) ||
       !Number.isSafeInteger(limit) || limit < 1 || limit > 10000 || days < SHORTEN_DAYS.least || days > 3650) throw new RunEventCopyError("usage");
@@ -40,7 +43,7 @@ export async function shortenOptions(args: string[]) {
     }
   }
   if (values.apply && !checks.size) throw new RunEventCopyError("archive_check_required");
-  return { companyId, ids, limit, days, checks, apply: values.apply === true };
+  return { companyId, ids, limit, days, maxBytes, checks, apply: values.apply === true };
 }
 type Options = Awaited<ReturnType<typeof shortenOptions>>;
 
@@ -49,7 +52,7 @@ type Options = Awaited<ReturnType<typeof shortenOptions>>;
 const task = (r: string) => sql.raw(`coalesce(${r}.issue_id::text, ${r}.native_issue_id::text,
   ${r}.context_snapshot->>'issueId', ${r}.context_snapshot->>'taskId')`);
 
-function eligible(companyId: string, storeId: string, days: number, restrict: SQL) {
+function eligible({ companyId, days, maxBytes }: Options, storeId: string, restrict: SQL) {
   const quiet = sql`now() - ${days * 24} * interval '1 hour'`;
   return sql`select r.id::text as "runId", r.company_id::text as "companyId",
       n.content_sha256 as "contentSha256", n.store_id as "storeId", n.object_key as "objectKey"
@@ -57,6 +60,7 @@ function eligible(companyId: string, storeId: string, days: number, restrict: SQ
     join issues i on i.company_id=r.company_id and i.id::text=${task("r")}
     where r.company_id=${companyId} and ${restrict} and ${runEventCopyCountsSql("n", "r")}
       and n.store_id=${storeId} and n.content_sha256 is not null and n.object_version is null
+      and n.content_bytes between 1 and ${maxBytes}
       and not exists (select from heartbeat_run_event_shortenings s where s.run_id=r.id)
       and not exists (select from heartbeat_run_events e where e.run_id=r.id and e.seq>=r.next_event_seq)
       and ${settledRunSql(sql`n.run_id`)} and r.finished_at <= ${quiet}
@@ -80,7 +84,8 @@ function eligible(companyId: string, storeId: string, days: number, restrict: SQ
         and w.status in ('queued','deferred_issue_execution','claimed')
         and (w.run_id=r.id or w.payload->>'issueId'=i.id::text or w.payload->>'taskId'=i.id::text))
       and not exists (select from heartbeat_runs other where other.company_id=i.company_id
-        and ${task("other")}=i.id::text and other.status in ('running','queued','scheduled_retry'))
+        and other.status in ('running','queued','scheduled_retry')
+        and (${task("other")}=i.id::text or other.native_session_id=r.native_session_id))
       and not exists (select from issue_approvals l join approvals a on a.id=l.approval_id
         where l.issue_id=i.id and a.status in ('pending','revision_requested'))
       and (exists (select from heartbeat_runs newer where newer.company_id=i.company_id
@@ -88,7 +93,8 @@ function eligible(companyId: string, storeId: string, days: number, restrict: SQ
         and (newer.created_at,newer.id)>(r.created_at,r.id) and newer.finished_at is not null
         and newer.native_session_id is not distinct from r.native_session_id offset 1)
         or not exists (select from heartbeat_runs recent where recent.company_id=i.company_id
-          and recent.agent_id=r.agent_id and ${task("recent")}=i.id::text
+          and ((recent.agent_id=r.agent_id and ${task("recent")}=i.id::text)
+            or recent.native_session_id=r.native_session_id)
           and (recent.finished_at is null or recent.finished_at > ${quiet})))`;
 }
 
@@ -160,16 +166,21 @@ async function shortenOne(db: Db, store: CopyStore, run: Candidate, options: Opt
     return await inSnapshot(db, async tx => {
       await lockRows(tx, run);
       const confirm = async () => {
-        const [current] = await tx.execute<Candidate>(sql`${eligible(run.companyId, store.id, options.days, sql`r.id=${run.runId}`)}
+        const [current] = await tx.execute<Candidate>(sql`${eligible(options, store.id, sql`r.id=${run.runId}`)}
           for update of n,i`);
         if (!current || current.objectKey !== run.objectKey || current.contentSha256 !== run.contentSha256)
           throw new RunEventCopyError("eligibility_changed");
       };
       await confirm();
-      // Check the file through its trailer AND reproduce the same digest
-      // from the locked rows, including every column, in this transaction.
-      for await (const _line of readRunEventLines(uncompress(file.body()), run, run.contentSha256)) { /* verify to EOF */ }
-      const original = await rowSum(tx, run);
+      // Check through EOF and reproduce the digest on the locked rows,
+      // using exactly the file's columns, even after an additive migration.
+      let columns: RunEventCopyColumn[] | undefined;
+      for await (const { head, row } of readRunEventLines(uncompress(file.body()), run, run.contentSha256)) {
+        if (row === undefined) columns = fileColumns(await runEventColumns(tx), head.columns);
+      }
+      if (!columns) throw new RunEventCopyError("file_incomplete");
+      const original = await rowSum(tx, run, columns);
+      if (original.bytes > options.maxBytes) throw new RunEventCopyError("content_too_large");
       if (original.sha256 !== run.contentSha256) throw new RunEventCopyError("rows_changed");
       const counts = await plan(tx, run.runId);
       if (counts.removed >= original.count || !(counts.removed + counts.clipped)) return { outcome: "unchanged" };
@@ -186,7 +197,7 @@ async function shortenOne(db: Db, store: CopyStore, run: Candidate, options: Opt
       await tx.execute(sql`update heartbeat_run_events e set payload=c.preview from event_changes c
         where e.run_id=${run.runId} and e.id=c.id and c.preview is not null`);
       if (await preview() !== before) throw new RunEventCopyError("work_preview_changed");
-      const kept = await rowSum(tx, run);
+      const kept = await rowSum(tx, run, columns);
       if (kept.count !== original.count - counts.removed) throw new RunEventCopyError("count_changed");
       // Recheck under the task lock in a fresh statement: a recovery or
       // question may have committed while we were acquiring the lock.
@@ -206,12 +217,22 @@ export async function shortenRuns(db: Db, store: CopyStore, options: Options) {
   // unchecked runs. Named requests report a missing check rather than skipping.
   const selected = options.ids.length ? options.ids : options.apply ? [...options.checks.keys()] : [];
   const restrict = selected.length ? sql`r.id = any(${sql.param(selected)}::uuid[])` : sql`true`;
-  const candidates = await db.execute<Candidate>(sql`${eligible(options.companyId, store.id, options.days, restrict)}
+  const candidates = await db.execute<Candidate>(sql`${eligible(options, store.id, restrict)}
     order by r.finished_at,r.id limit ${options.limit}`);
   const results = [];
+  let reason: string | undefined;
   for (const run of candidates) {
-    const result = await shortenOne(db, store, run, options);
-    results.push({ runId: run.runId, ...result });
+    try {
+      results.push({ runId: run.runId, ...await shortenOne(db, store, run, options) });
+    } catch (error) {
+      // Report only controlled codes; driver and object errors can hold content.
+      const code = error instanceof RunEventCopyError ? error.code
+        : error instanceof SyntaxError || String((error as NodeJS.ErrnoException | null)?.code).startsWith("Z_")
+          ? "file_unreadable" : "operation_failed";
+      reason ??= code;
+      results.push({ runId: run.runId, outcome: "refused", reason: code });
+    }
   }
-  return { apply: options.apply, results };
+  // Keep the top-level reason for callers checking a single named run.
+  return { apply: options.apply, results, reason };
 }
