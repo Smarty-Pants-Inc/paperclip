@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as realDelay } from "node:timers/promises";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, companies, createDb, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
+import { createFreshIssueRunStore, createWakeAdmissionWriter } from "../modules/wake-queue/adapters/postgres.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { notifyEnvironmentCleanup, writeEnvironmentCleanup } from "../services/environment-cleanup-notifications.js";
@@ -45,6 +47,7 @@ suite("the cleanup sweep stops many sandboxes at once", () => {
     await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(issues);
   });
 
@@ -238,6 +241,42 @@ suite("the cleanup sweep stops many sandboxes at once", () => {
     }).where(eq(environmentLeases.id, id)), { companyId, leaseId: id });
     return runId!;
   }
+
+  it.each(["message", "start"])("moves a sleeping cleanup alarm only for the stopped task's new %s", async kind => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const first = Date.now(), [id] = await warmSandboxesPastWindow(1);
+    const issueId = (await leaseRow(id!)).issueId!, other = randomUUID();
+    await db.insert(issues).values({ companyId, id: other, title: "Unrelated task" });
+    // A run's own stop got no reply. No successor was waiting when cleanup read its deadline.
+    await db.update(environmentLeases).set({ failureReason: "sandbox_stop_pending",
+      metadata: sql`(${environmentLeases.metadata} #- '{sandboxStopAndRetain,warmWindowExpired}') ||
+        ${JSON.stringify({ pendingCleanupAttemptId: randomUUID() })}::jsonb` }).where(eq(environmentLeases.id, id!));
+    const save = (task: string, actor = "user") => db.transaction(async tx => {
+      if (kind === "message") return createWakeAdmissionWriter(tx, companyId).insertNewDeferredWake({
+        companyId, agentId, source: "on_demand", triggerDetail: "manual", payload: { issueId: task },
+        requestedByActorType: actor, requestedByActorId: "writer", idempotencyKey: null });
+      const [wake] = await tx.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", status: "queued" }).returning();
+      await createFreshIssueRunStore(tx, companyId).insertQueuedRun({ agentId, scopeKind: "issue", issueId: task,
+        invocationSource: "on_demand", triggerDetail: "manual", responsibleUserId: "writer", wakeupRequestId: wake!.id,
+        retryOfRunId: null, contextSnapshot: { issueId: task }, sessionIdBefore: null, continuationAttempt: 0 });
+    });
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    const cleanup = registerEnvironmentCleanupWork(db, coordinator, { canRun: () => true, sweepPending: async () => {} });
+    const hint = vi.fn(), unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.environmentCleanup, hint);
+    try {
+      await cleanup.ready;
+      expect(coordinator.nextWakeAt()).toBe(first + 5 * MINUTE);
+      vi.setSystemTime(first + 2_000);
+      await save(other);
+      if (kind === "message") await save(issueId, "agent");
+      expect(hint).not.toHaveBeenCalled();
+      await save(issueId);
+      expect(await nextEnvironmentCleanupAt(db)).toBe(first + 5_000);
+      await until("cleanup kept its five-minute alarm", () => coordinator.nextWakeAt() === first + 5_000);
+      expect(errors).toEqual([]);
+    } finally { unsubscribe(); cleanup.stop(); await coordinator.stop(); }
+  }, 15_000);
 
   it("asks at 5, 10, 20 and 40 seconds for a waiting turn during another sandbox's 350-second stop", async () => {
     const [a, b] = await warmSandboxesPastWindow(2);

@@ -945,6 +945,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyQueuedRunDispatch(tx, {
         companyId: input.deferredAgent.companyId,
         agentId: input.deferredAgent.id,
+        issueId: input.issue.id,
       });
       // The promoted question is a new turn, not another retry. Keep the
       // author boundary from its saved quota receipt without inheriting the
@@ -1926,7 +1927,8 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
 
     async insertNewDeferredWake(input) {
       assertAdmissionCompany(admittedCompanyId, input.companyId);
-      await notifyDeferredExecutionWork(tx, { companyId: input.companyId });
+      await notifyDeferredExecutionWork(tx, { companyId: input.companyId },
+        input.requestedByActorType === "user" ? readNonEmptyString(input.payload.issueId) : null);
       await tx.insert(agentWakeupRequests).values({
         ...input.durableReceipt,
         companyId: input.companyId,
@@ -2044,7 +2046,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             return saved;
           },
           async insertDeferred(request) {
-            await notifyDeferredExecutionWork(tx, { companyId });
+            await notifyDeferredExecutionWork(tx, { companyId }, request.requestedByActorType === "user" ? issueId : null);
             await tx.insert(agentWakeupRequests).values({ ...request, companyId, status: DEFERRED_WAKE_STATUS });
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
@@ -2542,7 +2544,7 @@ export function createFreshIssueRunStore(
       return notifyChatRunMilestones(tx, { companyId, issueId });
     },
     async insertQueuedRun(seed) {
-      await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId });
+      await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId, issueId: seed.issueId });
       const held = await takeHeldAnswers(tx, { companyId, wakeId: seed.wakeupRequestId, context: seed.contextSnapshot });
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, contextSnapshot: held.context, companyId, status: "queued",

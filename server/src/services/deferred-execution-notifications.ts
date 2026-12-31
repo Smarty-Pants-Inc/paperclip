@@ -1,6 +1,7 @@
 import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyWaitingSandboxStop } from "./run-dispatch-notifications.js";
 
 export type DeferredExecutionScope = { companyId: string; requestId?: string; steeredRunId?: string; immediate?: boolean };
 export type DeferredReceiptRecoveryOptions = {
@@ -52,7 +53,11 @@ function hint(scope: DeferredExecutionScope) {
   });
 }
 
-export async function notifyDeferredExecutionWork(tx: object, scope: DeferredExecutionScope) {
+export async function notifyDeferredExecutionWork(tx: object, scope: DeferredExecutionScope, userIssueId?: string | null) {
+  // New messages notify before insertion. Existing receipts can be checked by id; a gate release isn't a new waiter.
+  if (userIssueId || (scope.requestId && !scope.immediate)) {
+    await notifyWaitingSandboxStop(tx, { companyId: scope.companyId, issueId: userIssueId, requestId: scope.requestId });
+  }
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.deferredExecutionReceipts, hint(scope));
 }
 

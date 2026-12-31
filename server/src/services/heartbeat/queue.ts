@@ -5276,7 +5276,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       tx: Pick<Db, "insert" | "execute">, savedIssueId: string, refusal: string, message: string, details: Record<string, unknown>,
     ) => {
       const condition = deferredWorkIntentWait(refusal, `${message} Your message is saved.`, details);
-      await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
+      await notifyDeferredExecutionWork(tx, { companyId: agent.companyId }, savedIssueId);
       await tx.insert(agentWakeupRequests).values({
         companyId: agent.companyId, agentId, source, triggerDetail, reason,
         payload: withQueuedCommentIdsInWakePayload({
@@ -7409,7 +7409,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 }));
             }
             if (followUp) {
-              if (!followUp.consumed) await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
+              if (!followUp.consumed) await notifyDeferredExecutionWork(tx, { companyId: agent.companyId },
+                opts.requestedByActorType === "user" ? issue.id : null);
               const assignmentId = followUp.assignmentId;
               const pending = followUp.consumed ? undefined : pendingFollowUps.find(wake =>
                 wake.payload?.[followUpPayloadKey] === assignmentId &&

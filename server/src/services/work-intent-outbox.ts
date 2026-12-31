@@ -205,7 +205,7 @@ export async function saveUndeliveredUserComments(db: Db, input: {
       .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
     const swarmMarker = swarmRequest ? { antigravitySwarmCommentId: swarmRequest.id } : {};
     if (input.stillEligible && !await input.stillEligible(tx as unknown as Db, issue)) return null;
-    await notifyDeferredExecutionWork(tx, { companyId: input.companyId });
+    await notifyDeferredExecutionWork(tx, { companyId: input.companyId }, agentResume ? null : input.issueId);
     await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: input.issueId });
     const [saved] = await tx.insert(agentWakeupRequests).values({
       companyId: input.companyId, agentId: input.agentId, source: input.source ?? "automation",
