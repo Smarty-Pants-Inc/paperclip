@@ -129,6 +129,8 @@ function answer(frame) {
     frame.params.item.text = readFileSync(shared + "/final", "utf8");
   }
   if (frame.method === "turn/completed") {
+    if (existsSync(shared + "/closing")) process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: thread, turnId: frame.params.turn.id,
+      item: { id: "closing-" + randomUUID(), type: "agentMessage", phase: "final_answer", status: "completed", text: readFileSync(shared + "/closing", "utf8") } } }) + "\\n");
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
     appendFileSync(shared + "/answers", "answer\\n");
   }
@@ -369,6 +371,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     freezes?: boolean;
     /** Hears of each call, from every server, and can hold it. */
     before?: (method: string, providerLeaseId: string | undefined) => void | Promise<void>;
+    /** The model reports that its turn is over and what the task waits for: a message, or the check that is booked on it. */
+    waits?: "a message" | "a check";
+    /** The report also asks a person for a review. */
+    asksReview?: boolean;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -437,10 +443,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
     // In one step: the model reads this file while the server goes on calling the box, and must never find it half written.
     const next = join(shared, `result-${randomUUID()}.json`);
-    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+    const { waits } = provider;
+    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: waits ? "yielded" : "done",
       summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
         criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
-      evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+      evidence: [], verification: [], artifacts: [],
+      attentionRequests: provider.asksReview ? [{ kind: "review", summary: "Please look at May.", ownerClass: "human" }] : [],
+      ...(waits ? { continuation: { kind: waits === "a check" ? "monitor" : "response_wake", idempotencyKey: `waits-${contract.id}`, summary: "Goes on later." } } : {}) }));
     await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
@@ -596,6 +605,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: successor }));
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
+    /** Every turn from now on ends with this message; null: with its report alone, as before. */
+    closeWith: (text: string | null) => text === null ? rm(join(shared, "closing"), { force: true }) : writeFile(join(shared, "closing"), text),
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     finalAnswer: (text: string) => writeFile(join(shared, "final"), text),
     /** The model's program takes the next request to open a conversation and gives no answer. */

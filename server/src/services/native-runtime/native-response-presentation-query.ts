@@ -166,7 +166,8 @@ function exactRunCandidateQuery(scope: QueryScope, after?: ScopeValue) {
       notExternalChatReviewDecision(),
       or(
         and(sql`${heartbeatRuns.status} = 'succeeded'`, or(
-          and(task, or(sql`${result.disposition} in ('done', 'needs_review')`, and(sql`${result.disposition} = 'blocked'`, blockedTask))),
+          // Fork: also a turn that ended waiting. The pass itself looks at its reason and its age; no room for them here.
+          and(task, or(sql`${result.disposition} <> 'blocked'`, blockedTask)),
           and(sql`${issues.conversationUserId} <> ''`, sql`${result.disposition} in ('done', 'yielded')`, conversationTurn),
         )),
         // One line each: the run-scoped statement text must stay within the database
@@ -244,7 +245,9 @@ function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: S
       pendingSource(sql`${heartbeatRuns.status} = 'succeeded'`),
       notExternalChatReviewDecision(),
       or(
-        and(task, or(sql`${result.disposition} in ('done', 'needs_review')`, and(sql`${result.disposition} = 'blocked'`, blockedTask))),
+        // Fork: 'yielded', a turn that ended waiting. Not after a day: posted then, its message would read as said today.
+        and(task, or(sql`${result.disposition} in ('done', 'needs_review')`, sql`${result.disposition} = 'yielded' and ${heartbeatRuns.finishedAt} > now() - interval '24 hours'`,
+          and(sql`${result.disposition} = 'blocked'`, blockedTask))),
         and(sql`${issues.conversationUserId} <> ''`, sql`${result.disposition} in ('done', 'yielded')`, conversationTurn),
         and(sql`${result.disposition} = 'yielded'`,
           sql`jsonb_typeof(${result.report}->'summary') = 'string'

@@ -259,6 +259,11 @@ export async function conversationTurnPresentsAnswer(input: {
   return input.finalizationPhase === "committed" && await conversationTurnAnswered(input);
 }
 
+/** Fork: the last one is a turn that waited for its own timer, and the timer rang or was taken away before its status was decided. */
+const WAITING_TURN_REASONS = ["governed_gate_pending", "response_wake_waiting_for_input", "durable_dependency_blocker_bound", "monitor_wait_authority_lost"];
+/** Fork: every reason with which a task's turn ends waiting and no valid timer of its own presents it. */
+export const WAITING_TASK_REASONS = [...WAITING_TURN_REASONS, "governed_response_waiting", "governance_response_continuation_queued"];
+
 /**
  * Fork: whether a task's turn that ended waiting shows what its agent wrote at the end. A card that this turn didn't put up,
  * a blocker or an awaited message holds the task, but none of them presents that answer. Turns that a person's comment
@@ -266,11 +271,14 @@ export async function conversationTurnPresentsAnswer(input: {
  */
 export async function waitingTurnPresentsAnswer(input: Parameters<typeof boardResponseWaitPresentsAnswer>[0]): Promise<boolean> {
   if (input.finalizationPhase !== "committed") return false;
-  if (["governed_gate_pending", "response_wake_waiting_for_input", "durable_dependency_blocker_bound"].includes(String(input.finalizationReasonCode))) return true;
+  if (WAITING_TURN_REASONS.includes(String(input.finalizationReasonCode))) return true;
   // The second one is a turn whose own card was answered before the turn had ended.
   return ["governed_response_waiting", "governance_response_continuation_queued"].includes(String(input.finalizationReasonCode))
     && !(await personAsked(input));
 }
+
+/** Fork: the mark on a run whose answer went on the task before its files were saved (late-answer.fork.ts). Nobody posts it again. */
+export const POSTED_BEFORE_FILES = "answer_posted_before_files_were_saved";
 
 /** Fork: whether a person's comment on the task started this very run. */
 export async function personAsked(input: { db: Db; companyId: string; issueId: string; runId: string; agentId: string }): Promise<boolean> {
