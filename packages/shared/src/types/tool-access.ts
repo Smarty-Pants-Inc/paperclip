@@ -1692,6 +1692,7 @@ export type ToolAccessReasonCode =
   | "deny_run_context_mismatch"
   | "deny_missing_agent"
   | "github_repo_outside_app_installations"
+  | "mcp_file_approval_needs_attachment"
   | "rate_limited";
 
 export interface ToolAccessSelector {
