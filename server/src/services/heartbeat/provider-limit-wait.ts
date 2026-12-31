@@ -30,6 +30,8 @@ type Agent = typeof agents.$inferSelect;
 type DispatchCooldown = AgentProviderLimitCooldown & { accountSha256?: string; maxAttempts?: number };
 
 export interface ProviderLimitWaitDependencies {
+  /** Fork: only the prepared run can tell which account it uses. The check after its preparation decides then (accountKnown). */
+  accountUndecided?: (agent: Agent, run: HeartbeatRun) => Promise<boolean>;
   setRunStatusIfRunning: (runId: string, status: "cancelled", patch: {
     error: string; errorCode: string; finishedAt: Date; resultJson: Record<string, unknown>;
   }) => Promise<{ updated: boolean; run?: HeartbeatRun | null }>;
@@ -139,6 +141,8 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       resumingAdmittedRun: boolean; conversation: boolean;
       /** Set once dispatch has chosen the run's environment. */
       sshAuthentication?: SshAuthentication;
+      /** Fork: the run is prepared, and `agent` has the connection that it will use. */
+      accountKnown?: boolean;
     },
   ): Promise<boolean> {
     if (options.resumingAdmittedRun || options.conversation) return false;
@@ -157,6 +161,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
     }).then(async limited => {
       if (!limited && !probeBinding) return null;
+      if (!options.accountKnown && await deps.accountUndecided?.(agent, run)) return null;
       quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
       const ssh = options.sshAuthentication !== undefined ? options.sshAuthentication
         : deps.sshAuthentication ? await deps.sshAuthentication(agent, run) : null;

@@ -1,6 +1,7 @@
 import { providerInputRedactor } from "./provider-input-redaction.js";
 import { consumedInteractionResponseExists } from "./interaction-response-consumption.js";
 import { PERSON_STOP_ANSWER_HOLD } from "../lib/person-stop-answer-hold.js";
+import { ENDED_ANSWER_STATES, HELD_ANSWER_STATES, SENDABLE_ANSWER_STATES } from "./answer-delivery-states.fork.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
@@ -33,6 +34,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
+import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -871,7 +873,7 @@ async function returnOvertaken(tx: Store, target: Target) {
         eq(activityLog.action, "issue.updated"), eq(activityLog.actorType, "user"), sql`${activityLog.details}->>'status' is not null`,
         sql`${activityLog.createdAt} > ${answer.at}::timestamptz`)).orderBy(desc(activityLog.createdAt)).limit(1);
       if (decided?.status !== "blocked" && await savedInputFollowsStops(tx as Db, { companyId: target.companyId, id: target.issueId },
-        target.agentId, new Date(answer.at), null, lets)) continue;
+        target.agentId, new Date(answer.at), null, undefined, undefined, lets)) continue;
     }
     overtaken.push(answer.id);
   }
@@ -914,12 +916,13 @@ async function steer(tx: Store, target: Target, wake: typeof agentWakeupRequests
 }
 
 /** A proven refusal leaves this Send eligible to take its answers in the
- * successor. Never use this for a timeout or an ambiguous transport error. */
-async function refuseSteer(tx: Store, scope: Scope, runId: string, commentId: string, turnId: string) {
+ * successor. Never use this for a timeout or an ambiguous transport error.
+ * Without a turn: whichever turn they were reserved for. */
+async function refuseSteer(tx: Store, scope: Scope, runId: string, commentId: string, turnId?: string) {
   await tx.update(delivery).set({ status: "held", targetRunId: null, targetTurnId: null, authorizingReceiptId: null,
     attemptCount: nextGeneration, updatedAt: new Date() }).where(and(scoped(scope), owed,
     eq(delivery.status, "reserved"), eq(delivery.deliveryMode, "steered"), eq(delivery.targetRunId, runId),
-    eq(delivery.targetTurnId, turnId), eq(delivery.authorizingReceiptId, commentId)));
+    turnId === undefined ? undefined : eq(delivery.targetTurnId, turnId), eq(delivery.authorizingReceiptId, commentId)));
 }
 
 async function settle(tx: Store, run: { companyId: string; runId: string }, turnId: string, interactionId: string, generation: number) {
@@ -1199,7 +1202,7 @@ export function questionResponseDeliveryService(
         .then((rows) => rows[0] ?? null);
       if (
         !current ||
-        !["pending", "delivering"].includes(current.status)
+        !SENDABLE_ANSWER_STATES.includes(current.status)
       )
         return null;
       if (
@@ -1236,7 +1239,7 @@ export function questionResponseDeliveryService(
       .then((rows) => rows[0] ?? null);
     if (
       !row ||
-      ["pending", "delivering"].includes(row.status)
+      ![...ENDED_ANSWER_STATES, ...HELD_ANSWER_STATES].includes(row.status)
     )
       return null;
     return {
@@ -1707,6 +1710,9 @@ export function questionResponseDeliveryService(
       && ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"].includes(interaction.kind)
       && await ownCardTookUpSteer(db, { companyId: interaction.companyId, runId: interaction.sourceRunId, cardId: interaction.id,
         commentId: continuationSourceCommentId })
+      // Ours: nor is a chat message that the reply beside the card has answered.
+      || (continuationSourceCommentId && issue.conversationAgentId
+        && (await unansweredHandedInputs(db, interaction.companyId, interaction.issueId, [continuationSourceCommentId])).length === 0)
       ? null : continuationSourceCommentId;
 
     const liveRuns = await db

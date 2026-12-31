@@ -699,7 +699,7 @@ function DashboardContent() {
             <ChartCard title="Tasks by Status" subtitle="Last 14 days">
               <IssueStatusChart issues={issues ?? []} />
             </ChartCard>
-            <ChartCard title="Success Rate" subtitle="Last 14 days">
+            <ChartCard title="Success Rate" subtitle="Finished runs, last 14 days">
               <SuccessRateChart activity={data.runActivity} />
             </ChartCard>
           </div>

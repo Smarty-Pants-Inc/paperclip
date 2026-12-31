@@ -168,11 +168,15 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
   let actionPromise: Promise<T> | undefined;
   const finishAcquisition = beginRunPhase("execution.workspace_ownership_wait");
   try {
+    // Fork: read only, for a transaction that only keeps the advisory lock (behind a transaction pooler) writes nothing. Inside a
+    // live run's own server call the request fence locks that run's lease row in every transaction that could write, until its
+    // commit; here that is the whole save, and the calling run's lease could not be renewed. Every write below has its own transaction.
     return await withSingleAdvisoryLock(
       input.db,
       runKey,
       {
         tryOnly: true,
+        readOnly: true,
         onBusy: () => ({
           acquired: false as const,
           reason: !input.retainedRepairActionId && activeRunOwners.get(runKey)?.db === input.db ? "owner_active" as const : "busy" as const,

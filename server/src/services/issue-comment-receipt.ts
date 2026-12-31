@@ -1,3 +1,4 @@
+import { retryDeadlockVictim } from "./transient-lock-contention.js";
 import { and, eq, sql } from "drizzle-orm";
 import { activityLog, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueRelatedWorkSummary } from "@paperclipai/shared";
@@ -17,7 +18,9 @@ export async function completeIssueCommentReceipt(db: Db, references: CommentRef
   activity: (diff: ReferenceDiff) => LogActivityInput;
 }) {
   const publications: ActivityPublication[] = [];
-  await db.transaction(async tx => {
+  // Fork: the comment is saved by now. A deadlock here must not tell the person that it isn't.
+  await retryDeadlockVictim(() => db.transaction(async tx => {
+    publications.length = 0;
     const connection = tx as unknown as Db;
     // Match task deletion and comment mutation: lock the task before its
     // comment. NO KEY UPDATE still permits references from other tasks.
@@ -47,6 +50,6 @@ export async function completeIssueCommentReceipt(db: Db, references: CommentRef
         details: { ...activity.details, commentId: input.commentId },
       }, publications);
     }
-  });
+  }));
   for (const publication of publications) publishActivity(publication);
 }
