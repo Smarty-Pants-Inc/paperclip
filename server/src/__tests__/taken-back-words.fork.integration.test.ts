@@ -220,22 +220,24 @@ describeAttentionEmbeddedPostgres("words a person took back with a Stop", () => 
     expect(t.seen).toMatchObject([{ told: [expected, may], objective: may, account: [may, expected].sort() }]);
   }, 60_000);
 
-  it("are told once more, with the note, to a conversation that goes on and had them without it", async () => {
+  // Nothing shows that a conversation still holds what a cut turn carried (execution-continuation.ts cutInTurn): the Runner's
+  // own conversations hear it again, with the note.
+  it.each(["ended well", "was cut"])("are told once more, with the note, to a conversation that goes on and had them without it (its last turn %s)", async ended => {
     const t = await stopped(), nativeSessionId = randomUUID(), nativeProviderSessionId = "talk";
     const continuation = (more: object = {}) => buildExecutionContinuation({ db: t.db, companyId: t.companyId, issueId: t.issueId, agentId: t.agentId,
       context: { issueId: t.issueId }, summary: null, exposeLowTrustRaw: false, ...more });
     const [sent] = await t.db.select().from(issueComments).where(eq(issueComments.id, t.aprilId));
-    /** The last turn of the conversation, which ended well (one that was cut proves nothing about what the conversation holds), and what the next one adds to it. */
+    /** The last turn of the conversation, and what the next one adds to it. */
     const next = async (messages: Awaited<ReturnType<typeof continuation>>["messages"]) => {
-      const last = await t.laid({ status: "succeeded", runtimeMode: "native", nativeIssueId: t.issueId, nativeSessionId, contextSnapshot: { issueId: t.issueId, executionContinuation: { messages, coverage: { nativeSessionId, providerSessionId: nativeProviderSessionId } } },
+      const last = await t.laid({ status: ended === "was cut" ? "failed" : "succeeded", runtimeMode: "native", nativeIssueId: t.issueId, nativeSessionId, contextSnapshot: { issueId: t.issueId, executionContinuation: { messages, coverage: { nativeSessionId, providerSessionId: nativeProviderSessionId } } },
         runnerProfileJson: { nativeDeliveredContinuationMessages: { [t.aprilId]: sent!.updatedAt.toISOString() } } }, april);
       const added = (more: object) => continuation({ previousContextRunId: last, ...more }).then(({ resumeDelta }) => resumeDelta!.messages.map(message => message.body));
-      const [native, other] = [await added({ nativeSessionId, nativeProviderSessionId }), await added({})];
-      expect(other, "a runtime that keeps its conversations itself").toEqual(native);
-      return native;
+      return { native: await added({ nativeSessionId, nativeProviderSessionId }), other: await added({}) };
     };
+    const noted = [expect.stringMatching(/^\[Its sender stopped this .*Check April\.$/)];
     const { messages } = await continuation();
-    expect(await next(messages.map(message => ({ ...message, body: april })))).toEqual([expect.stringMatching(/^\[Its sender stopped this .*Check April\.$/)]);
-    expect(await next((await continuation()).messages)).toEqual([]);
+    expect(await next(messages.map(message => ({ ...message, body: april })))).toEqual({ native: noted, other: noted });
+    // A runtime that keeps its conversations itself goes by what was sent.
+    expect(await next((await continuation()).messages)).toEqual({ native: ended === "was cut" ? noted : [], other: [] });
   }, 60_000);
 });
