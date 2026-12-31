@@ -255,6 +255,9 @@ capture gets the record of its parent snapshot as an argument:
 - In any other repository the history check runs in full, and so does the check
   of each pack that the record doesn't name.
 - Loose objects are hashed every time.
+- A record holds only for the bytes that are in the archive. Git and the archive read the copy at different times, so the copy
+  is hashed before and after the checks, and the archive's own list must name the same content. Otherwise the capture is
+  refused as changed (`check=git_copy`), like a workspace that changed while it was read.
 
 The check's version, Git's version and the object format are part of each digest.
 A record that is missing, cut to its limit of 150 digests, or made for anything
