@@ -3,6 +3,7 @@ import { inUuidArray } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
+import { savedBehindRunSql } from "../person-task-input.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import {
   OLDEST_DISPATCH_SHARE,
@@ -134,28 +135,6 @@ export function personOriginRunSql(companyId: SQL, runId: SQL) {
       limit 1
     ) w2 on true
     where not origin_chain.direct_hit)`;
-}
-
-/** The requests saved behind a waiting run (an answered card, above all) that start when it has ended: the task is open, no
- * other run holds it, the agent they are for may work, and they wait for nothing else. The server drops a comment for an
- * agent that no longer has the task; an answer, or a comment that names another agent, does start. */
-function savedBehindRunSql(runId: SQL) {
-  return sql`select saved.* from heartbeat_runs waits
-    join issues task on task.company_id = waits.company_id and task.status not in ('done', 'cancelled')
-      and task.id = coalesce(waits.issue_id, waits.native_issue_id, ${canonicalExecutionUuid(sql`waits.context_snapshot->>'issueId'`)})
-    join agent_wakeup_requests saved on saved.company_id = task.company_id and saved.payload->>'issueId' = task.id::text
-      and saved.status = 'deferred_issue_execution' and saved.run_id is null
-    join agents reader on reader.id = saved.agent_id and reader.company_id = saved.company_id
-      and reader.lifecycle_state = 'ready' and reader.status not in ('paused', 'terminated', 'pending_approval')
-    where waits.id = ${runId}
-      -- Not a wait for anything else: only for the run before to be settled, which names no recovery action, budget or pause.
-      and (saved.payload->>'executionWait' is null or (saved.payload#>>'{executionWait,reason}' = 'execution_recovery'
-        and saved.payload#>>'{executionWait,recoveryActionId}' is null))
-      and saved.payload->>'preDispatchInputOnly' is distinct from 'true'
-      and (saved.agent_id = task.assignee_agent_id or saved.payload->>'mutation' = 'interaction' or coalesce(
-        saved.payload#>>'{_paperclipWakeContext,wakeReason}', saved.reason, '') not in ('issue_commented', 'issue_reopened_via_comment'))
-      and not exists (select 1 from heartbeat_runs held where held.id = task.execution_run_id and held.id <> waits.id
-        and held.status in ('queued', 'running', 'scheduled_retry'))`;
 }
 
 /** Whether a person asked for this run: a request that hangs on it, that waits behind it, or that hangs on a run whose turn it
