@@ -104,6 +104,7 @@ import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
 import { tryCreateWebSocket } from "../lib/websocket";
+import { noteChatChange, readChatsAgainAfterOpen } from "../lib/chat-read-gap.fork";
 import { invalidateAfterInFlightRead, readAgainAfterInFlightRead } from "../lib/reread-after-joined-invalidation";
 
 const TOAST_COOLDOWN_WINDOW_MS = 10_000;
@@ -3780,6 +3781,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       const recoverQueries = createLiveQueryRecovery(queryClient,
         () => !closed && recoveryActive && socket === nextSocket,
         { predicate: isLiveReconciledQuery });
+      // The server dropped events and says to start over: the chat reads that are not on the page missed them too.
+      const startOver = () => { readChatsAgainAfterOpen(queryClient, Date.now()); recoverQueries(); };
 
       nextSocket.onopen = () => {
         if (closed || socket !== nextSocket) {
@@ -3819,6 +3822,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             readAgainAfterInFlightRead(queryClient, query);
           }
         }
+        readChatsAgainAfterOpen(queryClient, openAt);
         void queryClient.invalidateQueries({ type: "active", predicate: reconcile }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };
@@ -3830,7 +3834,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
         try {
           const parsed = JSON.parse(raw) as LiveEvent;
-          if (transcripts.receive(parsed, recoverQueries)) {
+          noteChatChange(queryClient, parsed);
+          if (transcripts.receive(parsed, startOver)) {
             return;
           }
           // Ours (group 13): a hidden page keeps reading live events, so a returning reader does not see stale chat.

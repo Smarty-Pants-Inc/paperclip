@@ -1,6 +1,7 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type { IssueChatBootstrap, IssueRecentComments } from "@paperclipai/shared";
 import type { RunForIssue } from "@/api/activity";
+import { readChatAgainIfOld } from "./chat-read-gap.fork";
 import { markIssueReadComment } from "./issue-queued-comment-queue";
 import type { ActiveRunForIssue, LiveRunForIssue } from "@/api/heartbeats";
 import { seedIssueIdBatch } from "@/hooks/useIssueIdBatches";
@@ -140,5 +141,6 @@ export function seedIssueChatBootstrap(
   }
   // Plan document and work-product projections, refreshed only when empty or stale and never with older responses.
   seedIssueDetailProjections(queryClient, item.issue, item.ref, requestedAt);
+  readChatAgainIfOld(queryClient, bootstrapRefs(item), requestedAt);
   return true;
 }

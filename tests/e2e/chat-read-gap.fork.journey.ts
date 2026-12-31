@@ -1,0 +1,509 @@
+import { randomUUID } from "node:crypto";
+import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
+
+// Ours. A page asks for a chat before its live line is open, and live events are not replayed. What changes in between must
+// show all the same, in the orders below of the early answer, the page's own reads, the line and the change. Real server, real
+// page. Most cases hold back the very answer that is too old, and check that it was. Answers are held back or dropped, not
+// changed, except where a case says so. Where a later event would show the change by accident, the line says nothing more.
+test.setTimeout(150_000);
+
+const FIRST = "The first message.", NEW = "It came in the gap.";
+const QUESTION = { kind: "ask_user_questions", title: "Tiles", payload: { version: 1, title: "Tiles", questions: [
+  { id: "side", prompt: "Which side first?", selectionMode: "single", options: [{ id: "north", label: "North" }, { id: "south", label: "South" }] }] } };
+
+/** The page's own read that carries a change, whether an answer already has it, and the last thing the line says about it. */
+const CHANGES = {
+  "message": { read: /\/recent-comments$/, has: (answer: string) => answer.includes(NEW), said: /issue\.comment_added/ },
+  "question": { read: /\/interactions$/, has: (answer: string) => answer.includes("Which side first?"), said: /thread_interaction_created/ },
+  "answer": { read: /\/interactions$/, has: (answer: string) => answer.includes('"status":"answered"'), said: /thread_interaction_answered/ },
+  "file": { read: /\/attachments$/, has: (answer: string) => answer.includes("tiles.txt"), said: /issue\.attachment_added/ },
+  // The status notice names the chat also for a signed-in person; the run's later "lease released" does not.
+  "run's end": { read: /\/runs$/, has: (answer: string) => !answer.includes('"status":"running"'), said: /"status":"(cancelled|succeeded)"/ },
+  "message whose run is over": { read: /\/runs$/, has: (answer: string) => answer.includes(NEW), said: /"status":"(cancelled|succeeded)"/ },
+};
+type Change = keyof typeof CHANGES;
+
+const ORDERS = {
+  "after the early answer; then the line opens, then the chat comes": { held: "chat", changes: ["message", "question", "answer", "file", "run's end"] },
+  "after the early answer was read; then the line opens, then that answer arrives": { held: "early answer", changes: ["message", "question", "file", "run's end"] },
+  "after the line opened; the early answer was read before and arrives last": { held: "late answer", changes: ["message whose run is over"] },
+  "during the page's own read; then the line opens": { held: "own read", changes: ["message", "file"] },
+  "during the page's own read, with the line open": { held: "read on the line", changes: ["file"] },
+  "during the page's own read; the early answer has it and arrives first": { held: "both", changes: ["message", "file"] },
+  "after the early answer; the line fails first and opens later, then the chat comes": { held: "chat, line fails", changes: ["message", "file", "run's end"] },
+  "after the early answer; the first repeated read fails": { held: "chat, read fails", changes: ["message"] },
+} satisfies Record<string, { held: string; changes: Change[] }>;
+
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>(resolve => { open = resolve; });
+  return { open, opened };
+}
+
+async function call(request: APIRequestContext, method: string, route: string, data?: object) {
+  const response = await request.fetch(`/api/${route}`, { method, data });
+  expect(response.ok(), `${method} ${route}: ${response.status()}`).toBe(true);
+  return response.json();
+}
+
+const company = (request: APIRequestContext) =>
+  call(request, "POST", "companies", { name: `${Array.from(randomUUID().slice(0, 8), digit => String.fromCharCode(65 + parseInt(digit, 16))).join("")} tiles` });
+
+async function newChat(request: APIRequestContext, companyId: string, name: string, command = ["true"]) {
+  const agent = await call(request, "POST", `companies/${companyId}/agents`, { name, adapterType: "process",
+    adapterConfig: { command: command[0], args: command.slice(1), graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } });
+  const chat = await call(request, "POST", `companies/${companyId}/chats/${agent.id}`, {});
+  const say = (body: string) => call(request, "POST", `issues/${chat.id}/comments`, { body, clientRequestId: randomUUID() });
+  const works = () => call(request, "PATCH", `agents/${agent.id}`, { runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+  const running = async () => (await call(request, "GET", `issues/${chat.id}/live-runs`)).filter((run: { status: string }) => run.status === "running");
+  // Until its process is noted, a Stop counts as made before the start and hands the message back to a signed-in person.
+  const started = () => expect.poll(async () => {
+    const [run] = await running();
+    return run ? Boolean((await call(request, "GET", `heartbeat-runs/${run.id}`)).processStartedAt) : false;
+  }, { timeout: 30_000 }).toBe(true);
+  return { agent, chat, say, works, running, started };
+}
+
+async function attach(request: APIRequestContext, companyId: string, chatId: string, issueCommentId: string) {
+  const response = await request.post(`/api/companies/${companyId}/issues/${chatId}/attachments`, {
+    multipart: { issueCommentId, file: { name: "tiles.txt", mimeType: "text/plain", buffer: Buffer.from("tiles") } } });
+  expect(response.ok()).toBe(true);
+}
+
+const history = (page: Page) => page.locator('[data-testid="task-chat-history-content"]:not([inert])');
+const questionCard = (page: Page) => page.getByTestId("task-chat-composer-takeover").getByText("Which side first?");
+const isBootstrap = ({ pathname }: URL) => /\/(chat-)?bootstrap$/.test(pathname);
+const has = (change: Change, answer: string) => CHANGES[change].has(answer);
+
+/** The test's own line, with the session of a signed-in run, if there is one. */
+async function ownLine(request: APIRequestContext, baseURL: string, companyId: string, told: (data: string) => void) {
+  const { cookies } = await request.storageState();
+  const Line = WebSocket as unknown as new (url: string, init: { headers: Record<string, string> }) => WebSocket;
+  const line = new Line(`${baseURL.replace(/^http/, "ws")}/api/companies/${companyId}/events/ws`,
+    { headers: { cookie: cookies.map(cookie => `${cookie.name}=${cookie.value}`).join("; "), origin: baseURL } });
+  line.onmessage = ({ data }) => told(String(data));
+  await new Promise((resolve, reject) => { line.onopen = resolve; line.onerror = reject; });
+  return line;
+}
+
+/**
+ * The page's live line. Its n-th connection waits for `may(n)`. `drop` closes it from the server's side; once `muted`, it
+ * passes on nothing but what the line says about itself.
+ */
+async function pageLine(page: Page, may: (n: number) => Promise<unknown> | void = () => {}) {
+  const opened = [gate(), gate()], closed = gate();
+  const state = { muted: false, drop: () => {}, opened, closed, said: [] as string[], heard: (_: string) => {} };
+  let connections = 0, opens = 0;
+  await page.exposeFunction("lineOpened", () => opened[opens++]?.open());
+  await page.exposeFunction("lineClosed", () => closed.open());
+  await page.addInitScript(() => {
+    window.WebSocket = new Proxy(window.WebSocket, { construct(target, args) {
+      const socket = Reflect.construct(target, args) as WebSocket;
+      if (String(args[0]).includes("/events/ws")) {
+        const tell = window as unknown as { lineOpened(): void; lineClosed(): void };
+        socket.addEventListener("open", () => tell.lineOpened());
+        socket.addEventListener("close", () => tell.lineClosed());
+      }
+      return socket;
+    } });
+  });
+  await page.routeWebSocket(/\/events\/ws/, async socket => {
+    await may(connections += 1);
+    const server = socket.connectToServer();
+    state.drop = () => { void socket.close(); void server.close(); };
+    server.onMessage(message => {
+      const text = String(message);
+      if (state.muted && !text.includes('"type":"live.')) return;
+      socket.send(message);
+      state.said.push(text);
+      state.heard(text);
+    });
+  });
+  return state;
+}
+
+/** Holds back the first answer for this read of the chat that `from` lets through; later ones pass. */
+async function holdFirst(page: Page, chatId: string, read: RegExp, from: () => boolean = () => true) {
+  const held = { asked: gate(), release: gate(), old: "" };
+  let taken = false;
+  await page.route(({ pathname }) => pathname.includes(chatId) && read.test(pathname), async route => {
+    if (taken || !from()) return route.continue();
+    taken = true;
+    const response = await route.fetch();
+    held.old = await response.text();
+    held.asked.open();
+    await held.release.opened;
+    await route.fulfill({ response });
+  });
+  return held;
+}
+
+/** On a phone there is no chat list beside the chat; the chat's name opens it. */
+async function go(page: Page, name: string) {
+  if (page.viewportSize()!.width >= 768) return page.getByRole("link", { name, exact: true }).first().click();
+  await page.getByRole("button", { name: "Browse chats" }).click();
+  await page.getByRole("option", { name: new RegExp(`^${name}`) }).click();
+}
+
+for (const [order, { held, changes }] of Object.entries(ORDERS)) for (const change of changes as Change[]) {
+  test(`${change} ${order}`, async ({ page, request, baseURL }) => {
+    const { read, has, said } = CHANGES[change];
+    const { id: companyId, issuePrefix } = await company(request);
+    const { agent, chat, say, works, running, started } = await newChat(request, companyId, "Gardener", change === "run's end" ? ["sleep", "600"] : ["true"]);
+    if (change === "run's end") await works();
+    const first = await say(FIRST);
+    if (change === "run's end") await started();
+    if (change === "message whose run is over") await works();
+    const card = change === "answer" ? await call(request, "POST", `issues/${chat.id}/interactions`, QUESTION) : null;
+
+    // The test's own line, to know when the server has said all it has to say.
+    const settled = gate();
+    const line = await ownLine(request, baseURL!, companyId, data => { if (said.test(data) && data.includes(chat.id)) settled.open(); });
+
+    const early = gate(), own = gate(), changed = gate(), told = gate(), opened = gate(), arrived = gate();
+    let over = false, changing = false, chunks = 0, failures = 0;
+    const old: string[] = [];
+    const onTheLine = held === "late answer" || held === "read on the line";
+    await page.exposeFunction("lineOpened", () => opened.open());
+    await page.addInitScript(fails => {
+      let tries = 0;
+      window.WebSocket = new Proxy(window.WebSocket, { construct(target, args) {
+        if (!String(args[0]).includes("/events/ws")) return Reflect.construct(target, args);
+        if (fails && tries++ === 0) return Reflect.construct(target, ["ws://127.0.0.1:9/"]); // Nobody listens there.
+        const socket = Reflect.construct(target, args) as WebSocket;
+        socket.addEventListener("open", () => (window as unknown as { lineOpened(): void }).lineOpened());
+        return socket;
+      } });
+    }, held === "chat, line fails");
+    await page.routeWebSocket(/\/events\/ws/, async socket => {
+      if (!onTheLine) await changed.opened;
+      if (held === "both") await arrived.opened;
+      const server = socket.connectToServer();
+      server.onMessage(message => {
+        if (over && !String(message).includes('"type":"live.')) return;
+        socket.send(message);
+        if (said.test(String(message)) && String(message).includes(chat.id)) told.open();
+      });
+    });
+    if (held.startsWith("chat") || held === "read on the line") await page.route(/\/assets\/.*\.js$/, async route => {
+      if (!onTheLine) await changed.opened;
+      if (route.request().url().includes("/issue-detail-")) { chunks += 1; await opened.opened; }
+      await route.continue();
+    });
+
+    const holdsOwnRead = ["own read", "read on the line", "both"].includes(held);
+    await page.route(({ pathname }) => /\/(chat-)?bootstrap$/.test(pathname), async route => {
+      if (held === "both") {
+        await changed.opened;
+        const response = await route.fetch();
+        expect(has(await response.text()), "the early answer has the change").toBe(true);
+        await route.fulfill({ response });
+        await (await route.request().response())?.finished();
+        return arrived.open();
+      }
+      // A warm-up that the page sends after the change has it. The page gets only the answers it asked for before.
+      if (holdsOwnRead || changing) return route.abort();
+      const response = await route.fetch();
+      old.push(await response.text());
+      early.open();
+      if (held === "early answer") await opened.opened;
+      if (held === "late answer") await changed.opened;
+      await route.fulfill({ response });
+    });
+    await page.route(({ pathname }) => pathname.includes(chat.id) && read.test(pathname), async (route: Route) => {
+      if (held === "chat, read fails" && failures++ === 0) return route.abort("connectionreset");
+      if (!holdsOwnRead || over || old.length) return route.continue();
+      const response = await route.fetch();
+      old.push(await response.text());
+      own.open();
+      await changed.opened;
+      await opened.opened;
+      await route.fulfill({ response });
+      arrived.open();
+    });
+
+    await page.goto(`/${issuePrefix}/chats/${agent.id}`, { waitUntil: "commit" });
+    await (holdsOwnRead ? own : early).opened;
+    if (onTheLine) await opened.opened;
+    // The page has acted on the event once it reads the task again.
+    const acted = held === "read on the line" ? page.waitForRequest(sent => sent.url().includes(chat.id) && sent.url().includes("view=core")) : null;
+    changing = true;
+    if (change.startsWith("message")) await say(NEW);
+    if (change === "question") await call(request, "POST", `issues/${chat.id}/interactions`, QUESTION);
+    if (card) await call(request, "POST", `issues/${chat.id}/interactions/${card.id}/respond`, { answers: [{ questionId: "side", optionIds: ["north"] }] });
+    if (change === "file") await attach(request, companyId, chat.id, first.id);
+    if (change === "run's end") await call(request, "POST", `heartbeat-runs/${(await running())[0].id}/cancel`, {});
+    await settled.opened;
+    if (onTheLine) await told.opened;
+    await acted;
+    over = true;
+    expect(old.map(has), "the answers that the page had or waited for were too old").toEqual(old.map(() => false));
+    expect(old.length).toBeGreaterThan(0);
+    changed.open();
+
+    await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 60_000 });
+    const question = page.getByTestId("task-chat-composer-takeover");
+    if (change.startsWith("message")) await expect(history(page).getByText(NEW)).toHaveCount(1);
+    if (change === "question") await expect(questionCard(page)).toBeVisible();
+    if (change === "answer") {
+      await expect(history(page).getByText("Answered questions").first()).toBeVisible();
+      await expect(question).toHaveCount(0);
+    }
+    if (change === "file") await expect(history(page).getByText("tiles.txt").first()).toBeVisible();
+    if (change === "run's end") {
+      await expect(history(page).getByText(/^Stopped/).first()).toBeVisible();
+      await expect(page.getByRole("button", { name: /^Stop/ })).toHaveCount(0);
+    }
+    if (held.startsWith("chat")) expect(chunks, "the chat's own code was held back").toBeGreaterThan(0);
+    if (held === "chat, read fails") expect(failures).toBeGreaterThan(1);
+    line.close();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+}
+
+for (const held of ["its early answer is on its way", "the line is down after it was read"] as const) {
+  test(`question in a second chat while ${held}`, async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const one = await newChat(request, companyId, "Gardener"), two = await newChat(request, companyId, "Mason");
+    await one.say(FIRST);
+    await two.say("The second chat.");
+    const opened = gate(), asked = gate(), told = gate(), changed = gate(), again = gate();
+    let lines = 0, over = false, changing = false, old = "", drop = () => {};
+    await page.routeWebSocket(/\/events\/ws/, async socket => {
+      const count = lines += 1;
+      if (count > 1) await changed.opened;
+      const server = socket.connectToServer();
+      drop = () => void socket.close();
+      server.onMessage(message => {
+        (count > 1 ? again : opened).open();
+        if (over && !String(message).includes('"type":"live.')) return;
+        socket.send(message);
+        if (CHANGES.question.said.test(String(message))) told.open();
+      });
+    });
+    await page.route(({ pathname, search }) => /\/chat-bootstrap$/.test(pathname) && search.includes(two.chat.id), async route => {
+      if (changing) return route.abort();
+      const response = await route.fetch();
+      old = await response.text();
+      asked.open();
+      if (held === "its early answer is on its way") await changed.opened;
+      await route.fulfill({ response });
+    });
+    const go = (name: string) => page.getByRole("link", { name, exact: true }).first().click();
+    await page.goto(`/${issuePrefix}/chats/${one.agent.id}`);
+    await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 30_000 });
+    await opened.opened;
+    await go("Mason");
+    await asked.opened;
+    if (held === "the line is down after it was read") {
+      await expect(history(page).getByText("The second chat.").first()).toBeVisible();
+      await go("Gardener");
+      await expect(history(page).getByText(FIRST).first()).toBeVisible();
+      drop();
+    }
+    // The page has acted on the event once it asks for the open questions again.
+    const acted = held === "its early answer is on its way" ? page.waitForRequest(sent => sent.url().includes(`${two.chat.id}/pending-questions`)) : null;
+    changing = true;
+    await call(request, "POST", `issues/${two.chat.id}/interactions`, QUESTION);
+    if (acted) await Promise.all([told.opened, acted]);
+    over = true;
+    expect(CHANGES.question.has(old), "the answer for the second chat was too old").toBe(false);
+    changed.open();
+    if (held === "the line is down after it was read") {
+      await again.opened;
+      await go("Mason");
+    }
+    await expect(history(page).getByText("The second chat.").first()).toBeVisible();
+    await expect(page.getByTestId("task-chat-composer-takeover").getByText("Which side first?")).toBeVisible();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  });
+}
+
+for (const [size, viewport] of Object.entries({ desktop: { width: 1280, height: 900 }, phone: { width: 390, height: 844 } })) test.describe(size, () => {
+  test.use({ viewport });
+
+  test("Artifacts opened after the chat shows a file saved before the line opened", async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const task = await call(request, "POST", `companies/${companyId}/issues`, { title: "Tile layout", status: "backlog" });
+    const first = await call(request, "POST", `issues/${task.id}/comments`, { body: FIRST });
+    const saved = gate();
+    const line = await pageLine(page, () => saved.opened);
+    line.muted = true;
+    await page.addInitScript(() => localStorage.setItem("paperclip:panel-visible", "false"));
+
+    // The same early list seeds both the name the chat uses and the id the panel uses.
+    const early = page.waitForResponse(response => new URL(response.url()).pathname === `/api/issues/${task.identifier}/chat-bootstrap`);
+    await page.goto(`/${issuePrefix}/issues/${task.identifier}`, { waitUntil: "commit" });
+    expect(await (await early).json()).toMatchObject({ issue: { id: task.id }, attachments: [] });
+    await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 60_000 });
+    await attach(request, companyId, task.id, first.id);
+    saved.open();
+    await line.opened[0]!.opened;
+    await expect(history(page).getByText("tiles.txt").first()).toBeVisible();
+
+    await page.getByRole("button", { name: "Show properties", exact: true }).click();
+    const panel = size === "phone" ? page.getByTestId("mobile-task-side-panel")
+      : page.locator("aside").filter({ has: page.getByRole("button", { name: "Open a new tab" }) });
+    await panel.getByRole("option", { name: "Artifacts", exact: true }).click();
+    await expect(panel.getByText("tiles.txt", { exact: true }).first()).toBeVisible();
+  });
+
+  // The line drops and comes back while a read is under way: that read must still be repeated.
+  for (const change of ["message", "file"] as const) test(`${change} saved while the line is down, during a read that the line had opened on`, async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const { agent, chat, say } = await newChat(request, companyId, "Gardener");
+    const first = await say(FIRST);
+    const down = gate();
+    let under: Promise<void> = Promise.resolve();
+    const line = await pageLine(page, n => (n === 1 ? under : down.opened));
+    await page.route(isBootstrap, route => route.abort());
+    const read = await holdFirst(page, chat.id, CHANGES[change].read);
+    under = read.asked.opened; // The line first opens once the page's read is under way.
+
+    await page.goto(`/${issuePrefix}/chats/${agent.id}`, { waitUntil: "commit" });
+    await line.opened[0]!.opened;
+    line.drop();
+    await line.closed.opened;
+    if (change === "message") await say(NEW);
+    else await attach(request, companyId, chat.id, first.id);
+    expect(has(change, read.old), "the held answer is older than the change").toBe(false);
+    down.open();
+    await line.opened[1]!.opened;
+    read.release.open();
+
+    await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 60_000 });
+    if (change === "message") await expect(history(page).getByText(NEW)).toHaveCount(1);
+    else await expect(history(page).getByText("tiles.txt").first()).toBeVisible();
+  });
+
+  test("question saved while the line is down, during a read that the page's poll ran into", async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const { agent, chat, say } = await newChat(request, companyId, "Gardener");
+    await say(FIRST);
+    const back = gate();
+    const line = await pageLine(page, n => (n === 1 ? undefined : back.opened));
+    await page.route(isBootstrap, route => route.abort());
+    // The chat's own code, and so its reads, come once the line is open.
+    await page.route(/\/assets\/issue-detail-.*\.js$/, async route => { await line.opened[0]!.opened; await route.continue(); });
+    const read = await holdFirst(page, chat.id, /\/interactions$/);
+
+    await page.goto(`/${issuePrefix}/chats/${agent.id}`, { waitUntil: "commit" });
+    await Promise.all([read.asked.opened, line.opened[0]!.opened]);
+    line.drop();
+    await line.closed.opened;
+    await call(request, "POST", `issues/${chat.id}/interactions`, QUESTION);
+    expect(read.old.includes("Which side first?"), "the held answer is older than the question").toBe(false);
+    // While the line is down the page reads what it shows every 15 seconds. The task read is how the test sees that it did.
+    await page.waitForRequest(sent => sent.url().includes(`/issues/${chat.id}?view=core`), { timeout: 60_000 });
+    back.open();
+    await line.opened[1]!.opened;
+    read.release.open();
+
+    await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 60_000 });
+    await expect(questionCard(page)).toBeVisible();
+  });
+
+  // The read that follows a change must not be handed the answer of an older request that is still open.
+  for (const change of ["file", "run's end"] as const) test(`${change} while the read repeated at the line's opening is under way`, async ({ page, request, baseURL }) => {
+    const { read, said } = CHANGES[change];
+    const { id: companyId, issuePrefix } = await company(request);
+    const { agent, chat, say, works, running, started } = await newChat(request, companyId, "Gardener", change === "run's end" ? ["sleep", "600"] : ["true"]);
+    if (change === "run's end") await works();
+    const first = await say(FIRST);
+    if (change === "run's end") await started();
+    const shown = gate(), told = gate();
+    const line = await pageLine(page, () => shown.opened);
+    let open = false;
+    void line.opened[0]!.opened.then(() => { open = true; });
+    const repeat = await holdFirst(page, chat.id, read, () => open);
+    line.heard = data => { if (said.test(data) && data.includes(chat.id)) told.open(); };
+
+    await page.goto(`/${issuePrefix}/chats/${agent.id}`);
+    await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 60_000 });
+    shown.open();
+    await repeat.asked.opened;
+    // The page has acted on the event once it reads the task again.
+    const acted = told.opened.then(() => page.waitForRequest(sent => sent.url().includes(`/issues/${chat.id}?view=core`)));
+    if (change === "file") await attach(request, companyId, chat.id, first.id);
+    else await call(request, "POST", `heartbeat-runs/${(await running())[0].id}/cancel`, {});
+    await acted;
+    // The page may read more than once for one change, some reads a moment after others. A later change that it shows says
+    // that those reads have gone out, or joined the one that is held. Then the line says nothing more.
+    await call(request, "POST", `issues/${chat.id}/interactions`, QUESTION);
+    await expect(questionCard(page)).toBeVisible();
+    line.muted = true;
+    expect(has(change, repeat.old), "the held answer is older than the change").toBe(false);
+    repeat.release.open();
+
+    if (change === "file") await expect(history(page).getByText("tiles.txt").first()).toBeVisible();
+    else {
+      await expect(history(page).getByText(/^Stopped/).first()).toBeVisible();
+      await expect(page.getByRole("button", { name: /^Stop/ })).toHaveCount(0);
+    }
+  });
+
+  // The same for what else the page reads again, whichever of the two is there first: the chat, or the line.
+  // With the chat first, it doesn't read its running turns again.
+  for (const [change, first] of [["plan", "chat"], ["plan", "line"], ["pause", "chat"], ["pause", "line"], ["run's start", "line"]] as const) test(`${change} while its read is under way; the ${first} was there first`, async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const { agent, chat, say, works } = await newChat(request, companyId, "Gardener", ["sleep", "600"]);
+    const message = await say(FIRST);
+    if (change === "run's start") await works();
+    const shown = gate();
+    const line = await pageLine(page, () => (first === "chat" ? shown.opened : undefined));
+    let open = false;
+    void line.opened[0]!.opened.then(() => { open = true; });
+    if (first === "line") await page.route(/\/assets\/issue-detail-.*\.js$/, async route => { await line.opened[0]!.opened; await route.continue(); });
+    const read = await holdFirst(page, chat.id, { plan: /\/documents\/plan$/, pause: /\/tree-control\/state$/, "run's start": /\/live-runs$/ }[change], () => open);
+
+    await page.goto(`/${issuePrefix}/chats/${agent.id}`, { waitUntil: "commit" });
+    // While its pause is not known, a chat can keep its history back.
+    if (change !== "pause") await expect(history(page).getByText(FIRST).first()).toBeVisible({ timeout: 60_000 });
+    else if (first === "chat") await expect(page.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 60_000 });
+    shown.open();
+    await read.asked.opened;
+    if (change === "plan") await call(request, "PUT", `issues/${chat.id}/documents/plan`, { title: "The plan of tiles", format: "markdown", body: "# Tiles\n\nTwo rows." });
+    if (change === "pause") await call(request, "POST", `issues/${chat.id}/tree-holds`, { mode: "pause", reason: "Wait for the tiles", releasePolicy: { strategy: "manual" } });
+    if (change === "run's start") await say(NEW);
+    // The page asks for its files after a later change. By then it has acted on this one.
+    const acted = page.waitForRequest(sent => sent.url().includes(chat.id) && sent.url().endsWith("/attachments"));
+    await attach(request, companyId, chat.id, message.id);
+    await acted;
+    expect(read.old).not.toMatch(/Two rows|"mode":"pause"|"status":"(queued|running)"/);
+    read.release.open();
+
+    if (change === "plan") await expect(history(page).getByText("Tiles.md").first()).toBeVisible();
+    if (change === "pause") await expect(page.getByTestId("paused-composer-takeover")).toBeVisible();
+    if (change === "run's start") await expect(page.getByRole("button", { name: /^Stop/ }).first()).toBeVisible();
+  });
+
+  // The server drops events and says to start over, to a person who has just left a chat.
+  test("message in a chat read a moment ago, when the server says to start over", async ({ page, request }) => {
+    const { id: companyId, issuePrefix } = await company(request);
+    const one = await newChat(request, companyId, "Gardener"), two = await newChat(request, companyId, "Mason");
+    await one.say(FIRST);
+    await two.say("The second chat.");
+    const task = await call(request, "POST", `companies/${companyId}/issues`, { title: "Too much to tell", status: "backlog" });
+    const resynced = gate(), again = gate();
+    const line = await pageLine(page);
+    line.heard = data => {
+      if (data.includes('"type":"live.resync"')) resynced.open();
+      else if (data.includes('"type":"live.subscribed"') && line.said.some(said => said.includes('"type":"live.resync"'))) again.open();
+    };
+    await page.goto(`/${issuePrefix}/chats/${two.agent.id}`);
+    await expect(history(page).getByText("The second chat.").first()).toBeVisible({ timeout: 60_000 });
+    await line.opened[0]!.opened;
+    await go(page, "Gardener");
+    await expect(history(page).getByText(FIRST).first()).toBeVisible();
+    line.muted = true;
+    await two.say(NEW);
+    // From about 30 seconds after its read, the page reads a chat anew by itself; the case then passes without the repair.
+    // One event too large to deliver makes the real server give up and say so.
+    await call(request, "PATCH", `issues/${task.id}`, { description: "\u74e6".repeat(400_000) });
+    await Promise.all([resynced.opened, again.opened]);
+    await go(page, "Mason");
+
+    await expect(history(page).getByText("The second chat.").first()).toBeVisible();
+    await expect(history(page).getByText(NEW)).toHaveCount(1);
+  });
+});

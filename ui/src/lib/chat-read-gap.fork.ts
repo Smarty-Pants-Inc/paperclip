@@ -1,0 +1,65 @@
+import type { Query, QueryClient } from "@tanstack/react-query";
+import type { LiveEvent } from "@paperclipai/shared";
+import { taskChatFirstFrameRef } from "./persisted-query-cache";
+import { readAgainAfterInFlightRead } from "./reread-after-joined-invalidation";
+
+/**
+ * Ours. Live events are not replayed, so what a page asked for before its live line opened can miss a change made in
+ * between. A chat on the page is read again when the line opens (`LiveUpdatesProvider`). This does the same for the
+ * chat reads that were not there yet: under way, waiting for their chat to come onto the page, or still to arrive.
+ */
+type Line = { openedAt: number; changedAt: Map<unknown, number>; due: WeakSet<Query> };
+const lines = new WeakMap<QueryClient, Line>();
+/** How many chats on the page have their first picture. It waits for nothing here: a read is repeated once it is there. */
+let pictures = 0;
+
+/** The task whose chat this read belongs to, or null. */
+function chatRef({ queryKey: key }: Query) {
+  return key[0] === "issues" && key[1] === "detail" && key[3] === "core" ? String(key[2]) : taskChatFirstFrameRef(key);
+}
+
+function readAgain(client: QueryClient, query: Query, line: Line) {
+  // Repeat even if the line has dropped since: only one repeat is kept per read, and this one may stand for another caller's.
+  if (query.state.fetchStatus === "fetching") readAgainAfterInFlightRead(client, query, () => readAgain(client, query, line));
+  else if (pictures > 0 && query.getObserversCount() > 0) void client.invalidateQueries({ queryKey: query.queryKey, exact: true });
+  else line.due.add(query);
+}
+
+/** An effect of the page: a chat has its first picture. */
+export function chatPictureShown(client: QueryClient) {
+  pictures += 1;
+  const line = lines.get(client);
+  if (line) for (const query of client.getQueryCache().findAll({ predicate: (query) => line.due.has(query) })) readAgain(client, query, line);
+  return () => { pictures -= 1; };
+}
+
+/** The live line has just opened, or the server said to start over. Reads at rest on the page are the caller's. */
+export function readChatsAgainAfterOpen(client: QueryClient, openedAt: number) {
+  const cache = client.getQueryCache();
+  const known = lines.get(client);
+  const line: Line = { openedAt, changedAt: new Map(), due: known?.due ?? new WeakSet() };
+  lines.set(client, line);
+  if (!known) cache.subscribe((event) => {
+    const line = lines.get(client)!;
+    if (event.type === "observerAdded" && line.due.has(event.query)) readAgain(client, event.query, line);
+    if (event.type !== "updated") return;
+    if (event.action.type === "fetch") line.due.delete(event.query);
+    // A change that arrives during a first read only joins it.
+    if (event.action.type === "invalidate" && event.query.state.data === undefined && event.query.state.fetchStatus === "fetching" && chatRef(event.query) !== null) readAgain(client, event.query, line);
+  });
+  for (const query of cache.findAll({ predicate: (query) => chatRef(query) !== null })) {
+    if (query.state.fetchStatus === "fetching" || query.getObserversCount() === 0) readAgain(client, query, line);
+  }
+}
+
+/** The line says that a task has changed. Its early answer can still be on its way, with no read there yet to mark as old. */
+export function noteChatChange(client: QueryClient, { type, payload }: LiveEvent) {
+  if (type === "activity.logged" || type === "heartbeat.run.status") lines.get(client)?.changedAt.set(payload.issueId ?? payload.entityId, Date.now());
+}
+
+/** An early answer for this task, known by these refs, has arrived. It can be older than the line, or than the last change. */
+export function readChatAgainIfOld(client: QueryClient, refs: readonly string[], requestedAt: number) {
+  const line = lines.get(client);
+  if (!line || requestedAt > Math.max(line.openedAt, ...refs.map((ref) => line.changedAt.get(ref) ?? 0))) return;
+  for (const query of client.getQueryCache().findAll({ predicate: (query) => refs.includes(chatRef(query) ?? "") })) readAgain(client, query, line);
+}

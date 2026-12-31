@@ -26,7 +26,8 @@ export function useRereadAfterJoinedInvalidation(
 const rereadAfterInFlight = new WeakSet<Query>();
 
 /** Read a query once more after its in-flight read settles, without restarting that read. */
-export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Query): void {
+export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Query,
+  readAgain: () => void = () => void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true })): void {
   if (query.state.fetchStatus !== "fetching" || rereadAfterInFlight.has(query)) return;
   rereadAfterInFlight.add(query);
   const cache = queryClient.getQueryCache();
@@ -38,7 +39,7 @@ export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Quer
     if (!settled) return;
     unsubscribe();
     rereadAfterInFlight.delete(query);
-    if (event.type !== "removed") void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
+    if (event.type !== "removed") readAgain();
   });
 }
 
