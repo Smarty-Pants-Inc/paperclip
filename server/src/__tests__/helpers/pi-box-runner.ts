@@ -1,11 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
-import { chmod, cp, mkdir, stat } from "node:fs/promises";
+import { appendFile, chmod, cp, mkdir, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { runBoxCommand } from "./box-commands.fork.js";
 
-/** Every command runs inside the box; files cross by copy. */
-export function boxRunner(box: { pid: number; commands?: string }): CommandManagedRuntimeRunner {
+/** Every command runs inside the box; files cross by copy. `named` gets a line for each command that the server gives a name
+ * of its own, such as a Runner launch, and whether that command touches a memory-killer score. */
+export function boxRunner(box: { pid: number; commands?: string; named: string }): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({
     operations: await Promise.all(operations.map(async ({ operationId, files }) => {
       let bytesTransferred = 0;
@@ -27,6 +28,7 @@ export function boxRunner(box: { pid: number; commands?: string }): CommandManag
     })) });
   return { syncIn: sync, syncOut: sync, async execute({ command, args = [], cwd, env, stdin, timeoutMs }) {
     const startedAt = new Date().toISOString();
+    if (args[2]?.startsWith("paperclip-")) await appendFile(box.named, `${JSON.stringify({ name: args[2], scores: args.some(arg => arg.includes("oom_score_adj")) })}\n`);
     if (box.commands) {
       const result = await runBoxCommand(box.commands, { command, args, cwd: cwd ?? "/", env: { ...process.env, ...env }, stdin, timeoutMs: timeoutMs ?? 30_000 });
       return { ...result, startedAt, pid: null };
