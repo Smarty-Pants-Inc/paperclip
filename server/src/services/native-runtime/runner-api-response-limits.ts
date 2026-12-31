@@ -19,7 +19,8 @@ export class RunnerApiResponseLimitError extends Error {
 export const RUNNER_API_CAPTURE_BUSY = "api_response_capture_busy";
 /** Fork: a read waits as long as a finished action's result does. A refused one only comes back as the next try. */
 export const RUNNER_API_CAPTURE_WAIT_MS = 30_000;
-export const RUNNER_API_COMPANY_CAPTURE_WAITERS = 16;
+/** With the three that are being read, twenty reads of a company at the same moment. */
+export const RUNNER_API_COMPANY_CAPTURE_WAITERS = 17;
 export const RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS = "2";
 /**
  * Fork: the result of a completed action waits for a slot, because the action cannot be repeated to get it. The result
@@ -27,7 +28,7 @@ export const RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS = "2";
  */
 export const RUNNER_COMPLETED_RESULT_LIMITS = {
   waitMs: 30_000,
-  // Four are saved at once and a slow save takes about 3 s, so the 16th still gets its slot within waitMs.
+  // Three are saved at once and a slow save takes about 3 s, so the 16th still gets its slot within waitMs.
   companyResults: 16,
   // Twice a company's share, like the slots: the burst of one company leaves room for another.
   processResults: 32,
@@ -37,9 +38,10 @@ export const RUNNER_COMPLETED_RESULT_LIMITS = {
   processBytes: 48 * 1024 * 1024,
 };
 
-// One company never takes all of them: two are left for the others.
-const PROCESS_CAPTURE_SLOTS = 6;
-export const RUNNER_API_COMPANY_CAPTURE_SLOTS = 4;
+// One company never takes all of them: two are left for the others. A save holds the largest size there is until it knows
+// its own, and a run may hold four such sizes with all that it has saved. A fourth at once would be told that the run is full.
+const PROCESS_CAPTURE_SLOTS = 5;
+export const RUNNER_API_COMPANY_CAPTURE_SLOTS = 3;
 const PROCESS_CAPTURE_WAITERS = 2 * RUNNER_API_COMPANY_CAPTURE_WAITERS;
 
 function captureBusy() {
