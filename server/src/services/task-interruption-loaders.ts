@@ -860,6 +860,7 @@ export async function clearUnheldDecisionWaits(
     issueId: string;
     requestedByActorId: string | null;
     sourceRunId: string | null;
+    answeredCardId: string | null;
     executionWaitReason: string | null;
   }>,
 ): Promise<void> {
@@ -869,7 +870,7 @@ export async function clearUnheldDecisionWaits(
     db,
     companyId,
     decisionWaits.flatMap((wait) => (wait.requestedByActorId
-      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId }]
+      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId, answeredCardId: wait.answeredCardId }]
       : [])),
   );
   for (const wait of decisionWaits) {
