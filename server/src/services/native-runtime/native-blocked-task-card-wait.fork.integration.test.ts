@@ -12,6 +12,7 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { warmHolderStartWait } from "./warm-holder-request.fork.js";
 
 const WORDS = "Take April as well";
 
@@ -29,7 +30,10 @@ describeEmbeddedPostgres("a card answered on a blocked task whose conversation a
     stopSignals = async () => { await signals.stop(); await coordinator.stop(); };
     await signals.ready();
   });
-  afterEach(async () => { await stopSignals?.(); await t?.close(); });
+  // These are the waits of a run whose start did not get the session in its first seconds.
+  const startWait = warmHolderStartWait.ms;
+  beforeEach(() => { warmHolderStartWait.ms = 0; });
+  afterEach(async () => { warmHolderStartWait.ms = startWait; await stopSignals?.(); await t?.close(); });
 
   /** One turn on the other server, which keeps the session warm. Then a person answers a card of the agent, and that run waits here. */
   async function answerWaits(status: "in_progress" | "blocked", dependency: boolean) {

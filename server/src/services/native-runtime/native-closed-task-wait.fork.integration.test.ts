@@ -22,12 +22,15 @@ import { registerProviderTraceRetentionWork } from "../provider-trace-retention-
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { warmHolderStartWait } from "./warm-holder-request.fork.js";
 
 const WORDS = "Can you look at April as well?";
 
 describeEmbeddedPostgres("a comment whose task is closed while its run waits for another server", () => {
+  const startWait = warmHolderStartWait.ms;
   // Hooks run in list order: close the warm sessions before nativeRestartFixture closes the database.
   afterEach(async () => {
+    warmHolderStartWait.ms = startWait;
     for (const worker of workers.splice(0)) await worker.stop();
     await stopSignals?.();
     await t?.close();
@@ -94,6 +97,8 @@ describeEmbeddedPostgres("a comment whose task is closed while its run waits for
     await t.say("Check March.", {}, other.wakeup);
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    // This run did not get the session in the first seconds of its start.
+    warmHolderStartWait.ms = 0;
     await t.say(WORDS, { debug: { providerTrace: "raw" } });
     await t.drain();
     const second = (await t.runs())[1]!;

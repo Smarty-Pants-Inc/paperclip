@@ -117,6 +117,8 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
       await expect.poll(async () => { await serverWorks(); return hasRemoteTerminationReceipt((await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId)))[0]!); },
         { timeout: 200_000, interval: 500 }).toBe(true);
     }
+    /** Seconds. A start that waited for the server of the failed turn to close its session would take 30 longer. */
+    const AT_ONCE = 25;
     async function answered(within: number) {
       const from = Date.now();
       while (Date.now() - from < 200_000 && await t.heard(WORDS) === 0) {
@@ -218,7 +220,7 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
     boxIt.each(["another server", "the same server"] as const)("goes on in another sandbox when the stop is never confirmed: the message comes to %s", async where => {
       const failed = await failedTurn(true, false, false);
       void t.say(WORDS, {}, where === "another server" ? undefined : other.wakeup).catch(() => undefined);
-      await answered(60);
+      await answered(AT_ONCE);
       const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, (await t.runs()).at(-1)!.id));
       expect.soft(lease!.providerLeaseId, "another sandbox").not.toBe((await sandboxes())[0]);
       expect.soft(await fell(), "no start fell").toBe(1);
@@ -234,7 +236,7 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
     boxIt("begins a new conversation in another sandbox when the stop of the first turn's is never confirmed", async () => {
       await failedTurn(false, false, false);
       await t.say(WORDS);
-      await answered(60);
+      await answered(AT_ONCE);
       expect.soft(await fell(), "no start fell").toBe(1);
       const last = (await t.turns()).at(-1)!;
       expect.soft(last.before).toBe(0);
@@ -246,7 +248,7 @@ describeEmbeddedPostgres("a turn that failed and could not be saved", () => {
     boxIt.each([["behind a saved turn, on another server", true, false], ["behind a saved turn, on the same server", true, true], ["in the first turn", false, false]] as const)(
       "hears a message that came before the turn failed, when the stop is never confirmed: %s", async (_where, saved, same) => {
       await failedTurn(saved, false, false, () => void t.say(WORDS, {}, same ? other.wakeup : undefined).catch(() => undefined));
-      await answered(60);
+      await answered(AT_ONCE);
       expect.soft(await fell(), "no start fell").toBe(1);
       expect.soft((await t.turns()).at(-1)!.before, "turns the model already knew").toBe(saved ? 1 : 0);
       if (!saved) expect.soft(await toldOfNewSession(), "the person is told, and why").toEqual([UNSAVED]);

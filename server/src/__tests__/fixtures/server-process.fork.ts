@@ -11,6 +11,7 @@ import { deploymentNotifications } from "../../services/deployment-notifications
 import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
+import { startTaskDrain } from "../../services/task-admission.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { crossProcessWorkEnabled } from "../../services/cross-process-work.js";
 import { joinSplitServers } from "../helpers/split-server.fork.js";
@@ -58,10 +59,12 @@ if (process.env.SERVER_PROCESS_SHARES_WORK) {
 
 type Comment = { owner: string; companyId: string; issueId: string; body: string };
 type Press = Parameters<ReturnType<typeof createQueuedCommentQueue>["steerQueuedComment"]>;
-process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true }) => {
+process.on("message", (message: { beginSharing: boolean } | { endSharing: boolean } | Reply | { ask: number; wake?: Parameters<typeof heartbeat.wakeup> } | { ask: number; press: Press } | { ask: number; takesOver: true } | { ask: number; comment: Comment } | { ask: number; drain: true } | { ask: number; takeNoMore: true } | { ask: number; stop: Parameters<typeof heartbeat.cancelRun> }) => {
   if ("beginSharing" in message || "endSharing" in message || "reply" in message) return;
   void (async () => {
     if ("drain" in message) return heartbeat.drainActiveRunExecutions();
+    if ("takeNoMore" in message) return void startTaskDrain();
+    if ("stop" in message) return void await heartbeat.cancelRun(...message.stop);
     if ("comment" in message) {
       const { sandboxBoard } = await import("../helpers/sandbox-board.fork.js");
       await sandboxBoard(db, pluginWorkerManager, message.comment).comment(message.comment.body);

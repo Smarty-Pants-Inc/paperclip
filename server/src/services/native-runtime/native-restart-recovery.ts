@@ -4,6 +4,7 @@ import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { currentControllerProcessStamp, sameProcessSpace, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { getNativeReviewAssignment } from "./native-review-participant.js";
@@ -184,6 +185,9 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
   return { idleTimeoutMs: typeof policy.idleTimeoutMs === "number" ? policy.idleTimeoutMs : null };
 }
 
+/** Fork: names one run's closed session to the servers that wait for it. Every company's waits read the same queue. */
+export const warmSessionClosedHint = ({ companyId, runId }: { companyId: string; runId: string }) => JSON.stringify({ companyId, runId });
+
 /**
  * The warm owner's own record that it closed the run's warm session (its idle or hand-over close succeeded and
  * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
@@ -200,14 +204,17 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
   const closed = { controllerBootId: input.controllerBootId, at: (closedBy?.at ?? new Date()).toISOString(),
     ...(holder ? { heldByRunId: holder.runId, heldByGeneration: holder.controllerGeneration } : {}) };
   const held = alias(nativeRunFinalizations, "closed_session_owner");
-  await db.update(nativeRunFinalizations)
-    .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
-    .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
-      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
-      generation === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, generation),
-      holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
-        eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
-        eq(held.controllerGeneration, holder.controllerGeneration))))));
+  await db.transaction(async tx => {
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerClosed, warmSessionClosedHint(input));
+    await tx.update(nativeRunFinalizations)
+      .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
+      .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+        eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
+        generation === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, generation),
+        holder?.controllerGeneration === undefined ? undefined : exists(tx.select({ runId: held.runId }).from(held).where(and(
+          eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
+          eq(held.controllerGeneration, holder.controllerGeneration))))));
+  });
   await giveBackWaitersSandbox(db, input); // Fork
 }
 

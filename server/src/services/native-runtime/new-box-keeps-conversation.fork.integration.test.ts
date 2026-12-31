@@ -15,6 +15,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../e
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { warmHolderStartWait } from "./warm-holder-request.fork.js";
 
 const WORDS = "Check April too.";
 
@@ -32,7 +33,8 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     stopSignals = async () => { await signals.stop(); await coordinator.stop(); };
     await signals.ready();
   });
-  afterEach(async () => { await stopSignals?.(); await t?.close(); });
+  const startWait = warmHolderStartWait.ms;
+  afterEach(async () => { warmHolderStartWait.ms = startWait; await stopSignals?.(); await t?.close(); });
 
   const saves = () => t.db.select({ runId: nativeHarnessBackups.runId, status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
     .where(eq(nativeHarnessBackups.issueId, t.issueId));
@@ -98,15 +100,25 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect([...t.boxes.values()].reduce((sum, box) => sum + box.runners(), 0), "Runners alive in all").toBe(1);
   }
 
-  boxIt.each([["is saved", false], ["is saved only by the hand-over", true]])(
-    "keeps the conversation another server holds when its box no longer fits and the newest turn %s", async (_how, unsaved) => {
+  boxIt.each([["is saved", false, true], ["is saved only by the hand-over", true, true],
+    ["is saved only by a hand-over after the start went on", true, false]])(
+    "keeps the conversation another server holds when its box no longer fits and the newest turn %s", async (_how, unsaved, inTime) => {
+    if (!inTime) warmHolderStartWait.ms = 0;
     const other = await t.otherServer(), first = await firstTurn(other.wakeup);
     if (unsaved) await unsavedTurn(first, other.wakeup);
     const [box] = t.boxes.keys();
     await changeEnvironment();
     await expectSameConversation(first);
-    // Nobody comes back to the old box. The ordinary idle expiry stops it, as any other box whose time is over.
     const old = eq(environmentLeases.providerLeaseId, box!);
+    if (inTime) {
+      // The other server had saved the session and said so before this start chose its box: the old box goes then, as this
+      // server's own does. Its newest turn is in the new box (above).
+      expect((await t.db.select().from(environmentLeases).where(old).orderBy(desc(environmentLeases.createdAt)).limit(1))[0])
+        .toMatchObject({ status: "expired", failureReason: "lease_fingerprint_mismatch", metadata: { remoteExecutionTermination: { state: "destroyed" } } });
+      expect([...t.boxes.keys()]).not.toContain(box);
+      return;
+    }
+    // Nobody comes back to the old box. The ordinary idle expiry stops it, as any other box whose time is over.
     await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(old);
     await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     const [lease] = await t.db.select().from(environmentLeases).where(old).orderBy(desc(environmentLeases.createdAt)).limit(1);

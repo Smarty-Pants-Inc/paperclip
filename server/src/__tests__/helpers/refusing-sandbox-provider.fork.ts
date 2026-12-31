@@ -71,7 +71,7 @@ async function sealPack(root: string, shared: string, previous?: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, watch, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
@@ -282,6 +282,17 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
+      return;
+    }
+    if (existsSync(shared + "/pause-next-turn")) {
+      const go = () => {
+        if (!existsSync(shared + "/go-on")) return;
+        going.close();
+        renameSync(shared + "/go-on", shared + "/went-on");
+        child.stdin.write(line.replaceAll(thread, "codex-thread-1") + "\\n");
+      };
+      const going = watch(shared, go);
+      renameSync(shared + "/pause-next-turn", shared + "/turn-paused");
       return;
     }
   }
@@ -886,6 +897,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       /** A board message returns when accepted, before the answer. Drain once the run has finished. */
       comment: (body: string) => asks({ comment: { owner, companyId, issueId, body } }),
       drain: () => asks({ drain: true }),
+      /** This server ends the run it has and claims no other, as one at its limit of runs. It keeps its sessions. */
+      takeNoMore: () => asks({ takeNoMore: true }),
+      /** This server takes the owner's Stop, as the one that serves the page. The run can be another server's. */
+      stop: (runId: string) => asks({ stop: [runId, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: owner } }] }),
     };
   }
 
@@ -966,6 +981,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       return (await readdir(files, { recursive: true })).filter(name => name.endsWith("codex-provider-state.json")).map(name => join(files, name));
     }))).flat(),
     refuseNextTurn: (when: "at once" | "after work") => writeFile(join(shared, "refuse-next-turn"), when),
+    /** The next turn stays at work until it is told to go on. */
+    pauseNextTurn: async () => {
+      await writeFile(join(shared, "pause-next-turn"), "");
+      return { paused: () => existsSync(join(shared, "turn-paused")), goOn: () => writeFile(join(shared, "go-on"), "") };
+    },
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     /** The turn goes on, and its answer waits; the model takes a steered message, and its acceptance waits. */
     hold: (what: "answer" | "steer") => writeFile(join(shared, `hold-${what}`), ""),
