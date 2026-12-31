@@ -117,8 +117,6 @@ describe("task tools accept short task numbers", () => {
       baseRevisionId: null,
     });
 
-    const enqueueWakeup = vi.fn().mockResolvedValue({ id: randomUUID() });
-    const stopTaskForReassignment = vi.fn().mockResolvedValue(undefined);
     const authority = new PaperclipRunnerToolAuthority(server.db, {
       companyId: fixture.companyId,
       agentId: fixture.agentId,
@@ -127,8 +125,6 @@ describe("task tools accept short task numbers", () => {
       apiUrl: fixture.apiUrl,
       storage: fixture.storage,
       apiToolsEnabled: true,
-      enqueueWakeup,
-      stopTaskForReassignment,
     });
 
     return {
