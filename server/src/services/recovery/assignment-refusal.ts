@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { activityLog, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { describeAssignmentRefusal } from "../assignee-trust-boundary.js";
@@ -96,6 +96,13 @@ export async function unreadableSaveRoute(db: Db, task: Task, failedRunId: unkno
     nextAction: unreadable?.nextAction ?? RETRY_FROM_SAVED_WORK_NEXT_ACTION };
 }
 
+/** Fork: whether the task has gone on since its files couldn't be opened: its newest finished run ended well. */
+async function goesOnAgain(db: Db, task: Task) {
+  const [newest] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}`, isNotNull(heartbeatRuns.finishedAt))).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  return newest?.status === "succeeded";
+}
+
 /** The original assignment or the maker's ability to act can disappear before delivery. */
 export async function recheckRefusedAssignment(db: Db,
   prior: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "sourceIssueId" | "id" | "cause" | "ownerType">,
@@ -113,11 +120,12 @@ export async function recheckRefusedAssignment(db: Db,
     const receiving = delivery === "exhausted" ? undefined : delivery;
     if (receiving && (current.ownerAgentId !== receiving.agentId || current.evidence.makerIssueId !== receiving.originId)) return false;
     const actions = issueRecoveryActionService(tx);
-    const route = unreadable ? await unreadableSaveRoute(tx as unknown as Db, task, current.evidence.latestRunId ?? current.evidence.runId, receiving?.runId)
+    const route = unreadable ? await goesOnAgain(tx as unknown as Db, task) ? null
+        : await unreadableSaveRoute(tx as unknown as Db, task, current.evidence.latestRunId ?? current.evidence.runId, receiving?.runId)
       : task.assigneeAgentId === current.returnOwnerAgentId ? await refusedAssignmentRoute(tx as unknown as Db, task, receiving?.runId) : null;
     if (!route) {
       await actions.resolveActiveForIssue({ companyId, sourceIssueId, actionId: id, status: "resolved", outcome: "restored",
-        resolutionNote: "The assignment changed or its boundary no longer refuses it." });
+        resolutionNote: unreadable ? "The task has gone on since." : "The assignment changed or its boundary no longer refuses it." });
       return true;
     }
     if (current.ownerType !== "agent") return false;
