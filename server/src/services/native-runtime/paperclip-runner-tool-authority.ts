@@ -559,6 +559,11 @@ type LockedMutationRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "company
 /** These tools check the chat a file goes to against the run's whole saved wake. */
 const FILE_PREPARATION_TOOLS: ReadonlySet<string> = new Set(["register_deliverable", REUSE_CHAT_ATTACHMENT_TOOL_NAME]);
 
+// Fork: only live saves can return part of their run charge. A failed save can leave a durable
+// reservation behind, so unlinked reservations in the database are not a list of open saves.
+const openRunCaptures = new Set<{ runId: string; refundable: number }>();
+const fullRuns = new Set<string>();
+
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
@@ -2645,39 +2650,56 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, completedBytes?: number) {
-    let waited = false;
-    // Fork: the wait for a completed result also ends when the run is stopped or replaced, and when this authority closes.
-    const release = completedBytes !== undefined
-      ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, signal]), undefined, completedBytes))
-      : wait
-      ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
-          this.binding.companyId, AbortSignal.any([wait.signal, this.#scriptAbortController.signal, signal]),
-          () => { waited = true; }, undefined, { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes },
-        ))
-      : acquireRunnerApiResponseSlot(this.binding.companyId);
+    const { companyId, runId } = this.binding;
+    const canWait = wait !== undefined || completedBytes !== undefined;
+    const run = { startedAt: performance.now(), ready: () => !fullRuns.has(runId) };
+    const capture = { runId, refundable: RUNNER_API_RESPONSE_MAX_BYTES - (completedBytes ?? wait?.bufferedBytes ?? 0) };
+    let releaseSlot: (() => void) | undefined;
+    const release = () => {
+      if (openRunCaptures.delete(capture)) fullRuns.delete(runId);
+      releaseSlot?.();
+    };
     let id: string | undefined;
     let cleanupFailing = false;
+    let attempt = 0;
     try {
-      if (wait) {
-        wait.signal.throwIfAborted();
-        if (waited) await wait.checkAuthority?.();
-        wait.signal.throwIfAborted();
-      }
-      for (let attempt = 0; id === undefined; attempt++) {
-        id = await this.db.transaction(async tx => {
+      while (id === undefined) {
+        if (!releaseSlot) {
+          let waited = false;
+          releaseSlot = canWait ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(
+            companyId, AbortSignal.any([this.#scriptAbortController.signal, signal, ...(wait ? [wait.signal] : [])]),
+            () => { waited = true; }, completedBytes,
+            wait && { limits: RUNNER_READ_CAPTURE_LIMITS, bytes: wait.responseBytes, minimumBytes: wait.minimumBytes }, run,
+          )) : acquireRunnerApiResponseSlot(companyId);
+          wait?.signal.throwIfAborted();
+          if (waited) await wait?.checkAuthority?.();
+          wait?.signal.throwIfAborted();
+        }
+        const result = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
           const resultJson = record(locked.run.resultJson);
-          // Fork: the run may have been stopped while its completed result waited. Then nothing more is saved.
-          if (completedBytes !== undefined && nativeRunHasStopRequest(resultJson)) throw forbidden("The run was requested to stop.");
+          // A stop may have arrived between the last check of waiting runs and this reservation.
+          if (canWait && nativeRunHasStopRequest(resultJson)) throw forbidden("The run was requested to stop.");
           const used = resultJson.apiResponseCaptureBytes ?? 0;
-          if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
-            || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+          const valid = typeof used === "number" && Number.isSafeInteger(used) && used >= 0;
+          if (!valid || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+            const refundable = [...openRunCaptures].reduce((sum, save) => save.runId === runId ? sum + save.refundable : sum, 0);
+            if (valid && canWait && used - refundable + RUNNER_API_RESPONSE_MAX_BYTES <= RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+              fullRuns.add(runId);
+              return null;
+            }
             throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
           }
+          const reserve = async () => {
+            const reservation = await this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+            // Publish under the charge's lock. A rollback also goes through release().
+            openRunCaptures.add(capture);
+            return reservation;
+          };
           // Fork: with room to spare, only the newest reservations are read. Every refusal and eviction follows the full sum.
           if (attempt === 0 && await runnerApiCaptureCertainlyFits(tx as unknown as Db, this.binding.companyId, RUNNER_API_RESPONSE_MAX_BYTES, runnerApiCompanyCaptureMaxBytes())) {
-            return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+            return reserve();
           }
           const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
           const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
@@ -2686,10 +2708,10 @@ export class PaperclipRunnerToolAuthority {
             // Fork: a stored response is deleted only where an operator has said so. Saying nothing keeps it.
             if (process.env.PAPERCLIP_RUNNER_API_CAPTURE_EVICTION !== "on") {
               return await releaseStaleRunnerApiCaptureReservations(tx as unknown as Db, this.binding.companyId) >= overBy
-                ? this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used) : undefined;
+                ? reserve() : undefined;
             }
             const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
-            if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+            if (marked.releasedBytes >= overBy) return reserve();
             return undefined;
           }
           if (cleanupFailing && overBy > 0) {
@@ -2701,9 +2723,17 @@ export class PaperclipRunnerToolAuthority {
           if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
             throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
           }
-          return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+          return reserve();
         });
+        if (result === null) {
+          // Rejoin the same bounded queue without holding a connection or a company slot.
+          releaseSlot();
+          releaseSlot = undefined;
+          continue;
+        }
+        id = result;
         if (id === undefined) {
+          attempt++;
           const cleanup = await finishPendingRunnerApiCaptureDeletes(this.db, this.binding.storage ?? getStorageService(), this.binding.companyId);
           cleanupFailing = cleanup.failed > 0 && await runnerApiCaptureCleanupStalled(this.db, this.binding.companyId);
         }
