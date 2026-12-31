@@ -122,18 +122,20 @@ export async function workspaceArchive(input: {
   // Git's checks of the finished copies run beside the rest of a capture, one after the other in their usual order: a
   // walk through a history keeps one processor busy, and reading the workspace another. The first failure ends the
   // capture at its next step with that check's own error, and an archive counts only after the last check has passed.
-  let gitChecks: Promise<void> = Promise.resolve(), gitCheckFailure: { error: unknown } | undefined;
+  let gitChecks: Promise<void> = Promise.resolve(), gitCheckFailure: { error: unknown; repository?: string } | undefined;
   const checkBeside = (repo: string, work: () => Promise<void>) => {
     gitChecks = gitChecks.then(() => gitCheckFailure ? undefined : work()).catch((error: unknown) => {
-      gitCheckFailure ??= { error: error instanceof Error ? Object.assign(error, { repository: repositoryField(repo) }) : error };
+      gitCheckFailure ??= { error, repository: repositoryField(repo) };
     });
   };
   // Why a capture failed, once no check of it runs any more: the first check that failed counts, also for whatever it cut off
-  // elsewhere. Whoever asks Git again after that (refuseUnreadable) gets Git's answer and not this failure.
+  // elsewhere. Whatever it cut off throws this same error and may have put the name of its own repository on it, so the name
+  // of the one that failed is put back. Whoever asks Git again after that (refuseUnreadable) gets Git's answer and not this
+  // failure.
   const endGitChecks = async (error: unknown) => {
     const first = gitCheckFailure ?? { error };
     gitCheckFailure = first; await gitChecks; gitCheckFailure = undefined;
-    return first.error;
+    return first.repository && first.error instanceof Error ? Object.assign(first.error, { repository: first.repository }) : first.error;
   };
   const check = () => { input.signal?.throwIfAborted(); if (gitCheckFailure) throw gitCheckFailure.error; };
   const deadline = typeof input.timeoutMs === "number" && Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0
