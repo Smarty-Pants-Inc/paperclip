@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { RESET_WHITESPACE } from "../../../lib/conversation-wake-policy.js";
 import { conversationDeliveryBlock, currentConversationCommentCondition, isConversationReset } from "../../../services/agent-conversations.js";
 import { issueTreeControlService } from "../../../services/issue-tree-control.js";
 import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, wakeCarriesExplicitSteer, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
@@ -140,6 +141,10 @@ async function findQueuedCommentWake(
         eq(agentWakeupRequests.companyId, issue.companyId),
         eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
         sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${issue.id}::text)`,
+        // The same /new boundary as unheardAnswers: don't promise a retired answer on the next turn.
+        sql`(${agentWakeupRequests.payload}#>>'{executionWait,reason}' is distinct from 'answer_waiting' or not exists (
+          select 1 from issue_comments reset where reset.company_id = ${issue.companyId} and reset.issue_id = ${issue.id}
+            and btrim(reset.body, ${RESET_WHITESPACE}) = '/new' and reset.created_at > ${agentWakeupRequests.requestedAt}))`,
         inArray(agentWakeupRequests.status, [
           "deferred_issue_execution",
           "queued",
