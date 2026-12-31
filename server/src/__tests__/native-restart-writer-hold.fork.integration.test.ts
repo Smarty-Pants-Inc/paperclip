@@ -13,14 +13,14 @@ import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { attentionService } from "../services/attention.js";
-import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { handOffAgedNativeTerminalHolds, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
 import {
   claimNativeRestartRecoveries, currentNativeControllerIdentity, NATIVE_NO_PROGRESS_RESTART_LIMIT,
   NATIVE_PROGRESS_CREDIT_GENERATION_LIMIT,
 } from "../services/native-runtime/native-restart-recovery.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
-import { NATIVE_TERMINAL_HOLD_CAUSE } from "../services/native-runtime/native-terminal-hold.js";
+import { NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../services/system-recovery-state.js";
 import { updateSystemRecovery } from "../services/system-recovery.js";
 
@@ -237,7 +237,7 @@ describeEmbeddedPostgres("system-owned holds beside a run's save", () => {
       eq(activityLog.action, "issue.execution_recovery_handed_off")))).toEqual([]);
   }, 60_000);
 
-  it("routes an exhausted provider-crash hold through the crash hand-off and blocks the task", async () => {
+  it("leaves a provider-crash hold with the system when its save exhausts, and hands it over at its own bound", async () => {
     const f = await seed("CRH");
     await f.db.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
       nextAttemptAt: null, failureCode: "native_provider_process_crashed" }).where(eq(nativeRunFinalizations.runId, f.runId));
@@ -260,10 +260,15 @@ describeEmbeddedPostgres("system-owned holds beside a run's save", () => {
     const exhausted = failSystemRecovery(previous, new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
     expect(await updateSystemRecovery(f.db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: save!.id },
       previous, exhausted)).toBe(true);
-    const [crash] = (await f.holds()).filter(row => row.cause === "native_provider_process_crashed");
-    expect(crash).toMatchObject({ ownerType: "board", status: "active", evidence: {
-      nativeFailureBlock: { runId: f.runId } } });
-    const [task] = await f.db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(task).toMatchObject({ status: "blocked" });
+    const crash = async () => (await f.holds()).find(row => row.cause === "native_provider_process_crashed");
+    const task = async () => (await f.db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status;
+    // The task goes on by itself without those files. A hold with the board would keep the waiting message for good.
+    expect(await crash()).toMatchObject({ ownerType: "system", status: "active" });
+    expect(await task()).toBe(issue!.status);
+    // When nothing has gone on by then, a person is told, once.
+    const late = new Date(Date.now() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 60_000);
+    for (let pass = 0; pass < 2; pass++) await handOffAgedNativeTerminalHolds(f.db, late);
+    expect(await crash()).toMatchObject({ ownerType: "board", status: "active", evidence: { nativeFailureBlock: { runId: f.runId } } });
+    expect(await task()).toBe("blocked");
   }, 60_000);
 });

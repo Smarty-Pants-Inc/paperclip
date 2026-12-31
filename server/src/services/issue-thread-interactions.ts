@@ -27,6 +27,9 @@ import {
 import { answerStartsNoRun, parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
+import { buildLowTrustSourceTrust, isLowTrustQuarantined } from "./source-trust.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -199,6 +202,7 @@ import {
   TERMINAL_HEARTBEAT_RUN_STATUSES,
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import {
@@ -231,6 +235,7 @@ type InteractionActor = {
   runId?: string | null;
   userId?: string | null;
   systemId?: string | null;
+  source?: string | null;
   resolverPolicyRestriction?:
     | IssueThreadInteractionCanonicalResolverPolicy
     | IssueThreadInteractionResolverRestriction
@@ -246,11 +251,19 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
     operation: "edit", issueId: issue.id, lock: true });
   await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
     operation: "comment", issueId: issue.id, texts, lock: true });
-  if (!actor.agentId || !actor.runId) return;
+  const runId = actor.runId ?? (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.runId : null);
+  if (!actor.agentId || !runId) return;
   // Keep the same issue -> run lock order as task mutation and checkout.
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
-  await assertAgentRunWriteAllowed(tx, issue.companyId, actor);
+  const source =
+    actor.source ??
+    (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.source : null);
+  await assertAgentRunWriteAllowed(tx, issue.companyId, {
+    agentId: actor.agentId,
+    runId,
+    source,
+  });
 }
 
 type CreateInteractionOptions = {
@@ -810,8 +823,9 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
 function hydrateInteractionForIssue(
   row: IssueThreadInteractionRow,
   issue?: { status: string },
+  withheld?: ReadonlySet<string>,
 ): IssueThreadInteraction {
-  return hydrateInteraction(
+  const interaction = hydrateInteraction(
     issue &&
       isTerminalIssueStatus(issue.status) &&
       row.status === "pending" &&
@@ -824,6 +838,9 @@ function hydrateInteractionForIssue(
         }
       : row,
   );
+  if (!withheld?.has(interaction.id)) return interaction;
+  return { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
+    result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as IssueThreadInteraction;
 }
 
 export function hydrateInteraction(
@@ -5141,6 +5158,8 @@ export function issueThreadInteractionService(
     listForIssue: async (
       issueId: string,
       known?: { status: string; companyId: string; executionWorkspaceId: string | null },
+      /** An agent's read: an answer the person's Stop held is withheld until it is settled, as in its prompt. */
+      options: { withholdHeldAnswers?: boolean } = {},
       // Ours: keep the receipt digest private, from the same snapshot as the answer, before hydration or masking.
       resultRevisions?: Map<string, string>,
     ) => {
@@ -5172,11 +5191,14 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
+      const withheld = options.withholdHeldAnswers && issue
+        ? await heldAnswerIds(db, { companyId: issue.companyId, issueId }) : new Set<string>();
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
         .map(({ resultSha256, ...row }) => {
-          if (resultSha256) resultRevisions?.set(row.id, resultSha256);
-          return hydrateInteractionForIssue(row, issue);
+          // A withheld answer was not read: it gets no receipt.
+          if (resultSha256 && !withheld.has(row.id)) resultRevisions?.set(row.id, resultSha256);
+          return hydrateInteractionForIssue(row, issue, withheld);
         });
       return withAcceptanceReadiness(interactions, issue);
     },
@@ -5184,6 +5206,7 @@ export function issueThreadInteractionService(
     listForIssues: async (
       companyId: string,
       issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
+      options: { withholdHeldAnswers?: boolean } = {},
     ) => {
       const issueById = new Map(issuesList.map((issue) => [issue.id, issue]));
       const uniqueIds = [...issueById.keys()];
@@ -5200,11 +5223,13 @@ export function issueThreadInteractionService(
           asc(issueThreadInteractions.createdAt),
           asc(issueThreadInteractions.id),
         );
+      const withheld = options.withholdHeldAnswers && rows.length
+        ? await heldAnswerIds(db, { companyId, issueIds: uniqueIds }) : undefined;
       const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
-        hydratedItems.push(hydrateInteractionForIssue(row, issue));
+        hydratedItems.push(hydrateInteractionForIssue(row, issue, withheld));
       }
       const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
       for (const item of readyItems) {
@@ -6380,6 +6405,8 @@ export function issueThreadInteractionService(
                 companyId: issues.companyId,
                 conversationAgentId: issues.conversationAgentId,
                 conversationSessionGeneration: issues.conversationSessionGeneration,
+                sourceTrust: issues.sourceTrust,
+                executionPolicy: issues.executionPolicy,
               })
               .from(issues)
               .where(
@@ -6397,9 +6424,59 @@ export function issueThreadInteractionService(
       const parentById = new Map(
         parentRows.map((row) => [row.id, row] as const),
       );
-      const sourceConversation = parentById.get(issue.id)?.conversationAgentId
-        ? parentById.get(issue.id)!
+      const sourceIssueRow = parentById.get(issue.id) ?? null;
+      const sourceConversation = sourceIssueRow?.conversationAgentId
+        ? sourceIssueRow
         : null;
+      const proposerAgentId = interaction.createdByAgentId ?? null;
+      let shouldQuarantineSuggestedTasks = isLowTrustQuarantined(sourceIssueRow?.sourceTrust);
+      if (!shouldQuarantineSuggestedTasks && proposerAgentId) {
+        const [proposerAgent, proposerRun] = await Promise.all([
+          db
+            .select({
+              companyId: agents.companyId,
+              permissions: agents.permissions,
+            })
+            .from(agents)
+            .where(and(eq(agents.id, proposerAgentId), eq(agents.companyId, issue.companyId)))
+            .then((rows) => rows[0] ?? null),
+          interaction.sourceRunId
+            ? db
+                .select({
+                  companyId: heartbeatRuns.companyId,
+                  agentId: heartbeatRuns.agentId,
+                  contextSnapshot: heartbeatRuns.contextSnapshot,
+                })
+                .from(heartbeatRuns)
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, interaction.sourceRunId),
+                    eq(heartbeatRuns.companyId, issue.companyId),
+                  ),
+                )
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+        ]);
+        const proposerRunSnapshot =
+          proposerRun && proposerRun.agentId === proposerAgentId
+            ? (proposerRun.contextSnapshot as Record<string, unknown> | null)
+            : null;
+        const proposerTrust = resolveCoreTrustPreset({
+          companyId: issue.companyId,
+          agent: proposerAgent,
+          issue: sourceIssueRow
+            ? { companyId: sourceIssueRow.companyId, executionPolicy: sourceIssueRow.executionPolicy }
+            : null,
+          run: proposerRunSnapshot
+            ? { companyId: issue.companyId, executionPolicy: proposerRunSnapshot.executionPolicy ?? null }
+            : null,
+        });
+        shouldQuarantineSuggestedTasks =
+          proposerTrust.kind === "low_trust_review" ||
+          proposerTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET ||
+          proposerTrust.sourcePresets.run === LOW_TRUST_REVIEW_PRESET ||
+          proposerTrust.sourcePresets.issue === LOW_TRUST_REVIEW_PRESET;
+      }
       const createdByClientKey = new Map<
         string,
         SuggestTasksResultCreatedTask
@@ -6464,6 +6541,44 @@ export function issueThreadInteractionService(
           throw interactionAlreadyResolvedError();
         }
 
+        const lowTrustAssigneeIds = new Set<string>();
+        if (shouldQuarantineSuggestedTasks) {
+          const distinctAssigneeIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId).assigneeAgentId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          if (distinctAssigneeIds.length > 0) {
+            const assigneeRows = await tx
+              .select({
+                id: agents.id,
+                companyId: agents.companyId,
+                permissions: agents.permissions,
+              })
+              .from(agents)
+              .where(
+                and(
+                  eq(agents.companyId, issue.companyId),
+                  inArray(agents.id, distinctAssigneeIds),
+                ),
+              );
+            for (const assigneeAgent of assigneeRows) {
+              const assigneeTrust = resolveCoreTrustPreset({
+                companyId: issue.companyId,
+                agent: assigneeAgent,
+              });
+              if (
+                assigneeTrust.kind === "low_trust_review" ||
+                assigneeTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET
+              ) {
+                lowTrustAssigneeIds.add(assigneeAgent.id);
+              }
+            }
+          }
+        }
+
         for (const task of orderedTasks) {
           const proposedParentId = task.parentClientKey
             ? (createdByClientKey.get(task.parentClientKey)?.issueId ?? null)
@@ -6477,7 +6592,18 @@ export function issueThreadInteractionService(
             );
           }
 
+          const suggestedIssueId = shouldQuarantineSuggestedTasks ? randomUUID() : null;
           const createInput = {
+            ...(suggestedIssueId
+              ? {
+                  id: suggestedIssueId,
+                  sourceTrust: buildLowTrustSourceTrust({
+                    issueId: suggestedIssueId,
+                    runId: interaction.sourceRunId ?? null,
+                    agentId: proposerAgentId ?? sourceIssueRow?.sourceTrust?.sourceAgentId ?? null,
+                  }),
+                }
+              : {}),
             title: task.title,
             description: task.description ?? null,
             initialPlan: task.initialPlan ?? null,
@@ -6528,11 +6654,17 @@ export function issueThreadInteractionService(
             parentIssueId,
             parentIdentifier,
           });
-          createdWakeTargets.push({
-            id: createdIssue.id,
-            assigneeAgentId: createdIssue.assigneeAgentId ?? null,
-            status: createdIssue.status,
-          });
+          const holdWakeUntilPromotion =
+            shouldQuarantineSuggestedTasks &&
+            Boolean(createdIssue.assigneeAgentId) &&
+            !lowTrustAssigneeIds.has(createdIssue.assigneeAgentId!);
+          if (!holdWakeUntilPromotion) {
+            createdWakeTargets.push({
+              id: createdIssue.id,
+              assigneeAgentId: createdIssue.assigneeAgentId ?? null,
+              status: createdIssue.status,
+            });
+          }
         }
 
         const [updated] = await tx

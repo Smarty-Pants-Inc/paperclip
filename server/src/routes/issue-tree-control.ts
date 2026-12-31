@@ -571,16 +571,19 @@ export function issueTreeControlRoutes(
             // The snapshot may predate reopening a task or releasing another
             // pause. Current task state and remaining holds govern execution.
             if (await treeControlSvc.getActivePauseHoldGate(root.companyId, issue.id)) continue;
-            const interruptedRunId = pendingAtRelease.get(issue.id) ?? member.activeRunId;
+            const releasedRunId = pendingAtRelease.get(issue.id) ?? member.activeRunId;
             const owed = await treeControlSvc.findOwedPauseResume(root.companyId, issue.id);
-            if (owed?.turnStopped || (owed && owed.interruptedRunId === interruptedRunId)) {
+            if (owed?.turnStopped || (owed && owed.interruptedRunId === releasedRunId)) {
               interruptedMembers.push(issue.id);
               continue;
             }
-            if (interruptedRunId && await resumeClaimedPauseMember(db, {
+            if (releasedRunId && await resumeClaimedPauseMember(db, {
               companyId: root.companyId, issueId: issue.id, agentId: issue.assigneeAgentId,
-              interruptedRunId, wakeup: heartbeat.wakeup,
+              interruptedRunId: releasedRunId, wakeup: heartbeat.wakeup,
             })) continue;
+            const interruptedRunId = owed?.interruptedRunId ?? releasedRunId ?? null;
+            // Overlapping pauses: the run is resumed from the pause that stopped it, not from whichever was released last.
+            const resumeHoldId = owed?.holdId ?? hold.id;
             await heartbeat.wakeup(issue.assigneeAgentId, {
               source: "assignment",
               triggerDetail: "system",
@@ -588,7 +591,8 @@ export function issueTreeControlRoutes(
               payload: {
                 issueId: issue.id,
                 rootIssueId: root.id,
-                holdId: hold.id,
+                holdId: resumeHoldId,
+                ...(interruptedRunId ? { interruptedRunId } : {}),
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
@@ -598,7 +602,8 @@ export function issueTreeControlRoutes(
                 wakeReason: "issue_tree_resumed",
                 source: "issue.tree_resume",
                 rootIssueId: root.id,
-                holdId: hold.id,
+                holdId: resumeHoldId,
+                ...(interruptedRunId ? { interruptedRunId } : {}),
               },
             });
           } catch (error) {

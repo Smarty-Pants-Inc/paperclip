@@ -82,6 +82,15 @@ const personalConversationKinds = sql.join(
   sql`, `,
 );
 
+// Prepared board reads only: delegates and keys use the full actor predicate below.
+export function dashboardConversationConditionForBoard(
+  userId: string | ReturnType<typeof sql.placeholder> | null,
+  cloudSupportSession: boolean,
+): SQL<boolean> {
+  const personal = dashboardConversationCondition({ type: "board", userId: sql`${userId}` });
+  return cloudSupportSession ? sql<boolean>`(${personal} and ${issues.originKind} is distinct from 'skill_test')` : personal;
+}
+
 export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }): SQL<boolean> {
   if ("inboxDelegate" in actor && actor.inboxDelegate) {
     const { inboxDelegate, ...person } = actor;
