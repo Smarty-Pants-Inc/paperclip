@@ -32,6 +32,7 @@ import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbea
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
 import { PROMPT_SECTIONS_BEYOND_TASK_KEY, promptSectionsBeyondTask } from "../managed-ai-session-personal-use.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
+import { getHiddenSettings } from "../settings-visibility.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
 import { heartbeatExternalProvider } from "./external-provider.js";
 import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
@@ -566,13 +567,13 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     issueContext?.chatAssignedAgentId === agent.id
       ? issueContext.chatCommunicationGuidance
       : null;
-  // Use the standing chat owner's saved preferences, never worker text.
+  // Short menus always show the standard workspace, without changing the chat owner's saved choice.
   // Recovery retains the admitted choices instead of silently changing its prompt.
   const coordinatorWorkspace = agent.adapterType === "paperclip_runner" && isConversation(issueContext)
     && issueContext?.conversationUserId
     ? input.policy.recovering
       ? context.paperclipCoordinatorWorkspaceEnabled === true
-      : conversationOwnerPreference?.coordinatorWorkspaceEnabled === true
+      : getHiddenSettings().has("navigation.advanced") || conversationOwnerPreference?.coordinatorWorkspaceEnabled === true
     : false;
   context.paperclipCoordinatorWorkspaceEnabled = Boolean(coordinatorWorkspace);
   const savedPersonTimeZone = input.policy.recovering
