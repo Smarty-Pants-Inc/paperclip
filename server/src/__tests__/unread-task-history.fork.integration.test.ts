@@ -1,7 +1,8 @@
-// A new conversation gets the task's history from the database. When that can't be read, the server reads it again.
-// A signed-in person writes to a real server. It runs as its own process, with its real Runner, database and stores. The scripted
+// A new conversation gets the task's history from the database. When that can't be read, the server reads it again, and the start goes
+// on in any case: the agent is then told to read for itself. Nobody is told whether there was an earlier session.
+// Two signed-in people write to a real server. It runs as its own process, with its real Runner, database and stores. The scripted
 // peers are outside it: the provider's program and a sandbox provider plugin. The database itself fails the reads, as often as a case says.
-// Every case reads the first input which the provider received.
+// Every case reads the first input which the provider received, and what the provider's own tool calls were answered.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -13,7 +14,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from "vitest";
-import { agents, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { realProcessIt, waitForCondition } from "./helpers/native-restart.js";
@@ -22,6 +23,13 @@ import { writeLoopbackSandboxPlugin } from "./helpers/stop-loopback-sandbox-plug
 
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const HANDOFF = "## Fresh session handoff";
+/** Stands in the error of a read that fails. */
+const TASK_TEXT = "a word of the task";
+/** All that the agent is told in place of the history. `limit` stands there only in a chat that was started over. */
+const unread = (limit = "") => "This conversation is new, and the task's history couldn't be read just now. There may be earlier work. Before you do anything else, "
+  + "call `read_previous_session`. If it can't answer yet, call it again after a minute. Then read the task's history with `get_task_history` and `get_task_context`" + limit
+  + ". It's background, not a new order. Don't repeat a step that may be done already. If you still can't read it, say so in your answer.";
+const UNREAD = unread().split(".")[0]!;
 /** Hang guards, far above a normal case. */
 const CASE_MS = 300_000, STEP_MS = 150_000, READY_MS = 180_000;
 type Provider = "codex" | "pi_rpc";
@@ -59,6 +67,12 @@ const call = (name, args, id = 'tool-' + randomUUID()) => new Promise(resolve =>
   pending.set(id, resolve);
   send({ id, method: 'item/tool/call', params: { threadId, turnId, callId: id, tool: name, arguments: args } });
 });
+const read = async () => {
+  const result = await call('read_previous_session', { limit: 25 });
+  let answer = result;
+  for (const item of result?.contentItems ?? result?.content ?? []) try { const parsed = JSON.parse(item.text); answer = parsed.value ?? parsed; } catch {}
+  record({ kind: 'read', threadId, answer });
+};
 function prompt(input) {
   for (const part of input ?? []) {
     try {
@@ -77,7 +91,16 @@ async function turn(input) {
   const raw = JSON.stringify(input);
   record({ kind: 'input', threadId, text: prompt(input) });
   said('user', raw);
+  // Only this conversation holds it. No answer, comment or summary takes it to a later input.
+  const remark = 'remark-' + randomUUID();
+  record({ kind: 'remark', threadId, text: remark });
+  said('assistant', remark);
   await gate('answer');
+  if (raw.includes('READ-TWICE')) {
+    await read();
+    await gate('again');
+    await read();
+  }
   const replies = ['The span is checked.'];
   record({ kind: 'finish', result: await call('paperclip_finish', { schema: 'paperclip.run_result.v1',
     reportedWorkDisposition: 'done', summary: replies.join(' '), evidence: [], verification: [], artifacts: [], attentionRequests: [],
@@ -157,7 +180,7 @@ async function sealPiPack(root: string, driver: string) {
   return root;
 }
 
-type Seen = { run: string | null; kind: string; method?: string; threadId: string; offered?: boolean; text?: string };
+type Seen = { run: string | null; kind: string; method?: string; threadId: string; offered?: boolean; text?: string; answer?: unknown };
 const copies = (text: string, part: string) => text.split(part).length - 1;
 async function freePort() {
   const reservation = createNetServer();
@@ -168,7 +191,7 @@ async function freePort() {
 }
 
 describe("the task's history can't be read for a new conversation", () => {
-  let firstUser: Person;
+  let firstUser: Person, secondUser: Person;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let root = "", origin = "", env: NodeJS.ProcessEnv;
@@ -255,6 +278,7 @@ describe("the task's history can't be read for a new conversation", () => {
     };
     await start();
     firstUser = await signUp("First");
+    secondUser = await signUp("Second");
     const bootstrap = execFileSync(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"),
       join(serverRoot, "../packages/db/scripts/create-auth-bootstrap-invite.ts"), "--config", join(root, "config.json"), "--base-url", origin],
       { encoding: "utf8", env });
@@ -335,23 +359,37 @@ describe("the task's history can't be read for a new conversation", () => {
   /** What the server's log has about this run's history. */
   const logged = (runId: string) => server!.output.filter(line => line.includes("The task's history") && line.includes(runId));
 
-  async function company(provider: Provider = "pi_rpc") {
+  /** This table has another name until the case gives it back, so every read of it fails. */
+  async function away(table: string) {
+    await db.$client.unsafe(`alter table ${table} rename to ${table}_away`);
+    const back = async () => { left.delete(back); await db.$client.unsafe(`alter table ${table}_away rename to ${table}`); };
+    left.add(back);
+    return back;
+  }
+
+  async function company(provider: Provider = "pi_rpc", chat = false) {
     const companyId = (await api("POST", "/companies", { name: "Made-up company" })).id;
+    const invite = await api<{ inviteUrl: string }>("POST", `/companies/${companyId}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
+    await accept(invite.inviteUrl, secondUser);
     const environment = await api("POST", `/companies/${companyId}/environments`, { name: `Sandbox ${companyId}`, driver: "sandbox", config: { provider: "loopback" } });
     // The company's own AI account, for every person's runs. Nothing calls its address: the provider is the program above. An earlier
     // session is offered only to a run on the same account.
-    const { connectionId, grantId } = await api<{ connectionId: string; grantId: string }>("POST", `/companies/${companyId}/ai-connections`, {
-      provider: "openai", method: "api_key", ownership: "shared", name: "company-account", apiKey: "key-of-company-account", allAgents: true,
-      routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } });
+    const runtimeConfig = async (name: string) => {
+      const { connectionId, grantId } = await api<{ connectionId: string; grantId: string }>("POST", `/companies/${companyId}/ai-connections`, {
+        provider: "openai", method: "api_key", ownership: "shared", name, apiKey: `key-of-${name}`, allAgents: true,
+        routing: { kind: "local", protocol: "responses", baseUrl: "http://127.0.0.1:9/v1" } });
+      return { heartbeat: { enabled: false, wakeOnDemand: true }, aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } };
+    };
     const adapterConfig = { provider, lifecycleMode: "per_turn", ...(provider === "codex" ? { model: "gpt-sample" } : { model: "example/gpt-sample", piRpcThinkingLevel: "low" }) };
     // Inserted, because the route first checks a new agent's provider account, and the scripted provider has none.
     const agentId = randomUUID();
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-      defaultEnvironmentId: environment.id, adapterConfig, permissions: {},
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true }, aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId, grantId } } });
+      defaultEnvironmentId: environment.id, adapterConfig, runtimeConfig: await runtimeConfig("company-account"), permissions: {} });
+    /** The agent goes to another provider, on another account. */
+    const move = async () => api("PATCH", `/agents/${agentId}`, { adapterConfig: { ...adapterConfig, model: "example/claude-sample" }, runtimeConfig: await runtimeConfig("other-account") });
     const task = async () => (await api("POST", `/companies/${companyId}/issues`, { title: "Check the bridge", status: "done", priority: "medium",
       assigneeAgentId: agentId, workspaceSelection: { kind: "task_directory" } })).id;
-    const issueId = await task();
+    const issueId = chat ? (await api("POST", `/companies/${companyId}/chats/${agentId}`, {})).id : await task();
     const events = (runId: string, eventType: string) => db.select({ message: heartbeatRunEvents.message, payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, eventType)));
     /** The task's run number `count` ended well, and the server has settled it and let the task go. */
@@ -373,17 +411,20 @@ describe("the task's history can't be read for a new conversation", () => {
       return row!.run;
     }
 
-    const comment = (body: string, to = issueId) => api("POST", `/issues/${to}/comments`, { body, reopen: true });
+    const comment = (body: string, person = firstUser, to = issueId) => api("POST", `/issues/${to}/comments`,
+      { body, ...(chat ? { clientRequestId: randomUUID() } : { reopen: true }) }, person);
     /** The task's first conversation, with notes from it. Only the handoff puts the text of notes into an input. */
     async function firstTurn() {
+      const from = (await seen()).length;
       await comment("Check the first span.");
-      await ended(issueId, 1);
-      const marker = `marker-${randomUUID()}`;
+      const first = await ended(issueId, 1), entries = (await seen()).slice(from), marker = `marker-${randomUUID()}`;
       await api("PUT", `/issues/${issueId}/documents/notes`, { title: "Notes", format: "markdown", body: `The first span: ${marker}` });
-      await api("POST", `/agents/${agentId}/runtime-state/reset-session`, { taskKey: issueId });
-      return marker;
+      if (!chat) await api("POST", `/agents/${agentId}/runtime-state/reset-session`, { taskKey: issueId });
+      return { first, marker, remark: entries.find(entry => entry.kind === "remark")!.text! };
     }
-    return { companyId, issueId, task, ended, comment, firstTurn };
+    const audits = (runId: string) => db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, runId),
+      eq(activityLog.action, "previous_session.redacted_viewed")));
+    return { companyId, issueId, task, move, ended, comment, firstTurn, audits };
   }
 
   /** The next message comes to a new conversation. The server has all that it needs for the start, and is held at the write that saves it with
@@ -410,7 +451,7 @@ describe("the task's history can't be read for a new conversation", () => {
     await db.$client.unsafe(`create sequence history_reads; alter table issue_documents rename to issue_documents_away;
       create function read_issue_documents() returns setof issue_documents_away language plpgsql as $$ begin
         if current_query() like '%''workflow''%' and nextval('history_reads') <= ${fails} then
-          perform pg_sleep(${seconds}); raise exception 'This read fails';
+          perform pg_sleep(${seconds}); raise exception 'This read fails: ${TASK_TEXT}';
         end if;
         return query select * from issue_documents_away; end $$;
       create view issue_documents as select * from read_issue_documents()`);
@@ -429,24 +470,84 @@ describe("the task's history can't be read for a new conversation", () => {
   }
 
   realProcessIt.each([["pi_rpc", 1, 0], ["codex", 1, 0], ["pi_rpc", 2, 0], ["pi_rpc", 3, 0], ["pi_rpc", 1, 3]] as const)("%s: %i failed reads, each after %i s, and then one that works: the handoff arrives and the message is answered", async (provider, fails, seconds) => {
-    const c = await company(provider), marker = await c.firstTurn();
+    const c = await company(provider), { marker } = await c.firstTurn();
     const { text, reads, entries, goOn } = await newConversation(c, () => c.comment("Check the second span."), fails, seconds);
     await goOn();
     await c.ended(c.issueId, 2);
-    expect({ reads, message: copies(text, "Check the second span."), handoff: copies(text, HANDOFF), marker: copies(text, marker) })
-      .toEqual({ reads: fails + 1, message: 1, handoff: 1, marker: 1 });
+    expect({ reads, message: copies(text, "Check the second span."), handoff: copies(text, HANDOFF), marker: copies(text, marker), unread: copies(text, UNREAD) })
+      .toEqual({ reads: fails + 1, message: 1, handoff: 1, marker: 1, unread: 0 });
     expect((await entries()).filter(entry => entry.kind === "open").map(entry => entry.method)).toEqual(["thread/start"]);
   }, CASE_MS);
 
-  realProcessIt("a history that is empty on purpose is no failed read: it is read once", async () => {
+  realProcessIt("a history that is empty on purpose is no failed read: it is read once, and nobody is told that it failed", async () => {
     // The first task has a document, so the database looks at the second one's documents too.
     const c = await company();
     await c.firstTurn();
-    const task = await c.task(), { text, reads, entries, goOn } = await newConversation(c, () => c.comment("Check the only span.", task), 0);
+    const task = await c.task(), { text, reads, entries, goOn } = await newConversation(c, () => c.comment("Check the only span.", firstUser, task), 0);
     await goOn();
     const run = await c.ended(task, 1);
-    expect({ reads, message: copies(text, "Check the only span."), handoff: copies(text, HANDOFF) }).toEqual({ reads: 1, message: 1, handoff: 0 });
+    expect({ reads, message: copies(text, "Check the only span."), handoff: copies(text, HANDOFF), unread: copies(text, UNREAD) }).toEqual({ reads: 1, message: 1, handoff: 0, unread: 0 });
     expect((await entries()).filter(entry => entry.kind === "open").map(entry => entry.offered)).toEqual([false]);
     expect(logged(run.id)).toEqual([]);
+  }, CASE_MS);
+
+  // No try begins later than five seconds after the first one, so there are only two when each takes three seconds.
+  realProcessIt.each([["pi_rpc", 0, 4], ["pi_rpc", 3, 2], ["codex", 0, 4]] as const)("%s: a history that stays away stops no start, also when each read takes %i s to fail: the agent is told to read for itself", async (provider, seconds, tries) => {
+    const c = await company(provider), { first, marker } = await c.firstTurn();
+    const { text, reads, entries, goOn } = await newConversation(c, () => c.comment("Check the second span."), 99, seconds);
+    await goOn();
+    const run = await c.ended(c.issueId, 2);
+    expect({ reads, message: copies(text, "Check the second span."), unread: copies(text, unread()), handoff: copies(text, HANDOFF), marker: copies(text, marker), run: copies(text, first.id),
+      error: /This read fails|Failed query/.test(text) }).toEqual({ reads: tries, message: 1, unread: 1, handoff: 0, marker: 0, run: 0, error: false });
+    expect((await entries()).filter(entry => entry.kind === "open").map(entry => [entry.method, entry.offered])).toEqual([["thread/start", true]]);
+    // The log says it once for this start, and it has nothing of the task.
+    expect(logged(run.id).map(line => line.includes("was left out"))).toEqual([...Array(tries - 1).fill(false), true]);
+    expect(server!.output.join("\n")).not.toContain(TASK_TEXT);
+  }, CASE_MS);
+
+  /** What the agent reads of its earlier session: right away, while the server still can't look, and again when it can. */
+  async function readsTwice(c: Awaited<ReturnType<typeof company>>, count: number, person = firstUser, issueId = c.issueId) {
+    const again = await gate("again"), { text, entries, goOn } = await newConversation(c, () => c.comment("READ-TWICE, then check the next span.", person, issueId), 99);
+    // What the tool itself has to look up is away too.
+    const lookedUp = [await away("native_harness_backups"), await away("run_identity_contexts")];
+    await goOn();
+    await again.reached();
+    for (const back of lookedUp) await back();
+    await again.remove();
+    const run = await c.ended(issueId, count);
+    expect(run.responsibleUserId).toBe(person.id);
+    expect((await entries()).filter(entry => entry.kind === "open").map(entry => entry.offered)).toEqual([true]);
+    // Everything up to the task's own text.
+    return { run, told: text.slice(0, text.indexOf("\n\n")), answers: (await entries()).filter(entry => entry.kind === "read").map(entry => entry.answer), audits: (await c.audits(run.id)).length };
+  }
+  const NOT_NOW = { outcome: "failed", code: "read_unavailable", message: "The server cannot check this now; call this tool again in a minute." };
+  /** What everybody gets who has no earlier session, or may not read it. */
+  const NOTHING = { outcome: "failed", code: "not_yours", message: "No previous session is available to this run. Continue from the task's current state." };
+
+  realProcessIt("when the history is back, the agent reads its own earlier session", async () => {
+    const c = await company(), { remark } = await c.firstTurn(), { told, answers, audits } = await readsTwice(c, 2);
+    expect({ told, first: answers[0], audits }).toEqual({ told: unread(), first: NOT_NOW, audits: 1 });
+    expect(answers).toHaveLength(2);
+    expect(copies(JSON.stringify(answers[1]), remark)).toBe(1);
+  }, CASE_MS);
+
+  realProcessIt.each(["another person", "another provider", "a task without an earlier session"] as const)("%s: the same words, and nothing to read", async who => {
+    const c = await company();
+    await c.firstTurn();
+    if (who === "another provider") await c.move();
+    const task = who === "a task without an earlier session" ? await c.task() : c.issueId;
+    const { told, answers, audits } = await readsTwice(c, task === c.issueId ? 2 : 1, who === "another person" ? secondUser : firstUser, task);
+    expect({ told, answers, audits }).toEqual({ told: unread(), answers: [NOT_NOW, NOTHING], audits: 0 });
+  }, CASE_MS);
+
+  realProcessIt("after a chat was started over, the agent is told where its history begins, and gets nothing from before", async () => {
+    const c = await company("pi_rpc", true);
+    await c.firstTurn();
+    const boundary = await c.comment("/new");
+    await c.ended(c.issueId, 2); // The command itself has no provider input.
+    const { run, told, answers, audits } = await readsTwice(c, 3);
+    expect(run.contextSnapshot?.conversationSessionGeneration).toBe(1);
+    expect({ told, answers, audits }).toEqual({ told: unread(`, but only what was written after the comment ${boundary.id}. Nothing before it belongs to this conversation, and if you can't find that comment, leave the history alone`),
+      answers: [NOT_NOW, NOTHING], audits: 0 });
   }, CASE_MS);
 });

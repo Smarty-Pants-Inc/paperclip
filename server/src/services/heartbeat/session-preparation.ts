@@ -52,7 +52,7 @@ export interface HeartbeatSessionPreparationInput {
     freshByServer?: boolean;
     issueRef: (Pick<typeof issues.$inferSelect, "id"> & { projectId?: string | null }) | null;
     excludedHistoryIds?: ReadonlySet<string>;
-    issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> | null;
+    issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> & { conversationBoundaryCommentId?: string | null } | null; // Fork: also where a chat was started over
     taskProjectContext: (Pick<typeof projects.$inferSelect, "env"> & { id?: string }) | null;
     workspaceProjectContext: (Pick<typeof projects.$inferSelect, "updatedAt"> & { id?: string }) | null;
     wakeCommentId: string | null;
@@ -690,7 +690,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
-  }) : undefined;
+  }, issueContext?.conversationBoundaryCommentId) : undefined; // Fork: the start goes on also without the history
   const previousSessionParams =
     explicitResumeSessionParams ??
     (isCanonicalSessionIdForAdapter(
