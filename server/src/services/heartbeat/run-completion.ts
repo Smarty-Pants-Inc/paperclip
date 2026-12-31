@@ -191,9 +191,18 @@ interface RunCompletionOutput {
   outputProgressState: { pending: { bytes: number } | null };
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
+  completeNativeLog?: () => Promise<boolean>;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
+}
+
+/**
+ * Fork: an open object log has no size to record, and its row has none since the log was begun. A read of the ended run can have
+ * completed the log meanwhile, so an unknown size must not replace the one that the read recorded.
+ */
+function recordedLogEnd(handle: RunLogHandle | null, summary: { bytes: number | null; sha256?: string | null } | null) {
+  return handle?.store === "s3_segments" && summary?.bytes === null ? {} : { logBytes: summary?.bytes, logSha256: summary?.sha256 };
 }
 
 interface RunCompletionSession {
@@ -866,14 +875,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     let sealedExcerpts: Pick<RunCompletionOutput, "stdoutExcerpt" | "stderrExcerpt"> | undefined;
     if (handle) {
       await output.settleDeferredLogRecovery?.();
+      // Fork: a log that lacks committed events is not closed.
+      const whole = await output.completeNativeLog?.() ?? true;
       if (outcome === "succeeded" && handle.store === "s3_segments" && handle.logRef === canonicalLogRef &&
           handle.attemptId && output.excerptAttemptId === handle.attemptId && runLogExcerptsInS3Enabled()) {
         sealedExcerpts = { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt };
       }
       const excerpts = sealedExcerpts;
-      logSummary = await measureRunPhase("completion.output", () => excerpts
-        ? runLogStore.finalize(handle, { excerpts })
-        : runLogStore.finalize(handle));
+      logSummary = await measureRunPhase("completion.output", () => !whole
+        ? runLogStore.finalize(handle, { leaveOpen: true })
+        : excerpts
+          ? runLogStore.finalize(handle, { excerpts })
+          : runLogStore.finalize(handle));
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -1015,8 +1028,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       sessionIdAfter:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
       ...fields,
-      logBytes: logSummary?.bytes,
-      logSha256: logSummary?.sha256,
+      ...recordedLogEnd(handle, logSummary),
       logCompressed: logSummary?.compressed ?? false,
     };
     const deferFailedStatusBroadcast = outcome === "failed";
@@ -1065,10 +1077,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           eq(heartbeatRuns.companyId, run.companyId),
           eq(heartbeatRuns.agentId, run.agentId),
         );
-        persistedRun = await db
+        const lateWrite = (patch: typeof finalRunPatch, condition: SQL | undefined) => db
           .update(heartbeatRuns)
           .set({
-            ...finalRunPatch,
+            ...patch,
             // Fork: this result was built from a read of the run before another path closed it. What was stored since then stays, such as the
             // receipts that say which messages the turn's replies answered.
             resultJson: keepStoredSinceRead(latestRun?.resultJson, preserveWorkspaceRestoreRecoveryMetadataSql(
@@ -1078,9 +1090,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             finishedAt: terminalRun.finishedAt ?? finalRunPatch.finishedAt,
             updatedAt: new Date(),
           })
-          .where(and(sameTerminalRun, writeCondition ?? runLogContentNotDeletedSql))
+          .where(and(sameTerminalRun, condition))
           .returning()
           .then((rows) => rows[0] ?? null);
+        // Fork: a read of the ended run can have taken the log over since this controller closed it (native-run-log-recovery.ts). The row
+        // then has a size, or names another writer. What was closed here is not the log's end any more, so only the rest is written.
+        const ownLog = handle?.store !== "s3_segments" ? undefined
+          : and(isNull(heartbeatRuns.logBytes), writeCondition ? undefined : isNull(heartbeatRuns.logExcerptRef));
+        persistedRun = await lateWrite(finalRunPatch, and(writeCondition ?? runLogContentNotDeletedSql, ownLog)) ?? (ownLog
+          ? await lateWrite({ ...finalRunPatch, ...excerpts, logExcerptRef: undefined, logBytes: undefined, logSha256: undefined }, runLogContentNotDeletedSql)
+          : null);
         // A person may delete the run's content once it is published terminal.
         // The late result then brings only its accounting fields and exit status.
         if (!persistedRun) {
@@ -2115,7 +2134,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (handle) {
       try {
         await output.settleDeferredLogRecovery?.();
-        logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
+        const whole = await output.completeNativeLog?.() ?? true;
+        logSummary = await measureRunPhase("completion.output", () => whole
+          ? runLogStore.finalize(handle)
+          : runLogStore.finalize(handle, { leaveOpen: true }));
       } catch (finalizeErr) {
         logger.warn(
           { err: finalizeErr, runId },
@@ -2194,8 +2216,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         },
       }),
       ...fields,
-      logBytes: logSummary?.bytes,
-      logSha256: logSummary?.sha256,
+      ...recordedLogEnd(handle, logSummary),
       logCompressed: logSummary?.compressed ?? false,
     };
     const failedRunReportOptions = {
