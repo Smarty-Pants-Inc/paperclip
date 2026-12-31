@@ -4,7 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect } from "vitest";
-import { agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, issueComments,
+import { runIdentityContexts, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, executionWorkspaces, issueComments,
   issueRecoveryActions, nativeHarnessBackups } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { warmRetirementSaveWait } from "./native-session-executor.js";
@@ -152,7 +152,12 @@ describeEmbeddedPostgres("a message carried into a replacement workspace", () =>
     }
     expect(retry.status, retry.error ?? "").toBe("succeeded");
     if (other) {
-      expect(retry.responsibleUserId).toBe(sender);
+      // The earlier unanswered comment can steer the run again. Check who opened the
+      // conversation with this message, not who was responsible when the run ended.
+      const [instruction] = await db.select().from(runIdentityContexts).where(and(
+        eq(runIdentityContexts.runId, retry.id), eq(runIdentityContexts.messageId, sent.body.id),
+        eq(runIdentityContexts.cause, "instruction")));
+      expect(instruction).toMatchObject({ status: "accepted", responsibleUserId: sender });
       const prompt = (await t.turns()).at(-1)!.text;
       expect(prompt).toContain("March was checked.");
       expect(prompt).not.toContain("Unposted draft");
