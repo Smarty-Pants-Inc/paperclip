@@ -41,11 +41,17 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
+import { sandboxStopCapability } from "../sandbox-stop-capability.js";
 import { stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
+  SANDBOX_DESTROY_PENDING,
   hasStopOnlyCleanup,
+  heldDestroyDue,
+  sameOrdinaryStopSql,
+  stopOnlyOnRetry,
   settleStopOnlyCleanup,
+  stopReplacesRefusedDestroy,
 } from "../sandbox-stop-and-retain.js";
 import { discoverSettledNativeRunProcesses, inspectSettledNativeRunProcess, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
 import { portableTaskPreparationLeaseId } from "../plugin-task-ownership.js";
@@ -1672,14 +1678,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   async function claimPendingCleanupRetryAttempt(
     leaseId: string,
     expectedAttempts: number,
+    heldDestroy: typeof environmentLeases.$inferSelect | undefined,
     manualAttempt?: { previousId: unknown },
-  ): Promise<{ attemptId: string; metadata: Record<string, unknown> } | null> {
+  ): Promise<{ attemptId: string; metadata: Record<string, unknown>; failureReason: string | null } | null> {
     const now = new Date();
     const attemptId = randomUUID();
     const controller = await currentControllerProcess();
     const claimed = await db
       .update(environmentLeases)
       .set({
+        // Re-enter the guarded destroy only on the winning claim. Keep the
+        // hold and stop intact until that check actually succeeds.
+        ...(heldDestroy && { failureReason: SANDBOX_DESTROY_PENDING }),
         metadata: sql`jsonb_set(${pendingCleanupMetadataObjectSql()}, array[${PENDING_CLEANUP_ATTEMPTS_METADATA_KEY}], to_jsonb(${expectedAttempts + 1}::int), true)
           || ${JSON.stringify({ ...(manualAttempt ? { pendingCleanupManualAttemptId: randomUUID() } : {}),
             pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
@@ -1694,12 +1704,19 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           eq(environmentLeases.id, leaseId),
           eq(environmentLeases.status, "pending_cleanup"),
           sql`${pendingCleanupAttemptsSql()} = ${expectedAttempts}`,
+          heldDestroy ? and(sameOrdinaryStopSql(heldDestroy),
+            sql`${environmentLeases.metadata}->'savedCopyHold' = ${JSON.stringify(heldDestroy.metadata!.savedCopyHold)}::jsonb`,
+            sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+              and ${heartbeatRuns.status} in ('queued', 'scheduled_retry', 'running'))`,
+            sql`not exists (select 1 from environment_leases peer where peer.id <> ${environmentLeases.id}
+              and peer.provider = ${environmentLeases.provider} and peer.provider_lease_id = ${environmentLeases.providerLeaseId}
+              and peer.status in ('active', 'retained', 'pending_cleanup'))`) : undefined,
           manualAttempt ? sql`coalesce(${environmentLeases.metadata}->'pendingCleanupManualAttemptId', 'null'::jsonb) is not distinct from ${JSON.stringify(manualAttempt.previousId ?? null)}::jsonb` : undefined,
           pendingCleanupRetryDueSql(Boolean(manualAttempt)),
         ),
       )
-      .returning({ metadata: environmentLeases.metadata });
-    return claimed[0] ? { attemptId, metadata: claimed[0].metadata ?? {} } : null;
+      .returning({ metadata: environmentLeases.metadata, failureReason: environmentLeases.failureReason });
+    return claimed[0] ? { attemptId, metadata: claimed[0].metadata ?? {}, failureReason: claimed[0].failureReason } : null;
   }
 
   // Atomically claim the one-time cap warning for a lease. The update only
@@ -2074,8 +2091,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     let claimedAny = false;
     const sweepRow = async (row: Awaited<ReturnType<typeof selectPage>>[number]) => {
       if (pendingCleanupAttemptsInFlight.has(row.id)) return;
-      if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
-      if (!hasStopOnlyCleanup(row) && await nativeWorkspaceExportPendingForLease(db, row)) {
+      const heldDestroy = heldDestroyDue(row) && (!reusableSandboxKeptAfterReplacement(row) || reusableSandboxRetired(row))
+        ? row : undefined;
+      const destroy = Boolean(heldDestroy) || !stopOnlyOnRetry(row);
+      if (destroy && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
+      if (destroy && await nativeWorkspaceExportPendingForLease(db, row)) {
         await deferPendingCleanupLease(row.id, deferMs);
         return;
       }
@@ -2123,7 +2143,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const workerReady = environmentRuntime.isPendingCleanupWorkerReady
         ? await environmentRuntime.isPendingCleanupWorkerReady({
             environment,
-            lease,
+            lease: heldDestroy ? { ...lease, failureReason: SANDBOX_DESTROY_PENDING } : lease,
           })
         : true;
       if (!workerReady) {
@@ -2145,20 +2165,21 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // cannot start another attempt while this one holds the cleanup lease.
       // The deadline survives a server restart; the counter saturates at the
       // escalation threshold while attempt identities remain unique.
-      const claim = await claimPendingCleanupRetryAttempt(row.id, attempts,
+      const claim = await claimPendingCleanupRetryAttempt(row.id, attempts, heldDestroy,
         manualRetry ? { previousId: metadata.pendingCleanupManualAttemptId } : undefined);
       if (!claim) return;
       const claimed = claim.attemptId;
       // Fork: judge the row as claimed. Another server can have marked it since it was read above.
       lease.metadata = claim.metadata;
+      lease.failureReason = claim.failureReason;
       // Fork: a replaced box can be in use again since it was handed to this cleanup.
       if (!opts?.environmentRetry && reusableSandboxRetired(lease) && await handBackReplacedSandboxInUse(db, lease, claimed)) return;
-      if (environment && !opts?.environmentRetry && !hasStopOnlyCleanup(lease)
+      if (environment && !opts?.environmentRetry && !stopOnlyOnRetry(lease)
         && reusableSandboxKeptAfterReplacement(lease) && !reusableSandboxRetired(lease)) {
         await environmentsSvc.releaseLease(row.id, "retained", { expectedPendingCleanupAttemptId: claimed, cleanupStatus: "success" });
         return;
       }
-      const useRecordedTeardown = isOrphanEphemeralLease || !environment || hasStopOnlyCleanup(lease) ||
+      const useRecordedTeardown = isOrphanEphemeralLease || !environment || stopOnlyOnRetry(lease) ||
         (metadata.driver === "plugin" && metadata.pluginLeaseCleanupMethod === "release");
       pendingCleanupAttemptsInFlight.add(row.id);
       let activeRenewal: Promise<void> | null = null;
@@ -2194,20 +2215,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           const receipt = await environmentRuntime.retryPendingSandboxTeardown({
             environment,
             lease,
+            operatorDiscard: Boolean(opts?.environmentRetry),
           });
-          const stopOnly = hasStopOnlyCleanup(lease);
+          const stopOnly = stopOnlyOnRetry(lease);
           const released = stopOnly
             ? await settleStopOnlyCleanup(db, lease, { attemptId: claimed, receipt })
             : await environmentsSvc.releaseLease(lease.id, "expired", {
             expectedPendingCleanupAttemptId: claimed,
             cleanupStatus: "success",
             failureReason: "pending_cleanup_retry",
+            savedCopyHoldEnd: opts?.environmentRetry ? "environment_delete"
+              : sandboxStopCapability(lease, dependencies.pluginWorkerManager) === "unsupported" ? "stop_unsupported" : "save_readable",
             remoteExecutionTermination: remoteTerminationReceipt(lease, receipt),
           });
-          // A destroy the unsaved-session guard turned into a stop kept the sandbox and
-          // its files: count and report a removal for it only on a destroyed receipt.
-          const guardStop = stopOnly && (lease.metadata?.sandboxStopAndRetain as { warmSessionBackupOwed?: unknown } | undefined)
-            ?.warmSessionBackupOwed === true;
+          // A refused destroy that became a stop kept the sandbox and its files:
+          // count and report a removal for it only on a destroyed receipt.
+          const guardStop = stopOnly && stopReplacesRefusedDestroy(lease);
           const terminationState = (released?.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state;
           if (released && (!guardStop || terminationState === "destroyed")) {
             destroyed += 1;
@@ -2238,7 +2261,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           await environmentsSvc.releaseLease(lease.id, "pending_cleanup", {
             expectedPendingCleanupAttemptId: claimed,
             cleanupStatus: "failed",
-            failureReason: "pending_cleanup_retry",
+            failureReason: claim.failureReason === SANDBOX_DESTROY_PENDING ? SANDBOX_DESTROY_PENDING : "pending_cleanup_retry",
           });
         }
         // Log a constant errorKind only. The exception can carry a credential in

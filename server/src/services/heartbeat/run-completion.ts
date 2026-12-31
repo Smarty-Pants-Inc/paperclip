@@ -2994,7 +2994,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...controllerLeaseLossResultJson(signal),
       ...reviewedChatBindingDenialResultJson(outerErr),
       ...(remoteWorkspaceRestoreFailure ? { remoteWorkspaceRestore: {
-        step: remoteWorkspaceRestoreFailure.step, retryable: remoteWorkspaceRestoreFailure.retryable } } : {}),
+        step: remoteWorkspaceRestoreFailure.step, retryable: remoteWorkspaceRestoreFailure.retryable, beginsAnew: remoteWorkspaceRestoreFailure.beginsAnew } } : {}),
       ...(!providerDispatchStarted
         ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
         : {}),

@@ -10,7 +10,7 @@ import {
   isProjectDerivedWorkspaceBindingStale,
 } from "./project-move-workspace-reconciliation.js";
 import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding } from "@paperclipai/shared";
-import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
+import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspaceForClose, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
 import { inspectPluginWorkspace, removePluginWorkspace, restorePluginWorkspace, pluginWorkspaceSupportsMergeAncestry, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { pluginWorkspaceReservationHasUsers } from "./plugin-workspace-reservations.js";
 import { acquireExecutionWorkspaceLifecycleLock, withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
@@ -1563,9 +1563,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   const destroyRemoteLease: DestroyRemoteWorkspaceLease = input => opts.destroyRemoteWorkspaceLease
     ? opts.destroyRemoteWorkspaceLease(input)
     : import("./environment-runtime.js").then(({ environmentRuntimeService }) => environmentRuntimeService(db).destroyRemoteWorkspaceLease(input));
-  async function inspectWorkspace(workspace: ExecutionWorkspace, recoveryPullRequest?: { number: number; headSha: string }) {
+  async function inspectWorkspace(workspace: ExecutionWorkspace, recoveryPullRequest?: { number: number; headSha: string }, interactive = false) {
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
-      const state = await inspectRemoteWorkspacePersistence(db, workspace);
+      const state = await inspectRemoteWorkspaceForClose(db, workspace, opts.pluginWorkerManager, interactive);
       return { statusInspectionSucceeded: state.ready, warnings: state.reason ? [state.reason] : [], git: null };
     }
     if (workspace.providerType !== "plugin") return (opts.inspectGitCloseReadiness ?? inspectGitCloseReadiness)(workspace);
@@ -3592,7 +3592,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         git,
         warnings: gitWarnings,
         statusInspectionSucceeded,
-      } = await inspectWorkspace(executionWorkspace);
+      } = await inspectWorkspace(executionWorkspace, undefined, true);
       const { deliveryState } = await assessDelivery(workspace, git);
       const warnings = [...gitWarnings];
       const blockingReasons: string[] = [];

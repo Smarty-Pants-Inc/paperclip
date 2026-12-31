@@ -443,6 +443,7 @@ import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from 
 import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
+import { conversationOpenedElsewhere } from "./conversation-opened-elsewhere.fork.js";
 import { inspectPriorRemoteSandboxLeases, nativeRunNeverOpened, nativeRunStartNeverReachedRunner } from "./native-never-opened-run.js";
 import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { traceSearchReady } from "./trace-search-tool.js";
@@ -2952,6 +2953,10 @@ async function warmSandboxTerminated(db: Db, entry: GivenUpWarmOwner): Promise<b
   });
 }
 
+async function openedInAnotherSandbox(db: Db, { companyId, runId, normalizedSessionId, providerLeaseId }: WarmNativeSession): Promise<boolean> {
+  return Boolean(providerLeaseId) && conversationOpenedElsewhere(db, { companyId, runId, normalizedSessionId, providerLeaseId: providerLeaseId! });
+}
+
 async function warmRunnerPortTakenBySuccessor(db: Db, entry: WarmNativeSession): Promise<boolean> {
   if (!entry.providerLeaseId || !entry.environmentId) return false;
   const [owner] = await db.select({ finishedAt: heartbeatRuns.finishedAt,
@@ -3080,7 +3085,14 @@ async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: 
     logger.warn({ err: proofError, runId: entry.runId }, "could not read the warm session's sandbox lease");
     return false;
   }
-  return db && allowUnsettledStop ? stopRetainedRunnerOfFinishedOwner(entry, error, db) : false;
+  if (!db) return false;
+  if (allowUnsettledStop && await stopRetainedRunnerOfFinishedOwner(entry, error, db)) return true;
+  // Fork: no save from here is accepted any more once the conversation goes on in another sandbox. Each further try would only
+  // upload one, for as long as no provider confirms this sandbox's end.
+  return openedInAnotherSandbox(db, entry).catch(proofError => {
+    logger.warn({ err: proofError, runId: entry.runId }, "could not read whether the conversation went on in another sandbox");
+    return false;
+  });
 }
 
 function warmCloseFailureEvidence(entry: WarmNativeSession, error: unknown, inspection: SandboxSessionRunnerInspection | null) {
@@ -17076,7 +17088,8 @@ async function executePaperclipNativeSessionAttempt(
         companyId: input.execution.binding.companyId,
         runId: prior.runId,
         currentProviderLeaseId: sandboxProviderLeaseId(input.runnerExecutionTarget) ?? undefined,
-      });
+      // Fork: no provider need have confirmed the old sandbox's end, once the conversation has gone on in another one.
+      }) || await openedInAnotherSandbox(input.db, prior);
     }
   }
   if (input.useRunnerd) {

@@ -84,6 +84,7 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
       stream.on("error", onStreamError);
       return {
         stream,
+        ...(input.singleAttempt && { objectSize: stat.size }),
         contentLength,
         lastModified: stat.mtime,
       };

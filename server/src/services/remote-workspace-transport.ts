@@ -262,6 +262,8 @@ export class RemoteWorkspacePreparationTimeoutError extends RemoteWorkspaceOpera
 }
 
 export const REMOTE_WORKSPACE_RESTORE_FAILED_CODE = "remote_workspace_restore_failed";
+/** Fork: the cause when a start puts nothing into its sandbox, because the only copy of newer files may be there. */
+export const NEWER_FILES_IN_SANDBOX = "remote_workspace_newer_files_in_sandbox";
 
 /** Where restoring a saved workspace into a new allocation stopped. */
 export type RemoteWorkspaceRestoreStep = "snapshot_lookup" | "snapshot_download" | "sandbox_restore";
@@ -275,6 +277,9 @@ export type RemoteWorkspaceRestoreStep = "snapshot_lookup" | "snapshot_download"
  */
 export class RemoteWorkspaceRestoreError extends Error {
   readonly code = REMOTE_WORKSPACE_RESTORE_FAILED_CODE;
+  /** Fork: this start left its sandbox alone, and had begun a new conversation, as changed settings ask for. So does its retry, which
+   * would else be held to the old one and refused. */
+  beginsAnew = false;
 
   constructor(readonly step: RemoteWorkspaceRestoreStep, readonly retryable: boolean, cause: unknown) {
     super(`${REMOTE_WORKSPACE_RESTORE_FAILED_CODE}: step=${step}; ${remoteWorkspaceRestoreFailureDetail(step, cause)}`);

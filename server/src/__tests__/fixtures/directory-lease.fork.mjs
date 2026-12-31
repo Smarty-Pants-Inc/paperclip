@@ -40,7 +40,8 @@ runWorker(definePlugin({
     await writeFile(join(remoteCwd, "owner"), runId, { flag: "wx" });
     return { providerLeaseId, metadata: { remoteCwd } };
   },
-  async onEnvironmentDestroyLease({ leaseMetadata }) {
+  async onEnvironmentDestroyLease({ leaseMetadata, providerLeaseId }) {
     await rename(leaseMetadata.remoteCwd, `${leaseMetadata.remoteCwd}.retired`);
+    return { providerLeaseId, state: "destroyed" };
   },
 }), import.meta.url);

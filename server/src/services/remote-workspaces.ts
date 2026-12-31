@@ -39,7 +39,7 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./r
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
-  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, isRemoteWorkspaceCloneRefusedError, isRepositoryNotInSaveError, type RemoteWorkspaceRestoreStep,
+  requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, NEWER_FILES_IN_SANDBOX, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, isRemoteWorkspaceCloneRefusedError, isRepositoryNotInSaveError, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
@@ -64,6 +64,7 @@ import {
 } from "./remote-workspace-unchanged-release.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 import { offerRetryWithout, REMOTE_WORKSPACE_SAVE_MISSING } from "./remote-workspace-missing-save-reason.fork.js";
+import { boxLeftBehind } from "./remote-workspace-saved-copy.js";
 import { askedByRetry, currentMissingSave, findOlderSave, hasAnotherFolder, isThereAfterAll, lookedBefore, recordFetchedRepositories, recordMissingSave, setMissingSaveAside, type MissingSave } from "./remote-workspace-missing-save.fork.js";
 
 export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
@@ -623,7 +624,7 @@ async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: 
   authority: RemoteWorkspaceAuthority, saved: NonNullable<Awaited<ReturnType<typeof getWorkspaceSnapshot>>>, directory: string) {
   const { companyId, objectKey } = saved, storage = input.storage ?? getStorageService();
   if (await isThereAfterAll(storage, saved)) return "as_before";
-  const older = await findOlderSave(input.db, storage, saved);
+  const { older, passedOver } = await findOlderSave(input.db, storage, saved);
   const askedByPerson = await askedByRetry(input.db, { companyId, runId: input.runId, snapshotId: saved.id });
   const decided = older !== null || askedByPerson || await hasAnotherFolder(input.db, storage, saved);
   // All this takes a while. Somebody can have brought the object back meanwhile, or have stopped the run.
@@ -634,7 +635,7 @@ async function withoutMissingSave(input: { db: Db; workspace: Workspace; runId: 
   }
   const answer = await input.db.transaction(async tx => {
     await lockWorkspaceRunParents(tx, companyId, input.runId, input.issueId);
-    return setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, lease: input.lease, askedByPerson });
+    return setMissingSaveAside(tx, { workspace: input.workspace, authority, runId: input.runId, directory, objectKey, older, passedOver, lease: input.lease, askedByPerson });
   });
   if (answer === "many_at_once") logger.error({ companyId, workspaceId: input.workspace.id, runId: input.runId, snapshotId: saved.id },
     "Many saved workspaces are missing in the store within an hour, so this task waits for a person's Retry. Check whether the storage settings were changed");
@@ -674,6 +675,12 @@ export async function prepareRemoteWorkspace(input: {
   if (initial.location && !sameAllocation && initial.dirty) {
     throw conflict("The prior workspace has unsaved work; recover it before replacing its allocation.",
       { code: "remote_workspace_prior_allocation_unsaved" });
+  }
+  // Fork: this sandbox has files of a save that the workspace went on without, maybe just now. Nothing is put over them: the retry
+  // stops this sandbox with its files, as every start does with one that was left behind, and goes on in another one.
+  if (!sameAllocation && target.transport === "sandbox" && currentMissingSave(input.workspace.metadata)
+    && await boxLeftBehind(input.db, input.lease)) {
+    throw new RemoteWorkspaceRestoreError("sandbox_restore", !initial.dirty, new Error(NEWER_FILES_IN_SANDBOX));
   }
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;

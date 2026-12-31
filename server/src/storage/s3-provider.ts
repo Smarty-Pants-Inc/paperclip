@@ -249,7 +249,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   if (!region) throw unprocessable("S3 storage region is required");
 
   const prefix = normalizePrefix(config.prefix);
-  const client = new S3Client({
+  const clientOptions = () => ({
     region,
     endpoint: config.endpoint,
     forcePathStyle: Boolean(config.forcePathStyle),
@@ -258,6 +258,17 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
       httpsAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
     },
   });
+  const client = new S3Client(clientOptions());
+  // A caller with a per-request allowance must reserve again for any retry.
+  // Do not install the timeout retries or reopen interrupted bodies on this client. After a refused key it only asks for the key
+  // again, and the caller's next request has the new one.
+  let once: S3Client | undefined;
+  const singleAttemptClient = () => {
+    const single = new S3Client({ ...clientOptions(), maxAttempts: 1 });
+    refreshS3CredentialsOnRejection(single, { unnamed: true });
+    return single;
+  };
+  const readClient = (single?: boolean) => single ? (once ??= singleAttemptClient()) : client;
   retryS3RequestTimeouts(client);
   refreshS3CredentialsOnRejection(client);
   // File sources carry Content-MD5 as their integrity check. Send plain bodies
@@ -406,7 +417,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     async getObject(input): Promise<GetObjectResult> {
       const key = buildKey(prefix, input.objectKey);
       try {
-        const output = await sendThroughStorageOutage(() => withS3FailureDiagnostics("get_object", () => client.send(
+        const read = () => withS3FailureDiagnostics("get_object", () => readClient(input.singleAttempt).send(
           new GetObjectCommand({
             Bucket: bucket,
             Key: key,
@@ -414,7 +425,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             ...(input.versionId !== undefined ? { VersionId: input.versionId } : {}),
           }),
           { abortSignal: input.signal },
-        ), input.signal), input.signal);
+        ), input.signal);
+        const output = await (input.singleAttempt ? read() : sendThroughStorageOutage(read, input.signal));
 
         // A pinned read must be served from that version, never from the latest.
         if (input.versionId !== undefined && output.VersionId !== input.versionId) {
@@ -437,12 +449,14 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           }
           return observeBodyFailures(await toReadableStream(resumed.Body), resumed, resumeSignal);
         };
-        const stream = etag && end !== undefined
+        const stream = !input.singleAttempt && etag && end !== undefined
           ? observeBodyFailures(resumableBody(first, reopen, end - start + 1, input.signal), output, input.signal)
           : first;
         if (input.signal) addAbortSignal(input.signal, stream);
         return {
           stream,
+          ...(input.singleAttempt && { objectSize: output.ContentRange
+            ? Number(output.ContentRange.split("/")[1]) : output.ContentLength }),
           contentType: output.ContentType,
           contentLength: output.ContentLength,
           etag: output.ETag,
@@ -459,7 +473,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     async headObject(input): Promise<HeadObjectResult> {
       const key = buildKey(prefix, input.objectKey);
       try {
-        const output = await sendThroughStorageOutage(() => withS3FailureDiagnostics("head_object", () => client.send(
+        const read = () => withS3FailureDiagnostics("head_object", () => readClient(input.singleAttempt).send(
           new HeadObjectCommand({
             Bucket: bucket,
             Key: key,
@@ -467,7 +481,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             ...(input.storeSum ? { ChecksumMode: "ENABLED" as const } : {}),
           }),
           { abortSignal: input.signal },
-        ), input.signal), input.signal);
+        ), input.signal);
+        const output = await (input.singleAttempt ? read() : sendThroughStorageOutage(read, input.signal));
 
         return {
           exists: true,

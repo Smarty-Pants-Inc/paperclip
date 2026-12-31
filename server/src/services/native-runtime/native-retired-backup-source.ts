@@ -3,6 +3,7 @@ import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { readSavedCopyHold, wasHeldForItsSave } from "../remote-workspace-saved-copy-hold.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { hasConfirmedSandboxStopAndRetain, hasStopOnlyCleanup, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
@@ -77,8 +78,10 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if (!predecessors) return false;
     const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
     // Done, Cancelled, or a destroy after the turn, retires the reusable lease even when the provider stops rather than destroys the sandbox.
+    // Fork: also when it was kept first, until its workspace's save had been read. The cleanup that ended it then gives a reason of its own.
     const obsoleteStopped = lease.status === "expired"
-      && ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(lease.failureReason ?? "")
+      && (["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "paperclip_runner_destroy_after_turn"].includes(lease.failureReason ?? "")
+        || lease.failureReason === "pending_cleanup_retry" && wasHeldForItsSave(lease.metadata))
       && termination?.state === "stopped" && typeof termination.confirmedAt === "string" && Number.isFinite(Date.parse(termination.confirmedAt))
       && hasRemoteTerminationReceipt(lease) && !(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.currentRunId),
@@ -86,6 +89,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
       )).limit(1)).length;
     const destroyed = ["expired", "failed"].includes(lease.status) && hasRemoteTerminationReceipt(lease)
       && termination?.state === "destroyed";
+    // Fork: given up as well, and kept only because its workspace's save can't be read back. The provider confirmed its end.
+    const heldEnded = lease.status === "released" && readSavedCopyHold(lease.metadata) !== null && hasRemoteTerminationReceipt(lease);
     let stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
     // Fork: another task of the agent, in the same folder, can have been the last to use this sandbox. The newest row has that
     // session's stamp then. This session's is on the newest row of its own in the same verified chain, and the proof below is the same.
@@ -104,7 +109,7 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
         lease.issueId && previous.issueId === lease.issueId &&
         (!stamp || stamp.normalizedSessionId === input.normalizedSessionId && stamp.runnerInstanceId === input.manifest.runnerInstanceId)
         // Also when the follower's box was given up since: its end is confirmed as well, and the proof below is the same.
-        && (destroyed || obsoleteStopped || await settledRestoreHoldRetiresSource(db, lease))) {
+        && (destroyed || obsoleteStopped || heldEnded || await settledRestoreHoldRetiresSource(db, lease))) {
       const final = readNativeHarnessBackupStamp(previous.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
       if (!final || final.manifestSha256 !== input.manifestSha256 || (stamp && (final.sessionScopeSha256 !== stamp.sessionScopeSha256 ||
           Date.parse(final.completedAt) <= Date.parse(stamp.completedAt)))) return false;

@@ -9,7 +9,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
-import { prepareOwedWarmSandboxStop } from "../sandbox-stop-and-retain.js";
+import { hasStopOnlyCleanup, prepareOwedWarmSandboxStop } from "../sandbox-stop-and-retain.js";
 import { homeLeftOutHeld } from "../home-left-out.fork.js";
 import { durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { errorWord } from "./native-harness-backup-store-check.fork.js";
@@ -64,6 +64,13 @@ async function stopInstead(db: Db, lease: Sandbox, removal: string): Promise<voi
     "a sandbox is kept: it has the last copy of a conversation whose save is gone");
 }
 
+/** This removal had put off a stop that the sandbox owes. Refused, it hands the sandbox back to that stop. */
+async function returnToStop(db: Db, lease: Sandbox): Promise<void> {
+  if (!hasStopOnlyCleanup(lease)) return;
+  const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
+  if (row) await prepareOwedWarmSandboxStop(db, row, { claimAttemptId: lease.metadata?.pendingCleanupAttemptId });
+}
+
 /** Whether the lease is still the one that the caller decided about, and nobody else has begun to use its sandbox. */
 async function unchanged(db: Db, lease: Sandbox): Promise<boolean> {
   const attempt = lease.metadata?.pendingCleanupAttemptId;
@@ -106,6 +113,7 @@ export async function savesOpenedBeforeRemoval(db: Db, lease: Sandbox, removal: 
     logger.error({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId, runId: lease.heartbeatRunId, companyId: lease.companyId,
       backupIds: saves.map(save => save.backupId), removal, reason },
     "native_harness_storage_save_not_opened: a saved conversation could not be fetched and opened, so its sandbox is kept");
+    await returnToStop(db, lease);
     return "keep";
   }
 }
