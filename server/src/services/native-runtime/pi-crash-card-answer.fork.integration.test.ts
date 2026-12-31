@@ -1,5 +1,5 @@
 // Fork: the provider ended before it opened the task's saved conversation, while the task waited for a person's answer to a card. The
-// answer is heard once. The system holds such a task for a while and then blocks it for a person: the answer was
+// answer goes on in that conversation, once. The system holds such a task for a while and then blocks it for a person: the answer was
 // accepted then, but its start was cancelled, and it reached nobody.
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
@@ -9,7 +9,7 @@ import { and, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, agentWakeupRequests, heartbeatRuns, issueRelations, issues, issueThreadInteractions } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueRelations, issues, issueThreadInteractions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -27,6 +27,7 @@ describeEmbeddedPostgres("a person's answer to a card on a task whose provider e
 
   /** The task is in review and waits for the answer. `handedOver`: the system's time for it is over, and the task is blocked. */
   async function waitingTask(handedOver: boolean) {
+    let person = "";
     const t = await open("workspace");
     await t.db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.agentId));
     await t.db.update(issues).set({ status: "in_review" }).where(eq(issues.id, t.issueId));
@@ -40,7 +41,7 @@ describeEmbeddedPostgres("a person's answer to a card on a task whose provider e
     const api = express();
     api.use(express.json());
     api.use((req, _res, next) => {
-      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId], isInstanceAdmin: false,
+      req.actor = { type: "board", source: "session", userId: person || t.owner, companyIds: [t.companyId], isInstanceAdmin: false,
         memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] };
       next();
     });
@@ -68,17 +69,29 @@ describeEmbeddedPostgres("a person's answer to a card on a task whose provider e
     if (handedOver) await pass(new Date(Date.now() + HELD_RECOVERY_BOUND_MS + 60_000));
     expect(await status()).toBe(handedOver ? "blocked" : "in_review");
     expect((await t.holds()).find(hold => hold.cause === "native_provider_process_crashed")).toMatchObject({ status: "active", ownerType: handedOver ? "board" : "system" });
-    return { ...t, press, pass, status, answer: () => press(`interactions/${card!.id}/respond`, { answers: [{ questionId: "ledger", optionIds: ["violet"] }] }),
+    return { ...t, press, pass, status, as: (userId: string) => { person = userId; }, answer: () => press(`interactions/${card!.id}/respond`, { answers: [{ questionId: "ledger", optionIds: ["violet"] }] }),
       heard: async () => (await readFile(join(t.root, "deliveries"), "utf8")).trim().split("\n").map(Number).reduce((sum, n) => sum + n, 0) };
   }
 
-  realProcessIt.each([["while the system still holds it", false], ["after the system blocked it", true]] as const)("is heard once, %s", async (_when, handedOver) => {
+  realProcessIt.each([["while the system still holds it", false], ["after the system blocked it", true]] as const)("is heard once in the same conversation, %s", async (_when, handedOver) => {
     const t = await waitingTask(handedOver);
     await t.answer();
     await t.pass();
     const runs = await t.pass();
     expect.soft(runs.slice(2).map(run => [run.status, run.errorCode])).toEqual([["succeeded", null]]);
-    expect(await t.heard()).toBe(1);
+    expect.soft(await t.heard()).toBe(1);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+  }, 180_000);
+
+  realProcessIt("begins a new conversation when another person answers", async () => {
+    const t = await waitingTask(false), another = randomUUID();
+    await t.db.insert(authUsers).values({ id: another, name: "Colleague", email: `${another}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: another, principalType: "user", status: "active", membershipRole: "owner" });
+    t.as(another);
+    await t.answer();
+    for (let n = 0; n < 2; n++) await t.pass();
+    expect.soft(await t.heard()).toBe(1);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
   }, 180_000);
 
   realProcessIt("is heard once when the person presses Retry as well", async () => {

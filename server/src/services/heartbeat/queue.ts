@@ -97,7 +97,7 @@ import {
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { isVerifiedDependencyInteractionResponse, queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -7802,7 +7802,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const unasked = nobodyAsksForNew(enrichedContextSnapshot); // Fork
             // Fork: waiting for the computer to save files can make the person's message an explicit continuation.
             // Don't add a reset for an unanswered opening of their saved conversation. Never undo a requested reset.
-            const keepsOpening = samePerson && startupStopper && reason === "issue_commented" && !opts.queuedCommentInterruptId
+            // Their answer to a card is such a step, too. It has no comment.
+            const answersCard = opts.requestedByActorType === "user" && !explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
+              && !explicitContinuation.failedRunId && queuedInteractionId(payload) !== null;
+            const keepsOpening = samePerson && (startupStopper || answersCard) && reason === "issue_commented" && !opts.queuedCommentInterruptId
               && !durableRequest && !deliveryId && !recovery.conversationResetCommentId && agent.adapterType === "paperclip_runner"
               && await unansweredPiStart(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId });
             if (!taskRetryKeepsSession && !startRefused && !keepsOpening
