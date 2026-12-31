@@ -94,12 +94,17 @@ describeEmbeddedPostgres("chat messages sent in a row during one live reply", ()
   }
 
   // "too late": the provider accepted MANGO, but its one final was already written and never took MANGO in.
-  it.each([["names both leaves nothing owed or released", false], ["was written before the second one entered gives back only that one, not the opening", true]] as const)(
-    "steers both messages into the reply, and one reply that %s", async (_what, tooLate) => {
-    const f = await startLiveTurn(tooLate ? "second-too-late" : "two-in-a-row");
+  // "own comment": the agent posts a comment of its own between the two, so MANGO goes in without the note that names the opening.
+  it.each([["names both leaves nothing owed or released", "two-in-a-row"], ["was written before the second one entered gives back only that one, not the opening", "second-too-late"],
+    ["names both leaves nothing owed after a comment of the agent's own between them", "own-comment-between"]] as const)(
+    "steers both messages into the reply, and one reply that %s", async (_what, scene) => {
+    const tooLate = scene === "second-too-late", ownComment = scene === "own-comment-between";
+    const f = await startLiveTurn(scene);
     try {
       const kiwiId = await f.send("reply with KIWI", 2_000);
       const kiwi = await f.steerNow();
+      if (ownComment) await f.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: piAgentId,
+        createdByRunId: f.runId, body: "I'm looking it up.", createdAt: new Date() });
       const mangoId = await f.send("reply with MANGO", 3_000);
       const mango = await f.steerNow();
       const name = (id: string) => id === f.alphaId ? "ALPHA" : id === kiwiId ? "KIWI" : id === mangoId ? "MANGO" : id;
@@ -108,10 +113,10 @@ describeEmbeddedPostgres("chat messages sent in a row during one live reply", ()
       const ackLine: Record<string, unknown> = {};
       for (const [id, ack] of Object.entries(acks)) ackLine[name(id)] = { status: ack.status, combinedOpening: ack.combinedOpeningId ? name(ack.combinedOpeningId) : null };
       const entered = [kiwiId, mangoId].filter(id => acks[id]?.status === "acknowledged" && !(tooLate && id === mangoId));
-      // Both steers are sent into the live turn, each with the note that asks for one answer together with the opening.
+      // Both steers are sent into the live turn, each with the note that asks for one answer together with the opening, unless the agent has written since.
       expect({ kiwi, mango, sentTo: f.steered.length, combined: f.steered.map(text => text.includes("[Paperclip note")), acks: ackLine })
-        .toEqual({ kiwi: "sent", mango: "sent", sentTo: 2, combined: [true, true],
-          acks: { KIWI: { status: "acknowledged", combinedOpening: "ALPHA" }, MANGO: { status: "acknowledged", combinedOpening: "ALPHA" } } });
+        .toEqual({ kiwi: "sent", mango: "sent", sentTo: 2, combined: [true, !ownComment],
+          acks: { KIWI: { status: "acknowledged", combinedOpening: "ALPHA" }, MANGO: { status: "acknowledged", combinedOpening: ownComment ? null : "ALPHA" } } });
       // What Pi's driver records next: the opening's entry, each steered entry as Pi takes it in, then one final naming every steer it took.
       const { companyId } = f;
       const base = { companyId, runId: f.runId, agentId: piAgentId };
