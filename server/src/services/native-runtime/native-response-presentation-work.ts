@@ -6,6 +6,7 @@ import type { NativeResponsePresentationScope } from "../native-response-present
 import { onCommittedChatResponseAuthorityRegistered } from "../durable-chat-wakeup.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
+import { postUnsavedAnswer, readUnsavedAnswerCandidates } from "./late-answer.fork.js";
 import { measureRunPhase, withRunResponsePresentationTiming } from "../execution-preparation-timing.js";
 import { recordNativeResponsePublicationAttempt } from "./native-response-publication-receipt.js";
 
@@ -31,6 +32,9 @@ export function nativeResponsePresentationWork(db: Db) {
     canRun: () => boolean): Promise<Entry[]> {
     const entries: Entry[] = [];
     let after: string | undefined;
+    // Fork: turns whose files couldn't be copied back. Their answer goes out where that is recorded (recordRetryableFailure); this finds one
+    // that a server ending at that moment left behind. Only the look over everything asks, as at the server's start: every other look stays one read.
+    if (!scope) for (const row of await readUnsavedAnswerCandidates(db)) entries.push({ id: row.id, companyId: row.companyId, issueId: row.issueId, agentId: row.agentId, dueAt: Date.now() });
     while (canRun() && !signal?.aborted) {
       const rows = await measureRunPhase("response.resolve", () => readNativeResponsePresentationCandidates(db, scope, after));
       for (const row of rows) entries.push({ id: row.id, companyId: row.companyId, issueId: row.issueId, agentId: row.agentId, endpointId: row.endpointId, principalId: row.principalId, dueAt: dueAt(row) });
@@ -47,7 +51,7 @@ export function nativeResponsePresentationWork(db: Db) {
     const scope = { companyId: entry.companyId, issueId: entry.issueId, runId: entry.id };
     // This entry passed discovery. Recheck current evidence and deadlines in one prepared read.
     const [current] = await measureRunPhase("response.resolve", () => readNativeResponsePresentationCandidates(db, scope, undefined, { skipPrecheck: true }));
-    if (!current) return null;
+    if (!current) { await postUnsavedAnswer(db, scope); return null; }
     if (dueAt(current) > Date.now()) return { ...entry, dueAt: dueAt(current) };
     if (signal?.aborted) throw new Error("Native response presentation recovery stopped");
     const recoveryStartedAt = Date.now();
