@@ -3910,7 +3910,7 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       "switched on": () => ({ status: "active", enabled: true }),
       "other settings": (row: { url: string }) => ({ config: { url: row.url, note: "synthetic" } }),
     } as const;
-    it.each(policies.flatMap((policy) => (Object.keys(edits) as Array<keyof typeof edits>).map((change) => [policy, change] as const)))("(%s, %s) wherever in the edit Remove lands, the edit says to try again or was stored before, and the connection stays removed without a key", async (policy, change) => {
+    it.each(policies.flatMap((policy) => (Object.keys(edits) as Array<keyof typeof edits>).map((change) => [policy, change] as const)))("(%s, %s) wherever in the edit Remove lands, the edit says that the app was removed or was stored before, and the connection stays removed without a key", async (policy, change) => {
       const company = await companyWithManager();
       const remote = await startRecordingMcpServer();
       try {
@@ -3924,6 +3924,8 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           landed = gap.between === null;
           if (!landed) break;
           answers.add(`${edited.status} ${edited.body?.details?.code ?? edited.body?.code ?? ""}`.trim());
+          // Sent again it would be accepted, and would switch the removed app on.
+          if (edited.status === 409) expect(edited.body).toMatchObject({ error: expect.stringMatching(/was removed.*set it up again/), details: expect.not.objectContaining({ retryable: true }) });
           const row = await connectionRow(db, connection.id);
           expect({ moment: reads, status: row.status, enabled: row.enabled, refs: [...row.credentialRefs, ...row.credentialSecretRefs], keys: await ownKeysLeft(company.id) })
             .toEqual({ moment: reads, status: "archived", enabled: false, refs: [], keys: [] });
@@ -3934,6 +3936,49 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         await remote.close();
       }
     }, 120_000);
+
+    // Remove archives the app before it deletes its keys, and empties its
+    // lists last. An edit that begins in between finds a key that is gone by
+    // the time it is bound.
+    it.each(["the key it has", "switched on, the key it has", "switched on"] as const)("(%s) an edit that begins once Remove has closed the app, and that Remove overtakes at any moment, never ends in a server error and leaves no key", async (change) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const answers = new Set<string>();
+        for (let inRemove = 0, landed = true; landed && inRemove < 40; inRemove += 1) {
+          for (let inEdit = 0, waiting = true; waiting && inEdit < 20; inEdit += 1) {
+            const connection = await connectionWithOwnKey(company.id, remote.url, "shared");
+            const body = { ...(change === "the key it has" ? {} : { status: "active", enabled: true }), ...(change === "switched on" ? {} : namingInBothLists(connection.secretId)) };
+            const reached = Promise.withResolvers<void>(), removedNow = Promise.withResolvers<void>();
+            let editing: Promise<request.Response> | undefined, closed = false;
+            // The edit stops at this read until Remove is done, or for as long as Remove itself waits for the edit.
+            const inside: Gap = { reader: "edit", copied: false, reads: inEdit, between: async () => {
+              reached.resolve();
+              await Promise.race([removedNow.promise, new Promise((resolve) => setTimeout(resolve, 700))]);
+            } };
+            const gap: Gap = { reader: "edit", copied: false, reads: inRemove, between: async () => {
+              closed = (await connectionRow(db, connection.id)).status === "archived";
+              if (!closed) return;
+              editing = Promise.resolve(request(toolAccessApp(readingAcross(db, inside))).patch(`/api/tool-connections/${connection.id}`).send(body));
+              await Promise.race([reached.promise, editing]);
+            } };
+            const removed = await request(toolAccessApp(readingAcross(db, gap))).delete(`/api/tool-connections/${connection.id}`);
+            removedNow.resolve();
+            expect(removed.status, JSON.stringify(removed.body?.error ?? null)).toBe(200);
+            landed = gap.between === null;
+            if (!closed) break;
+            const edited = await editing!;
+            answers.add(`${edited.status} ${edited.body?.details?.code ?? edited.body?.code ?? ""}`.trim());
+            waiting = inside.between === null;
+            expect(await ownKeysLeft(company.id)).toEqual([]);
+          }
+        }
+        expect([...answers].filter((answer) => Number(answer.slice(0, 3)) >= 500)).toEqual([]);
+        if (change !== "switched on") expect([...answers]).toContain("409 connection_removed");
+      } finally {
+        await remote.close();
+      }
+    }, 180_000);
 
     it.each(policies)("(%s) wherever in Remove an edit that names a key made by hand lands, the connection stays removed, its own key is gone and the other one is in no list", async (policy) => {
       const company = await companyWithManager();

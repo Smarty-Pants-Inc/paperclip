@@ -9,6 +9,7 @@ import { workloadIdentityIssuer, workloadIdentityIssuerOrigin, workloadIdentityS
 import { RepositoryCatalogUnavailableError, findRepositoryCatalogUnavailableError } from "./repository-catalog-unavailable-error.js";
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { connectionHealthSchedule } from "./tool-access/catalog/health-schedule.js";
 import { assertAgentConnectionInstallAccess, assertAgentToolAssignmentInteractions, type ConnectionManagementContext } from "./connection-management.js";
 import { connectionActorUserId } from "./tool-access/actor.js";
@@ -5989,11 +5990,14 @@ export function toolAccessService(
       });
       // Remove may come first. Its keys are gone, and an edit written after it
       // would bring the connection back, so nothing of the edit is stored.
+      // The same edit sent again would switch the removed app on, so the answer
+      // doesn't ask for that.
+      const removed = () => conflict("This app was removed while you were changing it, so nothing was saved. To use it again, set it up again.", {
+        code: "connection_removed", connectionId,
+      });
       const removedMeanwhile = async (row: PromiseLike<Array<{ status: string }>>) => {
         if (existing.status === "archived" || (await row)[0]?.status !== "archived") return;
-        throw conflict("This app was removed while you were changing it, so nothing was saved. Reload it and try again.", {
-          code: "connection_removed", connectionId, retryable: true,
-        });
+        throw removed();
       };
       const storedStatus = (database: Pick<Db, "select">) => database.select({ status: toolConnections.status }).from(toolConnections)
         .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)));
@@ -6121,8 +6125,8 @@ export function toolAccessService(
           .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)))
           .returning();
       };
-      const [row] = existing.transport === "chat_sdk"
-        ? await db.transaction(async tx => {
+      const [row] = await (existing.transport === "chat_sdk"
+        ? db.transaction(async tx => {
             await notifyChatEndpointWork(tx, existing.id, existing.companyId);
             const rows = await write(tx as unknown as Db);
             // Credential resolution must never observe the binding rebuild's
@@ -6130,7 +6134,7 @@ export function toolAccessService(
             await syncCredentialBindings(rows[0]!, [], tx);
             return rows;
           })
-        : await writeToolConnectionHealthChange(db, existing, async tx => {
+        : writeToolConnectionHealthChange(db, existing, async tx => {
             // Lock the grants before the connection row, in the order reconnect takes them.
             if (credentialEdit) {
               await tx.select({ id: connectionGrants.id }).from(connectionGrants)
@@ -6158,7 +6162,12 @@ export function toolAccessService(
             });
             await createToolRuntimeSlots(tx, runtimeSupervisor).ensureRuntimeSlot(rows[0]!);
             return rows;
-          });
+          })).catch((error: unknown) => {
+        // Remove closes the app first, deletes its keys and empties its lists
+        // last. An edit in between can name a key that is gone when it is bound.
+        if (existing.status === "archived" && postgresErrorCode(error) === "23503") throw removed();
+        throw error;
+      });
       emitConnectionUpdated(row, existing, "api");
       invalidateGitHubRepositoryCatalog(db, existing.companyId);
       return toConnection(row);
