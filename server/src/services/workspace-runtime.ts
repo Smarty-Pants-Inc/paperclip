@@ -4475,6 +4475,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   cleanupCommand?: string | null;
   teardownCommand?: string | null;
   recorder?: WorkspaceOperationRecorder | null;
+  assertHeld?: () => Promise<void>;
   assertSafeToCleanup?: (() => Promise<void>) | null;
   beforeBranchDelete?: (() => Promise<void>) | null;
   expectedBranchHeadSha?: string | null;
@@ -4549,6 +4550,8 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
         .filter(Boolean);
 
   for (const command of cleanupCommands) {
+    // Lock loss is fatal, not a best-effort command warning.
+    await input.assertHeld?.();
     try {
       const resolvedCommand = repoRoot
         ? resolveRepoManagedWorkspaceCommand(command, repoRoot)
@@ -4576,8 +4579,10 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   }
 
   if (worktreeInstancePointer && workspacePath && expectedWorktreeInstanceId) {
+    await input.assertHeld?.();
     try {
       const result = await cleanupWorktreeInstanceArtifacts({
+        assertHeld: input.assertHeld,
         pointer: worktreeInstancePointer,
         workspaceId: input.workspace.id,
         workspacePath,
@@ -4602,6 +4607,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
       } else {
         try {
           await input.assertSafeToCleanup?.();
+          await input.assertHeld?.();
           await recordGitOperation(input.recorder, {
             phase: "worktree_cleanup",
             args: [
@@ -4630,6 +4636,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
         warnings.push(`Could not resolve git repo root to delete branch "${input.workspace.branchName}".`);
       } else {
         try {
+          await input.assertHeld?.();
           await input.beforeBranchDelete?.();
           const metadata = {
             workspaceId: input.workspace.id,
@@ -4674,6 +4681,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
       warnings.push(`Refusing to remove path "${workspacePath}" because it contains the project workspace.`);
     } else {
       await input.assertSafeToCleanup?.();
+      await input.assertHeld?.();
       await fs.rm(resolvedWorkspacePath, { recursive: true, force: true });
       if (input.recorder) {
         await input.recorder.recordOperation({
@@ -4702,7 +4710,10 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
     !workspacePath ||
     retainedByDesign ||
     !(await directoryExists(workspacePath));
-  if (cleaned) warnings.push(...await releaseNestedRepositoryWorktrees(nestedWorktrees));
+  if (cleaned && nestedWorktrees.length) {
+    await input.assertHeld?.();
+    warnings.push(...await releaseNestedRepositoryWorktrees(nestedWorktrees, input.assertHeld));
+  }
 
   return {
     cleanedPath: workspacePath,
@@ -8565,6 +8576,7 @@ export async function stopRuntimeServicesForExecutionWorkspace(input: Parameters
 
 async function stopRuntimeServicesForExecutionWorkspaceOwned(input: {
   db?: Db;
+  assertHeld?: () => Promise<void>;
   executionWorkspaceId: string;
   workspaceCwd?: string | null;
   runtimeServiceId?: string | null;
@@ -8584,10 +8596,12 @@ async function stopRuntimeServicesForExecutionWorkspaceOwned(input: {
     .map((record) => record.id);
 
   for (const serviceId of matchingServiceIds) {
+    await input.assertHeld?.();
     await stopRuntimeService(serviceId);
   }
 
   if (input.db) {
+    await input.assertHeld?.();
     if (input.runtimeServiceId) {
       const now = new Date();
       const rows = await input.db

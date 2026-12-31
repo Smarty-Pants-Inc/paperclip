@@ -100,7 +100,7 @@ export async function inspectRemoteWorkspacePersistence(db: Db | Transaction, wo
 
 /** Called within the workspace lifecycle fence; the saved workspace remains durable. */
 export async function cleanupRemoteWorkspaceAllocation(input: {
-  db: Db; workspace: Workspace; destroyLease: DestroyRemoteWorkspaceLease;
+  db: Db; workspace: Workspace; destroyLease: DestroyRemoteWorkspaceLease; assertHeld?: () => Promise<void>;
 }) {
   const [workspace] = await input.db.select().from(executionWorkspaces).where(and(
     eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id),
@@ -120,6 +120,7 @@ export async function cleanupRemoteWorkspaceAllocation(input: {
       eq(environmentLeases.environmentId, location.environmentId), eq(environmentLeases.providerLeaseId, location.providerLeaseId),
     ));
     if (!destroyed(stored)) {
+      await input.assertHeld?.();
       const released = await input.destroyLease({ companyId: workspace.companyId, workspaceId: workspace.id,
         leaseId: location.leaseId, environmentId: location.environmentId, providerLeaseId: location.providerLeaseId });
       // Fork: Boat answers a destroy with exactly `stopped`: the box has ended and Boat keeps its disk, so no later destroy can answer
@@ -129,6 +130,7 @@ export async function cleanupRemoteWorkspaceAllocation(input: {
         && (released.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "stopped";
       if (!destroyed(released) && !stoppedAndKept) throw new Error("remote_workspace_cleanup_unconfirmed");
     }
+    await input.assertHeld?.();
     await input.db.update(executionWorkspaces)
       .set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,location}', 'null'::jsonb)`, updatedAt: new Date() })
       .where(and(eq(executionWorkspaces.companyId, workspace.companyId), eq(executionWorkspaces.id, workspace.id),
