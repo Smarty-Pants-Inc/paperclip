@@ -2100,7 +2100,9 @@ export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit
       eq(issues.companyId, issueRecoveryActions.companyId)))
     .where(sql`${and(heldExecutionWhere(), freshContinuationCheckDue(now))} offset 0`).as("issue_recovery_actions");
   return db.select({ id: held.id, companyId: held.companyId, runId: sql<string>`${heldRunIdSql()}` })
-    .from(held).where(recentInterruptionSourceSql(now))
+    // Fork: an explicit Retry behind a resolved hold is judged by its task as well (recentInterruptionSourceSql).
+    .from(held).innerJoin(issues, and(eq(issues.id, held.sourceIssueId), eq(issues.companyId, held.companyId)))
+    .where(recentInterruptionSourceSql(now))
     // Fork: finished saves first, the longest wait first, so that a burst cannot pass a task that is ready to go on.
     // Saves still under way come last: their check starts nothing.
     // Otherwise newest interruption first: the most recent work is the work someone is waiting for.

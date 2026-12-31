@@ -425,7 +425,9 @@ function RunnerTurnContent({
       item.disposition === "yielded",
   );
   const acceptedWake = paperclipRunnerAcceptedResponseWake(turnItems, runId ?? undefined);
-  const pendingWait = pendingWaitLabel === undefined || status === "running" || status === "stopping"
+  // Fork: a live run that waits for its provider says so in the status line (TaskChatStatusLine), and only there.
+  const waitsForProvider = execution?.phase === "waiting_for_provider" && (status === "running" || status === "queued");
+  const pendingWait = waitsForProvider ? null : pendingWaitLabel === undefined || status === "running" || status === "stopping"
     ? pendingRunWaitLabel(status, execution) : pendingWaitLabel;
   const failed = terminalStatusFailed(status) && !pendingWait;
   const cancelled = failed && status === "cancelled";
