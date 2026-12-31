@@ -50,6 +50,7 @@ export type HealthStatus = {
   warmStandby?: boolean;
   features?: {
     companyDeletionEnabled?: boolean;
+    updatesFollowSettings?: boolean;
   };
   serverInfo?: ServerInfoSnapshot;
   devServer?: DevServerHealthStatus;

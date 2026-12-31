@@ -56,11 +56,12 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryFn: () => healthApi.get(),
   });
   const healthView = useQueryView(healthQuery);
+  const updatesFollowSettings = healthQuery.isSuccess && healthQuery.data.features?.updatesFollowSettings === true;
   const access = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
     staleTime: 30_000,
-    enabled: generalQuery.data?.automaticUpdates !== undefined,
+    enabled: updatesFollowSettings && generalQuery.data?.automaticUpdates !== undefined,
   });
   const isWaitingForSettings =
     generalQuery.isLoading ||
@@ -106,8 +107,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const { automaticUpdates, updateChannel } = generalQuery.data ?? {};
-  const showAutomaticUpdates = automaticUpdates !== undefined && !hiddenSettings.has("instance.general.automaticUpdates");
-  const showUpdateChannel = updateChannel !== undefined && !hiddenSettings.has("instance.general.updateChannel");
+  const showAutomaticUpdates = updatesFollowSettings && automaticUpdates !== undefined && !hiddenSettings.has("instance.general.automaticUpdates");
+  const showUpdateChannel = updatesFollowSettings && updateChannel !== undefined && !hiddenSettings.has("instance.general.updateChannel");
   const canUpdate = access.data?.source === "local_implicit" || access.data?.isInstanceAdmin === true;
   const updatesDisabled = !canUpdate || updateGeneralMutation.isPending || signOutMutation.isPending;
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
@@ -184,56 +185,54 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       </section>
       )}
 
-      {(showAutomaticUpdates || showUpdateChannel) && (
-        <section aria-labelledby="updates-heading" className="space-y-4">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 id="updates-heading" className="text-sm font-semibold">Updates</h2>
-            <p className="text-sm text-muted-foreground">
-              Current version: <span className="font-mono break-all">{healthQuery.data?.version ?? "Unavailable"}</span>
-            </p>
+      <section aria-labelledby="updates-heading" className="space-y-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 id="updates-heading" className="text-sm font-semibold">Updates</h2>
+          <p className="text-sm text-muted-foreground">
+            Current version: <span className="font-mono break-all">{healthQuery.data?.version ?? "Unavailable"}</span>
+          </p>
+        </div>
+        {showAutomaticUpdates && (
+          <div className="flex items-start justify-between gap-4">
+            <div className="space-y-1.5">
+              <label htmlFor="automatic-updates" className="text-sm font-medium">Update automatically</label>
+              <p id="automatic-updates-description" className="max-w-2xl text-sm text-muted-foreground">
+                {automaticUpdates
+                  ? "New versions go in by themselves when nobody is chatting. If one doesn't work, the last good one comes back."
+                  : "This server stays on its version until you switch this on again."}
+              </p>
+            </div>
+            <ToggleSwitch
+              id="automatic-updates"
+              aria-describedby="automatic-updates-description"
+              checked={automaticUpdates}
+              onCheckedChange={(checked) => updateGeneralMutation.mutate({ automaticUpdates: checked })}
+              disabled={updatesDisabled}
+            />
           </div>
-          {showAutomaticUpdates && (
-            <div className="flex items-start justify-between gap-4">
-              <div className="space-y-1.5">
-                <label htmlFor="automatic-updates" className="text-sm font-medium">Update automatically</label>
-                <p id="automatic-updates-description" className="max-w-2xl text-sm text-muted-foreground">
-                  {automaticUpdates
-                    ? "New versions go in by themselves when nobody is chatting. If one doesn't work, the last good one comes back."
-                    : "This server stays on its version until you switch this on again."}
-                </p>
-              </div>
-              <ToggleSwitch
-                id="automatic-updates"
-                aria-describedby="automatic-updates-description"
-                checked={automaticUpdates}
-                onCheckedChange={(checked) => updateGeneralMutation.mutate({ automaticUpdates: checked })}
-                disabled={updatesDisabled}
-              />
-            </div>
-          )}
-          {showUpdateChannel && (
-            <div className="space-y-2">
-              <h3 className="text-sm font-medium">Channel</h3>
-              <RadioCardGroup
-                ariaLabel="Channel"
-                className="md:grid-cols-3"
-                options={UPDATE_CHANNELS}
-                value={updateChannel}
-                disabled={updatesDisabled}
-                onValueChange={(value) => {
-                  const selected = UPDATE_CHANNELS.find((option) => option.value === value);
-                  if (selected && value !== updateChannel) updateGeneralMutation.mutate({ updateChannel: selected.value });
-                }}
-              />
-            </div>
-          )}
-          {access.isError ? (
-            <p role="alert" className="text-sm text-destructive">Could not check your permissions. Reload to try again.</p>
-          ) : access.isSuccess && !canUpdate ? (
-            <p className="text-sm text-muted-foreground">Only an instance admin can change these settings.</p>
-          ) : null}
-        </section>
-      )}
+        )}
+        {showUpdateChannel && (
+          <div className="space-y-2">
+            <h3 className="text-sm font-medium">Channel</h3>
+            <RadioCardGroup
+              ariaLabel="Channel"
+              className="md:grid-cols-3"
+              options={UPDATE_CHANNELS}
+              value={updateChannel}
+              disabled={updatesDisabled}
+              onValueChange={(value) => {
+                const selected = UPDATE_CHANNELS.find((option) => option.value === value);
+                if (selected && value !== updateChannel) updateGeneralMutation.mutate({ updateChannel: selected.value });
+              }}
+            />
+          </div>
+        )}
+        {(showAutomaticUpdates || showUpdateChannel) && (access.isError ? (
+          <p role="alert" className="text-sm text-destructive">Could not check your permissions. Reload to try again.</p>
+        ) : access.isSuccess && !canUpdate ? (
+          <p className="text-sm text-muted-foreground">Only an instance admin can change these settings.</p>
+        ) : null)}
+      </section>
 
       {showCensorUsernameInLogs && (
       <section>

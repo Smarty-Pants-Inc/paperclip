@@ -79,10 +79,15 @@ cloud keys.
 
 ## Server updates
 
-In **Settings → General → Updates**, an instance admin can change the preferences
-that the server's updater reads. The running version comes from `GET /api/health`.
+**Settings → General → Updates** shows the running version from `GET /api/health`.
+The switch and channel appear only when the updater follows these preferences
+(`features.updatesFollowSettings` is `true` in the authenticated health response).
+Otherwise, even an instance admin gets `403` for a `PATCH` that includes either
+preference. The server rejects the entire request and preserves the saved values.
+
 Members can read the preferences with `GET /api/instance/settings/general`.
-Only an instance admin can `PATCH` that endpoint:
+Only an instance admin on a server with `PAPERCLIP_UPDATES_FOLLOW_SETTINGS=true`
+can change them with `PATCH`:
 
 - `automaticUpdates` (boolean, default `true`): set to `false` to stay on the current version.
 - `updateChannel` (one of `nightly`, `beta`, `stable`; default `nightly`): the release channel to follow.

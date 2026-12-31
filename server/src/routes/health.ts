@@ -23,7 +23,7 @@ import {
   type CloudInstanceEnv,
 } from "../services/cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
-import { getHiddenSettings } from "../services/settings-visibility.js";
+import { getHiddenSettings, updatesFollowSettings } from "../services/settings-visibility.js";
 import { getModelAnswerNames } from "../services/model-answer-names.fork.js";
 import { getAvailableHarnesses } from "../services/harness-availability.js";
 import { getNativeConnectorYieldOverrides } from "../services/connection-native-yield.js";
@@ -535,6 +535,7 @@ export function healthRoutes(
       bootstrapInviteActive,
       features: {
         companyDeletionEnabled: opts.companyDeletionEnabled,
+        ...(updatesFollowSettings(runtimeEnv) ? { updatesFollowSettings: true } : {}),
       },
       serverInfo,
       startupRecovery,
