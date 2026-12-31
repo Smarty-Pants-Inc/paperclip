@@ -38,6 +38,11 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-agent-one-page.config.ts",
+      "mode": "report",
+      "reason": "new: this journey has not run in the native CI job yet"
+    },
+    {
       "config": "playwright-primary-agent-listing.config.ts",
       "mode": "strict"
     },
