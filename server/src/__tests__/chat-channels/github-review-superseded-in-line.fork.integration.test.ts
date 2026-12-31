@@ -369,7 +369,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
   const statusOf = async (f: Fixture) => { const { status, statusVersion } = await f.task(); return { status, statusVersion }; };
 
   it.each(FORMS.flatMap(form => [...(Object.keys(SAVED) as Saved[]).map(input => ({ form, by: "board" as const, input })),
-    { form, by: "agent" as const, input: "comment" as const }]))(
+    ...(["comment", "review"] as const).map(input => ({ form, by: "agent" as const, input }))]))(
     "keeps a block that the $by sets while the old Runner is still stopping, and starts nothing until it is lifted ($form, saved: $input)", async ({ form, by, input }) => {
     const f = await supersededInLine({ form, ...SAVED[input] });
     await setStatus(f, "blocked", by);
