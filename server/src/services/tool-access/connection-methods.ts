@@ -1,3 +1,4 @@
+import { projectMcpFileInputSchema } from "../mcp-file-uploads.js";
 import { parseRemoteHttpEndpoint } from "../remote-http-endpoint-guard.js";
 import type { AppDefinition, ConnectionMethodDef, ToolConnectionTransport } from "@paperclipai/shared";
 import {
@@ -421,6 +422,7 @@ export function projectedConnectionToolInputSchema(
   inputSchema: Record<string, unknown>,
   toolName: string,
 ): Record<string, unknown> {
+  inputSchema = projectMcpFileInputSchema(inputSchema);
   const managed = honchoManagedArguments(connection, inputSchema);
   if (managed) inputSchema = stripManagedToolArgumentSchema(inputSchema, managed);
   inputSchema = googleChatToolInputSchema(connection, toolName, inputSchema);

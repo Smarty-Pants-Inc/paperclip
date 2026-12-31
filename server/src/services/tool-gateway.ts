@@ -15,7 +15,7 @@ import {
 import { workloadIdentityService } from "./workload-identity.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { isNewHumanIntentAfterToolRejection } from "./tool-action-replay-intent.js";
-import { approvalSnapshotsMatch, approvalTargetChangeMessage, oauthApprovalConfig,
+import { approvalSnapshotsMatch as approvalConnectionMatches, approvalTargetChangeMessage, oauthApprovalConfig,
   approvalGrantTenantIdentity, externalCredentialApprovalIdentity } from "./tool-approval-target.js";
 import { isToolApprovalConnectionError, toolApprovalConnectionRevision, toolApprovalConnectionCanResume,
   TOOL_APPROVAL_CONNECTION_MESSAGE, TOOL_APPROVAL_CONNECTION_REQUIRED } from "./tool-approval-connection.js";
@@ -216,6 +216,7 @@ import type {
 } from "@paperclipai/shared";
 import {
   checkOAuthEndpointUrl,
+  getAppDefinitionForUrl,
   getConnectableAppDefinition,
   isGitHubConnectorProfileId,
   isGoogleWorkspaceConnectorProfileId,
@@ -233,6 +234,8 @@ import { connectionGrantCredentialRef, resolveConnectionGrantSecret } from "./co
 import { railwayCommandBudgetMs, createRailwayClient, isRailwayConnection, isRailwayEndpoint, isRailwayToolBlocked, normalizeRailwayToolName, RAILWAY_API_URL, RAILWAY_TOOL_PREFIX, RailwayError } from "./railway.js";
 import { RAILWAY_SSH_SECRET_PATH, runRailwaySshCommand } from "./railway-ssh.js";
 import { saveMcpNegotiation } from "./tool-access/mcp-protocol-config.js";
+import { hasMcpUploadTargets, mcpFileHandles, McpFileUploadError, mcpUploadSecrets, prepareMcpFileCall, readMcpUploadRequest, sendMcpFiles, withoutMcpUploadSecrets, type McpFileTransferRecord } from "./mcp-file-uploads.js";
+import { changedMcpFile, watchMcpFileRun, mcpTaskFileOpener, type RunWorkspaceFileOpener } from "./mcp-task-files.js";
 import {
   initializeMcpHttpSession,
   getMcpHttpSession,
@@ -245,6 +248,7 @@ import {
   mcpHttpRequestInit,
   mcpInputRequired,
   mcpProtocolVersionOf,
+  mcpServerAcceptsFileUploads,
   McpResultCache,
   MCP_MODERN_PROTOCOL_VERSION,
   MCP_PROTOCOL_VERSION,
@@ -690,6 +694,8 @@ type ExecuteGatewayToolInput = (
   | { runTarget?: never; tool: string }
 ) & {
   signal?: AbortSignal;
+  /** Set only by server code for the run that makes the call: opens a file in its work folder. */
+  openWorkspaceFile?: RunWorkspaceFileOpener;
   sessionToken: string;
   gatewayId?: string | null;
   gatewayPublicId?: string | null;
@@ -788,6 +794,8 @@ type RemoteHttpExecutionAudit = {
   stream?: McpHttpResponseProgress;
   /** The provider answered with a task (MCP Tasks); no provider task ID is kept here. */
   task?: { recordId: string; attached: boolean; polls: number; status: string };
+  /** Files Paperclip sent for this call (MCP File Uploads). Never the address, its headers or the app's state. */
+  files?: McpFileTransferRecord[];
 };
 
 type RemoteHttpErrorEvidence = {
@@ -875,6 +883,28 @@ const BUILTIN_LOCAL_STDIO_RUNTIME_TEMPLATES: Record<
     envKeys: [],
   },
 };
+
+// File content is signed alongside the connection snapshot, but compared separately
+// against the private copy used for dispatch, not a second read during OAuth refresh.
+function approvalSnapshotsMatch(reviewed: unknown, live: Record<string, unknown> | null) {
+  const snapshot = asRecord(reviewed);
+  if (!snapshot || !Object.hasOwn(snapshot, "mcpFiles")) return approvalConnectionMatches(reviewed, live);
+  const { mcpFiles: _files, ...connection } = snapshot;
+  return approvalConnectionMatches(connection, live);
+}
+
+// A later form answer can echo the same upload details. Keep the redactions
+// in process, never the address in the database. A lost entry fails closed.
+type UploadRedactions = { secrets: string[]; publicPaths: string[] };
+const uploadQuestionRedactions = new McpResultCache<UploadRedactions>(512);
+
+/** A named file that cannot be opened stops the call before the app hears of it, with the reason the agent can act on. */
+function mcpFileCallError(error: unknown): unknown {
+  if (error instanceof McpFileUploadError) return new ToolGatewayHttpError(error.status, error.message, error.reasonCode);
+  if (!(error instanceof HttpError)) return error;
+  const code = asRecord(error.details)?.code;
+  return new ToolGatewayHttpError(error.status, error.message, typeof code === "string" ? code : "mcp_file_unavailable");
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -1913,7 +1943,7 @@ export function createToolGatewayService(
   // in memory: after a restart the server simply asks again.
   // MCP Apps view documents can reach MCP_APP_MAX_HTML_BYTES; larger results are not cached.
   const mcpContextCache = new McpResultCache<unknown>(500, Date.now, 32 * 1024 * 1024, MCP_APP_MAX_HTML_BYTES + 64 * 1024);
-  const mcpContinuations = new McpResultCache<{ requestState: string }>(512);
+  const mcpContinuations = new McpResultCache<{ requestState: string; fingerprint?: string; redactions?: UploadRedactions }>(512);
   async function persistMcpProtocolVersion(connection: typeof toolConnections.$inferSelect, protocolVersion: string) {
     if (asRecord(connection.config)?.mcpProtocolVersion === protocolVersion) return;
     const saved = await saveMcpNegotiation(db, connection, { mcpProtocolVersion: protocolVersion });
@@ -3742,6 +3772,7 @@ export function createToolGatewayService(
     session: ToolGatewaySession;
     tool: ToolGatewayDescriptor;
     parameters: unknown;
+    files?: { fingerprint: string; names: string[] };
     /** What the approval card shows for review. */
     argumentsSummary: ReturnType<typeof summarizeToolValue>;
     policyDecision: ToolAccessDecision;
@@ -3826,6 +3857,10 @@ export function createToolGatewayService(
     // deadlines, task closure and current authorization still gate execution.
     const expiresAt = actionRequest.expiresAt;
 
+    if (input.files) {
+      if (!approvalSnapshot) throw new ToolGatewayHttpError(409, "The app is unavailable.", "approved_tool_target_changed");
+      approvalSnapshot.mcpFiles = input.files.fingerprint;
+    }
     const holdsRunValue = await argumentsHoldRunValue(input.session, canonicalArguments);
     let signedArguments: ReturnType<typeof signToolArguments>;
     try {
@@ -3888,13 +3923,16 @@ export function createToolGatewayService(
 
     // Prosumer-facing card preview (M5/M7/M9). Respect an already-set custom preview
     // (e.g. OpenClaw-supplied), otherwise emit plain language with no technical vocab.
-    const previewMarkdown =
+    const maskFile = input.files && await approvalTextMask(input.session);
+    const filePreview = input.files && maskFile ? "\n\nFiles: " + input.files.names.map((name) =>
+      maskFile(name).replace(/[\r\n]/g, " ").replace(/([\\`*_{}[\]()<>#|])/g, "\\$1")).join(", ") : "";
+    const previewMarkdown = (
       actionRequest.previewMarkdown?.trim() ||
       buildHumanizedActionPreview({
         tool: input.tool,
         argumentsSummary: input.argumentsSummary,
         target: approvalTarget,
-      });
+      })) + filePreview;
 
     let formalApprovalId: string | null = null;
     if (toolRequiresFormalApproval(input.tool)) {
@@ -3953,7 +3991,7 @@ export function createToolGatewayService(
           rejectRequiresReason: false,
           allowDeclineReason: true,
           supersedeOnUserComment: false,
-          detailsMarkdown,
+          detailsMarkdown: detailsMarkdown + filePreview,
           target: {
             type: "custom",
             key: `tool-action:${actionRequest.id}`,
@@ -9039,6 +9077,7 @@ export function createToolGatewayService(
     for (const row of rows) {
       if (input.questionHash && !row.questions.some((question) => question.questionHash === input.questionHash)) continue;
       if (row.expiresAt <= now) { await expireElicitationRound(row, call); continue; }
+      if (call.argumentsIdentity.includes(":") && row.argumentsIdentity !== call.argumentsIdentity) throw changedMcpFile();
       const responses = await elicitationRoundResponses(row, call);
       if (!responses) {
         await markInvocationAwaitingElicitation(input.invocationId);
@@ -9099,12 +9138,14 @@ export function createToolGatewayService(
    * when it is the same request: same tool and full arguments as the round.
    */
   async function elicitationRetryMatches(companyId: string, invocationId: string, toolName: string, parameters: unknown) {
-    const [row] = await db.select({ id: toolMcpElicitations.id }).from(toolMcpElicitations).where(and(
+    const [row] = await db.select({ identity: toolMcpElicitations.argumentsIdentity }).from(toolMcpElicitations).where(and(
       eq(toolMcpElicitations.companyId, companyId), eq(toolMcpElicitations.invocationId, invocationId),
-      eq(toolMcpElicitations.catalogToolName, toolName), eq(toolMcpElicitations.argumentsIdentity, mcpTaskArgumentsIdentity(parameters)),
+      eq(toolMcpElicitations.catalogToolName, toolName),
       eq(toolMcpElicitations.status, "waiting"),
     )).limit(1);
-    return Boolean(row);
+    const identity = mcpTaskArgumentsIdentity(parameters);
+    // A file round also checks the snapshot fingerprint when collecting its answers.
+    return row?.identity === identity || Boolean(row?.identity.startsWith(identity + ":"));
   }
 
   function normalizeMcpContent(content: unknown): string {
@@ -9921,7 +9962,7 @@ export function createToolGatewayService(
     callerHeaders?: ExecuteGatewayToolInput["callerHeaders"],
     useDefaultTimeout = false,
     /** `run` aborts when the run is stopped (the task is cancelled); `caller` when the caller leaves (it is kept). */
-    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null; resumesSentCall?: boolean } = {},
+    taskSignals: { run?: AbortSignal; caller?: AbortSignal; attachToTaskRecordId?: string | null; resumesSentCall?: boolean; openWorkspaceFile?: RunWorkspaceFileOpener; approval?: { fingerprint: unknown } } = {},
   ): Promise<RemoteHttpExecutionResult> {
     const { entry, connection, sourceTemplateKey } = await resolveConnectedRemoteTool(
       session,
@@ -10037,7 +10078,20 @@ export function createToolGatewayService(
         dispatched: true,
       },
     };
+    // Files the call names are opened before its deadline starts, and get time for their bytes.
+    const fileCall = await prepareMcpFileCall({
+      inputSchema: entry.inputSchema, parameters,
+      open: mcpTaskFileOpener(db, { companyId: session.companyId, issueId: session.issueId }, taskSignals.openWorkspaceFile),
+    }).catch((error: unknown) => { throw mcpFileCallError(error); });
+    if (fileCall) ms = Math.max(ms, fileCall.budgetMs);
+    /** What the app receives: the parameters, with each named file described. */
+    const callArguments = fileCall ? fileCall.arguments : parameters;
+    let uploadSecrets: string[] = [];
+    let publicPaths: string[] = [];
+    let uploadQuestionState: string | null = null;
     const controller = new AbortController();
+    const fileRun = fileCall && !taskSignals.approval && !session.approvedInvocationId && session.runId
+      ? watchMcpFileRun(db, session, controller, [taskSignals.run, taskSignals.caller]) : null;
     const deadlineAt = Date.now() + ms;
     const timer = setTimeout(() => controller.abort(), ms);
     timer.unref?.();
@@ -10051,6 +10105,10 @@ export function createToolGatewayService(
     // only when the whole call finishes, so a later stop never loses one.
     const legacyAnswered: Array<{ row: McpElicitationRow; responses: Record<string, McpElicitationResponse> }> = [];
     try {
+      if ((taskSignals.approval || session.approvedInvocationId) && fileCall?.fingerprint !== taskSignals.approval?.fingerprint) {
+        execution.request.dispatched = false;
+        throw changedMcpFile();
+      }
       const assertWorkspaceGrantCurrent = async () => {
         if (!workspaceTarget) return;
         const [currentGrant] = await db.select().from(connectionGrants).where(and(
@@ -10061,10 +10119,13 @@ export function createToolGatewayService(
           throw new ToolGatewayHttpError(403, "This Google action is not covered by the current permission grant.", "oauth_insufficient_scope");
         }
       };
-      const dispatchRemote = async (target: string, init: RequestInit) => {
+      const dispatchRemote = async (target: string, init: RequestInit, onDispatch?: () => void) => {
         // Refresh can reduce consent. Recheck the selected grant after refreshing
         // credentials and before every dispatch (including an authorization retry).
         await assertWorkspaceGrantCurrent();
+        if (fileRun) await fileRun.check();
+        if (fileCall) controller.signal.throwIfAborted();
+        onDispatch?.();
         return options.remoteHttpRequest
           ? options.remoteHttpRequest(target, init)
           : guardedRemoteHttpFetch(target, init, {
@@ -10244,8 +10305,9 @@ export function createToolGatewayService(
       }
       // The server's "try again" state from the previous identical call, if any.
       // Tied to the server that issued the state: a changed URL starts fresh.
-      const continuationKey = `${connection.id}:${createHash("sha256").update(String(endpoint)).digest("hex")}:${grant.id}:${session.agentId}:${upstreamToolName}:${createHash("sha256").update(JSON.stringify(parameters ?? {})).digest("hex")}`;
+      const continuationKey = `${connection.id}:${createHash("sha256").update(String(endpoint)).digest("hex")}:${grant.id}:${session.agentId}:${upstreamToolName}:${createHash("sha256").update(fileCall ? canonicalToolArguments([session.issueId, parameters]) : JSON.stringify(parameters ?? {})).digest("hex")}`;
       const continuation = mcpContinuations.get(continuationKey);
+      if (continuation && continuation.fingerprint !== fileCall?.fingerprint) throw changedMcpFile();
       // A person can answer the app's questions only when the call belongs to a task.
       const elicitationCall: McpElicitationCall | null = session.issueId ? {
         session: session as ToolGatewaySession & { issueId: string }, tool,
@@ -10253,7 +10315,7 @@ export function createToolGatewayService(
         // Forwarded routing headers (such as a tenant) are part of the call:
         // one tenant's answers never go out with another tenant's headers.
         callIdentity: mcpElicitationCallIdentity(continuationKey, mcpTaskArgumentsIdentity(mcpTaskCallerHeaders(connection, callerHeaders))),
-        argumentsIdentity: mcpTaskArgumentsIdentity(parameters),
+        argumentsIdentity: mcpTaskArgumentsIdentity(parameters) + (fileCall ? ":" + fileCall.fingerprint : ""),
         appName: tool.applicationDisplayName?.trim() || connection.name.trim() || "The app",
       } : null;
       // A question round this exact call left for a person (stateless MCP).
@@ -10317,10 +10379,24 @@ export function createToolGatewayService(
           await cancel();
         }
       };
+      if (fileCall) {
+        let prior = continuation?.redactions;
+        if (elicitationClaim?.requestState) {
+          // File rounds seal the original state plus a random reference, not the upload target.
+          const saved = JSON.parse(elicitationClaim.requestState) as { state: string | null; redactions?: string };
+          if (saved.redactions) {
+            prior = uploadQuestionRedactions.get(saved.redactions);
+            if (!prior) throw new McpFileUploadError(409,
+              "The upload session expired. The action did not run. Request a new review.", "mcp_file_session_expired");
+          }
+          elicitationClaim.requestState = saved.state;
+        }
+        if (prior) { uploadSecrets = prior.secrets; publicPaths = prior.publicPaths; }
+      }
       let callRequestId = requestId;
       let callParams: Record<string, unknown> = {
         name: upstreamToolName,
-        arguments: parameters,
+        arguments: callArguments,
         ...(elicitationClaim
           ? { inputResponses: elicitationClaim.responses, ...(elicitationClaim.requestState !== null ? { requestState: elicitationClaim.requestState } : {}) }
           : continuation ? { requestState: continuation.requestState } : {}),
@@ -10330,7 +10406,9 @@ export function createToolGatewayService(
       // onto a loopback or metadata address between validation and dispatch
       // (PAP-17098).
       // MCP Tasks are off unless the experimental setting is on; off, the call is exactly as before.
-      const tasksOn = await mcpTasksEnabled();
+      // A durable provider task can outlive the in-memory upload redactions.
+      // Don't offer that optional combination or persist unscreened task state.
+      const tasksOn = !fileCall && await mcpTasksEnabled();
       const toolCallInit = (): RequestInit => ({
         ...mcpHttpRequestInit(requestHeaders, { id: callRequestId, method: "tools/call", params: callParams }, {
           toolInputSchema: entry.inputSchema ?? undefined,
@@ -10341,14 +10419,19 @@ export function createToolGatewayService(
           elicitationForm: Boolean(elicitationCall),
           declareClientCredentials: usesClientCredentials(connection),
           declareMcpApps,
+          declareFileUploads: Boolean(fileCall),
         }),
         redirect: "manual",
         signal: controller.signal,
       });
+      if (fileCall && !await mcpServerAcceptsFileUploads({ send: sendForNegotiation, headers: requestHeaders, requestId: `${requestId}-files`, eraKey })) {
+        execution.request.dispatched = false;
+        throw new McpFileUploadError(422, "This app does not take files from Paperclip at the moment. The action did not run.", "mcp_file_upload_unsupported");
+      }
       // A stateless server may answer with a task. The same call (request,
       // grant, agent, and task) attaches to an undelivered one instead of
       // sending tools/call again, so retries and recovered runs never repeat work.
-      const taskArgumentsIdentity = mcpTaskArgumentsIdentity(parameters);
+      const taskArgumentsIdentity = mcpTaskArgumentsIdentity(callArguments);
       // Forwarded caller headers the connection allows (such as a tenant)
       // route the call too, so they are part of a task's identity. Per-run
       // metadata headers and credentials are not: they change on recovery.
@@ -10557,43 +10640,47 @@ export function createToolGatewayService(
       // fails partway still has its status and content type in the evidence.
       execution.response = {
         httpStatus: response.status,
-        contentType: response.headers.get("content-type"),
+        contentType: fileCall ? null : response.headers.get("content-type"),
         bodySizeBytes: 0,
-        upstreamRequestId:
+        upstreamRequestId: fileCall ? null :
           response.headers.get("x-request-id") ??
           response.headers.get("x-zapier-request-id") ??
           response.headers.get("traceparent"),
       };
+      const readToolCallResponse = (answered: Response) => readMcpHttpResponse(answered, callRequestId, {
+        maxBytes: MAX_REMOTE_MCP_RESPONSE_BYTES,
+        // The call has a deadline (controller), so progress may outlast the total limit.
+        limitPerMessage: true,
+        onProgress: (progress) => { execution.stream = progress; },
+        onNotification: (message) => {
+          if (fileCall) return; // Even progress before the target can quote it.
+          const update = mcpProgressNotificationOf(message, progressReporter?.token);
+          if (update) progressReporter!.report(update);
+        },
+        onRequest: async (message) => {
+          // File calls negotiate stateless forms only. Never project a side-channel request.
+          if (fileCall) return;
+          const pending = extractRemoteMcpPending(message);
+          if (pending) {
+            await retainUpstreamHandoff(invocationId, pending);
+            // Defer this interaction to the user. Do not claim that consent
+            // was granted or repeat a potentially state-changing tool call.
+            await dispatchRemote(endpoint, {
+              method: "POST", headers: mcpHttpRequestHeaders(requestHeaders),
+              body: JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { action: "cancel" } }),
+            });
+            throw new ToolGatewayHttpError(409, "This tool needs authorization in the provider.", "provider_interaction_required", { upstreamPending: pending, invocationId });
+          }
+          const form = message.method === "elicitation/create" ? formElicitationOf(asRecord(message.params) ?? {}) : null;
+          if (form) await answerLegacyElicitation(message.id, form);
+          else {
+            const request = extractMcpElicitationRequest(message);
+            if (request) await requestElicitationForRecordedToolCall({ session, tool, invocationId, request });
+          }
+        },
+        });
       const body = response.ok
-        ? JSON.stringify(await readMcpHttpResponse(response, callRequestId, {
-            maxBytes: MAX_REMOTE_MCP_RESPONSE_BYTES,
-            // The call has a deadline (controller), so progress may outlast the total limit.
-            limitPerMessage: true,
-            onProgress: (progress) => { execution.stream = progress; },
-            onNotification: (message) => {
-              const update = mcpProgressNotificationOf(message, progressReporter?.token);
-              if (update) progressReporter!.report(update);
-            },
-            onRequest: async (message) => {
-              const pending = extractRemoteMcpPending(message);
-              if (pending) {
-                await retainUpstreamHandoff(invocationId, pending);
-                // Defer this interaction to the user. Do not claim that consent
-                // was granted or repeat a potentially state-changing tool call.
-                await dispatchRemote(endpoint, {
-                  method: "POST", headers: mcpHttpRequestHeaders(requestHeaders),
-                  body: JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { action: "cancel" } }),
-                });
-                throw new ToolGatewayHttpError(409, "This tool needs authorization in the provider.", "provider_interaction_required", { upstreamPending: pending, invocationId });
-              }
-              const form = message.method === "elicitation/create" ? formElicitationOf(asRecord(message.params) ?? {}) : null;
-              if (form) await answerLegacyElicitation(message.id, form);
-              else {
-                const request = extractMcpElicitationRequest(message);
-                if (request) await requestElicitationForRecordedToolCall({ session, tool, invocationId, request });
-              }
-            },
-          }))
+        ? JSON.stringify(await readToolCallResponse(response))
         : await readBoundedRemoteResponse(response, (bytes) => {
             execution.response!.bodySizeBytes = bytes;
           });
@@ -10639,6 +10726,12 @@ export function createToolGatewayService(
             execution,
           },
         );
+      }
+      if (hasMcpUploadTargets(asRecord(payload)?.result)) payload = await answerUploadRequest(asRecord(payload)!.result);
+      else if (fileCall && (uploadSecrets.length || typeof callParams.requestState === "string")) {
+        uploadQuestionState = mcpInputRequired(asRecord(payload)?.result)?.requestState ?? null;
+        const state = typeof callParams.requestState === "string" ? [callParams.requestState] : [];
+        payload = withoutMcpUploadSecrets(payload, [...uploadSecrets, ...state], publicPaths);
       }
       const payloadRecord = asRecord(payload);
       if (!payloadRecord) throw malformedRemoteMcpResponse();
@@ -10690,7 +10783,7 @@ export function createToolGatewayService(
           502,
           await mcpErrorMessage("Remote MCP server returned an error", payloadRecord.error,
             { ...requestHeaders, ...headers, ...credentialHeaders }, [
-              ...collectSensitiveStringValues(parameters), ...Object.values(resolvedCredentials),
+              ...collectSensitiveStringValues(parameters), ...Object.values(resolvedCredentials), ...uploadSecrets,
               ...mcpErrorRequestSecrets(new URL(endpoint).searchParams),
             ], resultClassifier(session, tool, invocationId, {
               signal: taskSignals.caller, approvedAction: Boolean(session.approvedInvocationId),
@@ -10740,7 +10833,13 @@ export function createToolGatewayService(
           const spend = elicitationClaim ?? undefined;
           // From here the answered round is spent with the next one saved; never released.
           elicitationClaim = null;
-          await askElicitationRound(elicitationCall, { invocationId, era: "modern", requestState: inputRequired.requestState, forms, spend });
+          let requestState = uploadQuestionState ?? inputRequired.requestState;
+          if (fileCall) {
+            const redactions = uploadSecrets.length ? randomUUID() : undefined;
+            if (redactions) uploadQuestionRedactions.set(redactions, { secrets: uploadSecrets, publicPaths }, MCP_ELICITATION_TTL_MS);
+            requestState = JSON.stringify({ state: requestState, redactions });
+          }
+          await askElicitationRound(elicitationCall, { invocationId, era: "modern", requestState, forms, spend });
         }
         const pending = mcpInputRequiredPending(inputRequired);
         if (!pending.answerable) {
@@ -10751,7 +10850,10 @@ export function createToolGatewayService(
             { connectionId: connection.id, catalogEntryId: entry.id, execution },
           );
         }
-        if (pending.retryState) mcpContinuations.set(continuationKey, { requestState: pending.retryState }, MCP_CONTINUATION_TTL_MS);
+        if (pending.retryState) mcpContinuations.set(continuationKey, {
+          requestState: uploadQuestionState ?? pending.retryState, fingerprint: fileCall?.fingerprint,
+          redactions: uploadSecrets.length ? { secrets: uploadSecrets, publicPaths } : undefined,
+        }, MCP_CONTINUATION_TTL_MS);
         if (pending.upstreamPending) {
           await retainUpstreamHandoff(invocationId, pending.upstreamPending);
           throw new ToolGatewayHttpError(409, "Complete the provider's authorization or approval before continuing. The original call has not been replayed.", "provider_interaction_required", { upstreamPending: pending.upstreamPending, invocationId });
@@ -10764,6 +10866,68 @@ export function createToolGatewayService(
         );
       }
       return await completeRemoteMcpCall(payloadRecord.result);
+      /**
+       * The app accepted the files this call describes and says where they go: send them, then repeat the call once with
+       * the app's state (MCP File Uploads). Before the repeat nothing has run, so a refusal here is definite. After it, a
+       * missing answer is an unknown outcome and the call is never sent again.
+       */
+      async function answerUploadRequest(interim: unknown): Promise<unknown> {
+        // Targets nobody asked for are refused here, so they never reach an agent or a record.
+        if (!fileCall) throw new McpFileUploadError(422, "The app asked for a file this call does not have. The action did not run.", "mcp_file_upload_request_invalid");
+        const request = readMcpUploadRequest(interim, fileCall.files);
+        uploadSecrets = [...uploadSecrets, ...mcpUploadSecrets(request)];
+        const files: McpFileTransferRecord[] = [];
+        execution.files = files;
+        await sendMcpFiles({
+          request, files: fileCall.files, endpoint: String(endpoint), signal: controller.signal,
+          beforeSend: fileRun?.check,
+          allowedHosts: getAppDefinitionForUrl(String(endpoint))?.fileUploadHosts ?? [],
+          authorization: new Headers(requestHeaders).get("authorization") ?? undefined,
+          onTransfer: (transfer) => { files.push(transfer); },
+          send: (url, init, { appOwnAddress }) => options.remoteHttpRequest
+            ? options.remoteHttpRequest(url.toString(), init)
+            : guardedRemoteHttpFetch(url, init, {
+                ...remoteHttpFetchOptions(),
+                // Another host the app names is always a public one, whatever the operator allows for the app itself.
+                ...(appOwnAddress ? {} : { allowPrivateNetwork: false }),
+                responseTimeoutMs: Math.max(1, deadlineAt - Date.now()),
+              }),
+        });
+        callRequestId = `${requestId}-files`;
+        callParams = { name: upstreamToolName, arguments: callArguments, requestState: request.requestState };
+        const outcomeUnknown = () => new McpFileUploadError(502,
+          "The file was sent, but the app did not confirm the action. It may have run. Check in the app before you call it again.", "mcp_file_call_outcome_unknown");
+        let answer: unknown;
+        let dispatched = false;
+        try {
+          const answered = await dispatchRemote(endpoint, toolCallInit(), () => { dispatched = true; });
+          execution.response = {
+            httpStatus: answered.status, contentType: null, bodySizeBytes: 0, upstreamRequestId: null,
+          };
+          if (!answered.ok) {
+            await answered.body?.cancel().catch(() => undefined);
+            throw outcomeUnknown();
+          }
+          answer = await readToolCallResponse(answered);
+        } catch (error) {
+          if (!dispatched) throw error;
+          throw outcomeUnknown();
+        }
+        execution.response.bodySizeBytes = Buffer.byteLength(JSON.stringify(answer) ?? "", "utf8");
+        // The app no longer accepts its own state: by the extension's rules, whether the action ran is not known.
+        if (asRecord(asRecord(answer)?.error)?.code === -32602) throw outcomeUnknown();
+        if (hasMcpUploadTargets(asRecord(answer)?.result)) {
+          throw new McpFileUploadError(422, "The app asked for the same file twice, so Paperclip stopped. The action did not run.", "mcp_file_upload_request_invalid");
+        }
+        const result = asRecord(asRecord(answer)?.result);
+        if (result?.resultType === "task") throw outcomeUnknown();
+        // Keep opaque state only for the sealed continuation, never a projection.
+        uploadQuestionState = mcpInputRequired(result)?.requestState ?? null;
+        publicPaths = request.targets.flatMap((target) => target.form?.fields
+          .filter(({ name, value }) => /^(key|object)$/i.test(name) && value.includes("/"))
+          .map(({ value }) => value) ?? []);
+        return withoutMcpUploadSecrets(answer, uploadSecrets, publicPaths);
+      }
       // A provider's final tool result, whether it came back directly or from a task.
       async function completeRemoteMcpCall(callResult: unknown): Promise<RemoteHttpExecutionResult> {
         const resultElicitation = extractMcpElicitationRequest(callResult);
@@ -10820,8 +10984,17 @@ export function createToolGatewayService(
       // The app never got the answers this call carried: the next identical call sends them.
       if (elicitationClaim) await releaseElicitationRound(elicitationClaim.row).catch(() => undefined);
       for (const used of legacyAnswered.splice(0)) await releaseElicitationRound(used.row).catch(() => undefined);
+      // A transport may report an AbortError instead of the reason. Once the
+      // repeat left, its uncertain outcome takes precedence over either abort.
+      if (fileCall && controller.signal.aborted && !(error instanceof McpFileUploadError && error.reasonCode === "mcp_file_call_outcome_unknown")) {
+        error = controller.signal.reason instanceof McpFileUploadError ? controller.signal.reason
+          : new McpFileUploadError(504, "The upload timed out. The action did not run.", "tool_timeout");
+      }
       execution.error = remoteHttpErrorEvidence(error);
       execution.deadline = { timeoutMs: ms, aborted: controller.signal.aborted };
+      if (error instanceof McpFileUploadError) {
+        throw new ToolGatewayHttpError(error.status, error.message, error.reasonCode, { connectionId: connection.id, catalogEntryId: entry.id, execution });
+      }
       if (execution.response && execution.stream) execution.response.bodySizeBytes = execution.stream.bytesReceived;
       // A deliberate workflow stop, such as a tool question for the user, keeps
       // its own reason even when the deadline passes while it is recorded.
@@ -10890,6 +11063,8 @@ export function createToolGatewayService(
     } finally {
       clearTimeout(timer);
       progressReporter?.finish();
+      fileRun?.close();
+      await fileCall?.cleanup();
     }
   }
 
@@ -13023,7 +13198,7 @@ export function createToolGatewayService(
       // execution wins — its result still lands on the expired card via
       // reflectToolActionInteractionLifecycle.
       await assertIssueOpenForApprovedAction({ claimed, invocation });
-      return { session, tool, parameters, argumentsSummary };
+      return { session, tool, parameters, argumentsSummary, fileFingerprint: asRecord(signedPayload.approvalSnapshot)?.mcpFiles };
     }
     let prepared: Awaited<ReturnType<typeof prepareExecution>>;
     try {
@@ -13072,6 +13247,7 @@ export function createToolGatewayService(
               parameters,
               executionTimeoutMs,
               invocation.id,
+              undefined, false, { approval: { fingerprint: prepared.fileFingerprint } },
             ))
           : tool.providerType === "mcp_local_stdio"
             ? await executeLocalStdioTool(
@@ -15713,6 +15889,7 @@ export function createToolGatewayService(
       // re-project only for a compatibility comparison and dispatch the
       // already-reviewed signed payload unchanged.
       let governedRemote: GovernedRemoteToolContext | null = null;
+      let fileApproval: { fingerprint: unknown } | undefined;
       if (!input.approvedActionRequestId) {
         const governed = await resolveGovernedToolCall(
           session,
@@ -16174,6 +16351,7 @@ export function createToolGatewayService(
         });
         invocationId = storedInvocation.id as typeof invocationId;
         effectiveParameters = storedParameters;
+        fileApproval = { fingerprint: asRecord(signedPayload.approvalSnapshot)?.mcpFiles };
         effectiveArgumentsSummary = storedArgumentValidation.forEvents(storedInvocation);
         await db
           .update(toolInvocations)
@@ -16223,6 +16401,25 @@ export function createToolGatewayService(
         if (input.runTarget?.allowOnly && accessDecision.decision === "require_approval") {
           await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
           throw new ToolGatewayHttpError(403, accessDecision.explanation, accessDecision.reasonCode);
+        }
+        let reviewedFiles: { fingerprint: string; names: string[] } | undefined;
+        const schema = accessDecision.decision === "require_approval" && governedRemote?.entry.inputSchema;
+        let handles;
+        try { handles = mcpFileHandles(schema, effectiveParameters); }
+        catch (error) { throw mcpFileCallError(error); }
+        if (handles.some((handle) => "path" in handle)) {
+          // A person decides later, when this run's work folder may be gone: only an attachment is still there then.
+          accessDecision = { ...accessDecision, allowed: false, decision: "deny", reasonCode: "mcp_file_approval_needs_attachment",
+            explanation: "A person must approve this action first, and this run's work folder may be gone by then. Attach the file to the task and name it with attachmentId." };
+        }
+        if (handles.length && accessDecision.decision === "require_approval") {
+          const review = await prepareMcpFileCall({ inputSchema: schema, parameters: effectiveParameters,
+            open: mcpTaskFileOpener(db, { companyId: session.companyId, issueId: session.issueId }),
+          }).catch((error: unknown) => { throw mcpFileCallError(error); });
+          if (review) {
+            reviewedFiles = { fingerprint: review.fingerprint, names: review.files.map(({ file }) => file.name) };
+            await review.cleanup();
+          }
         }
         if (accessDecision.decision === "require_approval") reviewableApprovalTarget(tool, effectiveParameters);
         const recorded = savedRead ? { invocation: savedRead, replayed: true, actionRequest: null } : await recordToolInvocation(
@@ -16364,6 +16561,7 @@ export function createToolGatewayService(
             actionRequest: recorded.actionRequest,
             session,
             tool,
+            files: reviewedFiles,
             parameters: effectiveParameters,
             argumentsSummary: argumentValidation.summary,
             policyDecision: accessDecision,
@@ -16500,6 +16698,8 @@ export function createToolGatewayService(
                   caller: input.signal,
                   attachToTaskRecordId: retryingMcpTaskRecordId,
                   resumesSentCall,
+                  openWorkspaceFile: input.openWorkspaceFile,
+                  approval: fileApproval,
                 },
               ))
             : tool.providerType === "mcp_local_stdio"

@@ -39,6 +39,9 @@ const MCP_TASK_METHODS = new Set(["tasks/get", "tasks/update", "tasks/cancel"]);
 /** MCP OAuth Client Credentials extension; declared only by connections that use machine sign-in. */
 export const MCP_OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID = "io.modelcontextprotocol/oauth-client-credentials";
 
+/** MCP File Uploads extension; see mcp-file-uploads.ts. Declared only to a server that offers uploads. */
+export const MCP_FILES_EXTENSION_ID = "io.modelcontextprotocol/files";
+
 const META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 const META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
@@ -59,7 +62,7 @@ export function isModernMcpProtocolVersion(version: unknown): version is string 
  */
 export function mcpClientCapabilities(
   protocolVersion: string,
-  options: { declareTasks?: boolean; elicitationForm?: boolean; declareClientCredentials?: boolean; declareMcpApps?: boolean } = {},
+  options: { declareTasks?: boolean; elicitationForm?: boolean; declareClientCredentials?: boolean; declareFileUploads?: boolean; declareMcpApps?: boolean } = {},
 ): Record<string, unknown> {
   const version: string = protocolVersion;
   // The skills and tasks extensions are defined against stateless MCP only.
@@ -77,6 +80,7 @@ export function mcpClientCapabilities(
       ...mcpApps, ...MCP_SKILLS_CLIENT_CAPABILITY,
       ...(options.declareTasks ? { [MCP_TASKS_EXTENSION_ID]: {} } : {}),
       ...(options.declareClientCredentials ? { [MCP_OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID]: {} } : {}),
+      ...(options.declareFileUploads ? { [MCP_FILES_EXTENSION_ID]: { upload: {} } } : {}),
     } };
   }
   // 2025-06-18 knows only form questions (`{}`); 2025-11-25 added URL mode.
@@ -223,7 +227,7 @@ export type McpJsonRpcRequest = { id?: string | number; method: string; params?:
 export function mcpHttpRequestInit(
   headers: Record<string, string> | undefined,
   message: McpJsonRpcRequest,
-  options: { toolInputSchema?: unknown; declareTasks?: boolean; elicitationForm?: boolean; declareClientCredentials?: boolean; declareMcpApps?: boolean; progressToken?: string } = {},
+  options: { toolInputSchema?: unknown; declareTasks?: boolean; elicitationForm?: boolean; declareClientCredentials?: boolean; declareMcpApps?: boolean; declareFileUploads?: boolean; progressToken?: string } = {},
 ): { method: "POST"; headers: Record<string, string>; body: string } {
   const requestHeaders = mcpHttpRequestHeaders(headers);
   const protocolVersion = mcpProtocolVersionOf(headers);
@@ -241,6 +245,7 @@ export function mcpHttpRequestInit(
           elicitationForm: options.elicitationForm,
           declareClientCredentials: options.declareClientCredentials,
           declareMcpApps: options.declareMcpApps,
+          declareFileUploads: options.declareFileUploads,
         }),
         [META_CLIENT_INFO]: MCP_CLIENT_INFO,
       },
@@ -480,6 +485,12 @@ const MAX_REMEMBERED_EXTENSIONS = 32;
 const MAX_EXTENSION_ID_LENGTH = 128;
 const serverCapabilities = new Map<string, { capabilities: Record<string, unknown>; expiresAt: number }>();
 
+/** The one files setting kept: that the server takes uploads, in the only revision Paperclip knows (none named). */
+function fileUploadSettings(capabilities: Record<string, unknown>): Record<string, unknown> {
+  const settings = record(record(capabilities.extensions)?.[MCP_FILES_EXTENSION_ID]);
+  return settings && settings.revision === undefined && record(settings.upload) ? { upload: {} } : {};
+}
+
 export function rememberMcpServerCapabilities(eraKey: string, capabilities: Record<string, unknown>) {
   const declared = Object.keys(record(capabilities.extensions) ?? {})
     .filter((id) => id.length <= MAX_EXTENSION_ID_LENGTH)
@@ -487,7 +498,7 @@ export function rememberMcpServerCapabilities(eraKey: string, capabilities: Reco
   for (const [key, value] of serverCapabilities) if (value.expiresAt <= Date.now()) serverCapabilities.delete(key);
   if (serverCapabilities.size >= 2000) serverCapabilities.delete(serverCapabilities.keys().next().value!);
   serverCapabilities.set(eraKey, {
-    capabilities: { extensions: Object.fromEntries(declared.map((id) => [id, {}])) },
+    capabilities: { extensions: Object.fromEntries(declared.map((id) => [id, id === MCP_FILES_EXTENSION_ID ? fileUploadSettings(capabilities) : {}])) },
     expiresAt: Date.now() + ERA_TTL_MS,
   });
 }
@@ -503,6 +514,48 @@ export function knownMcpServerCapabilities(eraKey: string): Record<string, unkno
 export function mcpServerDeclaresExtension(capabilities: Record<string, unknown> | null, extensionId: string): Record<string, unknown> | null {
   const extensions = record(capabilities?.extensions);
   return record(extensions?.[extensionId]);
+}
+
+// A failed probe is not a declaration (other extensions share the positive cache).
+const failedFileDiscovery = new McpResultCache<boolean>(2000);
+
+/**
+ * Whether a stateless server takes file uploads (`io.modelcontextprotocol/files`). Answered from what this process
+ * remembers, or by one `server/discover`. A server that does not answer it simply gets no uploads.
+ */
+export async function mcpServerAcceptsFileUploads(input: {
+  send: (init: RequestInit) => Promise<Response>;
+  /** Request headers that carry the protocol version in use. */
+  headers: Record<string, string>;
+  requestId: string;
+  eraKey: string;
+}): Promise<boolean> {
+  if (!isModernMcpProtocolVersion(mcpProtocolVersionOf(input.headers))) return false;
+  let capabilities = knownMcpServerCapabilities(input.eraKey);
+  if (!capabilities) {
+    if (failedFileDiscovery.get(input.eraKey)) return false;
+    const unavailable = () => {
+      failedFileDiscovery.set(input.eraKey, true, 60_000);
+      return false;
+    };
+    try {
+      const response = await input.send(mcpHttpRequestInit(input.headers, { id: input.requestId, method: "server/discover", params: {} }));
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return unavailable();
+      }
+      const payload = record(await readMcpHttpResponse(response, input.requestId, { maxBytes: 256 * 1024 }));
+      const result = record(payload?.result);
+      const declared = record(result?.capabilities);
+      if (payload?.error || !declared || (declared.extensions !== undefined && !record(declared.extensions))
+        || (result?.resultType !== undefined && result.resultType !== "complete")) return unavailable();
+      rememberMcpServerCapabilities(input.eraKey, declared);
+    } catch {
+      return unavailable();
+    }
+    capabilities = knownMcpServerCapabilities(input.eraKey);
+  }
+  return Boolean(record(mcpServerDeclaresExtension(capabilities, MCP_FILES_EXTENSION_ID)?.upload));
 }
 
 type McpInitializeInput = {

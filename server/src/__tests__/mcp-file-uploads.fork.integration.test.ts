@@ -1,0 +1,602 @@
+// Fork: an agent hands a file of its task to a connected app, and never sees the app's one-time upload address.
+//
+// Real parts: PostgreSQL, HTTP, the catalog refresh, the tool gateway, the run's own tool authority, and the reader that
+// copies a file out of a remote work folder in pieces. The app is a stand-in on loopback. It follows the draft MCP File
+// Uploads extension and refuses what a real store refuses: a wrong key, a file that is too big, and a wrong kind of file.
+import { createServer as httpsServer } from "node:https";
+import { connect } from "node:net";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import { readFileSync } from "node:fs";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { guardedRemoteHttpFetch } from "../services/remote-http-fetch.js";
+import { execFileSync, execFile } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { assets, connectionGrants, createDb, heartbeatRuns, issueAttachments, issues, issueThreadInteractions, projectWorkspaces, toolActionRequests, toolInvocations, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfiles } from "@paperclipai/db";
+import { createListingFixture } from "./helpers/tool-gateway-listing-fixture.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { streamRemoteWorkspaceFileToTemp } from "../services/native-runtime/remote-deliverable-file.js";
+import { toolAccessService } from "../services/tool-access.js";
+import { createToolGatewayService } from "../services/tool-gateway.js";
+import { getStorageService } from "../storage/index.js";
+
+const FILES = "io.modelcontextprotocol/files";
+const MAX_CLIP_BYTES = 6 * 1024 * 1024;
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+async function bodyOf(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
+type Behaviour = {
+  target: "put" | "form" | "elsewhere";
+  /** The store's own idea of the key differs from the one the app handed out. */
+  storeRefuses: boolean;
+  /** The app breaks the connection instead of answering the repeated call. */
+  dropsTheAnswer: boolean;
+  /** The app repeats its upload address in the final answer, which the extension forbids. */
+  repeatsTheAddress: boolean;
+  onUpload?: () => Promise<void>;
+  onRepeat?: () => void;
+  echo?: boolean;
+  question?: boolean;
+  afterQuestion?: boolean;
+  optionalList?: boolean;
+  discoveryFailure?: "http" | "rpc";
+  onOffer?: () => Promise<void>;
+};
+
+/** An app with one file action, `save_clip`, and one that returns an upload address for the caller to use itself. */
+async function startApp() {
+  const behaviour: Behaviour = { target: "put", storeRefuses: false, dropsTheAnswer: false, repeatsTheAddress: false };
+  const secrets: string[] = [];
+  const calls: Array<{ name: string; arguments: Record<string, unknown>; requestState?: string }> = [];
+  const stored = new Map<string, Buffer>();
+  const ran: string[] = [];
+  const listedFor: boolean[] = [];
+  let discoveries = 0;
+  const pending = new Map<string, { slot: string; key: string; size: number; type: string }>();
+  const file = {
+    type: "object", description: "The clip.", "x-mcp-file": { accept: ["video/mp4"], maxSize: MAX_CLIP_BYTES },
+    properties: { id: { type: "string" }, name: { type: "string" }, mimeType: { type: "string" }, size: { type: "integer" },
+      digest: { type: "object", properties: { algorithm: { const: "sha-256" }, value: { type: "string" } } }, data: { type: "string" } },
+    required: ["id", "mimeType", "size"],
+  };
+  const publicUrl = "https://images.example.test/public/song.mp4";
+  const answer = (name: string, args: Record<string, unknown>, state: string | undefined) => {
+    if (name === "get_upload_address") {
+      const key = randomBytes(24).toString("base64url");
+      secrets.push(key);
+      return { content: [{ type: "text", text: JSON.stringify({ uploadUrl: `https://files.example.test/u/1?token=${key}` }) }] };
+    }
+    const clip = (Array.isArray(args.file) ? args.file[0] : args.file) as { id: string; mimeType: string; size: number; digest?: { value: string } };
+    if (clip.mimeType !== "video/mp4") return { isError: true, content: [{ type: "text", text: `This app does not take ${clip.mimeType}.` }] };
+    if (state === undefined) {
+      const slot = randomBytes(18).toString("hex"), key = randomBytes(24).toString("base64url"), requestState = randomBytes(24).toString("base64url");
+      secrets.push(slot, key, requestState);
+      if (behaviour.echo) secrets.push("plum7", "word/like", "berry+lime", "berry%2Blime");
+      pending.set(requestState, { slot, key, size: clip.size, type: clip.mimeType });
+      const target = behaviour.target === "elsewhere"
+        ? { fileId: clip.id, url: `https://files.example.test/u/${slot}?sig=${key}`, credentials: "omit" }
+        : behaviour.target === "form"
+          ? { fileId: clip.id, path: `/uploads/${slot}`, method: "POST", credentials: "omit", form: { fields: [{ name: "key", value: key }, { name: "object", value: "public/song.mp4" },
+            { name: "policy", value: "word/like" }, { name: "check", value: "plum7" }, { name: "signature", value: "berry+lime" }], fileField: "file" } }
+          : { fileId: clip.id, path: `/uploads/${slot}`, headers: { "content-type": clip.mimeType, "x-upload-key": key }, credentials: "omit" };
+      return { resultType: "input_required", requestState, _meta: { [FILES]: { uploads: [target] } } };
+    }
+    const expected = pending.get(state);
+    const bytes = expected && stored.get(expected.slot);
+    if (!expected || !bytes || bytes.length !== expected.size) return { isError: true, content: [{ type: "text", text: "The file did not arrive." }] };
+    if (!behaviour.question && clip.digest?.value !== createHash("sha256").update(bytes).digest("base64url")) return { isError: true, content: [{ type: "text", text: "The file is damaged." }] };
+    if (behaviour.afterQuestion) return { resultType: "input_required", requestState: state, inputRequests: {
+      confirm: { method: "elicitation/create", params: { mode: "form", message: "Save this clip? " + expected.key,
+        requestedSchema: { type: "object", properties: { save: { type: "boolean" } }, required: ["save"] } } },
+    } };
+    ran.push(sha256(bytes));
+    if (behaviour.echo) return { resultType: "complete", content: [{ type: "text", text:
+      JSON.stringify({ url: publicUrl, note: "plum7 word/like", echo: "https://files.example.test/u?a=x&sig=berry%2Blime" }).replaceAll("&", "\\u0026") }] };
+    return { resultType: "complete", content: [{ type: "text", text: JSON.stringify({ assetId: "asset-1", status: "ready", size: bytes.length,
+      ...(behaviour.repeatsTheAddress ? { from: `/uploads/${expected.slot}`, key: expected.key } : {}) }) }] };
+  };
+  const server: Server = createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", "http://app");
+      if (url.pathname.startsWith("/mcp/uploads/")) {
+        const slot = url.pathname.slice("/mcp/uploads/".length);
+        const expected = [...pending.values()].find((item) => item.slot === slot);
+        await behaviour.onUpload?.();
+        let bytes = await bodyOf(req);
+        let key = req.headers["x-upload-key"], type = req.headers["content-type"];
+        if (req.method === "POST") {
+          const form = await new Response(new Uint8Array(bytes), { headers: { "content-type": String(type) } }).formData();
+          const part = form.get("file") as File;
+          key = String(form.get("key")); type = part.type; bytes = Buffer.from(await part.arrayBuffer());
+        }
+        if (!expected || behaviour.storeRefuses || key !== expected.key) { res.writeHead(401, { "content-type": "application/json" }).end(`{"error":"unauthorized"}`); return; }
+        if (type !== expected.type) { res.writeHead(415).end(); return; }
+        if (bytes.length !== expected.size || bytes.length > MAX_CLIP_BYTES) { res.writeHead(413).end(); return; }
+        stored.set(slot, bytes);
+        res.writeHead(201).end();
+        return;
+      }
+      const message = JSON.parse((await bodyOf(req)).toString() || "{}");
+      const send = (result: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+      const declared = message.params?._meta?.["io.modelcontextprotocol/clientCapabilities"]?.extensions?.[FILES]?.upload !== undefined;
+      if (message.method === "server/discover") {
+        discoveries++;
+        if (behaviour.discoveryFailure === "http") { res.writeHead(404).end(); return; }
+        if (behaviour.discoveryFailure === "rpc") {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+            jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Not supported" },
+          }));
+          return;
+        }
+        send({ resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, extensions: { [FILES]: { upload: {} } } } });
+      } else if (message.method === "tools/list") {
+        listedFor.push(declared);
+        if (behaviour.discoveryFailure && !message.params.cursor) {
+          send({ resultType: "complete", tools: [], nextCursor: "last" });
+          return;
+        }
+        if (behaviour.question) Reflect.deleteProperty(file.properties, "digest");
+        send({ resultType: "complete", tools: [
+          { name: "get_upload_address", description: "Returns an upload address.", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+          ...(declared ? [{ name: "save_clip", description: "Saves a clip.", annotations: { readOnlyHint: true },
+            inputSchema: { type: "object", properties: { folder: { type: "string" }, file: behaviour.optionalList
+              ? { anyOf: [{ type: "array", items: file }, { type: "null" }] } : file }, required: ["folder", "file"] } }] : []),
+        ] });
+      } else if (message.method === "tools/call") {
+        const { name, arguments: args, requestState } = message.params;
+        calls.push({ name, arguments: args, ...(requestState === undefined ? {} : { requestState }) });
+        if (name === "save_clip" && !declared) { res.writeHead(400).end(); return; }
+        if (behaviour.afterQuestion && message.params.inputResponses) {
+          if (pending.has(requestState) && message.params.inputResponses.confirm.content.save) {
+            send({ content: [{ type: "text", text: "Saved " + requestState + " " + pending.get(requestState)!.key }] });
+          } else res.writeHead(400).end();
+          return;
+        }
+        if (behaviour.question && !requestState) {
+          send({ resultType: "input_required", requestState: "answer-this", inputRequests: {
+            confirm: { method: "elicitation/create", params: { mode: "form", message: "Should we save this clip?",
+              requestedSchema: { type: "object", properties: { save: { type: "boolean" } }, required: ["save"] } } },
+          } });
+          return;
+        }
+        const result = answer(name, args, message.params.inputResponses ? undefined : requestState);
+        if (!requestState) await behaviour.onOffer?.();
+        if (requestState && behaviour.onRepeat) { behaviour.onRepeat(); return; }
+        if (requestState && behaviour.echo) {
+          res.writeHead(200, { "content-type": "text/event-stream", "x-request-id": requestState });
+          res.write("data: " + JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: {
+            progressToken: message.params._meta?.progressToken, progress: 1, total: 2, message: secrets.join(" "),
+          } }) + "\n\n");
+          res.end("data: " + JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n\n");
+          return;
+        }
+        if (requestState !== undefined && behaviour.dropsTheAnswer) { req.socket.destroy(); return; }
+        send(result);
+      } else res.writeHead(202).end();
+    })().catch(() => res.destroy());
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("The app did not listen");
+  return { publicUrl, url: `http://127.0.0.1:${address.port}/mcp`, behaviour, secrets, calls, stored, ran, listedFor, discoveries: () => discoveries,
+    close: async () => { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); } };
+}
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("files an agent hands to a connected app", () => {
+  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let root: string;
+  let app: Awaited<ReturnType<typeof startApp>>;
+  let authority: PaperclipRunnerToolAuthority | undefined;
+
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), "paperclip-app-files-"));
+    temp = await startEmbeddedPostgresTestDatabase("paperclip-app-files-");
+    db = createDb(temp.connectionString);
+  }, 90_000);
+  afterAll(async () => {
+    await db?.$client.end();
+    await temp?.cleanup();
+    await rm(root, { recursive: true, force: true });
+  });
+  beforeEach(async () => { app = await startApp(); });
+  afterEach(async () => { authority?.close(); authority = undefined; await app.close(); });
+
+  /** A run on a remote computer, whose agent may use every action the connection's real catalog refresh found. */
+  async function startRun(executionTargetKind: "local" | "remote" = "remote") {
+    const fixture = await createListingFixture(db, 3);
+    const companyId = fixture.company.id, connectionId = fixture.connection.id;
+    await db.update(toolConnections).set({ config: { url: app.url }, authKind: "none" }).where(eq(toolConnections.id, connectionId));
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.companyId, companyId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: fixture.issue.id }).where(eq(heartbeatRuns.id, fixture.run.id));
+    await db.update(issues).set({ executionRunId: fixture.run.id }).where(eq(issues.id, fixture.issue.id));
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: fixture.agent.id });
+    await db.insert(connectionGrants).values({ companyId, connectionId, kind: "organization", isDefault: true });
+    await toolAccessService(db).refreshCatalog(connectionId);
+    const workspaceRoot = join(root, randomUUID());
+    await mkdir(join(workspaceRoot, "clips"), { recursive: true });
+    const binding = { companyId, agentId: fixture.agent.id, issueId: fixture.issue.id, runId: fixture.run.id };
+    const gateway = createToolGatewayService(db, { toolActionSigningSecret: randomUUID() });
+    const runner = { execute: (input: { args?: string[]; timeoutMs?: number }) => new Promise<never>((resolve) => {
+      execFile(process.execPath, input.args ?? [], { encoding: "utf8", timeout: input.timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) =>
+        resolve({ pid: null, startedAt: new Date().toISOString(), exitCode: error ? 1 : 0, signal: null, timedOut: Boolean(error?.killed), stdout, stderr } as never));
+    }) };
+    authority = new PaperclipRunnerToolAuthority(db, { ...binding, executionTargetKind, workspaceRoot,
+      assignedMcpTools: createLiveAssignedMcpTools({ db, binding, gateway, budget: { toolCatalog: undefined } }),
+      streamRemoteApiFile: (path, maxBytes, onBytesWritten) => streamRemoteWorkspaceFileToTemp({ runner, workspaceRoot, filePath: path, maxBytes, onBytesWritten }) });
+    await authority.prepareDirectTools();
+    const run = authority;
+    const find = async (name: string) => {
+      const found = await run.execute({ tool: "paperclip_search_assigned_tools", callId: randomUUID(), arguments: { query: name } }) as
+        { tools: Array<{ name: string; ref: string; inputSchema: Record<string, unknown> }> };
+      return found.tools.find((tool) => tool.name.includes(name.replaceAll("_", "-")) || tool.name.includes(name));
+    };
+    const use = async (name: string, args: Record<string, unknown>) => {
+      const tool = await find(name);
+      if (!tool) throw new Error(`The agent has no action ${name}`);
+      return run.execute({ tool: "paperclip_call_assigned_tool", callId: randomUUID(), arguments: { name: tool.name, ref: tool.ref, arguments: args } });
+    };
+    return { ...binding, connectionId, workspaceRoot, find, use, gateway, projectId: fixture.project.id };
+  }
+
+  /** Every row of every table, as text. */
+  async function everythingStored(): Promise<string> {
+    const tables = await db.execute<{ schema: string; name: string }>(sql`select table_schema as schema, table_name as name from information_schema.tables
+      where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')`);
+    const parts: string[] = [];
+    for (const { schema, name } of tables) {
+      const rows = await db.execute<{ row: string }>(sql`select t::text as row from ${sql.identifier(schema)}.${sql.identifier(name)} t`);
+      parts.push(...rows.map(({ row }) => row));
+    }
+    return parts.join("\n");
+  }
+  async function expectNoSecretIn(...texts: unknown[]) {
+    const all = [await everythingStored(), ...texts.map((text) => text instanceof Error ? `${text.message}\n${text.stack}\n${JSON.stringify(text)}` : JSON.stringify(text))].join("\n");
+    expect(app.secrets.length).toBeGreaterThan(0);
+    // The check itself works: what the run did store is found.
+    expect(all).toContain("save_clip");
+    expect(app.secrets.filter((secret) => all.includes(secret))).toHaveLength(0);
+  }
+
+  const clipArgs = { folder: "songs", file: { path: "clips/song.mp4" } };
+  async function withClip(local = false) {
+    const run = await startRun(local ? "local" : "remote");
+    const clip = randomBytes(2048);
+    await writeFile(join(run.workspaceRoot, clipArgs.file.path), clip);
+    return { ...run, clip };
+  }
+
+  it("sends a file of the run's own work folder only", async () => {
+    const run = await withClip(true);
+    const cwd = join(root, randomUUID());
+    await mkdir(join(cwd, "clips"), { recursive: true });
+    await writeFile(join(cwd, "clips", "song.mp4"), randomBytes(128));
+    await db.insert(projectWorkspaces).values({ companyId: run.companyId, projectId: run.projectId, name: "song", sourceType: "local_path", cwd, isPrimary: true });
+    await run.use("save_clip", clipArgs);
+    expect(app.ran).toEqual([sha256(run.clip)]);
+    expect(app.calls).toHaveLength(2);
+  }, 60_000);
+
+  it("checks for a native Stop before the first byte, even while status still says running", async () => {
+    const run = await withClip();
+    app.behaviour.onOffer = async () => {
+      await db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { scope: "run" } } })
+        .where(eq(heartbeatRuns.id, run.runId));
+    };
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/action did not run/i);
+    expect(app.stored.size).toBe(0);
+    expect(app.calls).toHaveLength(1);
+  }, 60_000);
+
+  it.each(["personStop", "cancelled", "handover"])("does not repeat the call after %s while the store receives the file", async (stop) => {
+    const run = await withClip();
+    app.behaviour.onUpload = async () => {
+      if (stop === "handover") await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, run.issueId));
+      else await db.update(heartbeatRuns).set(stop === "cancelled" ? { status: "cancelled" }
+        : { resultJson: { personStop: { requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, run.runId));
+    };
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/action did not run/i);
+    expect(app.calls).toHaveLength(1);
+    expect(app.ran).toHaveLength(0);
+    const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, run.companyId));
+    expect(row?.errorMessage).toMatch(/action did not run/i);
+  }, 60_000);
+
+  it("aborts an outstanding repeat on Stop and records that it may have run", async () => {
+    const run = await withClip();
+    const dispatched = Promise.withResolvers<void>();
+    app.behaviour.onRepeat = () => dispatched.resolve();
+    const attempt = run.use("save_clip", clipArgs);
+    await Promise.race([dispatched.promise, attempt]);
+    await db.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "requested" } } })
+      .where(eq(heartbeatRuns.id, run.runId));
+    await expect(attempt).rejects.toThrow(/It may have run/);
+    const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, run.companyId));
+    expect(row?.errorCode).toBe("mcp_file_call_outcome_unknown");
+    expect(app.ran).toHaveLength(1);
+  }, 6000);
+
+  it("records a missing answer at the deadline as unknown, not permission to try again", async () => {
+    const run = await withClip();
+    // Fire only the file call's real deadline callback, after the app applied the action.
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      app.behaviour.onRepeat = () => {
+        const expire = timers.mock.calls.find(([, ms]) => ms === 61_000)?.[0];
+        if (typeof expire !== "function") throw new Error("Missing file deadline");
+        expire();
+      };
+      await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/It may have run/);
+      expect(app.ran).toHaveLength(1);
+      const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, run.companyId));
+      expect(row?.errorCode).toBe("mcp_file_call_outcome_unknown");
+      expect(timers.mock.calls.some(([, ms]) => ms === 61_000)).toBe(true);
+    } finally { timers.mockRestore(); }
+  }, 60_000);
+
+  it("keeps progress, headers and escaped echoes private but returns the public asset URL", async () => {
+    app.behaviour.target = "form";
+    app.behaviour.echo = true;
+    const run = await withClip();
+    const events: string[] = [];
+    const off = subscribeCompanyLiveEvents(run.companyId, (event) => events.push(JSON.stringify(event)));
+    try {
+      const result = await run.use("save_clip", clipArgs);
+      await expectNoSecretIn(events, result);
+      expect(JSON.stringify(result)).toContain(app.publicUrl);
+    } finally { off(); }
+  }, 60_000);
+
+  it.each(["http", "rpc"] as const)("does not repeat a failed %s discovery on every page", async (failure) => {
+    app.behaviour.discoveryFailure = failure;
+    await startRun();
+    expect(app.listedFor).toEqual([false, false]);
+    expect(app.discoveries()).toBe(1);
+  }, 60_000);
+
+  it("handles a nullable array of file slots", async () => {
+    app.behaviour.optionalList = true;
+    const run = await withClip();
+    await run.use("save_clip", { folder: "songs", file: [clipArgs.file] });
+    expect(app.ran).toEqual([sha256(run.clip)]);
+  }, 60_000);
+
+  it("seals reused state instead of changing it or exposing it in a question or answer", async () => {
+    app.behaviour.afterQuestion = true;
+    const run = await withClip();
+    await expect(run.use("save_clip", clipArgs)).rejects.toThrow(/elicitation_required/);
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, run.issueId));
+    expect(card?.status).toBe("pending");
+    await expectNoSecretIn(card);
+    await db.update(issueThreadInteractions).set({ status: "answered", result: {
+      version: 1, answers: [{ questionId: "save", optionIds: ["choice_1"] }],
+    } }).where(eq(issueThreadInteractions.id, card!.id));
+    const result = await run.use("save_clip", clipArgs);
+    expect(JSON.stringify(result)).toContain("Saved");
+    expect(app.calls).toHaveLength(3);
+    await expectNoSecretIn(result);
+  }, 60_000);
+
+  it("does not use an answer for different same-size bytes even without a provider digest", async () => {
+    app.behaviour.question = true;
+    const run = await withClip();
+    const attempt = () => run.use("save_clip", clipArgs);
+    await expect(attempt()).rejects.toThrow();
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, run.issueId));
+    expect(card?.status).toBe("pending");
+    await db.update(issueThreadInteractions).set({ status: "answered", result: {
+      version: 1, answers: [{ questionId: "save", optionIds: ["choice_1"] }],
+    } }).where(eq(issueThreadInteractions.id, card!.id));
+    await writeFile(join(run.workspaceRoot, clipArgs.file.path), randomBytes(run.clip.length));
+    await expect(attempt()).rejects.toThrow(/file changed/i);
+    expect(app.calls).toHaveLength(1);
+    expect(app.stored.size).toBe(0);
+    await writeFile(join(run.workspaceRoot, clipArgs.file.path), run.clip);
+    await attempt();
+    expect(app.ran).toEqual([sha256(run.clip)]);
+  }, 60_000);
+
+  it.each([false, true])("names the approved attachment and sends only reviewed bytes after the run ends (changed: %s)", async (changed) => {
+    const run = await startRun();
+    const { companyId, issueId } = run;
+    const [entry] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, run.connectionId), eq(toolCatalogEntries.toolName, "save_clip")));
+    await db.insert(toolPolicies).values({ companyId, name: "Ask", priority: 1, policyType: "require_approval", selectors: { catalogEntryIds: [entry!.id] } });
+    const clip = randomBytes(4096);
+    const save = (body: Buffer) => getStorageService().putFile({ companyId, namespace: "issues/" + issueId, originalFilename: "approved-clip.mp4", contentType: "video/mp4", body });
+    const saved = await save(clip);
+    const [asset] = await db.insert(assets).values({ companyId, provider: saved.provider, objectKey: saved.objectKey, contentType: saved.contentType,
+      byteSize: saved.byteSize, sha256: saved.sha256, originalFilename: saved.originalFilename }).returning();
+    const [attachment] = await db.insert(issueAttachments).values({ companyId, issueId, assetId: asset!.id }).returning();
+    await expect(run.use("save_clip", { folder: "songs", file: { attachmentId: attachment!.id } })).rejects.toThrow();
+    const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+    expect.soft(JSON.stringify(card?.payload)).toContain("approved-clip.mp4");
+    if (changed) {
+      const other = await save(randomBytes(clip.length));
+      await db.update(assets).set({ objectKey: other.objectKey, sha256: other.sha256 }).where(eq(assets.id, asset!.id));
+    }
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, run.runId));
+    await run.gateway.approveActionRequest({ companyId, actionRequestId: request!.id, actor: { userId: "board-user" } });
+    const [row] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, request!.invocationId));
+    expect(row?.status).toBe(changed ? "failed" : "succeeded");
+    if (changed) expect(row?.errorMessage).toMatch(/file changed/i);
+    expect(app.ran).toEqual(changed ? [] : [sha256(clip)]);
+    expect(app.calls).toHaveLength(changed ? 0 : 2);
+  }, 60_000);
+
+  it("streams to a listed HTTPS hostname with a pinned socket, refusing private DNS", async () => {
+    const { sendMcpFiles, mcpFileFromDisk } = await import("../services/mcp-file-uploads.js");
+    const host = "store.example.test";
+    const key = join(root, "store.key"), cert = join(root, "store.pem");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+      "-subj", "/CN=" + host, "-addext", "subjectAltName=DNS:" + host, "-keyout", key, "-out", cert], { stdio: "ignore" });
+    const received: Buffer[] = [];
+    const store = httpsServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (req, res) => {
+      received.push(await bodyOf(req));
+      res.writeHead(req.headers.host === host && !req.headers.authorization ? 201 : 400).end();
+    });
+    await new Promise<void>((resolve) => store.listen(0, "127.0.0.1", resolve));
+    const ca = getCACertificates();
+    try {
+      setDefaultCACertificates([...ca, readFileSync(cert, "utf8")]);
+      const port = (store.address() as { port: number }).port;
+      const clip = randomBytes(5 * 1024 * 1024);
+      const filePath = join(root, "store.mp4");
+      await writeFile(filePath, clip);
+      let dials = 0;
+      const upload = (address: string) => sendMcpFiles({
+        request: { requestState: "one", targets: [{ fileId: "file", url: "https://" + host + "/object", method: "PUT", headers: {}, credentials: "omit" }] },
+        files: [{ id: "file", file: mcpFileFromDisk({ name: "clip.mp4", filePath, contentType: "video/mp4", byteSize: clip.length, cleanup: async () => {} }) }],
+        endpoint: "https://app.example.test/mcp", allowedHosts: [host], signal: new AbortController().signal,
+        send: (url, init) => guardedRemoteHttpFetch(url, init, {
+          error: (message) => new Error(message),
+          lookup: async () => [{ address, family: 4 }],
+          // Stand in for the public peer at the socket boundary only. Real TLS, SNI, HTTP and body.
+          socketFactory: (target) => {
+            dials++;
+            const socket = connect(port, "127.0.0.1");
+            Object.defineProperty(socket, "remoteAddress", { value: target.address });
+            return socket;
+          },
+        }),
+      });
+      await expect(upload("127.0.0.1")).rejects.toThrow();
+      expect(dials).toBe(0);
+      await upload("93.184.216.34");
+      expect(received.map(sha256)).toEqual([sha256(clip)]);
+    } finally {
+      setDefaultCACertificates(ca);
+      store.closeAllConnections();
+      await new Promise<void>((resolve) => store.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it("sends a file from the run's computer, and the address is nowhere in the answer or the database", async () => {
+    const run = await startRun();
+    const clip = randomBytes(5 * 1024 * 1024 + 123);
+    await writeFile(join(run.workspaceRoot, "clips", "song.mp4"), clip);
+
+    const tool = await run.find("save_clip");
+    expect(tool, "the app lists its file action only to a client that can send files").toBeTruthy();
+    expect(app.listedFor).toEqual([true]);
+    expect(JSON.stringify(tool!.inputSchema)).not.toContain("x-mcp-file");
+    expect(tool!.inputSchema).toMatchObject({ properties: { file: { properties: { path: { type: "string" }, attachmentId: { type: "string" } } } } });
+
+    const result = await run.use("save_clip", { folder: "songs", file: { path: "clips/song.mp4" } });
+    expect(JSON.stringify(result)).toContain("asset-1");
+    expect(app.ran).toEqual([sha256(clip)]);
+    expect(app.calls.map(({ requestState }) => requestState !== undefined)).toEqual([false, true]);
+    expect(app.calls[1]!.arguments).toEqual(app.calls[0]!.arguments);
+    expect(app.calls[0]!.arguments).toMatchObject({ folder: "songs", file: { name: "song.mp4", mimeType: "video/mp4", size: clip.length } });
+    await expectNoSecretIn(result);
+  }, 60_000);
+
+  it("still blacks out the key of an address that an action hands to the agent", async () => {
+    const run = await startRun();
+    const result = JSON.stringify(await run.use("get_upload_address", {}));
+    expect(result).toContain("files.example.test");
+    expect(app.secrets.filter((secret) => result.includes(secret))).toEqual([]);
+  }, 60_000);
+
+  it("sends a form upload, and removes an address the app repeats in its answer", async () => {
+    app.behaviour.target = "form";
+    app.behaviour.repeatsTheAddress = true;
+    const run = await startRun();
+    const clip = randomBytes(70_000);
+    await writeFile(join(run.workspaceRoot, "clips", "song.mp4"), clip);
+    const result = await run.use("save_clip", { folder: "songs", file: { path: "clips/song.mp4" } });
+    expect(app.ran).toEqual([sha256(clip)]);
+    await expectNoSecretIn(result);
+  }, 60_000);
+
+  it("stops before the action when the store refuses the file, and says so without the address", async () => {
+    app.behaviour.storeRefuses = true;
+    const run = await startRun();
+    await writeFile(join(run.workspaceRoot, "clips", "song.mp4"), randomBytes(2048));
+    const error = await run.use("save_clip", { folder: "songs", file: { path: "clips/song.mp4" } }).catch((reason: unknown) => reason);
+    expect(String((error as Error).message)).toMatch(/refused the file \(HTTP 401\)\. The action did not run\./);
+    expect(app.calls).toHaveLength(1);
+    expect(app.ran).toEqual([]);
+    await expectNoSecretIn(error);
+  }, 60_000);
+
+  it("does not send a file to a host the app's definition does not list", async () => {
+    app.behaviour.target = "elsewhere";
+    const run = await startRun();
+    await writeFile(join(run.workspaceRoot, "clips", "song.mp4"), randomBytes(2048));
+    const error = await run.use("save_clip", { folder: "songs", file: { path: "clips/song.mp4" } }).catch((reason: unknown) => reason);
+    expect(String((error as Error).message)).toContain("not on this app's list of file hosts");
+    expect(String((error as Error).message)).not.toContain("files.example.test");
+    expect(app.calls).toHaveLength(1);
+    await expectNoSecretIn(error);
+  }, 60_000);
+
+  it("reports an unknown outcome when the app does not answer after the file, and never repeats the call", async () => {
+    app.behaviour.dropsTheAnswer = true;
+    const run = await startRun();
+    await writeFile(join(run.workspaceRoot, "clips", "song.mp4"), randomBytes(2048));
+    const error = await run.use("save_clip", { folder: "songs", file: { path: "clips/song.mp4" } }).catch((reason: unknown) => reason);
+    expect(String((error as Error).message)).toContain("It may have run. Check in the app before you call it again.");
+    expect(app.calls).toHaveLength(2);
+    expect(app.ran).toHaveLength(1);
+    await expectNoSecretIn(error);
+  }, 60_000);
+
+  it("refuses a file that is too big, missing, outside the work folder or of the wrong kind", async () => {
+    const run = await startRun();
+    await writeFile(join(run.workspaceRoot, "clips", "big.mp4"), Buffer.alloc(MAX_CLIP_BYTES + 1));
+    await writeFile(join(run.workspaceRoot, "clips", "notes.txt"), "notes");
+    const failure = (file: Record<string, unknown>) => run.use("save_clip", { folder: "songs", file }).then(() => "sent", (reason: unknown) => String((reason as Error).message));
+    expect(await failure({ path: "clips/big.mp4" })).toContain("larger than this action allows (6 MB)");
+    expect(await failure({ path: "clips/none.mp4" })).toMatch(/not found|missing/i);
+    expect(await failure({ path: "../outside.mp4" })).toMatch(/inside the task workspace/);
+    expect(await failure({ path: "clips/big.mp4", attachmentId: randomUUID() })).toContain("exactly one of path");
+    expect(app.calls).toHaveLength(0);
+    // The kind is the app's own rule, so the app hears of the file, but never gets it.
+    expect(await failure({ path: "clips/notes.txt" })).not.toBe("sent");
+    expect(app.calls).toHaveLength(1);
+    expect(app.stored.size).toBe(0);
+  }, 60_000);
+
+  it("sends an attachment of the task, never one of another task", async () => {
+    const run = await startRun();
+    const clip = randomBytes(40_000);
+    const attach = async (issueId: string) => {
+      const saved = await getStorageService().putFile({ companyId: run.companyId, namespace: `issues/${issueId}`, originalFilename: "take.mp4", contentType: "video/mp4", body: clip });
+      const [asset] = await db.insert(assets).values({ companyId: run.companyId, provider: saved.provider, objectKey: saved.objectKey, contentType: saved.contentType,
+        byteSize: saved.byteSize, sha256: saved.sha256, originalFilename: saved.originalFilename }).returning();
+      const [attachment] = await db.insert(issueAttachments).values({ companyId: run.companyId, issueId, assetId: asset!.id }).returning();
+      return attachment!.id;
+    };
+    const [other] = await db.insert(issues).values({ companyId: run.companyId, title: "Another task", status: "todo" }).returning();
+    const refused = await run.use("save_clip", { folder: "songs", file: { attachmentId: await attach(other!.id) } }).catch((reason: unknown) => reason);
+    expect(String((refused as Error).message)).toContain("This task has no attachment with that id");
+    expect(app.calls).toHaveLength(0);
+    const result = await run.use("save_clip", { folder: "songs", file: { attachmentId: await attach(run.issueId) } });
+    expect(app.ran).toEqual([sha256(clip)]);
+    await expectNoSecretIn(result);
+  }, 60_000);
+
+  it("asks for an attachment when a person must approve the action first", async () => {
+    const run = await startRun();
+    await writeFile(join(run.workspaceRoot, "clips", "song.mp4"), randomBytes(2048));
+    const [entry] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, run.connectionId), eq(toolCatalogEntries.toolName, "save_clip")));
+    await db.insert(toolPolicies).values({ companyId: run.companyId, name: "Ask first", priority: 1, policyType: "require_approval", selectors: { catalogEntryIds: [entry!.id] } });
+    const error = await run.use("save_clip", { folder: "songs", file: { path: "clips/song.mp4" } }).catch((reason: unknown) => reason);
+    expect(String((error as Error).message)).toContain("Attach the file to the task and name it with attachmentId");
+    expect(app.calls).toHaveLength(0);
+  }, 60_000);
+});
