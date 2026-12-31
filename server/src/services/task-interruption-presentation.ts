@@ -446,8 +446,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     sourceRunIds: [run.id], observedRunId: run.id, observedRunStatus: run.status };
   if (["done", "cancelled"].includes(issue.status)) return base;
   if (run.errorCode === checkpointWait && run.error &&
-      (run.status === "scheduled_retry" || run.status === "queued" || run.status === "cancelled")) {
-    const stopped = run.status === "cancelled";
+      (run.status === "scheduled_retry" || run.status === "queued" || run.status === "cancelled" || run.status === "failed")) {
+    const stopped = run.status === "cancelled" || run.status === "failed";
     return { ...base, state: stopped ? "waiting_for_user" : "working", responsibility: stopped ? "user" : "system",
       nextRetryAt: stopped ? null : run.scheduledRetryAt?.toISOString() ?? null, canRetry: stopped,
       retryWait: { reason: run.errorCode, message: run.error } };
