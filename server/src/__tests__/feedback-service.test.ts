@@ -27,6 +27,7 @@ import {
   toolInvocations,
 } from "@paperclipai/db";
 import { feedbackService } from "../services/feedback.ts";
+import { instanceSettingsService } from "../services/instance-settings.ts";
 import { getRunLogStore } from "../services/run-log-store.js";
 import { ObjectJournalBusyError } from "../services/object-byte-journal.js";
 import {
@@ -482,6 +483,8 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
     });
 
     expect(result.persistedSharingPreference).toBeNull();
+    expect(result.sharingRefused).toBe(true); // Fork design difference (Ruling C, signed)
+    expect(result.vote.sharedWithLabs).toBe(false);
 
     const settings = await db
       .select()
@@ -494,7 +497,13 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
     });
   });
 
+  // Fork design difference (Ruling C, signed): a vote is shared only when the instance already allows sharing.
+  async function allowInstanceSharing() {
+    await instanceSettingsService(db).updateGeneral({ feedbackDataSharingPreference: "allowed" });
+  }
+
   it("enables sharing metadata on the first consented vote and upserts subsequent votes", async () => {
+    await allowInstanceSharing();
     const { companyId, issueId, commentId } = await seedIssueWithAgentComment();
 
     const first = await svc.saveIssueVote({
@@ -508,7 +517,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
 
     expect(first.consentEnabledNow).toBe(true);
     expect(first.sharingEnabled).toBe(true);
-    expect(first.persistedSharingPreference).toBe("allowed");
+    expect(first.persistedSharingPreference).toBeNull(); // Fork design difference (Ruling C, signed)
     expect(first.vote.sharedWithLabs).toBe(true);
     expect(first.vote.sharedAt).toBeInstanceOf(Date);
     expect(first.vote.consentVersion).toBe("feedback-data-sharing-v1");
@@ -557,6 +566,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("stores a trace record for document revision feedback targets", async () => {
+    await allowInstanceSharing();
     const { issueId, revisionId } = await seedIssueWithAgentDocument();
 
     const result = await svc.saveIssueVote({
@@ -656,6 +666,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("builds a sanitized shared bundle without reading external instruction roots", async () => {
+    await allowInstanceSharing();
     const { companyId, issueId, targetCommentId, runId } = await seedIssueWithRichAgentComment();
 
     await svc.saveIssueVote({
@@ -732,6 +743,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
       authorUserId: "user-1",
     });
 
+    await allowInstanceSharing();
     await svc.saveIssueVote({
       issueId,
       targetType: "issue_comment",
@@ -759,6 +771,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("captures Claude project session artifacts as full traces", async () => {
+    await allowInstanceSharing();
     const claudeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-feedback-claude-"));
     tempDirs.push(claudeRoot);
     const sessionId = randomUUID();
@@ -840,6 +853,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("leaves the run and harness session out of a shared trace when the session used Google Workspace", async () => {
+    await allowInstanceSharing();
     const claudeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-feedback-google-"));
     tempDirs.push(claudeRoot);
     const sessionId = randomUUID();
@@ -885,6 +899,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("captures OpenCode message and part files as full traces", async () => {
+    await allowInstanceSharing();
     const opencodeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-feedback-opencode-"));
     tempDirs.push(opencodeRoot);
     const sessionId = "ses_test_feedback_trace";
@@ -1056,6 +1071,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("flushes pending shared traces into configured object storage and marks them sent", async () => {
+    await allowInstanceSharing();
     const { companyId, issueId, commentId } = await seedIssueWithAgentComment();
     const uploadTraceBundle = vi.fn().mockResolvedValue({
       objectKey: `feedback-traces/${companyId}/2026/04/01/test-trace.json`,
@@ -1107,6 +1123,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it.each([0, 1])("retries an unsent feedback export when log page %s is busy", async busyPage => {
+    await allowInstanceSharing();
     const { companyId, issueId, targetCommentId, runId } = await seedIssueWithRichAgentComment();
     await db.update(heartbeatRuns).set({ logStore: "local_file", logRef: "fixture/run.ndjson" }).where(eq(heartbeatRuns.id, runId));
     const uploadTraceBundle = vi.fn().mockResolvedValue({ objectKey: "feedback-traces/recovered.json" });
@@ -1140,6 +1157,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("can flush a single shared trace immediately by trace id", async () => {
+    await allowInstanceSharing();
     const { companyId, issueId, commentId: firstCommentId } = await seedIssueWithAgentComment();
     const secondCommentId = randomUUID();
     const agentId = await db
@@ -1207,6 +1225,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("marks pending shared traces as failed when remote export upload fails", async () => {
+    await allowInstanceSharing();
     const { companyId, issueId, commentId } = await seedIssueWithAgentComment();
     const uploadTraceBundle = vi.fn().mockRejectedValue(new Error("telemetry unavailable"));
     const flushingSvc = feedbackService(db, {
@@ -1245,6 +1264,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("leaves aborted and unstarted exports available for recovery after shutdown", async () => {
+    await allowInstanceSharing();
     const first = await seedIssueWithAgentComment();
     const second = await seedIssueWithAgentComment();
     const shutdown = new AbortController();
@@ -1269,6 +1289,7 @@ describeEmbeddedPostgres("feedbackService.saveIssueVote", () => {
   });
 
   it("marks pending shared traces as failed when no feedback export backend is configured", async () => {
+    await allowInstanceSharing();
     const { companyId, issueId, commentId } = await seedIssueWithAgentComment();
 
     const result = await svc.saveIssueVote({
