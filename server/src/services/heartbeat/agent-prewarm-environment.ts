@@ -21,6 +21,7 @@ import {
   resolvePrewarmStandbyLeaseTtlMs,
   type PrewarmStandbyLeaseRegistry,
 } from "../native-runtime/prewarm-standby-lease-registry.js";
+import { checkSandboxStart } from "../sandbox-wake.fork.js";
 
 export interface PrewarmPluginEnvironmentInput {
   db: Db;
@@ -100,6 +101,8 @@ export async function prewarmPluginEnvironment(input: PrewarmPluginEnvironmentIn
     ) {
       return null;
     }
+    // Fork: no sandbox is made ready ahead of a turn while the company is on Emergency STOP.
+    if (!(await checkSandboxStart(db, agent.companyId).then(() => true, () => false))) return null;
     const acquireFn = input.acquireStandbyPluginEnvironmentLease ?? acquireStandbyPluginEnvironmentLease;
     const result = await acquireFn({
       db,

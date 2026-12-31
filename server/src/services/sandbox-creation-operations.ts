@@ -10,6 +10,7 @@ import { logger } from "../middleware/logger.js";
 import { notifyEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
+import { checkSandboxStart, SandboxStartStopped } from "./sandbox-wake.fork.js";
 import { prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
 
 export type SandboxCreationOperation = typeof sandboxCreationOperations.$inferSelect;
@@ -132,6 +133,17 @@ export async function createOwnedSandbox(
   }
   try {
     crashPoint("sandbox.create.after_intent_before_provider");
+    try {
+      await checkSandboxStart(db, owner.companyId, owner.heartbeatRunId);
+    } catch (error) {
+      // Nothing was sent. This attempt has no provider resource to recover.
+      if (error instanceof SandboxStartStopped) {
+        await db.update(sandboxCreationOperations).set({ state: "resolved", updatedAt: new Date() })
+          .where(and(eq(sandboxCreationOperations.companyId, owner.companyId), eq(sandboxCreationOperations.id, id),
+            eq(sandboxCreationOperations.state, "pending")));
+      }
+      throw error;
+    }
     const lease = await create({ id, runId });
     if (lease.providerLeaseId) await recordSandboxCreationResource(db, { id, companyId: owner.companyId, environmentId: owner.environmentId,
       providerLeaseId: lease.providerLeaseId });

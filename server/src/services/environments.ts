@@ -1841,7 +1841,13 @@ export function environmentService(db: Db) {
             sql`${executionWorkspaces.metadata}->'remoteWorkspace'->'location'->>'leaseId' = ${id}`,
           )).orderBy(asc(executionWorkspaces.id)).for("update");
         }
-        const condition = and(eq(environmentLeases.id, id), options?.expectedPendingCleanupAttemptId
+        // A late, unqualified release is not authority to undo an emergency
+        // reservation or discard the resulting receipt. Only the selected
+        // cleanup attempt or a caller comparing the exact state may settle it.
+        const condition = and(eq(environmentLeases.id, id),
+          options?.expectedState || options?.expectedPendingCleanupAttemptId ? undefined
+            : sql`${environmentLeases.metadata}#>>'{emergencySandboxClose,leaseId}' is distinct from ${environmentLeases.id}::text`,
+          options?.expectedPendingCleanupAttemptId
           ? and(eq(environmentLeases.status, "pending_cleanup"),
               sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
           : undefined, options?.expectedState

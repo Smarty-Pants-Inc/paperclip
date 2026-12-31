@@ -11,7 +11,9 @@ import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
-import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
+import { SANDBOX_WAKE_KEY, sandboxWakeDeadline } from "./sandbox-wake.fork.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
+import { getSandboxProvider, isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasNativeWorkspaceExportResume, readNativeWorkspaceExportResume, settleNativeWorkspaceExportResume } from "./native-runtime/native-workspace-export-resume.js";
 import type { SandboxAbsenceProof } from "./sandbox-absence-proof.js";
@@ -209,8 +211,50 @@ export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof 
   return prepareStopAndRetain(db, lease, lease.status);
 }
 
+/** How long the server that holds a session has to close it after a company Emergency STOP, before the sandbox is stopped. */
+export const EMERGENCY_STOP_CLOSE_MS = 30_000;
+
+/** Reuse alone does not imply stop. In particular, a Runner task's plugin
+ * release is not the sandbox provider's stop-only RPC. Use the exact pin. */
+export function supportsEmergencySandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect) {
+  if (lease.leasePolicy !== "reuse_by_environment" || lease.metadata?.driver !== "sandbox"
+    || !lease.heartbeatRunId || !lease.provider || !lease.providerLeaseId) return false;
+  const pluginId = lease.metadata.pluginId;
+  if (isBuiltinSandboxProvider(lease.provider)) {
+    return !lease.metadata.sandboxProviderPlugin && pluginId == null && !!getSandboxProvider(lease.provider)?.stopLease;
+  }
+  if (typeof pluginId !== "string" || !pluginId) return false;
+  // The board server need not host the worker that will dispatch cleanup.
+  // Absence (including a restart) says nothing about the pinned provider's
+  // capabilities. Only a live worker can rule out a stop.
+  const manager = getRegisteredPluginWorkerManager(db);
+  const worker = manager?.getWorker(pluginId);
+  return !worker || !manager?.isRunning(pluginId) || worker.supportedMethods.includes("environmentStopLease");
+}
+
+/** A generation-bound close request. A provider can echo lease metadata on resume. */
+export function emergencyCloseDeadline(lease: Pick<Lease, "id" | "metadata">) {
+  const mark = lease.metadata?.emergencySandboxClose as { leaseId?: unknown; deadline?: unknown } | undefined;
+  return mark?.leaseId === lease.id && typeof mark.deadline === "number" ? mark.deadline : null;
+}
+
+/** The pause transaction owns this row. Both the active and idle paths use
+ * the same durable stop, with time for the owner (possibly a predecessor on a
+ * different controller) to close first. Only the cleanup worker dispatches. */
+export async function prepareEmergencySandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect, pressedAt: Date) {
+  const wake = lease.metadata?.[SANDBOX_WAKE_KEY] as { leaseId?: string } | undefined;
+  const waking = lease.status === "released" && wake?.leaseId === lease.id;
+  if ((!waking && lease.status !== "active" && lease.status !== "retained")
+    || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)) return null;
+  const deadline = pressedAt.getTime() + EMERGENCY_STOP_CLOSE_MS;
+  return prepareStopAndRetain(db, lease, lease.status, {}, { leasePolicy: lease.leasePolicy,
+    metadata: { pendingCleanupRetryAfterMs: Math.max(deadline, sandboxWakeDeadline(lease)), emergencySandboxClose: { leaseId: lease.id, deadline } },
+  }, undefined, undefined, "company_emergency_stop");
+}
+
 async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, recovery: Record<string, unknown> = {},
-  retention?: { leasePolicy: string; metadata: Record<string, unknown> }, condition?: SQL, claim?: Record<string, unknown>) {
+  retention?: { leasePolicy: string; metadata: Record<string, unknown> }, condition?: SQL,
+  claim?: Record<string, unknown>, failureReason = "sandbox_stop_pending") {
   const requestId = randomUUID(), now = new Date();
   const intent = { schema: "paperclip.sandbox-stop-and-retain.v1", requestId,
     companyId: lease.companyId, runId: lease.heartbeatRunId, leaseId: lease.id,
@@ -218,7 +262,7 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     ...(lease.provider && isBuiltinSandboxProvider(lease.provider) && !lease.metadata?.sandboxProviderPlugin && lease.metadata?.pluginId == null
       ? { builtinProvider: lease.provider } : { pluginId: lease.metadata?.pluginId }), ...recovery };
   const [updated] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
-    status: "pending_cleanup", cleanupStatus: "failed", failureReason: "sandbox_stop_pending", releasedAt: now, updatedAt: now,
+    status: "pending_cleanup", cleanupStatus: "failed", failureReason, releasedAt: now, updatedAt: now,
     ...(retention ? { leasePolicy: retention.leasePolicy } : {}),
     // A destroy claim turned into this stop drops its recorded destroy method.
     metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'
@@ -319,8 +363,8 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
   // receipt, and nothing claims its files were retained.
   const gone = receipt?.state === "destroyed";
   const now = new Date();
-  const removeIntent: SQL = stopped ? sql`- 'sandboxStopAndRetain' - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text`
-    : gone ? sql`- 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt' - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text` : sql``;
+  const removeIntent: SQL = stopped ? sql`- 'sandboxStopAndRetain' - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text - ${SANDBOX_WAKE_KEY}::text`
+    : gone ? sql`- 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt' - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text - ${SANDBOX_WAKE_KEY}::text` : sql``;
   const recordedIntent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as Record<string, unknown> | undefined;
   const legacyOrphan = stopped && recordedIntent?.recoveredOrphanedRunLease === true && !lease.metadata?.[ORPHANED_SANDBOX_RECOVERY_KEY]
     ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { recoveredOrphanedRunLease: true, ownerProof: recordedIntent.ownerProof ?? null,
