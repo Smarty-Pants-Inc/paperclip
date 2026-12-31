@@ -18,6 +18,7 @@ import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { shareWork } from "../../__tests__/helpers/shared-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
+import { fileResourceRoutes } from "../../routes/file-resources.js";
 import { logger } from "../../middleware/logger.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
@@ -27,6 +28,9 @@ import { getStorageService } from "../../storage/index.js";
 import { remoteWorkspaceSnapshotRetentionService } from "../remote-workspace-snapshot-retention.js";
 import { configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "../remote-workspace-snapshot-storage.js";
 import { readRemoteWorkspaceArchiveDirectories } from "../remote-workspace-snapshot-archive.js";
+import { createRemoteWorkspaceFiles } from "../remote-workspace-files.js";
+import { createSavedWorkspaceLoader } from "../remote-workspaces.js";
+import { createSavedWorkspaceArchiveOpener } from "../saved-workspace-archive.js";
 import { taskRepositoryRelativePath } from "../execution-workspace-repositories.js";
 import { projectRepositoryIdentity } from "../managed-project-checkout-name.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -1119,5 +1123,67 @@ exec $own "$@"
       t = first;
       await expectGoesOn(beforeFirst, { fetched: ["main.git", "second.git"] });
     } finally { t = first; await second.close(); vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", undefined); }
+  }, 280_000);
+
+  boxIt("writes a line in the server's log for each save that was wanted and is not in the store, and none for a save that is there", async () => {
+    const log = vi.spyOn(logger, "warn");
+    /** Which save was wanted and what for, since the last question. A line names no file. */
+    const lines = () => {
+      const found = log.mock.calls.map(([fields]) => fields as unknown as Record<string, unknown>).filter(fields => fields?.code === "workspace_save_not_there");
+      log.mockClear();
+      for (const fields of found) {
+        expect(Object.keys(fields).sort()).toEqual(["code", "companyId", "generation", "objectKey", "snapshotId", "wantedFor", "workspaceId"]);
+        expect(fields).toMatchObject({ companyId: t.companyId, objectKey: kept.has(String(fields.objectKey)) ? fields.objectKey : "a save that was taken away" });
+      }
+      return found.map(fields => [fields.snapshotId, fields.wantedFor]);
+    };
+    /** A person opens the draft in Files. */
+    const app = express();
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] }; next(); });
+    app.use("/api", fileResourceRoutes(t.db, { remoteFiles: createRemoteWorkspaceFiles(t.db, {
+      loadSavedWorkspace: createSavedWorkspaceLoader(t.db), openSavedWorkspaceArchive: createSavedWorkspaceArchiveOpener(t.db) }) }));
+    app.use(errorHandler);
+    // Files reads parts of a save. The store of these tests has whole objects only, so the parts are cut here.
+    store.answer = (req, res) => {
+      const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+      if (!range) return false;
+      void fetch(`${store.endpoint}${req.url}`).then(async whole => {
+        const bytes = Buffer.from(await whole.arrayBuffer());
+        if (!whole.ok) return void res.writeHead(whole.status, { "content-type": "application/xml" }).end(bytes);
+        const from = Number(range[1]), part = bytes.subarray(from, Number(range[2]) + 1);
+        res.writeHead(206, { "content-length": part.length, "content-range": `bytes ${from}-${from + part.length - 1}/${bytes.length}`, etag: whole.headers.get("etag")! }).end(part);
+      }).catch(() => res.destroy());
+      return true;
+    };
+    const opened = async () => request_(app).get(`/api/issues/${t.issueId}/file-resources/content`).query({ path: "draft.txt", workspace: "execution" });
+    try {
+      await withRepositories("main.git");
+      const { newest, older } = await savedFourTimes();
+      expect(JSON.stringify((await opened()).body)).toContain("saved in May");
+      expect(lines()).toEqual([]);
+
+      // As a store does that hides both before it deletes them.
+      await takeAway(newest.objectKey!); await takeAway(older[0]!.objectKey!);
+      expect((await opened()).status).toBeGreaterThanOrEqual(400);
+      expect(lines()).toEqual([[newest.id, "file"]]);
+
+      await t.say(WORDS); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
+      expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+      expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("saved in February\n");
+      expect(lines()).toEqual([[newest.id, "archive"], [older[0]!.id, "older_save"]]);
+
+      // The folder is still in its sandbox and nothing in it changes. The save of the next turn notices that the last one is gone.
+      const last = (await snapshots()).find(row => row.id === older[1]!.id)!;
+      expect((await authority()).snapshotId).toBe(last.id);
+      await takeAway(last.objectKey!);
+      await t.say("Check June."); await t.drain(); await t.heartbeat.drainActiveRunExecutions();
+      expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
+      // It can ask more than once, and each answer has its line.
+      expect([...new Set(lines().map(line => line.join(" ")))]).toEqual([`${last.id} unchanged_check`]);
+      // So the whole folder is in the store again, in a save of its own.
+      const current = (await authority()).snapshotId, now = (await snapshots()).find(row => row.id === current)!;
+      expect(now).toMatchObject({ status: "committed", parentSnapshotId: last.id });
+      expect([newest, ...older].map(row => row.id)).not.toContain(now.id); expect(await inStore(now)).toBe(true);
+    } finally { log.mockRestore(); }
   }, 280_000);
 });

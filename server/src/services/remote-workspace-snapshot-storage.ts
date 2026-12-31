@@ -3,6 +3,8 @@ import { decryptFileOffThread, digestFileOffThread, encryptFileOffThread, type F
 import { isStorageUnavailableError, sendThroughStorageOutage, storageOutageWaitFor, waitOutStorageOutages } from "../storage/storage-unavailable.js";
 import { measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
 import { collectStorageRequestStats, newStorageRequestStats, type StorageRequestStats } from "../storage/request-stats.js";
+import { HttpError } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { constants, createReadStream, createWriteStream, rmSync } from "node:fs";
 import { link, lstat, mkdtemp, open, realpath, rename, rm } from "node:fs/promises";
 import os from "node:os";
@@ -63,8 +65,20 @@ function validateReference(ref: WorkspaceSnapshotRef) {
     || !Number.isSafeInteger(ref.byteSize) || ref.byteSize < MAGIC.length + 12 + 16
     || !ref.key || typeof ref.key !== "object") failure("reference_invalid");
 }
+/**
+ * Fork: one line in the server's log each time the store answers "not there" for a saved workspace that something here wanted. A
+ * store can hide a save before it is deleted for good, and not every store keeps a record of who asked. So this log is where an
+ * operator sees that a hidden save is still needed. It names the save and never a file.
+ */
+export function noteSaveNotThere(saved: Pick<WorkspaceSnapshotRef, "id" | "companyId" | "workspaceId" | "generation" | "objectKey">,
+  wantedFor: "archive" | "file" | "unchanged_check" | "older_save" | "size_check") {
+  logger.warn({ code: "workspace_save_not_there", companyId: saved.companyId, workspaceId: saved.workspaceId, snapshotId: saved.id,
+    generation: saved.generation, objectKey: saved.objectKey, wantedFor }, "The store answers that a saved workspace object is not there");
+}
+const notThere = (error: unknown) => error instanceof HttpError && error.status === 404;
 async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
+  if (!head.exists) noteSaveNotThere(ref, "size_check");
   if (!head.exists || head.contentLength !== ref.byteSize) failure("object_size_mismatch");
 }
 async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
@@ -183,6 +197,7 @@ export async function findUnchangedWorkspaceSnapshot(input: {
     const key = await snapshotKey(ref);
     if (key.plaintextSha256 !== input.archiveSha256 || key.plaintextBytes !== input.archiveBytes) return null;
     const head = await input.storage.headObject(ref.companyId, ref.objectKey);
+    if (!head.exists) noteSaveNotThere(ref, "unchanged_check");
     return head.exists && head.contentLength === ref.byteSize ? ref : null;
   })));
 }
@@ -771,6 +786,7 @@ async function downloadDecryptAndVerifyToFile(input: {
       }, signal));
       if (input.timing) input.timing.bytes = received;
     } catch (error) {
+      if (notThere(error)) noteSaveNotThere(ref, "archive");
       if (signal.aborted && signal.reason === stalled) {
         throw isStorageUnavailableError(error)
           ? Object.assign(new DOMException(stalled.message, stalled.name), { cause: error })
@@ -1024,7 +1040,11 @@ async function openObjectRange(storage: StorageService, ref: WorkspaceSnapshotRe
   try {
     object = await sendThroughStorageOutage(() => storage.getObject(ref.companyId, ref.objectKey, {
       range: { start, end: start + length - 1 }, signal: combined }), combined);
-  } catch (error) { clearTimeout(timer); throw idle.signal.aborted ? stalled : error; }
+  } catch (error) {
+    clearTimeout(timer);
+    if (notThere(error)) noteSaveNotThere(ref, "file");
+    throw idle.signal.aborted ? stalled : error;
+  }
   let received = 0;
   const guard = new Transform({ transform(bytes: Buffer, _encoding, callback) {
     timer.refresh();

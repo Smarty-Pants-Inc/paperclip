@@ -18,7 +18,7 @@ import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.js";
 import { readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
-import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
+import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, noteSaveNotThere } from "./remote-workspace-snapshot-storage.js";
 import { INITIAL_RECIPE, initialRecipe } from "./remote-workspace-initial-recipe.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -94,7 +94,8 @@ export async function findOlderSave(db: Db, storage: StorageService, missing: Sa
     const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-older-"));
     try {
       const reference = await getWorkspaceSnapshot(db, { companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id });
-      if (!reference || !(await storage.headObject(missing.companyId, reference.objectKey)).exists) continue;
+      if (!reference) continue;
+      if (!(await storage.headObject(missing.companyId, reference.objectKey)).exists) { noteSaveNotThere(reference, "older_save"); continue; }
       const archivePath = path.join(scratch, "workspace.pcws");
       await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: archivePath, temporaryParent: scratch, bypassCache: true });
       return { ...save, directories: await readRemoteWorkspaceArchiveDirectories(archivePath, reference.manifestDigest) };
